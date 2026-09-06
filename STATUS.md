@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-06 (local landing prerequisite checkpoint; A1 read-only follow-up).
+**Last updated:** 2026-09-06 (retained-bank local gate; P1 canary and A1 soak authorized).
 
 ## Current state
 
@@ -178,7 +178,7 @@ approval, and S8 acceptance.
 
 ### Local landing checkpoint (2026-09-06)
 
-The first implementation slice is locally validated and **not deployed**,
+The first implementation slice (`e65e56c`) is locally validated and **not deployed**,
 based on `87e46b5` (runtime `30c8027`). It closes reproduced shutdown
 authorization/flush-barrier failures, corrects the Tower pre-vote threshold
 input and its bank-local stake source, preserves same-epoch speculative
@@ -191,12 +191,12 @@ unwired. Validation, initial failures, code identity, and limits are in the
 
 Remaining implementation gates, in addition to STRAND/oracle coverage:
 
-- Retain actual frozen account deltas and branch execution state, then replay
-  ordinary primary candidates and descendants of speculative banks against
-  their exact parents. Current speculation still discards the executed scratch;
-  retained vote statistics do not make it an executable or readable bank.
-- Complete parent/block identity, duplicate validity and repair selection,
-  status-cache insertion ancestry, and the remaining switch-proof input parity.
+- Retained execution now exists within the current canonical anchor (next entry).
+  Executability across anchor advancement still needs an exact historical
+  stake-cache baseline or rebase; immutable account reads alone are insufficient.
+- Validated version peeks do not close intake/recovery/repair identity and
+  duplicate validity. Status-cache insertion ancestry and remaining switch-proof
+  input parity are also open.
 - Finish commitment-pinned account/context serving and actual bank-transition
   streams. Slot watermarks are not commitment-state parity.
 - Remove the confirmed-distance root shortcut, synchronize fresh confirmation
@@ -209,8 +209,32 @@ Remaining implementation gates, in addition to STRAND/oracle coverage:
 
 The latch, raw-descendant consensus path, runtime oracle source/threshold, and
 dependency/checkpoint identities are unchanged. No S6/S7/S8 pass is claimed.
-The next engineering checkpoint is retained-bank execution plus independent
-capture, while urgent account-view/coverage attribution remains ahead of rollout.
+Independent capture and urgent account-view/coverage attribution remain open.
+
+### Retained-bank candidate and deployment decision (2026-09-06)
+
+The next local candidate, based on `e65e56c`, passed the full gate and is ready
+for host validation, not runtime acceptance. It retains actual frozen deltas,
+branch state, and sparse cumulative stake-cache images; resolves parents by
+protocol block identity; executes primary/sibling descendants through bounded
+serial scheduling; and isolates speculative program caches. Sender-free account
+pins preserve old views across canonical writes/flushes. Execution is deliberately
+limited to the current canonical anchor, same epoch, and inactive rewards; old
+execution state retires on canonical advancement rather than inheriting newer
+stake-cache values. Capacity pressure defers optional speculation after restoration,
+while shared storage faults and invariants remain supervised failures. The
+[local report](docs/reports/2026-09-06-retained-bank-local-validation.md) records
+the exact patch identity, review fixes, tests, and remaining performance limits.
+
+The operator explicitly approved committing/pushing the next gate-green candidate,
+a P1 canary, then the supported clean stop of the old A1 leg and a fresh isolated
+A1 sustained soak. This is not latch-removal approval or permission to reuse,
+repair, delete, or replace dirty/terminal stores, nor to escalate a stop timeout.
+At the 18:30Z preflight P1 was idle at clean `a0bc17a`; its interrupted default
+extraction remains untouched. A1 still ran the exact `30c8027` executable near
+tip with `174,623 = 174,387 matched + 220 age-outs + 16 pending`, zero reconciled
+mismatch/flush error/prefetch fault, and direct ingress. No new candidate was
+running at that preflight. P1 validation must pass before A1 checkout mutation.
 
 ## Targets to meet
 

@@ -1,5 +1,21 @@
 # bm — changelog
 
+## 2026-09-06 (retained-bank local validation; host rollout authorized)
+
+- Added current-anchor retained primary/sibling/descendant execution: immutable
+  account pins and deltas, exact parent block IDs, sparse cumulative cache state,
+  private program caches, complete canonical workspace restoration, and bounded
+  fair discovery/selection. Validated version reads enforce pinned fixed-FEC
+  layout and chain predicates without consuming canonical payloads. Review
+  regressions closed capacity-fatal/churn/starvation paths, skipped-parent-hash
+  pruning, and cooperative-loader panic deadlocks. The full local `make gate`
+  passed **570 tests**, formatting, check, Clippy, and release build. Details and
+  limits: [local validation report](docs/reports/2026-09-06-retained-bank-local-validation.md).
+- The operator approved commit/push, P1 canary, then a fresh isolated A1 soak
+  after supported clean stop. Read-only preflight found P1 idle and A1 still
+  advancing on `30c8027`, with 220 computed age-outs and no observed reconciled
+  mismatch. No acceptance gate or historical-store reuse is implied.
+
 ## 2026-09-06 (local landing prerequisites; not deployed)
 
 - Validated the first speculative-landing slice on the working tree based on

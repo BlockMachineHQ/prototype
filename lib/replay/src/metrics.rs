@@ -254,7 +254,7 @@ pub fn describe() {
     );
     describe_gauge!(
         OBSERVER_PENDING_BANKS,
-        "Speculative observer banks retained in the registry (live candidates, all versions)"
+        "Pending speculative candidates in the registry, excluding frozen banks"
     );
     describe_gauge!(
         OBSERVER_DEAD_LEDGER,
@@ -266,27 +266,27 @@ pub fn describe() {
     );
     describe_counter!(
         OBSERVER_SUPERSEDED_TOTAL,
-        "Observer banks superseded by durable-root advance"
+        "Observer candidates superseded by canonical-frontier advance"
     );
     describe_gauge!(
         OBSERVER_SCRATCH_BYTES,
-        "Aggregate private scratch bytes across pending observer banks (delta-union budget evidence)"
+        "Conservatively charged retained bytes, including frozen views, anchor preimages, branch state and metadata; not process RSS"
     );
     describe_gauge!(
         OBSERVER_MAX_BRANCH_DEPTH,
-        "Longest retained parent-chain depth (design cap 512; evidence until topology-aware enforcement)"
+        "Longest executable retained account-parent chain; maximum depth 512 is enforced before execution"
     );
     describe_counter!(
         SPECULATIVE_EXECUTED,
-        "Speculative sibling observer banks executed and frozen (Wait-state, never promoted)"
+        "Primary or sibling observer banks executed and retained frozen during Wait; never promoted"
     );
     describe_counter!(
         SPECULATIVE_FAILED,
-        "Speculative sibling observer banks that died on replay error/panic (dead-bank evidence, never fatal)"
+        "Speculative candidates rejected by block validation or actual cost admission; infrastructure faults and panics remain fatal"
     );
     describe_counter!(
         SPECULATIVE_SKIPPED,
-        "Speculative candidates skipped (boundary slot, reward window, or version no longer takable)"
+        "Speculative attempts deferred by eligibility or retention capacity, without declaring a dead bank"
     );
     describe_counter!(
         SPECULATIVE_HASH_AGREE,

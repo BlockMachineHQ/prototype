@@ -1,26 +1,10 @@
-//! Speculative observer-bank groundwork (Phase 2).
-//!
-//! The observer-bank design (`docs/design/agave-observer-bank-parity.md`)
-//! executes complete viable forks into RAM-only immutable banks above the
-//! committed root. This module lands the load-bearing foundation the
-//! execution integration builds on:
-//!
-//! - [`SpeculativeScratch`]: the copy-on-write account view a speculative
-//!   bank executes against — private writes, read-through to the shared
-//!   overlay, zero pollution of the W2 read cache and the durable delta;
-//! - [`ObserverBank`]: one speculative replay candidate's identity, cheap
-//!   exact branch-scalar snapshot, scratch, and lifecycle status;
-//! - [`ObserverForks`]: the bounded registry the feed records sibling
-//!   completions into, with root supersession and retention eviction.
-//!
-//! Not yet here (the execution-integration slice): running `replay_slot`
-//! over a scratch, the per-bank bank-hash/LT-hash machinery, status-cache
-//! insertion ancestry, and per-bank cost admission. The registry is live in
-//! the feed today — every completed conflicting version flows in by exact
-//! identity — so the retention envelope is exercised by real traffic before
-//! any execution depends on it.
+//! Serial retained-bank execution above a pinned canonical anchor. Frozen
+//! account ancestry is immutable and sender-free; execution state is retired
+//! when the canonical cache anchor changes. No speculative delta is promoted.
+//! Status-cache ancestry and branch-local epoch transitions remain unsupported.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -33,28 +17,79 @@ use solana_account::ReadableAccount;
 
 use bm_store::Result as StoreResult;
 
-use crate::overlay::{OverlayAccount, OverlayAccountLocation, OverlayStore};
+use crate::overlay::{
+    OverlayAccount, OverlayAccountLocation, OverlayError, OverlayStore, PinnedOverlayReader,
+    RetainedCharge, retained_account_bytes,
+};
+
+/// Immutable, sender-free account ancestry. Each delta owns its budget leases;
+/// holding a descendant (or an external reader) keeps every ancestor charged.
+pub struct FrozenAccountView {
+    pub(crate) slot: Slot,
+    pub(crate) depth: usize,
+    pub(crate) anchor: PinnedOverlayReader,
+    parent: Option<Arc<FrozenAccountView>>,
+    writes: HashMap<Pubkey, ScratchDelta>,
+    _charges: Vec<RetainedCharge>,
+}
+
+impl FrozenAccountView {
+    pub(crate) fn anchor(
+        slot: Slot,
+        anchor: PinnedOverlayReader,
+    ) -> Result<Arc<Self>, OverlayError> {
+        let charge = anchor.reserve_retained_bytes((size_of::<Self>() + 128) as u64)?;
+        Ok(Arc::new(Self {
+            slot,
+            depth: 0,
+            anchor,
+            parent: None,
+            writes: HashMap::new(),
+            _charges: vec![charge],
+        }))
+    }
+
+    pub fn get(&self, pubkey: &Pubkey) -> StoreResult<Option<OverlayAccount>> {
+        self.get_with_location(pubkey).map(|(account, _)| account)
+    }
+
+    pub(crate) fn get_with_location(
+        &self,
+        pubkey: &Pubkey,
+    ) -> StoreResult<(Option<OverlayAccount>, OverlayAccountLocation)> {
+        let mut view = self;
+        loop {
+            match view.writes.get(pubkey) {
+                Some(ScratchDelta::Write(account)) => {
+                    return Ok((
+                        Some(OverlayAccount {
+                            account: account.clone(),
+                            slot: view.slot,
+                        }),
+                        OverlayAccountLocation::Scratch,
+                    ));
+                }
+                Some(ScratchDelta::Delete) => return Ok((None, OverlayAccountLocation::Scratch)),
+                None => match &view.parent {
+                    Some(parent) => view = parent,
+                    None => return view.anchor.get_with_location(pubkey),
+                },
+            }
+        }
+    }
+}
 
 /// Retention cap for speculative observer banks (operator-accepted design
 /// default, 2026-09-02: 8,192 banks / 512 branch depth / 8 GiB delta union).
 pub const MAX_OBSERVER_BANKS: usize = 8_192;
 
-/// Delta-union budget: the total private scratch bytes across retained
-/// banks (pending banks hold none until executed; frozen banks retain
-/// their write-sets). Liveness-affecting only — never safety.
-pub const MAX_DELTA_UNION_BYTES: u64 = 8 << 30;
+/// Shared account, preimage, metadata and branch-state retention ceiling.
+pub const MAX_DELTA_UNION_BYTES: u64 = crate::overlay::MAX_RETAINED_BYTES;
 
-/// Branch-depth design cap (512) — evidence gauge only tonight: the
-/// registry measures its observed max; enforcement rides the executed-bank
-/// topology work.
+/// Maximum actual retained account-parent links, checked before execution.
 pub const MAX_BRANCH_DEPTH: usize = 512;
 
-/// Cheap, exactly-copyable per-slot branch scalars — the subset of
-/// [`crate::driver::ReplayDriver`]'s branch-local state that an observer
-/// bank snapshots today. The heavyweight per-bank machinery (accounts
-/// LT-hash accumulator, vote timestamps, reward status, sysvars) becomes
-/// copy-on-write with the execution integration; snapshotting it deeply per
-/// candidate would cost more than the replay it enables.
+/// Diagnostic scalar projection, not an executable parent snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BankScalars {
     /// Running lamport supply at the parent.
@@ -67,15 +102,10 @@ pub struct BankScalars {
     pub recent_blockhashes: VecDeque<Hash>,
 }
 
-/// Copy-on-write account view for speculative replay (Phase 2): reads
-/// resolve the private scratch first, then the shared overlay exactly as
-/// the committed frontier sees it (hot → W2 read cache → durable base);
-/// writes land ONLY in the scratch. The shared overlay's W2 read cache is
-/// never invalidated by scratch writes (the durable base did not change)
-/// and never seeded by scratch reads (scratch values are not durable
-/// values) — the scratch neither pollutes nor is poisoned by it, per the
-/// design's isolation requirement. Dropping the scratch discards the
-/// branch; nothing ever reaches the flush worker.
+/// Private slot writes with read-your-writes and terminal deletes. Canonical
+/// scratch falls through to the live overlay; retained execution falls through
+/// its exact frozen parent and pinned anchor. Private values never seed W2.
+/// Only canonical promotion can hand writes to the overlay/flush worker.
 ///
 /// Thread-safe: the canonical replay path stages entry-group writes from
 /// concurrent handler threads while other threads' load callbacks read
@@ -84,6 +114,7 @@ pub struct BankScalars {
 /// bank, the SVM load callback, and the ALT address loader.
 pub struct SpeculativeScratch {
     shared: Arc<OverlayStore>,
+    parent: Option<Arc<FrozenAccountView>>,
     state: std::sync::Mutex<ScratchState>,
     id: u64,
     speculative: bool,
@@ -101,6 +132,7 @@ struct ScratchState {
     writes: HashMap<Pubkey, ScratchDelta>,
     bytes: u64,
     phase: ScratchPhase,
+    charges: HashMap<Pubkey, RetainedCharge>,
 }
 
 /// One entry of the scratch's net delta: a final write, or a delete of an
@@ -112,8 +144,8 @@ pub enum ScratchDelta {
     Delete,
 }
 
-/// One entry's live byte contribution to the delta-union budget (deletes
-/// and absent entries carry none).
+/// Payload-only scratch diagnostic. Retention leases also charge metadata and
+/// deletes; this number is not the shared-budget accounting surface.
 fn entry_bytes_of(entry: Option<&ScratchDelta>) -> u64 {
     match entry {
         Some(ScratchDelta::Write(account)) => u64::try_from(account.data().len()).unwrap_or(0),
@@ -136,15 +168,64 @@ impl SpeculativeScratch {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             shared,
+            parent: None,
             state: std::sync::Mutex::new(ScratchState {
                 writes: HashMap::new(),
                 bytes: 0,
                 phase: ScratchPhase::Open,
+                charges: HashMap::new(),
             }),
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             speculative,
             birth_slot: slot,
         }
+    }
+
+    pub(crate) fn with_parent(mut self, parent: Arc<FrozenAccountView>) -> Self {
+        assert!(
+            self.speculative,
+            "canonical scratch cannot borrow a speculative parent"
+        );
+        assert!(
+            self.birth_slot > parent.slot,
+            "non-increasing account ancestry"
+        );
+        assert!(
+            parent.depth < MAX_BRANCH_DEPTH,
+            "retained branch depth exceeded"
+        );
+        self.parent = Some(parent);
+        self
+    }
+
+    /// Move, never clone, the executed frozen delta into its retained view.
+    pub(crate) fn take_frozen_view(&self) -> Result<Arc<FrozenAccountView>, OverlayError> {
+        let parent = self
+            .parent
+            .as_ref()
+            .expect("retained scratch has no exact parent");
+        let mut state = self.state.lock().unwrap();
+        assert_eq!(
+            state.phase,
+            ScratchPhase::Frozen,
+            "retain requires frozen scratch"
+        );
+        let charge = parent
+            .anchor
+            .reserve_retained_bytes((size_of::<FrozenAccountView>() + 128) as u64)?;
+        let mut charges: Vec<_> = std::mem::take(&mut state.charges).into_values().collect();
+        charges.push(charge);
+        let writes = std::mem::take(&mut state.writes);
+        state.phase = ScratchPhase::Taken;
+        state.bytes = 0;
+        Ok(Arc::new(FrozenAccountView {
+            slot: self.birth_slot,
+            depth: parent.depth + 1,
+            anchor: parent.anchor.clone(),
+            parent: Some(parent.clone()),
+            writes,
+            _charges: charges,
+        }))
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -192,14 +273,21 @@ impl SpeculativeScratch {
             Some(ScratchDelta::Delete) => Ok((None, OverlayAccountLocation::Scratch)),
             None => {
                 drop(state);
-                self.shared.get_with_location(pubkey)
+                match &self.parent {
+                    Some(parent) => parent.get_with_location(pubkey),
+                    None => self.shared.get_with_location(pubkey),
+                }
             }
         }
     }
 
     /// Stage a private write (last-write-wins per pubkey, mirroring the
     /// overlay's per-slot net write-set semantics).
-    pub fn stage_write(&self, pubkey: Pubkey, account: AccountSharedData) {
+    pub(crate) fn try_stage_write(
+        &self,
+        pubkey: Pubkey,
+        account: AccountSharedData,
+    ) -> Result<(), OverlayError> {
         let mut state = self.state.lock().unwrap();
         assert_eq!(
             state.phase,
@@ -210,6 +298,13 @@ impl SpeculativeScratch {
             self.speculative
         );
         let lamports = account.lamports();
+        if let Some(parent) = &self.parent {
+            // Capacity is a recoverable speculative refusal. Return while the
+            // mutex is healthy; the scoped driver discards all partial writes.
+            let bytes = retained_account_bytes((lamports != 0).then_some(&account));
+            let charge = parent.anchor.reserve_retained_bytes(bytes)?;
+            state.charges.insert(pubkey, charge);
+        }
         // Agave AccountsDb::load filters zero lamports; retain the delete
         // in the delta, but never expose its stale owner/data to a loader.
         let entry = if lamports == 0 {
@@ -225,9 +320,16 @@ impl SpeculativeScratch {
         if crate::overlay::account_traced(&pubkey) {
             tracing::warn!(scratch_id = self.id, slot = self.birth_slot, speculative = self.speculative, %pubkey, lamports, "TRACE scratch stage_write");
         }
+        Ok(())
     }
 
-    /// Stage a private delete.
+    // Existing lifecycle, callback and ALT tests intentionally assert on faults.
+    #[cfg(test)]
+    pub fn stage_write(&self, pubkey: Pubkey, account: AccountSharedData) {
+        self.try_stage_write(pubkey, account).unwrap();
+    }
+
+    #[cfg(test)]
     pub fn stage_delete(&self, pubkey: Pubkey) {
         self.stage_write(pubkey, AccountSharedData::default());
     }
@@ -273,7 +375,10 @@ impl SpeculativeScratch {
     }
 
     pub(crate) fn discard(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_ne!(
             state.phase,
             ScratchPhase::Taken,
@@ -283,12 +388,13 @@ impl SpeculativeScratch {
         tracing::info!(scratch_id = self.id, slot = self.birth_slot, speculative = self.speculative, writes = state.writes.len(), phase = ?state.phase, "scratch discarded without promotion");
         state.phase = ScratchPhase::Taken;
         state.writes.clear();
+        state.charges.clear();
         state.bytes = 0;
     }
 
-    /// Net private delta (for the promote-to-commit path: a confirmed
-    /// speculative bank's already-replayed writes applied to the durable
-    /// delta). Carries deletes: a promote that dropped them would resurrect
+    /// Net private delta for canonical promotion. Retained candidates use
+    /// `take_frozen_view` instead and are never promoted. Carries deletes:
+    /// a promote that dropped them would resurrect
     /// deleted accounts on the committed frontier. Consuming is `&self`:
     /// the canonical promote runs after execution quiesces, but shared
     /// `Arc`s (load callbacks) may still be alive on handler threads.
@@ -343,10 +449,8 @@ pub enum DeadClass {
     /// Retention eviction under [`MAX_OBSERVER_BANKS`] (liveness-affecting
     /// by design, never safety-affecting).
     Evicted,
-    /// Speculative execution failed (replay error or panic; reason logged
-    /// at the failure site). The drop-vs-halt taxonomy's dead-bank class:
-    /// the canonical path stays fatal, a speculative candidate dies with
-    /// evidence.
+    /// Candidate protocol validation failed. Infrastructure/invariant faults
+    /// and panics are supervised fatal exits, not this dead-bank class.
     ExecutionFailed,
     /// The block's ACTUAL executed costs exceeded the block budget
     /// (`CostTracker::try_add` over committed costs — agave's dead-slot
@@ -365,11 +469,8 @@ pub enum BankStatus {
     Dead(DeadClass),
 }
 
-/// One speculative replay candidate (Phase 2 groundwork): exact identity
-/// (slot + version root), the parent's cheap branch scalars at creation,
-/// the private CoW scratch, and the lifecycle status. Execution integration
-/// populates the bank hash and per-bank machinery; today the identity,
-/// snapshot, retention, and supersession semantics are live in the feed.
+/// A pending candidate has no guessed parent state or placeholder scratch.
+/// Frozen status can only be installed with the actual retained execution.
 pub struct ObserverBank {
     pub slot: Slot,
     pub parent: Slot,
@@ -377,10 +478,11 @@ pub struct ObserverBank {
     /// root or a sibling version's divergence tag — the same identity
     /// `ShredWindow::take_slot_version` takes by).
     pub root: Hash,
-    pub scalars: BankScalars,
-    pub scratch: SpeculativeScratch,
+    metadata: Option<bm_shred::CompletedSlotVersion>,
+    execution: Option<Arc<crate::driver::RetainedExecution>>,
     status: BankStatus,
     born: Instant,
+    _charge: RetainedCharge,
 }
 
 impl ObserverBank {
@@ -388,18 +490,19 @@ impl ObserverBank {
         slot: Slot,
         parent: Slot,
         root: Hash,
-        scalars: BankScalars,
-        shared: Arc<OverlayStore>,
-    ) -> Self {
-        Self {
+        shared: &OverlayStore,
+    ) -> Result<Self, OverlayError> {
+        let charge = shared.reserve_retained_bytes((4 * size_of::<Self>() + 128) as u64)?;
+        Ok(Self {
             slot,
             parent,
             root,
-            scalars,
-            scratch: SpeculativeScratch::new(shared),
+            metadata: None,
+            execution: None,
             status: BankStatus::Pending,
             born: Instant::now(),
-        }
+            _charge: charge,
+        })
     }
 
     pub fn status(&self) -> BankStatus {
@@ -411,21 +514,33 @@ impl ObserverBank {
     }
 }
 
-/// The observer-bank registry: every completed conflicting version of every
-/// slot above the root, bounded by [`MAX_OBSERVER_BANKS`] with counted,
-/// typed eviction, and superseded wholesale as the durable root advances.
-/// The next phase's replay scheduler selects execution candidates from
-/// here; today the registry proves the retention envelope on live traffic.
+/// Bounded evidence plus retry eligibility, without retaining account payloads.
+#[derive(Debug)]
+struct RetiredCandidate {
+    class: DeadClass,
+    metadata: Option<bm_shred::CompletedSlotVersion>,
+    // An evicted frozen bank need not execute again unless a child needs it.
+    retry: bool,
+}
+
+/// Pending/frozen banks and a separately bounded retirement ledger. Range
+/// cursors survive Wait visits; cached metadata is not payload-survival evidence.
 pub struct ObserverForks {
-    banks: HashMap<Slot, Vec<ObserverBank>>,
+    banks: BTreeMap<Slot, Vec<ObserverBank>>,
+    pub(crate) canonical: Option<Arc<crate::driver::RetainedExecution>>,
+    ledger_charge: Option<RetainedCharge>,
     /// Dead-bank evidence ledger (slot, root, class) — retained past the
     /// banks themselves, bounded by the same cap.
-    dead: Vec<(Slot, Hash, DeadClass)>,
+    dead: BTreeMap<(Slot, Hash), RetiredCandidate>,
+    discovery_cursor: Option<(Slot, Option<Hash>)>,
+    selection_cursor: Option<(Slot, Hash)>,
+    #[cfg(test)]
+    pub(crate) last_visit_peeks: usize,
     evicted: u64,
     superseded: u64,
     last_metrics: Option<Instant>,
-    /// Tip slots whose ancestries are evicted last (the design's eviction
-    /// order: non-ancestry of the processed/confirmed tips goes first).
+    /// Tip slots whose ancestries are protected. Capacity refusal is preferable
+    /// to discarding these; only nonprotected work is an eviction victim.
     /// Updated by the feed from the shadow processed selection and the
     /// cluster confirmed tip; slot-keyed (conservative under duplicate
     /// slots — protects every version of a protected slot).
@@ -441,8 +556,14 @@ impl Default for ObserverForks {
 impl ObserverForks {
     pub fn new() -> Self {
         Self {
-            banks: HashMap::new(),
-            dead: Vec::new(),
+            banks: BTreeMap::new(),
+            canonical: None,
+            ledger_charge: None,
+            dead: BTreeMap::new(),
+            discovery_cursor: None,
+            selection_cursor: None,
+            #[cfg(test)]
+            last_visit_peeks: 0,
             evicted: 0,
             superseded: 0,
             last_metrics: None,
@@ -450,30 +571,92 @@ impl ObserverForks {
         }
     }
 
-    /// Record a completed conflicting version as a pending replay
+    /// Record a completed version as a pending replay
     /// candidate. Re-observations of the same (slot, root) identity are
     /// idempotent.
-    pub fn note_sibling_completion(
+    pub fn note_completion(
         &mut self,
         slot: Slot,
         parent: Slot,
         root: Hash,
-        scalars: BankScalars,
-        shared: Arc<OverlayStore>,
-    ) {
-        let versions = self.banks.entry(slot).or_default();
-        if versions.iter().any(|bank| bank.root == root) {
-            return;
-        }
-        versions.push(ObserverBank::new(slot, parent, root, scalars, shared));
-        self.enforce_retention();
+        shared: &OverlayStore,
+    ) -> Result<(), OverlayError> {
+        self.admit_candidate(slot, parent, root, None, shared)
+            .map(|_| ())
     }
 
-    /// The durable root advanced: every candidate at/below it is superseded
-    /// (the cluster rooted a different version, or the same version
-    /// committed through the single-fork path and the candidate is
-    /// redundant). Their identities move to the dead-bank ledger.
+    pub(crate) fn admit_validated(
+        &mut self,
+        metadata: bm_shred::CompletedSlotVersion,
+        shared: &OverlayStore,
+    ) -> Result<bool, OverlayError> {
+        self.admit_candidate(
+            metadata.slot,
+            metadata.parent_slot,
+            metadata.version_tag,
+            Some(metadata),
+            shared,
+        )
+    }
+
+    fn admit_candidate(
+        &mut self,
+        slot: Slot,
+        parent: Slot,
+        root: Hash,
+        metadata: Option<bm_shred::CompletedSlotVersion>,
+        shared: &OverlayStore,
+    ) -> Result<bool, OverlayError> {
+        if self.ledger_charge.is_none() {
+            self.ledger_charge = Some(shared.reserve_retained_bytes(
+                (4 * MAX_OBSERVER_BANKS * size_of::<((Slot, Hash), RetiredCandidate)>()
+                    + size_of::<Self>()) as u64,
+            )?);
+        }
+        if self
+            .dead
+            .get(&(slot, root))
+            .is_some_and(|retired| !retired.retry)
+        {
+            return Ok(false);
+        }
+        if let Some(bank) = self
+            .banks
+            .get_mut(&slot)
+            .and_then(|versions| versions.iter_mut().find(|bank| bank.root == root))
+        {
+            assert_eq!(
+                bank.parent, parent,
+                "one retained version reported two parents"
+            );
+            if let Some(metadata) = metadata {
+                self.cache_metadata(metadata);
+            }
+            return Ok(true);
+        }
+        let mut bank = ObserverBank::new(slot, parent, root, shared)?;
+        bank.metadata = metadata;
+        self.dead.remove(&(slot, root));
+        let versions = self.banks.entry(slot).or_default();
+        versions.push(bank);
+        versions.sort_unstable_by_key(|bank| bank.root);
+        self.enforce_retention();
+        if self.bank_count() > MAX_OBSERVER_BANKS {
+            // Refuse the new admission if every existing bank is protected.
+            self.mark_dead(slot, root, DeadClass::Evicted);
+        }
+        Ok(self
+            .banks
+            .get(&slot)
+            .is_some_and(|versions| versions.iter().any(|bank| bank.root == root)))
+    }
+
+    /// Canonical commit advanced: retire execution state, and supersede
+    /// candidates at/below the frontier. This is not cluster-root adjudication.
     pub fn set_root(&mut self, root: Slot) {
+        // A new canonical anchor invalidates cache deltas even for banks above
+        // this slot. Externally-held account views keep their own pins/leases.
+        self.retire_execution_states();
         let superseded: Vec<Slot> = self
             .banks
             .keys()
@@ -484,13 +667,30 @@ impl ObserverForks {
             if let Some(versions) = self.banks.remove(&slot) {
                 self.superseded += versions.len() as u64;
                 for bank in versions {
-                    self.dead
-                        .push((bank.slot, bank.root, DeadClass::SupersededByRoot));
+                    self.record_retired(bank, DeadClass::SupersededByRoot);
                 }
             }
         }
         while self.dead.len() > MAX_OBSERVER_BANKS {
-            self.dead.remove(0);
+            self.dead.pop_first();
+        }
+    }
+
+    pub(crate) fn retire_execution_states(&mut self) {
+        self.canonical = None;
+        self.discovery_cursor = None;
+        self.selection_cursor = None;
+        for bank in self.banks.values_mut().flatten() {
+            bank.execution = None;
+            bank.status = BankStatus::Pending;
+        }
+    }
+
+    pub(crate) fn set_canonical(&mut self, bank: Arc<crate::driver::RetainedExecution>) {
+        self.canonical = Some(bank);
+        self.enforce_retention();
+        if self.bank_count() > MAX_OBSERVER_BANKS {
+            self.canonical = None;
         }
     }
 
@@ -540,7 +740,9 @@ impl ObserverForks {
     /// execution succeeded). Returns false for an unknown/absent identity.
     /// Freezing retains the bank's scratch write-set, so retention
     /// (including the delta-union budget) re-enforces here.
-    pub fn mark_frozen(&mut self, slot: Slot, root: Hash, computed: Hash) -> bool {
+    pub(crate) fn mark_frozen(&mut self, execution: Arc<crate::driver::RetainedExecution>) -> bool {
+        let slot = execution.metadata.slot;
+        let root = execution.metadata.version_tag;
         let Some(bank) = self
             .banks
             .get_mut(&slot)
@@ -548,9 +750,182 @@ impl ObserverForks {
         else {
             return false;
         };
-        bank.status = BankStatus::Frozen(computed);
+        assert_eq!(
+            bank.status,
+            BankStatus::Pending,
+            "duplicate retained freeze"
+        );
+        assert_eq!(
+            bank.parent, execution.metadata.parent_slot,
+            "retained parent changed"
+        );
+        if let Some(metadata) = bank.metadata {
+            assert_eq!(
+                metadata, execution.metadata,
+                "validated candidate identity changed"
+            );
+        }
+        bank.metadata = Some(execution.metadata);
+        bank.status = BankStatus::Frozen(execution.hash);
+        bank.execution = Some(execution);
         self.enforce_retention();
         true
+    }
+
+    /// Bounded round-robin over live and retryable evicted metadata. Each record,
+    /// including a frozen/dead one, spends one scan step. No account/payload clone.
+    pub(crate) fn next_pending(
+        &mut self,
+        remaining: &mut usize,
+    ) -> Option<(Slot, Hash, Option<bm_shred::CompletedSlotVersion>)> {
+        while *remaining > 0 {
+            let live = self
+                .banks
+                .range((
+                    self.selection_cursor
+                        .map_or(Unbounded, |(slot, _)| Included(slot)),
+                    Unbounded,
+                ))
+                .flat_map(|(_, banks)| banks.iter())
+                .find(|bank| {
+                    self.selection_cursor
+                        .is_none_or(|key| (bank.slot, bank.root) > key)
+                })
+                .map(|bank| {
+                    (
+                        (bank.slot, bank.root),
+                        bank.metadata,
+                        bank.status == BankStatus::Pending,
+                    )
+                });
+            let retired = self
+                .dead
+                .range((self.selection_cursor.map_or(Unbounded, Excluded), Unbounded))
+                .next()
+                .map(|(&key, entry)| (key, entry.metadata, entry.retry));
+            let next = match (live, retired) {
+                (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
+                (a, b) => a.or(b),
+            };
+            let Some((key, metadata, pending)) = next else {
+                self.selection_cursor = None;
+                return None;
+            };
+            *remaining -= 1;
+            self.selection_cursor = Some(key);
+            if pending {
+                return Some((key.0, key.1, metadata));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn known_candidate(&self, slot: Slot, tag: Hash) -> bool {
+        self.banks
+            .get(&slot)
+            .is_some_and(|banks| banks.iter().any(|bank| bank.root == tag))
+            || self.dead.contains_key(&(slot, tag))
+    }
+
+    /// Range cursor over the feed's potentially very large slot map. Slot-only
+    /// parents are deliberately ignored; each version supplies its own identity.
+    pub(crate) fn next_discovery(
+        &mut self,
+        slots: &BTreeMap<Slot, Slot>,
+        frontier: Slot,
+        remaining: &mut usize,
+        mut versions: impl FnMut(Slot) -> Vec<Hash>,
+    ) -> Option<(Slot, Hash)> {
+        while *remaining > 0 {
+            let lower = match self.discovery_cursor {
+                Some((slot, Some(_))) if slot > frontier => Included(slot),
+                Some((slot, None)) if slot > frontier => Excluded(slot),
+                _ => Excluded(frontier),
+            };
+            let Some((&slot, _)) = slots.range((lower, Unbounded)).next() else {
+                self.discovery_cursor = None;
+                return None;
+            };
+            *remaining -= 1;
+            let mut tags = versions(slot);
+            tags.sort_unstable();
+            let after = self
+                .discovery_cursor
+                .filter(|(prior, _)| *prior == slot)
+                .and_then(|(_, tag)| tag);
+            if let Some(tag) = tags
+                .into_iter()
+                .find(|tag| after.is_none_or(|after| *tag > after))
+            {
+                self.discovery_cursor = Some((slot, Some(tag)));
+                return Some((slot, tag));
+            }
+            self.discovery_cursor = Some((slot, None));
+        }
+        None
+    }
+
+    pub(crate) fn cache_metadata(&mut self, metadata: bm_shred::CompletedSlotVersion) {
+        let target = if let Some(bank) = self.banks.get_mut(&metadata.slot).and_then(|banks| {
+            banks
+                .iter_mut()
+                .find(|bank| bank.root == metadata.version_tag)
+        }) {
+            assert_eq!(
+                bank.parent, metadata.parent_slot,
+                "one version reported two parents"
+            );
+            &mut bank.metadata
+        } else {
+            &mut self
+                .dead
+                .get_mut(&(metadata.slot, metadata.version_tag))
+                .expect("candidate metadata without admission")
+                .metadata
+        };
+        if let Some(prior) = target {
+            assert_eq!(*prior, metadata, "validated candidate identity changed");
+        }
+        *target = Some(metadata);
+    }
+
+    pub(crate) fn retry_evicted_parent(&mut self, child: &bm_shred::CompletedSlotVersion) {
+        for entry in self.dead.values_mut() {
+            if entry.class == DeadClass::Evicted
+                && entry.metadata.is_some_and(|metadata| {
+                    metadata.slot == child.parent_slot && metadata.block_id == child.parent_block_id
+                })
+            {
+                entry.retry = true;
+            }
+        }
+    }
+
+    /// Match protocol parent block ID, never a bank hash or a slot-only first
+    /// version. Multiple matching retained identities are explicitly refused.
+    pub(crate) fn exact_parent(
+        &self,
+        metadata: &bm_shred::CompletedSlotVersion,
+    ) -> Result<Option<Arc<crate::driver::RetainedExecution>>, &'static str> {
+        let mut matches = self
+            .canonical
+            .iter()
+            .chain(
+                self.banks
+                    .get(&metadata.parent_slot)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|bank| bank.execution.as_ref()),
+            )
+            .filter(|bank| {
+                bank.metadata.slot == metadata.parent_slot
+                    && bank.metadata.block_id == metadata.parent_block_id
+            });
+        let parent = matches.next().cloned();
+        if matches.next().is_some() {
+            return Err("ambiguous retained parent block identity");
+        }
+        Ok(parent)
     }
 
     /// Mark a candidate dead with a typed class (execution failure or a
@@ -562,12 +937,29 @@ impl ObserverForks {
         let Some(position) = versions.iter().position(|b| b.root == root) else {
             return false;
         };
-        versions.remove(position).status = BankStatus::Dead(class);
-        self.dead.push((slot, root, class));
+        let bank = versions.remove(position);
         if versions.is_empty() {
             self.banks.remove(&slot);
         }
+        self.record_retired(bank, class);
         true
+    }
+
+    fn record_retired(&mut self, bank: ObserverBank, class: DeadClass) {
+        self.dead.insert(
+            (bank.slot, bank.root),
+            RetiredCandidate {
+                class,
+                metadata: bank.metadata,
+                retry: class == DeadClass::Evicted && bank.status == BankStatus::Pending,
+            },
+        );
+        if class == DeadClass::Evicted {
+            self.evicted += 1;
+        }
+        if self.dead.len() > MAX_OBSERVER_BANKS {
+            self.dead.pop_first();
+        }
     }
 
     /// Frozen speculative hashes at `slot`: `(version root, computed bank
@@ -588,51 +980,10 @@ impl ObserverForks {
             .unwrap_or_default()
     }
 
-    /// Aggregate private scratch bytes across every pending bank — the
-    /// delta-union footprint against the 8 GiB design budget (evidence
-    /// until execution integration stages real writes).
-    pub fn scratch_bytes(&self) -> u64 {
-        self.banks
-            .values()
-            .flatten()
-            .map(|bank| bank.scratch.bytes())
-            .sum()
-    }
-
     /// Evict exactly one bank by the retention order (test hook).
     #[cfg(test)]
     fn evict_one_for_test(&mut self) {
-        let over = self.banks.values().map(Vec::len).sum::<usize>() >= 1;
-        if over {
-            // Directly exercise the victim-selection + removal path.
-            let protected = self.protected_slots();
-            let mut victim: Option<(Slot, Instant)> = None;
-            let mut victim_protected: Option<(Slot, Instant)> = None;
-            for (&slot, versions) in &self.banks {
-                let Some(born) = versions.first().map(|bank| bank.born) else {
-                    continue;
-                };
-                let target = if protected.contains(&slot) {
-                    &mut victim_protected
-                } else {
-                    &mut victim
-                };
-                if target.is_none_or(|(_, target_born)| born < target_born) {
-                    *target = Some((slot, born));
-                }
-            }
-            if let Some((slot, _)) = victim.or(victim_protected)
-                && let Some(versions) = self.banks.get_mut(&slot)
-                && !versions.is_empty()
-            {
-                let bank = versions.remove(versions.len() - 1);
-                self.dead.push((bank.slot, bank.root, DeadClass::Evicted));
-                self.evicted += 1;
-                if versions.is_empty() {
-                    self.banks.remove(&slot);
-                }
-            }
-        }
+        self.evict_one(false);
     }
 
     /// Set the tips whose ancestries eviction spares last. Called by the
@@ -646,57 +997,52 @@ impl ObserverForks {
     /// walking parents from a protected tip (plus the tips themselves).
     fn protected_slots(&self) -> std::collections::HashSet<Slot> {
         let mut protected = std::collections::HashSet::new();
-        for &tip in &self.protected_tips {
-            let mut cursor = tip;
-            loop {
-                if !protected.insert(cursor) {
-                    break;
-                }
-                let parent = self
-                    .banks
-                    .get(&cursor)
-                    .and_then(|versions| versions.first())
-                    .map(|bank| bank.parent);
-                match parent {
-                    Some(parent) if parent < cursor => cursor = parent,
-                    _ => break,
-                }
+        let mut pending = self.protected_tips.clone();
+        // Keep parents of deferred work until that work gets a scheduling turn.
+        pending.extend(
+            self.banks
+                .values()
+                .flatten()
+                .filter(|bank| bank.status == BankStatus::Pending)
+                .filter_map(|bank| bank.metadata.map(|metadata| metadata.parent_slot)),
+        );
+        pending.extend(
+            self.dead
+                .values()
+                .filter(|bank| bank.retry)
+                .filter_map(|bank| bank.metadata.map(|metadata| metadata.parent_slot)),
+        );
+        while let Some(slot) = pending.pop() {
+            if !protected.insert(slot) {
+                continue;
+            }
+            if let Some(versions) = self.banks.get(&slot) {
+                pending.extend(
+                    versions
+                        .iter()
+                        .filter_map(|bank| (bank.parent < slot).then_some(bank.parent)),
+                );
             }
         }
         protected
     }
 
-    /// Longest parent-chain depth among retained banks (each hop must land
-    /// on another retained bank's slot). The 512 design cap's evidence
-    /// gauge — measured, not yet enforced (enforcement rides the
-    /// executed-bank topology work).
+    /// Maximum actual immutable account-parent depth, enforced before execution.
     pub fn max_branch_depth(&self) -> usize {
-        let mut max_depth = 0;
-        for bank in self.banks.values().flatten() {
-            let mut depth = 0;
-            let mut cursor = bank.parent;
-            'walk: loop {
-                if depth > MAX_BRANCH_DEPTH {
-                    break;
-                }
-                match self.banks.get(&cursor) {
-                    Some(versions) if !versions.is_empty() => {
-                        depth += 1;
-                        cursor = versions[0].parent;
-                    }
-                    _ => break 'walk,
-                }
-            }
-            max_depth = max_depth.max(depth);
-        }
-        max_depth.min(MAX_BRANCH_DEPTH)
+        self.banks
+            .values()
+            .flatten()
+            .filter_map(|bank| bank.execution.as_ref())
+            .map(|bank| bank.accounts.depth)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Emit the observer-retention metrics at the feed's log cadence. The
     /// registry has no per-event emission point (inserts and supersessions
     /// are cheap and frequent), so gauges are sampled here; the counters
     /// are cumulative absolutes, so a skipped interval loses nothing.
-    pub fn emit_metrics(&mut self) {
+    pub fn emit_metrics(&mut self, retained_bytes: u64) {
         const CADENCE: std::time::Duration = std::time::Duration::from_secs(10);
         if let Some(last) = self.last_metrics
             && last.elapsed() < CADENCE
@@ -708,63 +1054,48 @@ impl ObserverForks {
         ::metrics::gauge!(crate::metrics::OBSERVER_DEAD_LEDGER).set(self.dead_len() as f64);
         ::metrics::counter!(crate::metrics::OBSERVER_EVICTED_TOTAL).absolute(self.evicted);
         ::metrics::counter!(crate::metrics::OBSERVER_SUPERSEDED_TOTAL).absolute(self.superseded);
-        ::metrics::gauge!(crate::metrics::OBSERVER_SCRATCH_BYTES).set(self.scratch_bytes() as f64);
+        ::metrics::gauge!(crate::metrics::OBSERVER_SCRATCH_BYTES).set(retained_bytes as f64);
         ::metrics::gauge!(crate::metrics::OBSERVER_MAX_BRANCH_DEPTH)
             .set(self.max_branch_depth() as f64);
     }
 
-    /// Oldest-first eviction to the retention cap. The design's eviction
-    /// order (non-ancestry of the processed/confirmed tips first) needs the
-    /// executed-bank topology; before that topology exists, oldest-first is
-    /// the conservative approximation and is liveness-only. The cap counts
-    /// EVERY retained bank (pending and frozen — frozen banks hold their
-    /// scratch write-sets, so they spend the same delta-union budget).
-    fn enforce_retention(&mut self) {
+    pub(crate) fn bank_count(&self) -> usize {
+        self.banks.values().map(Vec::len).sum::<usize>() + usize::from(self.canonical.is_some())
+    }
+
+    /// One bounded pressure action per Wait. Only nonprotected frozen leaves
+    /// with no external execution/account owners can release payload here.
+    pub(crate) fn evict_for_capacity(&mut self) -> bool {
+        self.evict_one(true)
+    }
+
+    fn evict_one(&mut self, pressure: bool) -> bool {
         let protected = self.protected_slots();
-        loop {
-            let count_over = self.banks.values().map(Vec::len).sum::<usize>() > MAX_OBSERVER_BANKS;
-            let bytes_over = self.scratch_bytes() > MAX_DELTA_UNION_BYTES;
-            if !count_over && !bytes_over {
+        let victim = self
+            .banks
+            .values()
+            .flatten()
+            .filter(|bank| {
+                !protected.contains(&bank.slot)
+                    && (!pressure
+                        || bank.execution.as_ref().is_some_and(|execution| {
+                            Arc::strong_count(execution) == 1
+                                && Arc::strong_count(&execution.accounts) == 1
+                        }))
+            })
+            .min_by_key(|bank| (bank.born, bank.slot, bank.root))
+            .map(|bank| (bank.slot, bank.root));
+        victim.is_some_and(|(slot, root)| self.mark_dead(slot, root, DeadClass::Evicted))
+    }
+
+    /// Evict the oldest unprotected work on count pressure.
+    /// Evicted identities remain known, rather than repeatedly restarting replay
+    /// at the first key during nondestructive discovery.
+    fn enforce_retention(&mut self) {
+        while self.bank_count() > MAX_OBSERVER_BANKS {
+            if !self.evict_one(false) {
                 break;
             }
-            // The design's eviction order, wired: the oldest-born bank NOT
-            // on a protected ancestry evicts first; protected banks evict
-            // last (oldest-born among them); nothing else distinguishes
-            // victims before the full executed-bank topology exists.
-            let mut victim: Option<(Slot, Instant)> = None;
-            let mut victim_protected: Option<(Slot, Instant)> = None;
-            for (&slot, versions) in &self.banks {
-                let Some(born) = versions.first().map(|bank| bank.born) else {
-                    continue;
-                };
-                let target = if protected.contains(&slot) {
-                    &mut victim_protected
-                } else {
-                    &mut victim
-                };
-                if target.is_none_or(|(_, target_born)| born < target_born) {
-                    *target = Some((slot, born));
-                }
-            }
-            let Some((victim_slot, _)) = victim.or(victim_protected) else {
-                break;
-            };
-            let Some(versions) = self.banks.get_mut(&victim_slot) else {
-                break;
-            };
-            if versions.is_empty() {
-                self.banks.remove(&victim_slot);
-                continue;
-            }
-            let bank = versions.remove(versions.len() - 1);
-            self.dead.push((bank.slot, bank.root, DeadClass::Evicted));
-            self.evicted += 1;
-            if versions.is_empty() {
-                self.banks.remove(&victim_slot);
-            }
-        }
-        while self.dead.len() > MAX_OBSERVER_BANKS {
-            self.dead.remove(0);
         }
     }
 }
@@ -772,6 +1103,122 @@ impl ObserverForks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_cursor_bounds_large_slot_map_visits() {
+        let slots: BTreeMap<_, _> = (3..500_003).map(|slot| (slot, slot - 1)).collect();
+        let mut forks = ObserverForks::new();
+        let mut inspected = Vec::new();
+        for _ in 0..3 {
+            let mut remaining = 16;
+            assert!(
+                forks
+                    .next_discovery(&slots, 2, &mut remaining, |slot| {
+                        inspected.push(slot);
+                        vec![]
+                    })
+                    .is_none()
+            );
+            assert_eq!(remaining, 0);
+        }
+        assert_eq!(inspected, (3..51).collect::<Vec<_>>());
+        assert!(forks.canonical.is_none());
+    }
+
+    #[test]
+    fn capacity_refusal_leaves_scratch_mutex_healthy_and_write_retryable() {
+        let shared = test_overlay();
+        let anchor = FrozenAccountView::anchor(1, shared.pin_current().unwrap()).unwrap();
+        let scratch = SpeculativeScratch::for_bank(shared.clone(), 2, true).with_parent(anchor);
+        let key = Pubkey::new_unique();
+        let account = AccountSharedData::new(42, 8, &Pubkey::default());
+        let exhausted = shared
+            .reserve_retained_bytes(MAX_DELTA_UNION_BYTES - shared.retained_bytes())
+            .unwrap();
+        assert!(matches!(
+            scratch.try_stage_write(key, account.clone()),
+            Err(OverlayError::RetentionExceeded { .. })
+        ));
+        assert!(scratch.get(&key, 2).unwrap().is_none());
+        assert!(scratch.is_empty());
+        drop(exhausted);
+        scratch.try_stage_write(key, account.clone()).unwrap();
+        scratch.freeze(&HashMap::from([(key, account.clone())]));
+        assert_eq!(
+            scratch
+                .take_frozen_view()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .unwrap()
+                .account,
+            account
+        );
+    }
+
+    #[test]
+    fn frozen_account_views_keep_deletes_modification_slots_and_pending_anchor() {
+        let shared = test_overlay();
+        let key = Pubkey::new_unique();
+        let deleted = Pubkey::new_unique();
+        let account = AccountSharedData::new(42, 8, &Pubkey::default());
+        shared
+            .stage_commit(1, vec![(key, account.clone()), (deleted, account.clone())])
+            .unwrap();
+        let anchor = FrozenAccountView::anchor(1, shared.pin_current().unwrap()).unwrap();
+        let first = SpeculativeScratch::for_bank(shared.clone(), 2, true).with_parent(anchor);
+        first.stage_delete(deleted);
+        first.freeze(&HashMap::from([(deleted, AccountSharedData::default())]));
+        let first_view = first.take_frozen_view().unwrap();
+        drop(first);
+        let child = SpeculativeScratch::for_bank(shared.clone(), 3, true).with_parent(first_view);
+        child.freeze(&HashMap::new());
+        let child_view = child.take_frozen_view().unwrap();
+        drop(child);
+        let child = child_view;
+        assert_eq!(child.depth, 2);
+        assert_eq!(child.get(&key).unwrap().unwrap().slot, 1);
+        assert!(child.get(&deleted).unwrap().is_none());
+        shared
+            .stage_commit(
+                4,
+                vec![
+                    (key, AccountSharedData::default()),
+                    (deleted, account.clone()),
+                ],
+            )
+            .unwrap();
+        assert!(!child.anchor.is_current());
+        assert_eq!(child.get(&key).unwrap().unwrap().account, account);
+        assert!(child.get(&deleted).unwrap().is_none());
+        assert!(child.anchor.retained_bytes() > 0);
+        drop(child);
+        // Overlay registrations are weak and lazily reaped by staging.
+        shared.stage_commit(5, vec![]).unwrap();
+        assert_eq!(shared.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn frozen_account_depth_limit_counts_actual_links() {
+        let shared = test_overlay();
+        let mut parent = FrozenAccountView::anchor(1, shared.pin_current().unwrap()).unwrap();
+        for depth in 1..=MAX_BRANCH_DEPTH {
+            let scratch = SpeculativeScratch::for_bank(shared.clone(), depth as Slot + 1, true)
+                .with_parent(parent);
+            scratch.freeze(&HashMap::new());
+            parent = scratch.take_frozen_view().unwrap();
+            assert_eq!(parent.depth, depth);
+        }
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                SpeculativeScratch::for_bank(shared.clone(), MAX_BRANCH_DEPTH as Slot + 2, true)
+                    .with_parent(parent.clone());
+            }))
+            .is_err()
+        );
+        assert_eq!(parent.depth, MAX_BRANCH_DEPTH);
+        assert!(parent.get(&Pubkey::new_unique()).unwrap().is_none());
+    }
 
     #[test]
     fn scratch_freeze_checks_raw_values_and_normalizes_zero_writes() {
@@ -928,49 +1375,33 @@ mod tests {
     fn observer_forks_retention_supersession_and_ledger() {
         let mut forks = ObserverForks::new();
         let shared = test_overlay();
-        let scalars = BankScalars {
-            capitalization: 500,
-            block_height: 12,
-            slot: 99,
-            recent_blockhashes: VecDeque::new(),
-        };
-        forks.note_sibling_completion(100, 99, Hash::new_unique(), scalars.clone(), shared.clone());
-        forks.note_sibling_completion(100, 99, Hash::new_unique(), scalars.clone(), shared.clone());
-        forks.note_sibling_completion(
-            101,
-            100,
-            Hash::new_unique(),
-            scalars.clone(),
-            shared.clone(),
-        );
+        forks
+            .note_completion(100, 99, Hash::new_unique(), &shared)
+            .unwrap();
+        forks
+            .note_completion(100, 99, Hash::new_unique(), &shared)
+            .unwrap();
+        forks
+            .note_completion(101, 100, Hash::new_unique(), &shared)
+            .unwrap();
         assert_eq!(forks.pending(), 3);
         // Idempotent re-observation of the same identity.
         let first = {
             let v = forks.banks.get(&100).unwrap();
             v[0].root
         };
-        forks.note_sibling_completion(100, 99, first, scalars.clone(), shared.clone());
+        forks.note_completion(100, 99, first, &shared).unwrap();
         assert_eq!(forks.pending(), 3);
 
-        // Delta-union accounting: per-bank scratch bytes aggregate, and
-        // supersession retires them with the bank.
-        {
-            let versions = forks.banks.get_mut(&100).unwrap();
-            versions[0].scratch.stage_write(
-                Pubkey::new_unique(),
-                AccountSharedData::new(1, 100, &Pubkey::default()),
-            );
-            versions[1].scratch.stage_write(
-                Pubkey::new_unique(),
-                AccountSharedData::new(1, 23, &Pubkey::default()),
-            );
-        }
-        let versions = forks.banks.get_mut(&101).unwrap();
-        versions[0].scratch.stage_write(
-            Pubkey::new_unique(),
-            AccountSharedData::new(1, 5, &Pubkey::default()),
+        assert!(
+            forks
+                .banks
+                .values()
+                .flatten()
+                .all(|bank| bank.execution.is_none())
         );
-        assert_eq!(forks.scratch_bytes(), 128);
+        let charged = shared.retained_bytes();
+        assert!(charged > 0, "pending metadata is charged too");
 
         // Root advances past 100: both its versions supersede into the
         // ledger; 101 stays pending.
@@ -978,8 +1409,8 @@ mod tests {
         assert_eq!(forks.pending(), 1);
         assert_eq!(forks.supersessions(), 2);
         assert_eq!(forks.dead_len(), 2);
-        assert_eq!(forks.dead[0], (100, first, DeadClass::SupersededByRoot));
-        assert_eq!(forks.scratch_bytes(), 5);
+        assert_eq!(forks.dead[&(100, first)].class, DeadClass::SupersededByRoot);
+        assert!(shared.retained_bytes() < charged);
 
         // Frozen lifecycle: the surviving 101 candidate is selectable as a
         // frontier child, freezes with its computed hash, and reports for
@@ -990,12 +1421,15 @@ mod tests {
         let (c_slot, c_root) = children.pop().unwrap();
         assert_eq!((c_slot, c_root).0, 101);
         assert!(forks.pending_children_of(999).is_empty());
-        assert!(forks.mark_frozen(c_slot, c_root, Hash::new_unique()));
-        assert_eq!(forks.pending(), 0, "frozen banks are not pending");
-        assert_eq!(forks.frozen_hashes_at(c_slot).len(), 1);
-        assert!(!forks.mark_frozen(c_slot, Hash::new_unique(), Hash::new_unique()));
+        assert!(
+            forks.frozen_hashes_at(c_slot).is_empty(),
+            "no placeholder frozen banks"
+        );
+        assert!(forks.mark_dead(c_slot, c_root, DeadClass::ExecutionFailed));
         let (d_slot, d_root) = {
-            forks.note_sibling_completion(102, 101, Hash::new_unique(), scalars, shared);
+            forks
+                .note_completion(102, 101, Hash::new_unique(), &shared)
+                .unwrap();
             let v = forks.pending_children_of(101);
             (v[0].0, v[0].1)
         };
@@ -1005,7 +1439,7 @@ mod tests {
             forks
                 .dead
                 .iter()
-                .any(|(_, _, class)| *class == DeadClass::ExecutionFailed)
+                .any(|(_, entry)| entry.class == DeadClass::ExecutionFailed)
         );
     }
 
@@ -1019,29 +1453,19 @@ mod tests {
         // slot goes.
         let mut forks = ObserverForks::new();
         let shared = test_overlay();
-        let scalars = BankScalars {
-            capitalization: 1,
-            block_height: 1,
-            slot: 0,
-            recent_blockhashes: VecDeque::new(),
-        };
         // Two branches: 100→101 (protected tip 101) and 200→201 (orphan).
-        forks.note_sibling_completion(100, 99, Hash::new_unique(), scalars.clone(), shared.clone());
-        forks.note_sibling_completion(
-            101,
-            100,
-            Hash::new_unique(),
-            scalars.clone(),
-            shared.clone(),
-        );
-        forks.note_sibling_completion(200, 99, Hash::new_unique(), scalars.clone(), shared.clone());
-        forks.note_sibling_completion(
-            201,
-            200,
-            Hash::new_unique(),
-            scalars.clone(),
-            shared.clone(),
-        );
+        forks
+            .note_completion(100, 99, Hash::new_unique(), &shared)
+            .unwrap();
+        forks
+            .note_completion(101, 100, Hash::new_unique(), &shared)
+            .unwrap();
+        forks
+            .note_completion(200, 99, Hash::new_unique(), &shared)
+            .unwrap();
+        forks
+            .note_completion(201, 200, Hash::new_unique(), &shared)
+            .unwrap();
         forks.set_protected_tips(vec![101]);
         let protected = forks.protected_slots();
         assert!(protected.contains(&100) && protected.contains(&101));
@@ -1050,7 +1474,7 @@ mod tests {
         // Evict one bank: the orphan branch's oldest (200) goes first.
         forks.evict_one_for_test();
         assert!(
-            forks.dead.iter().any(|(slot, _, _)| *slot == 200),
+            forks.dead.keys().any(|(slot, _)| *slot == 200),
             "unprotected branch evicted first: {:?}",
             forks.dead
         );
@@ -1063,20 +1487,10 @@ mod tests {
     fn observer_forks_eviction_is_bounded_and_counted() {
         let mut forks = ObserverForks::new();
         let shared = test_overlay();
-        let scalars = BankScalars {
-            capitalization: 1,
-            block_height: 1,
-            slot: 0,
-            recent_blockhashes: VecDeque::new(),
-        };
         for slot in 0..=(MAX_OBSERVER_BANKS as Slot) {
-            forks.note_sibling_completion(
-                slot + 1,
-                slot,
-                Hash::new_unique(),
-                scalars.clone(),
-                shared.clone(),
-            );
+            forks
+                .note_completion(slot + 1, slot, Hash::new_unique(), &shared)
+                .unwrap();
         }
         assert!(forks.pending() <= MAX_OBSERVER_BANKS);
         assert!(forks.evictions() >= 1);
@@ -1085,7 +1499,7 @@ mod tests {
             forks
                 .dead
                 .iter()
-                .any(|(_, _, class)| *class == DeadClass::Evicted)
+                .any(|(_, entry)| entry.class == DeadClass::Evicted)
         );
     }
 

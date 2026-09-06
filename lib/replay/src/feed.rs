@@ -564,6 +564,8 @@ pub fn forward_prefilter_max(tip: Slot, frontier: Slot) -> Slot {
 
 #[derive(Debug, Error)]
 enum ReplayFeedError {
+    #[error("retained bank invariant: {0}")]
+    RetainedInvariant(&'static str),
     #[error("completed slot {slot} missing from shred window")]
     MissingCompletedSlot { slot: Slot },
     /// The SVM panicked replaying a slot. `catch_unwind` converts the unwind into
@@ -1265,16 +1267,9 @@ fn run(
                         sibling_root = %complete.merkle_root,
                         "sibling block version completed for an already-seen slot"
                     );
-                    // Phase 2 groundwork: retain the completed conflicting
-                    // version as a speculative replay candidate (identity,
-                    // parent scalars, bounded retention).
-                    observer_forks.note_sibling_completion(
-                        slot,
-                        complete.parent_slot,
-                        complete.merkle_root,
-                        driver.branch_scalars(),
-                        driver.store.clone(),
-                    );
+                    // Bounded Wait-time discovery admits candidates from actual
+                    // version metadata, including spool-only siblings. Optional
+                    // retention capacity must not make completion intake fatal.
                 }
                 publish_confirmed(&bridge, &newly_confirmed);
 
@@ -1582,7 +1577,7 @@ fn run(
         ));
 
         maybe_log(&mut stats, &slots, driver, &oracle, &fork_choice, &tip);
-        observer_forks.emit_metrics();
+        observer_forks.emit_metrics(driver.store.retained_bytes());
         emit_confirmed_chain_metrics(&confirmed_chain, driver);
 
         // Wedge check. Reset the warn rate-limiter whenever the frontier advances;
@@ -1725,6 +1720,7 @@ fn handle_completion_disconnect(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>)
 /// Stable, low-cardinality `bm_fatal{reason=…}` label for a feed error.
 fn fatal_reason(error: &ReplayFeedError) -> &'static str {
     match error {
+        ReplayFeedError::RetainedInvariant(_) => "retained_bank_invariant",
         ReplayFeedError::BankHashMismatch { .. } => "bank_hash_mismatch",
         ReplayFeedError::SlotReplayPanicked { .. } => "svm_panic",
         ReplayFeedError::EpochAdvance { .. } => "epoch_advance",
@@ -2287,6 +2283,7 @@ fn replay_ready_slots(
                 // notification surfaces. Bounded (one per Wait visit) and
                 // kill-switchable.
                 run_speculative_step(
+                    slots,
                     window,
                     driver,
                     pool,
@@ -2298,7 +2295,7 @@ fn replay_ready_slots(
                     commitment,
                     bridge,
                     confirmed_chain,
-                );
+                )?;
                 // Roots can advance while the frontier waits (a stall or a
                 // long confirmation gap): keep applying them at Wait
                 // cadence so durability tracks root evidence, not commits.
@@ -2316,11 +2313,47 @@ fn replay_ready_slots(
 
         slots.remove(&slot).expect("ready slot exists");
         let take_slot_start = Instant::now();
-        let entries = window
+        // completed_versions lists the canonical take's primary first. This is
+        // payload ownership, NOT parent resolution. Without validated metadata we
+        // retain no anchor identity; snapshot parents are never guessed.
+        let observed = match window.completed_versions(slot).first().copied() {
+            Some(tag) => match window.peek_slot_version(slot, tag) {
+                Ok(observed) => observed,
+                Err(error @ bm_shred::WindowError::Io(_)) => return Err(error.into()),
+                Err(error) => {
+                    tracing::warn!(slot, %error, "canonical block identity unavailable for retained execution");
+                    None
+                }
+            },
+            None => None,
+        };
+        let (taken_parent, entries) = window
             .take_slot(slot)?
-            .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?
-            .1;
+            .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?;
+        let canonical_metadata = if let Some((metadata, observed_entries)) = observed {
+            if metadata.parent_slot != taken_parent
+                || taken_parent != parent
+                || observed_entries != entries
+            {
+                return Err(ReplayFeedError::RetainedInvariant(
+                    "canonical payload changed between identity capture and take",
+                ));
+            }
+            Some(metadata)
+        } else {
+            None
+        };
         let take_slot_ns = elapsed_ns(take_slot_start);
+        // Freeze prunes the numeric hash-retention span. A valid skipped-slot
+        // child can be farther than that span from its exact parent.
+        let canonical_parent = (
+            parent,
+            driver
+                .bank_hash_at(parent)
+                .ok_or(ReplayFeedError::RetainedInvariant(
+                    "canonical parent hash missing before replay",
+                ))?,
+        );
         // Fidelity discipline (CLAUDE.md): a slot that does not replay to the
         // protocol-correct result is a HARD HALT, not a skip — pressing past it
         // (an unresolvable ALT, an execution divergence) builds every later slot
@@ -2383,7 +2416,7 @@ fn replay_ready_slots(
             shadow,
             driver,
             slot,
-            parent,
+            canonical_parent,
             outcome.computed_hash,
             &outcome.votes,
             &outcome.bank_vote_lockouts,
@@ -2444,6 +2477,9 @@ fn replay_ready_slots(
         // still lands as one atomic commit_slot and the flush worker sees
         // an identical request stream to the pre-scratch path.
         let promote_start = Instant::now();
+        // Registry-only readers need no preimages of the canonical promotion.
+        // External frozen views, if any, still retain their own charged pins.
+        observer_forks.retire_execution_states();
         driver.promote_scratch(slot)?;
         stats.profile.promote_scratch_ns = stats
             .profile
@@ -2476,6 +2512,9 @@ fn replay_ready_slots(
 
         let housekeeping_start = Instant::now();
         driver.set_slot(slot);
+        if let Some(metadata) = canonical_metadata {
+            driver.note_canonical_block(metadata, outcome.computed_hash);
+        }
         // Frontier advanced: stamp the single-source advance tracker (drives both
         // the stall metric and the run-loop wedge check).
         stats.last_advance_at = Instant::now();
@@ -2556,22 +2595,11 @@ fn replay_ready_slots(
         // keeps the dashboard live throughout catch-up.
         counter!(REPLAY_HEARTBEAT).increment(1);
         maybe_log(stats, slots, driver, oracle, fork_choice, tip);
-        observer_forks.emit_metrics();
+        observer_forks.emit_metrics(driver.store.retained_bytes());
         emit_confirmed_chain_metrics(confirmed_chain, driver);
     }
 }
 
-/// Execute ONE speculative sibling observer bank during feed Wait time
-/// (Phase 2). The candidate: a pending `ObserverForks` bank whose recorded
-/// parent is the committed frontier — a duplicate-slot child, exactly the
-/// version whose parent state exists to execute against — and not the
-/// window's primary version (the canonical path owns that take). The run:
-/// full `replay_slot` over a private scratch with snapshotted/restored
-/// branch state; its computed hash freezes into the bank. Never promoted,
-/// never fatal (any failure is a typed dead bank — the drop-vs-halt
-/// taxonomy's speculative arm), never an input to selection (the 52% latch
-/// is untouched). Width one per Wait visit; `BM_SPECULATIVE_EXEC=0` kills
-/// it entirely.
 /// Feed one frozen bank (canonical OR speculative sibling) and its
 /// successfully replayed votes into the shadow HSF — the design's ONLY
 /// subtree-weight input. Epoch stakes extend lazily from the driver's
@@ -2580,21 +2608,13 @@ fn shadow_observe(
     shadow: &mut crate::shadow::ShadowSelector,
     driver: &ReplayDriver,
     slot: Slot,
-    parent: Slot,
+    parent: (Slot, Hash),
     computed: Hash,
     votes: &[(Pubkey, Slot, Hash)],
     bank_vote_lockouts: &crate::shadow::BankVoteLockouts,
 ) -> bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey {
-    if let Some(parent_hash) = driver.bank_hash_at(parent) {
-        shadow.on_frozen_bank(slot, computed, (parent, parent_hash));
-        shadow.record_bank_vote_lockouts((slot, computed), bank_vote_lockouts);
-    } else {
-        tracing::warn!(
-            slot,
-            parent,
-            "shadow selector: parent hash absent from the chain; bank not inserted"
-        );
-    }
+    shadow.on_frozen_bank(slot, computed, parent);
+    shadow.record_bank_vote_lockouts((slot, computed), bank_vote_lockouts);
     let catalog = driver.epoch_stake_catalog();
     let schedule = driver.epoch_schedule();
     let mut seen_epochs = std::collections::HashSet::new();
@@ -2707,8 +2727,149 @@ fn emit_shadow_metrics(shadow: &crate::shadow::ShadowSelector, tower: &crate::sh
     counter!(SHADOW_SWITCH_PROOFS).absolute(tower.switch_proofs);
 }
 
+/// These bound synchronous speculative discovery/selection, not execution time.
+/// Full payload validation/deserialization spends a peek even when it fails.
+const SPECULATIVE_PEEKS_PER_WAIT: usize = 4;
+const SPECULATIVE_DISCOVERY_STEPS: usize = 16;
+const SPECULATIVE_SELECTION_STEPS: usize = 32;
+
+struct SpeculativeWork {
+    metadata: bm_shred::CompletedSlotVersion,
+    entries: Vec<Entry>,
+    parent: Arc<crate::driver::RetainedExecution>,
+}
+
+fn select_speculative_work(
+    slots: &BTreeMap<Slot, Slot>,
+    window: &ShredWindow,
+    driver: &ReplayDriver,
+    forks: &mut crate::observer::ObserverForks,
+    peeks: &mut usize,
+) -> Result<Option<SpeculativeWork>, ReplayFeedError> {
+    // One discovery peek reserves the rest for execution selection. Cursor
+    // advancement also caps cheap lookups over empty/known window slots.
+    let mut discovery_steps = SPECULATIVE_DISCOVERY_STEPS;
+    while let Some((slot, tag)) =
+        forks.next_discovery(slots, driver.current_slot(), &mut discovery_steps, |slot| {
+            window.completed_versions(slot)
+        })
+    {
+        if forks.known_candidate(slot, tag) {
+            continue;
+        }
+        *peeks += 1;
+        match window.peek_slot_version(slot, tag) {
+            Ok(Some((metadata, _))) => {
+                forks.admit_validated(metadata, &driver.store)?;
+            }
+            Ok(None) => {}
+            Err(error @ bm_shred::WindowError::Io(_)) => return Err(error.into()),
+            Err(error) => tracing::debug!(slot, %tag, %error, "retained discovery deferred"),
+        }
+        break;
+    }
+    let mut selection_steps = SPECULATIVE_SELECTION_STEPS;
+    while *peeks < SPECULATIVE_PEEKS_PER_WAIT {
+        let Some((slot, tag, cached)) = forks.next_pending(&mut selection_steps) else {
+            break;
+        };
+        let mut payload = None;
+        let metadata = if let Some(metadata) = cached {
+            metadata
+        } else {
+            *peeks += 1;
+            match window.peek_slot_version(slot, tag) {
+                Ok(Some((metadata, entries))) => {
+                    forks.cache_metadata(metadata);
+                    payload = Some(entries);
+                    metadata
+                }
+                Ok(None) => continue,
+                Err(error @ bm_shred::WindowError::Io(_)) => return Err(error.into()),
+                Err(error) => {
+                    tracing::debug!(slot, %tag, %error, "retained selection deferred");
+                    continue;
+                }
+            }
+        };
+        if !driver.retained_slot_supported(&metadata) {
+            continue;
+        }
+        let parent = forks
+            .exact_parent(&metadata)
+            .map_err(ReplayFeedError::RetainedInvariant)?;
+        let canonical_parent = driver
+            .retained_canonical_identity()
+            .is_some_and(|(parent, _)| {
+                parent.slot == metadata.parent_slot && parent.block_id == metadata.parent_block_id
+            });
+        if parent.is_none() && !canonical_parent {
+            forks.retry_evicted_parent(&metadata);
+            continue;
+        }
+        if parent
+            .as_ref()
+            .is_some_and(|parent| !driver.retained_parent_eligible(parent, &metadata))
+        {
+            continue;
+        }
+        let entries = if let Some(entries) = payload {
+            entries
+        } else {
+            if *peeks == SPECULATIVE_PEEKS_PER_WAIT {
+                break;
+            }
+            *peeks += 1;
+            match window.peek_slot_version(slot, tag) {
+                Ok(Some((observed, entries))) => {
+                    if observed != metadata {
+                        return Err(ReplayFeedError::RetainedInvariant(
+                            "cached candidate identity changed before execution",
+                        ));
+                    }
+                    entries
+                }
+                Ok(None) => continue,
+                Err(error @ bm_shred::WindowError::Io(_)) => return Err(error.into()),
+                Err(error) => {
+                    tracing::debug!(slot, %tag, %error, "retained payload deferred");
+                    continue;
+                }
+            }
+        };
+        // Cached metadata does not promise payload survival. Allocate an anchor
+        // and readmit evicted work only after a current validated payload exists.
+        let parent = if let Some(parent) = parent {
+            parent
+        } else {
+            let Some(parent) = driver.retained_canonical_parent()? else {
+                continue;
+            };
+            forks.set_canonical(parent.clone());
+            if forks.canonical.is_none() {
+                continue;
+            }
+            parent
+        };
+        if !forks.admit_validated(metadata, &driver.store)? {
+            continue;
+        }
+        return Ok(Some(SpeculativeWork {
+            metadata,
+            entries,
+            parent,
+        }));
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
+/// Execute at most one exact-parent primary or sibling per Wait visit. Account
+/// deltas and branch state stay in RAM, canonical takes/publication are unchanged.
+/// Unsupported parents wait; validation/overcost kills the candidate; shared
+/// faults and invariants reach feed supervision after scoped restoration.
 fn run_speculative_step(
+    slots: &BTreeMap<Slot, Slot>,
     window: &ShredWindow,
     driver: &ReplayDriver,
     pool: &ThreadPool,
@@ -2720,59 +2881,54 @@ fn run_speculative_step(
     commitment: &Mutex<CommitmentTracker>,
     bridge: &Bridge,
     confirmed_chain: &mut crate::confirmed::ConfirmedChain,
-) {
+) -> Result<(), ReplayFeedError> {
     use crate::metrics::{SPECULATIVE_EXECUTED, SPECULATIVE_FAILED, SPECULATIVE_SKIPPED};
     if std::env::var_os("BM_SPECULATIVE_EXEC").is_some_and(|v| v == "0") {
-        return;
+        return Ok(());
     }
+    driver.store.check_flush_worker()?;
     let frontier = driver.current_slot();
-    let Some((slot, root)) = observer_forks
-        .pending_children_of(frontier)
-        .into_iter()
-        .find(|(slot, root)| {
-            // Never take the primary version — the canonical path owns it
-            // (`completed_versions` lists the primary's root first when
-            // complete; an absent primary means every listed version is a
-            // sibling).
-            window
-                .completed_versions(*slot)
-                .first()
-                .is_none_or(|primary| primary != root)
-        })
-    else {
-        return;
-    };
-    // Boundary slots refuse speculation: `advance_epoch` is chain-global.
-    if driver.epoch_beyond_support(slot).is_some() {
-        counter!(SPECULATIVE_SKIPPED).increment(1);
-        return;
+    if observer_forks.canonical.as_ref().is_some_and(|bank| {
+        bank.anchor != driver.chain_head() || !bank.accounts.anchor.is_current()
+    }) {
+        observer_forks.set_root(frontier);
     }
-    let Some(snapshot) = driver.begin_speculative() else {
-        counter!(SPECULATIVE_SKIPPED).increment(1); // active reward window
-        return;
-    };
-    // Take the sibling by identity — a sibling take leaves the primary
-    // (and head-sharing siblings' head source) intact for the canonical
-    // path.
-    let entries = match window.take_slot_version(slot, root) {
-        Ok(Some((parent, entries))) if parent == frontier => entries,
-        Ok(_) => {
-            driver.end_speculative(snapshot);
+    observer_forks.set_protected_tips(
+        shadow_tower
+            .last_voted()
+            .into_iter()
+            .chain(commitment.lock().unwrap().confirmed_slot())
+            .collect(),
+    );
+    let mut peeks = 0;
+    let selection = select_speculative_work(slots, window, driver, observer_forks, &mut peeks);
+    #[cfg(test)]
+    {
+        observer_forks.last_visit_peeks = peeks;
+    }
+    let SpeculativeWork {
+        metadata,
+        entries,
+        parent,
+    } = match selection {
+        Ok(Some(work)) => work,
+        Ok(None) => return Ok(()),
+        Err(ReplayFeedError::Overlay(error @ OverlayError::RetentionExceeded { .. })) => {
+            driver.store.check_flush_worker()?;
+            observer_forks.evict_for_capacity();
             counter!(SPECULATIVE_SKIPPED).increment(1);
-            return;
+            tracing::debug!(%error, "optional retained admission deferred by capacity");
+            return Ok(());
         }
-        Err(error) => {
-            driver.end_speculative(snapshot);
-            tracing::debug!(slot, %root, %error, "speculative take failed");
-            counter!(SPECULATIVE_SKIPPED).increment(1);
-            return;
-        }
+        Err(error) => return Err(error),
     };
+    let slot = metadata.slot;
+    let root = metadata.version_tag;
     let started = Instant::now();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = driver.with_retained_parent(&parent, metadata, || {
         replay_slot(
             slot,
-            frontier,
+            metadata.parent_slot,
             entries,
             driver,
             pool,
@@ -2780,14 +2936,14 @@ fn run_speculative_step(
             exec_threads,
             0,
         )
-    }));
-    driver.end_speculative(snapshot);
-    match outcome {
-        Ok(Ok(outcome)) => {
+    });
+    match result {
+        Ok(Some(executed)) => {
+            let outcome = executed.outcome;
             // The taxonomy's dead-bank arm: agave kills an over-cost block;
             // a speculative candidate dies with evidence instead of
             // freezing (the canonical chain above stays evidence-mode).
-            if driver.actual_cost_exceeded() {
+            if executed.overcost {
                 observer_forks.mark_dead(slot, root, crate::observer::DeadClass::OverCost);
                 counter!(SPECULATIVE_FAILED).increment(1);
                 tracing::info!(
@@ -2796,7 +2952,14 @@ fn run_speculative_step(
                     "speculative sibling bank died: over block-cost budget"
                 );
             } else {
-                observer_forks.mark_frozen(slot, root, outcome.computed_hash);
+                let bank = executed
+                    .bank
+                    .expect("successful retained freeze has no bank");
+                assert_eq!(bank.hash, outcome.computed_hash);
+                assert!(
+                    observer_forks.mark_frozen(bank),
+                    "retained candidate disappeared during serial execution"
+                );
                 counter!(SPECULATIVE_EXECUTED).increment(1);
                 // The frozen sibling joins the shadow HSF as a duplicate-slot
                 // version of the frontier child, and ITS successfully
@@ -2807,7 +2970,7 @@ fn run_speculative_step(
                     shadow,
                     driver,
                     slot,
-                    frontier,
+                    (parent.metadata.slot, parent.hash),
                     outcome.computed_hash,
                     &outcome.votes,
                     &outcome.bank_vote_lockouts,
@@ -2845,17 +3008,32 @@ fn run_speculative_step(
                 );
             }
         }
-        Ok(Err(error)) => {
+        Err(
+            error @ (ReplayFeedError::BlockVerify { .. }
+            | ReplayFeedError::Transaction(_)
+            | ReplayFeedError::Locks(_)),
+        ) => {
             observer_forks.mark_dead(slot, root, crate::observer::DeadClass::ExecutionFailed);
             counter!(SPECULATIVE_FAILED).increment(1);
             tracing::warn!(slot, %root, %error, "speculative sibling bank died: replay error");
         }
-        Err(_) => {
-            observer_forks.mark_dead(slot, root, crate::observer::DeadClass::ExecutionFailed);
-            counter!(SPECULATIVE_FAILED).increment(1);
-            tracing::warn!(slot, %root, "speculative sibling bank died: panic");
+        Ok(None) => {
+            counter!(SPECULATIVE_SKIPPED).increment(1);
         }
+        Err(ReplayFeedError::Overlay(error @ OverlayError::RetentionExceeded { .. })) => {
+            // The scoped driver has fully restored canonical state and discarded
+            // partial scratch. Do not falsely kill a valid block for pressure.
+            drop(parent);
+            driver.store.check_flush_worker()?;
+            observer_forks.evict_for_capacity();
+            counter!(SPECULATIVE_SKIPPED).increment(1);
+            tracing::debug!(slot, %root, %error, "optional retained execution deferred by capacity");
+        }
+        // Storage, invariants and panics must reach supervision. The
+        // scoped driver has restored canonical state before returning/rethrowing.
+        Err(error) => return Err(error),
     }
+    Ok(())
 }
 
 /// Choose the next slot to commit from the frontier `parent`: the duplicate-
@@ -3307,10 +3485,7 @@ fn replay_slot(
         // panic is itself a fatal halt (never a silent skip).
         verify_handle
             .join()
-            .map_err(|_| ReplayFeedError::BlockVerify {
-                slot,
-                reason: "verify thread panicked",
-            })??;
+            .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
         Ok(())
     })?;
     let dag_job = DagJob {
@@ -3380,10 +3555,9 @@ struct ExecDone {
     outcome: Result<EntryDone, ExecFail>,
 }
 
-/// Why a handler failed to produce an `EntryExec`. Both are fatal — fidelity
-/// discipline halts on any slot that does not replay; the dataflow path catches
-/// SVM panics in the handler (the feed's outer `catch_unwind` cannot reach the
-/// handler threads) and converts them here, exactly as the serial path does.
+/// Typed handler failure. Optional speculation can refuse capacity, but every
+/// panic is terminal, including a panic concurrent with a capacity error. The
+/// feed's outer catch cannot reach handlers, so they catch and wake loaders here.
 enum ExecFail {
     Overlay(OverlayError),
     Panicked,
@@ -3444,11 +3618,25 @@ fn execute_slot_dataflow(
     let (job_tx, job_rx) = unbounded::<ExecJob>();
     let (done_tx, done_rx) = unbounded::<ExecDone>();
 
+    // Capture the independent waiter while the cache is healthy. A loader can
+    // unwind with its write lock held before Agave reaches waiter.notify().
+    let program_cache = driver
+        .processor
+        .read()
+        .unwrap()
+        .global_program_cache
+        .clone();
+    let loading_waiter = program_cache.read().unwrap().loading_task_waiter.clone();
+    let panicked = AtomicBool::new(false);
+
     let execute_start = Instant::now();
     let result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
         for handler in 0..exec_threads.max(1) {
             let job_rx = job_rx.clone();
             let done_tx = done_tx.clone();
+            let program_cache = &program_cache;
+            let loading_waiter = &loading_waiter;
+            let panicked = &panicked;
             std::thread::Builder::new()
                 .name(format!("bmReplayFlow{handler:02}"))
                 .spawn_scoped(scope, move || {
@@ -3460,14 +3648,34 @@ fn execute_slot_dataflow(
                         // the feed critical path; the commit is staged before
                         // `done` is sent, which the feed observes before it
                         // `finish`es the task and unblocks any dependent.
-                        let outcome =
+                        let outcome = if panicked.load(Ordering::Acquire) {
+                            Err(ExecFail::Panicked)
+                        } else {
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 execute_and_commit_entry(driver, exec_env, slot, &txs)
                             })) {
                                 Ok(Ok(done)) => Ok(done),
                                 Ok(Err(error)) => Err(ExecFail::Overlay(error)),
-                                Err(_) => Err(ExecFail::Panicked),
-                            };
+                                Err(_) => {
+                                    panicked.store(true, Ordering::Release);
+                                    // A panic outside the cache write lock can
+                                    // leave a healthy cache with an orphaned load
+                                    // task. Make that terminal too, before waking
+                                    // waiters, so they cannot go back to sleep.
+                                    // SVM cooperative waits hold no cache lock.
+                                    if !program_cache.is_poisoned()
+                                        && let Ok(mut cache) = program_cache.write()
+                                    {
+                                        cache.fork_graph = None;
+                                    }
+                                    // No cache lock is acquired on the poisoned
+                                    // path. Cookie advancement also covers a
+                                    // waiter that has not parked yet.
+                                    loading_waiter.notify();
+                                    Err(ExecFail::Panicked)
+                                }
+                            }
+                        };
                         if done_tx.send(ExecDone { id, outcome }).is_err() {
                             break;
                         }
@@ -3534,6 +3742,11 @@ fn execute_slot_dataflow(
     // measurement, not a sum), so realized parallelism is execute_svm_ns /
     // execute_ns.
     profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
+    // A concurrent capacity error may have reached the feed first. Once every
+    // handler has joined, any panic must win over a recoverable slot refusal.
+    if panicked.load(Ordering::Acquire) {
+        return Err(ReplayFeedError::SlotReplayPanicked { slot });
+    }
     result?;
     // Handlers complete out of order. Agave scans replayed entries in ledger
     // order; preserve that order so an equivocation cannot make first-threshold
@@ -4389,6 +4602,14 @@ mod tests {
         accounts: &[(Pubkey, AccountSharedData)],
         hashes_per_tick: u64,
     ) -> (ReplayDriver, OverlayFlushWorker, std::path::PathBuf, Hash) {
+        replay_test_driver_with_schedule(accounts, hashes_per_tick, EpochSchedule::default())
+    }
+
+    fn replay_test_driver_with_schedule(
+        accounts: &[(Pubkey, AccountSharedData)],
+        hashes_per_tick: u64,
+        epoch_schedule: EpochSchedule,
+    ) -> (ReplayDriver, OverlayFlushWorker, std::path::PathBuf, Hash) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
 
         let nanos = SystemTime::now()
@@ -4451,8 +4672,9 @@ mod tests {
         let (overlay, worker) = OverlayStore::spawn(base, 0);
 
         let accounts_lt_hash = [0u16; 1024];
-        let parent_hash = Hash::new_unique();
-        let last_blockhash = Hash::new_unique();
+        // Independent straight-line controls must start from identical hashes.
+        let parent_hash = Hash::new_from_array([71; 32]);
+        let last_blockhash = Hash::new_from_array([72; 32]);
         let bank_hash = crate::bankhash::bank_hash(
             &parent_hash,
             0,
@@ -4462,7 +4684,6 @@ mod tests {
             1,
             0,
         );
-        let epoch_schedule = EpochSchedule::default();
         let clock = Clock {
             slot: 1,
             epoch: epoch_schedule.get_epoch(1),
@@ -4542,6 +4763,2404 @@ mod tests {
             .initialize_stakes_cache_from_durable_delta(accounts.iter().cloned(), [], None)
             .unwrap();
         (driver, worker, dir, last_blockhash)
+    }
+
+    fn retained_metadata(
+        slot: Slot,
+        parent_slot: Slot,
+        parent_block_id: Hash,
+    ) -> bm_shred::CompletedSlotVersion {
+        bm_shred::CompletedSlotVersion {
+            slot,
+            parent_slot,
+            parent_block_id,
+            version_tag: Hash::new_unique(),
+            block_id: Hash::new_unique(),
+        }
+    }
+
+    fn retained_entries(blockhash: Hash, tx: Option<Transaction>) -> Vec<Entry> {
+        match tx {
+            Some(tx) => {
+                let entry = Entry::new(&blockhash, 1, vec![tx]);
+                let tick = Entry::new(&entry.hash, 1, vec![]);
+                vec![entry, tick]
+            }
+            None => vec![Entry::new(&blockhash, 2, vec![])],
+        }
+    }
+
+    fn insert_retained_version(
+        window: &ShredWindow,
+        slot: Slot,
+        parent: Slot,
+        entries: &[Entry],
+        parent_block_id: Hash,
+    ) -> bm_shred::CompletedSlotVersion {
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        let (data, _) = Shredder::new(slot, parent, 0, 0)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                &Keypair::new_from_array([91; 32]),
+                entries,
+                true,
+                parent_block_id,
+                0,
+                0,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            );
+        let tag = data[0].merkle_root().unwrap();
+        for shred in data {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        window.peek_slot_version(slot, tag).unwrap().unwrap().0
+    }
+
+    #[test]
+    fn canonical_feed_keeps_exact_parent_across_513_slot_gap() {
+        let (driver, worker, dir, _) = replay_test_driver_with_schedule(
+            &[],
+            2,
+            EpochSchedule::custom(100_000, 100_000, false),
+        );
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let parent_key = (2, anchor.hash);
+        let window = ShredWindow::open(
+            dir.join("gap-shreds"),
+            bm_shred::WindowConfig {
+                ram_slots: 4096,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let entries = solana_entry::entry::create_ticks(513, 2, driver.last_blockhash().unwrap());
+        insert_retained_version(&window, 515, 2, &entries, anchor.metadata.block_id);
+        drop(anchor);
+        let mut slots = BTreeMap::from([(515, 2)]);
+        let (stakes, total) = driver.epoch_stake_weights();
+        let voter = *stakes.keys().next().unwrap();
+        let fc = Mutex::new(ForkChoice::new(2, stakes, total));
+        fc.lock().unwrap().insert(515, 2);
+        fc.lock().unwrap().add_vote(voter, 515);
+        let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(2, parent_key.1, driver.epoch_schedule());
+        let mut tower = crate::shadow::ShadowTower::new(2);
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut confirmed = crate::confirmed::ConfirmedChain::new();
+        let mut stats = FeedStats::new(2, never());
+        let mut oracle = initialize_oracle(&driver, None).unwrap();
+        let mut harvest = HarvestState {
+            worker: None,
+            harvested: HashSet::new(),
+            in_flight: false,
+            retry_not_before: None,
+        };
+        let mut dag = DagState { worker: None };
+        let bridge = Bridge::new();
+        let result = replay_ready_slots(
+            &mut slots,
+            &window,
+            &driver,
+            &ShredFilterState::new(0),
+            &pool,
+            &pool,
+            1,
+            &mut stats,
+            &mut oracle,
+            &fc,
+            &commitment,
+            &mut harvest,
+            &mut dag,
+            &mut forks,
+            &mut shadow,
+            &mut tower,
+            &mut confirmed,
+            &bridge,
+            &AtomicBool::new(false),
+            &AtomicU64::new(515),
+        );
+        assert!(matches!(result, Ok(FeedControl::Continue)), "{result:?}");
+        assert_eq!(driver.current_slot(), 515);
+        assert!(
+            driver.bank_hash_at(2).is_none(),
+            "the original lookup really is pruned"
+        );
+        assert!(
+            shadow
+                .hsf()
+                .ancestors(driver.chain_head())
+                .contains(&parent_key)
+        );
+        assert_eq!(stats.slots_replayed, 1);
+        assert_eq!(oracle.stats().computed, 2);
+        drop(forks);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_discovery_finds_spool_sibling_with_a_different_available_parent() {
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let window = ShredWindow::open(
+            dir.join("sibling-shreds"),
+            bm_shred::WindowConfig {
+                ram_slots: 4096,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let primary = retained_entries(Hash::new_unique(), None);
+        let primary_meta = insert_retained_version(&window, 5, 4, &primary, Hash::new_unique());
+        let sibling = solana_entry::entry::create_ticks(3, 2, driver.last_blockhash().unwrap());
+        let sibling_meta =
+            insert_retained_version(&window, 5, 2, &sibling, anchor.metadata.block_id);
+        assert_ne!(primary_meta.version_tag, sibling_meta.version_tag);
+        let slots = BTreeMap::from([(5, 4)]); // No completion delivery for the sibling.
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(2, anchor.hash, driver.epoch_schedule());
+        let mut tower = crate::shadow::ShadowTower::new(2);
+        let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+        let bridge = Bridge::new();
+        let mut confirmed = crate::confirmed::ConfirmedChain::new();
+        let before = driver.shutdown_checkpoint(2);
+        for _ in 0..8 {
+            run_speculative_step(
+                &slots,
+                &window,
+                &driver,
+                &pool,
+                &pool,
+                1,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                &commitment,
+                &bridge,
+                &mut confirmed,
+            )
+            .unwrap();
+            assert!(forks.last_visit_peeks <= SPECULATIVE_PEEKS_PER_WAIT);
+            if !forks.frozen_hashes_at(5).is_empty() {
+                break;
+            }
+        }
+        let frozen = forks.frozen_hashes_at(5);
+        assert_eq!(frozen.len(), 1);
+        assert_eq!(frozen[0].0, sibling_meta.version_tag);
+        assert!(
+            shadow
+                .hsf()
+                .ancestors((5, frozen[0].1))
+                .contains(&(2, anchor.hash))
+        );
+        assert!(forks.exact_parent(&primary_meta).unwrap().is_none());
+        assert_retained_checkpoint_unchanged(&driver, &before);
+        drop(forks);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_cached_refusals_have_bounded_inspection_and_do_not_starve_later_work() {
+        let (driver, worker, dir, _) = replay_test_driver_with_schedule(
+            &[],
+            2,
+            EpochSchedule::custom(100_000, 100_000, false),
+        );
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let window = ShredWindow::open(
+            dir.join("fair-shreds"),
+            bm_shred::WindowConfig {
+                ram_slots: 4096,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut slots = BTreeMap::new();
+        for slot in 3..515 {
+            forks
+                .admit_validated(
+                    retained_metadata(slot, 2, Hash::new_from_array([99; 32])),
+                    &driver.store,
+                )
+                .unwrap();
+            slots.insert(slot, 2);
+        }
+        let entries = solana_entry::entry::create_ticks(513, 2, driver.last_blockhash().unwrap());
+        let metadata = insert_retained_version(&window, 515, 2, &entries, anchor.metadata.block_id);
+        forks.admit_validated(metadata, &driver.store).unwrap();
+        slots.insert(515, 2);
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(2, anchor.hash, driver.epoch_schedule());
+        let mut tower = crate::shadow::ShadowTower::new(2);
+        let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+        let bridge = Bridge::new();
+        let mut confirmed = crate::confirmed::ConfirmedChain::new();
+        let mut peeks = 0;
+        for _ in 0..(512 / SPECULATIVE_SELECTION_STEPS + 2) {
+            run_speculative_step(
+                &slots,
+                &window,
+                &driver,
+                &pool,
+                &pool,
+                1,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                &commitment,
+                &bridge,
+                &mut confirmed,
+            )
+            .unwrap();
+            peeks += forks.last_visit_peeks;
+            assert!(forks.last_visit_peeks <= SPECULATIVE_PEEKS_PER_WAIT);
+            if !forks.frozen_hashes_at(515).is_empty() {
+                break;
+            }
+            assert!(
+                forks.canonical.is_none(),
+                "refused metadata must not allocate an idle anchor"
+            );
+        }
+        assert_eq!(forks.frozen_hashes_at(515).len(), 1);
+        assert_eq!(
+            peeks, 1,
+            "cached missing parents cost no payload re-deserialization"
+        );
+        drop(forks);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_cached_metadata_without_payload_does_not_allocate_anchor() {
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let window = ShredWindow::open(
+            dir.join("missing-payload-shreds"),
+            bm_shred::WindowConfig {
+                ram_slots: 32,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let metadata = insert_retained_version(
+            &window,
+            3,
+            2,
+            &retained_entries(driver.last_blockhash().unwrap(), None),
+            anchor.metadata.block_id,
+        );
+        let mut forks = crate::observer::ObserverForks::new();
+        forks.admit_validated(metadata, &driver.store).unwrap();
+        window.take_slot(3).unwrap().unwrap();
+        let before = driver.store.retained_bytes();
+        let mut peeks = 0;
+        assert!(
+            select_speculative_work(
+                &BTreeMap::from([(3, 2)]),
+                &window,
+                &driver,
+                &mut forks,
+                &mut peeks
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(peeks, 1);
+        assert!(forks.canonical.is_none());
+        assert_eq!(driver.store.retained_bytes(), before);
+        drop(forks);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_fixed_overcap_window_progresses_distinct_banks_and_preserves_needed_parent() {
+        let (driver, worker, dir, _) = replay_test_driver_with_schedule(
+            &[],
+            2,
+            EpochSchedule::custom(100_000, 100_000, false),
+        );
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let window = ShredWindow::open(
+            dir.join("overcap-shreds"),
+            bm_shred::WindowConfig {
+                ram_slots: 16_384,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let mut runnable = BTreeMap::new();
+        let mut a_last = Hash::new_unique();
+        for slot in 3..11 {
+            let entries =
+                solana_entry::entry::create_ticks(slot - 2, 2, driver.last_blockhash().unwrap());
+            if slot == 3 {
+                a_last = entries.last().unwrap().hash;
+            }
+            runnable.insert(
+                slot,
+                insert_retained_version(&window, slot, 2, &entries, anchor.metadata.block_id),
+            );
+        }
+        let last = crate::observer::MAX_OBSERVER_BANKS as Slot + 2;
+        let child_slot = last + 1;
+        let child = insert_retained_version(
+            &window,
+            child_slot,
+            3,
+            &solana_entry::entry::create_ticks(child_slot - 3, 2, a_last),
+            runnable[&3].block_id,
+        );
+        let mut forks = crate::observer::ObserverForks::new();
+        forks.set_canonical(anchor.clone());
+        let mut slots = BTreeMap::new();
+        // 8192 children plus an anchor reproduced the old readmit/re-execute
+        // loop. Cached missing-parent entries also force selection fairness.
+        for slot in 3..=last {
+            let metadata = runnable
+                .get(&slot)
+                .copied()
+                .unwrap_or_else(|| retained_metadata(slot, 2, Hash::new_from_array([99; 32])));
+            forks.admit_validated(metadata, &driver.store).unwrap();
+            slots.insert(slot, 2);
+        }
+        forks.admit_validated(child, &driver.store).unwrap();
+        slots.insert(child_slot, 3);
+        assert_eq!(forks.bank_count(), crate::observer::MAX_OBSERVER_BANKS);
+        assert!(forks.evictions() > 0);
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(2, anchor.hash, driver.epoch_schedule());
+        let mut tower = crate::shadow::ShadowTower::new(2);
+        let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+        let bridge = Bridge::new();
+        let mut confirmed = crate::confirmed::ConfirmedChain::new();
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            for _ in 0..(crate::observer::MAX_OBSERVER_BANKS / SPECULATIVE_SELECTION_STEPS + 32) {
+                run_speculative_step(
+                    &slots,
+                    &window,
+                    &driver,
+                    &pool,
+                    &pool,
+                    1,
+                    &mut forks,
+                    &mut shadow,
+                    &mut tower,
+                    &commitment,
+                    &bridge,
+                    &mut confirmed,
+                )
+                .unwrap();
+                assert!(forks.bank_count() <= crate::observer::MAX_OBSERVER_BANKS);
+                assert!(forks.last_visit_peeks <= SPECULATIVE_PEEKS_PER_WAIT);
+            }
+        });
+        for slot in 3..11 {
+            assert_eq!(
+                forks.frozen_hashes_at(slot).len(),
+                1,
+                "distinct execution {slot}"
+            );
+        }
+        assert_eq!(
+            forks.frozen_hashes_at(child_slot).len(),
+            1,
+            "descendant behind refused work must eventually run"
+        );
+        let rendered = collector.render();
+        assert!(
+            rendered.contains("bm_replay_speculative_executed_total 9\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("bm_replay_speculative_failed_total"));
+        drop(forks);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_capacity_refusal_evicts_only_reclaimable_work_and_retries_after_release() {
+        for protection in 0..3 {
+            let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
+            let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let anchor = retained_anchor(&driver, &pool);
+            let window = ShredWindow::open(
+                dir.join("pressure-shreds"),
+                bm_shred::WindowConfig {
+                    ram_slots: 4096,
+                    ram_bytes: 0,
+                },
+                1,
+            )
+            .unwrap();
+            let a = insert_retained_version(
+                &window,
+                3,
+                2,
+                &retained_entries(driver.last_blockhash().unwrap(), None),
+                anchor.metadata.block_id,
+            );
+            let b = insert_retained_version(
+                &window,
+                4,
+                2,
+                &solana_entry::entry::create_ticks(2, 2, driver.last_blockhash().unwrap()),
+                anchor.metadata.block_id,
+            );
+            let mut forks = crate::observer::ObserverForks::new();
+            let mut shadow =
+                crate::shadow::ShadowSelector::new(2, anchor.hash, driver.epoch_schedule());
+            let mut tower = crate::shadow::ShadowTower::new(2);
+            let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+            let bridge = Bridge::new();
+            let mut confirmed = crate::confirmed::ConfirmedChain::new();
+            let before = driver.shutdown_checkpoint(2);
+            let mut step = |slots: &BTreeMap<Slot, Slot>,
+                            forks: &mut crate::observer::ObserverForks| {
+                run_speculative_step(
+                    slots,
+                    &window,
+                    &driver,
+                    &pool,
+                    &pool,
+                    1,
+                    forks,
+                    &mut shadow,
+                    &mut tower,
+                    &commitment,
+                    &bridge,
+                    &mut confirmed,
+                )
+            };
+            let used = driver.store.retained_bytes();
+            step(&BTreeMap::new(), &mut forks).unwrap();
+            assert!(forks.canonical.is_none());
+            assert_eq!(
+                driver.store.retained_bytes(),
+                used,
+                "no work means no anchor allocation"
+            );
+            step(&BTreeMap::from([(3, 2)]), &mut forks).unwrap();
+            assert_eq!(forks.frozen_hashes_at(3).len(), 1);
+            forks.admit_validated(b, &driver.store).unwrap(); // force pressure during execution, not admission
+            if protection == 1 {
+                let hash = forks.frozen_hashes_at(3)[0].1;
+                assert!(
+                    commitment
+                        .lock()
+                        .unwrap()
+                        .observe_vote(Pubkey::new_from_array([7; 32]), 3, hash)
+                        .is_some()
+                );
+            }
+            let reader = (protection == 2).then(|| {
+                forks
+                    .exact_parent(&retained_metadata(5, 3, a.block_id))
+                    .unwrap()
+                    .unwrap()
+                    .accounts
+                    .clone()
+            });
+            let exhausted = driver
+                .store
+                .reserve_retained_bytes(
+                    crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes(),
+                )
+                .unwrap();
+            let candidates = BTreeMap::from([(3, 2), (4, 2)]);
+            let metrics = bm_metrics::Collector::default();
+            ::metrics::with_local_recorder(&metrics, || step(&candidates, &mut forks)).unwrap();
+            assert_retained_checkpoint_unchanged(&driver, &before);
+            assert!(forks.frozen_hashes_at(4).is_empty());
+            assert_eq!(forks.evictions(), u64::from(protection == 0));
+            assert!(
+                !metrics
+                    .render()
+                    .contains("bm_replay_speculative_failed_total")
+            );
+            drop(exhausted);
+            for _ in 0..4 {
+                step(&candidates, &mut forks).unwrap();
+                if !forks.frozen_hashes_at(4).is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(
+                forks.frozen_hashes_at(4).len(),
+                1,
+                "valid work retries after pressure is released"
+            );
+            assert_retained_checkpoint_unchanged(&driver, &before);
+            if protection == 0 {
+                // A frozen eviction is normally suppressed. A later exact child
+                // can request its parent again without global rediscovery churn.
+                let a_last = retained_entries(driver.last_blockhash().unwrap(), None)
+                    .last()
+                    .unwrap()
+                    .hash;
+                insert_retained_version(
+                    &window,
+                    5,
+                    3,
+                    &solana_entry::entry::create_ticks(2, 2, a_last),
+                    a.block_id,
+                );
+                let mut descendants = candidates.clone();
+                descendants.insert(5, 3);
+                for _ in 0..12 {
+                    step(&descendants, &mut forks).unwrap();
+                    if !forks.frozen_hashes_at(5).is_empty() {
+                        break;
+                    }
+                }
+                assert_eq!(forks.frozen_hashes_at(3).len(), 1);
+                assert_eq!(forks.frozen_hashes_at(5).len(), 1);
+                assert_retained_checkpoint_unchanged(&driver, &before);
+            }
+            drop(reader);
+            drop(forks);
+            drop(anchor);
+            drop(driver);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn retained_real_votes_then_canonical_reobservation_preserve_oracle_and_hsf_accounting() {
+        use solana_stake_interface::{
+            stake_flags::StakeFlags,
+            state::{Delegation, Meta, Stake, StakeStateV2},
+        };
+        use solana_vote_program::vote_state::{
+            BLS_PUBLIC_KEY_COMPRESSED_SIZE, TowerSync, VoteStateV4,
+            create_v4_account_with_authorized,
+        };
+        let payer = Keypair::new_from_array([83; 32]);
+        let authorized = Keypair::new_from_array([8; 32]);
+        let voter = Pubkey::new_from_array([7; 32]);
+        let vote = create_v4_account_with_authorized(
+            &payer.pubkey(),
+            &authorized.pubkey(),
+            [7; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+            &payer.pubkey(),
+            0,
+            &voter,
+            0,
+            &payer.pubkey(),
+            Rent::default().minimum_balance(VoteStateV4::size_of()) + 1_000_000_000,
+        );
+        let mut delegation = bincode::serialize(&StakeStateV2::Stake(
+            Meta::default(),
+            Stake {
+                delegation: Delegation::new(&voter, 42, u64::MAX),
+                credits_observed: 0,
+            },
+            StakeFlags::empty(),
+        ))
+        .unwrap();
+        delegation.resize(StakeStateV2::size_of(), 0);
+        let accounts = vec![
+            (voter, vote),
+            (
+                Pubkey::new_unique(),
+                solana_account::Account {
+                    lamports: 10_000_000,
+                    data: delegation,
+                    owner: solana_sdk_ids::stake::id(),
+                    executable: false,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+            (
+                payer.pubkey(),
+                AccountSharedData::new(50_000_000, 0, &solana_sdk_ids::system_program::id()),
+            ),
+            (
+                solana_sdk_ids::vote::id(),
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"vote".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        driver.set_applied_root(2);
+        driver.seal_slot(2).unwrap();
+        let window = ShredWindow::open(
+            dir.join("vote-reobserve-shreds"),
+            bm_shred::WindowConfig {
+                ram_slots: 4096,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(2, anchor.hash, driver.epoch_schedule());
+        let mut tower = crate::shadow::ShadowTower::new(2);
+        let commitment = Mutex::new(CommitmentTracker::new(2, driver.epoch_stake_catalog()));
+        let bridge = Bridge::new();
+        let mut confirmed = crate::confirmed::ConfirmedChain::new();
+        let mut oracle = initialize_oracle(&driver, None).unwrap();
+        let before = driver.shutdown_checkpoint(2);
+        let mut slots = BTreeMap::new();
+        let mut parent_metadata = anchor.metadata;
+        let mut parent_hash = anchor.hash;
+        let mut blockhash = driver.last_blockhash().unwrap();
+        for slot in 3..=4 {
+            let tx = Transaction::new_signed_with_payer(
+                &[solana_vote_program::vote_instruction::tower_sync(
+                    &voter,
+                    &authorized.pubkey(),
+                    TowerSync::new_from_slot(slot - 1, parent_hash),
+                )],
+                Some(&payer.pubkey()),
+                &[&payer, &authorized],
+                blockhash,
+            );
+            let entries = retained_entries(blockhash, Some(tx));
+            blockhash = entries.last().unwrap().hash;
+            parent_metadata = insert_retained_version(
+                &window,
+                slot,
+                slot - 1,
+                &entries,
+                parent_metadata.block_id,
+            );
+            slots.insert(slot, slot - 1);
+            for _ in 0..8 {
+                run_speculative_step(
+                    &slots,
+                    &window,
+                    &driver,
+                    &pool,
+                    &pool,
+                    1,
+                    &mut forks,
+                    &mut shadow,
+                    &mut tower,
+                    &commitment,
+                    &bridge,
+                    &mut confirmed,
+                )
+                .unwrap();
+                if !forks.frozen_hashes_at(slot).is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(forks.frozen_hashes_at(slot).len(), 1);
+            parent_hash = forks.frozen_hashes_at(slot)[0].1;
+            assert_retained_checkpoint_unchanged(&driver, &before);
+        }
+        assert_eq!(oracle.stats().computed, 1);
+        assert_eq!(
+            oracle.stats().matched,
+            0,
+            "shadow execution never feeds canonical oracle accounting"
+        );
+        let weights_before: BTreeMap<_, _> = shadow
+            .hsf()
+            .all_slots_stake_voted_subtree()
+            .map(|(key, stake)| (*key, stake))
+            .collect();
+        let (stakes, total) = driver.epoch_stake_weights();
+        let fc = Mutex::new(ForkChoice::new(2, stakes, total));
+        fc.lock().unwrap().insert(3, 2);
+        fc.lock().unwrap().insert(4, 3);
+        fc.lock().unwrap().add_vote(voter, 4);
+        let mut stats = FeedStats::new(2, never());
+        let mut harvest = HarvestState {
+            worker: None,
+            harvested: HashSet::new(),
+            in_flight: false,
+            retry_not_before: None,
+        };
+        let mut dag = DagState { worker: None };
+        replay_ready_slots(
+            &mut slots,
+            &window,
+            &driver,
+            &ShredFilterState::new(0),
+            &pool,
+            &pool,
+            1,
+            &mut stats,
+            &mut oracle,
+            &fc,
+            &commitment,
+            &mut harvest,
+            &mut dag,
+            &mut forks,
+            &mut shadow,
+            &mut tower,
+            &mut confirmed,
+            &bridge,
+            &AtomicBool::new(false),
+            &AtomicU64::new(4),
+        )
+        .unwrap();
+        assert_eq!(driver.chain_head(), (4, parent_hash));
+        assert_eq!(stats.slots_replayed, 2);
+        assert_eq!(oracle.stats().computed, 3);
+        assert_eq!(oracle.stats().matched, 2);
+        assert_eq!(oracle.stats().mismatched, 0);
+        assert_eq!(oracle.pending(), 1);
+        let weights_after: BTreeMap<_, _> = shadow
+            .hsf()
+            .all_slots_stake_voted_subtree()
+            .map(|(key, stake)| (*key, stake))
+            .collect();
+        assert_eq!(
+            weights_before, weights_after,
+            "canonical reobservation must not double-weight executed votes"
+        );
+        drop(forks);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_capacity_does_not_mask_shared_flush_failure() {
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
+        driver
+            .store
+            .base()
+            .commit_slot(1, &[], &[], Some(&driver.shutdown_checkpoint(1)))
+            .unwrap();
+        driver.store.base().persist_on_shutdown().unwrap();
+        driver.store.seal_slot(1).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while driver.store.check_flush_error().is_ok() {
+            assert!(Instant::now() < deadline, "injected flush must fail");
+            std::thread::yield_now();
+        }
+        let exhaustion = driver
+            .store
+            .reserve_retained_bytes(
+                crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes(),
+            )
+            .unwrap();
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let window = ShredWindow::open(
+            dir.join("failed-shreds"),
+            bm_shred::WindowConfig {
+                ram_slots: 32,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(1, driver.chain_head().1, driver.epoch_schedule());
+        let mut tower = crate::shadow::ShadowTower::new(1);
+        let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+        let mut confirmed = crate::confirmed::ConfirmedChain::new();
+        let result = run_speculative_step(
+            &BTreeMap::new(),
+            &window,
+            &driver,
+            &pool,
+            &pool,
+            1,
+            &mut forks,
+            &mut shadow,
+            &mut tower,
+            &commitment,
+            &Bridge::new(),
+            &mut confirmed,
+        );
+        assert!(matches!(
+            result,
+            Err(ReplayFeedError::Overlay(OverlayError::FlushFailed(_)))
+        ));
+        assert_eq!(forks.evictions(), 0);
+        drop(exhaustion);
+        drop(driver);
+        assert!(matches!(worker.join(), Err(OverlayError::FlushFailed(_))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn retained_anchor(
+        driver: &ReplayDriver,
+        pool: &ThreadPool,
+    ) -> Arc<crate::driver::RetainedExecution> {
+        assert!(
+            driver.retained_canonical_parent().unwrap().is_none(),
+            "snapshot block ID must not be guessed"
+        );
+        let entries = vec![Entry::new(
+            &driver.last_blockhash().unwrap(),
+            driver.tick_params(2).1.unwrap(),
+            vec![],
+        )];
+        let outcome = replay_slot(2, 1, entries, driver, pool, pool, 1, 0).unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+        driver.note_canonical_block(
+            retained_metadata(2, 1, Hash::new_unique()),
+            outcome.computed_hash,
+        );
+        driver.retained_canonical_parent().unwrap().unwrap()
+    }
+
+    fn assert_retained_checkpoint_unchanged(driver: &ReplayDriver, before: &bm_store::Checkpoint) {
+        let after = driver.shutdown_checkpoint(driver.current_slot());
+        assert_eq!(after.lt_hash, before.lt_hash);
+        assert_eq!(after.bank_hashes, before.bank_hashes);
+        assert_eq!(after.recent_blockhashes, before.recent_blockhashes);
+        assert_eq!(after.running_state, before.running_state);
+        assert_eq!(after.sections, before.sections);
+        assert!(!driver.is_speculative());
+        assert!(driver.active_scratch().is_none());
+    }
+
+    #[test]
+    fn retained_empty_two_generations_match_straight_line_sysvars_and_hashes() {
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
+        let (control, control_worker, control_dir, _) = replay_test_driver_with_accounts(&[], 2);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let mut parent = retained_anchor(&driver, &pool);
+        let control_anchor = retained_anchor(&control, &pool);
+        assert_eq!(parent.hash, control_anchor.hash);
+        drop(control_anchor);
+        let before = driver.shutdown_checkpoint(2);
+        let canonical_cache = driver
+            .processor
+            .read()
+            .unwrap()
+            .global_program_cache
+            .clone();
+        let cached_sysvars = format!("{:?}", driver.processor.read().unwrap().sysvar_cache());
+        let mut last_hash = driver.last_blockhash().unwrap();
+        for slot in 3..=4 {
+            let metadata = retained_metadata(slot, slot - 1, parent.metadata.block_id);
+            let entries = retained_entries(last_hash, None);
+            last_hash = entries.last().unwrap().hash;
+            let expected = replay_slot(
+                slot,
+                slot - 1,
+                entries.clone(),
+                &control,
+                &pool,
+                &pool,
+                1,
+                0,
+            )
+            .unwrap();
+            control.promote_scratch(slot).unwrap();
+            control.set_slot(slot);
+            let executed = driver
+                .with_retained_parent(&parent, metadata, || {
+                    replay_slot(slot, slot - 1, entries, &driver, &pool, &pool, 1, 0)
+                })
+                .unwrap()
+                .unwrap();
+            assert!(!executed.overcost);
+            let bank = executed.bank.unwrap();
+            assert_eq!(bank.hash, expected.computed_hash);
+            assert_eq!(bank.accounts.depth, (slot - 2) as usize);
+            for key in [
+                sysvar::clock::id(),
+                sysvar::slot_hashes::id(),
+                sysvar::slot_history::id(),
+                sysvar::recent_blockhashes::id(),
+                sysvar::last_restart_slot::id(),
+            ] {
+                let actual = bank.accounts.get(&key).unwrap().unwrap();
+                let expected = control.store.get(&key).unwrap().unwrap();
+                assert_eq!(actual.account, expected.account, "sysvar {key} at {slot}");
+                assert_eq!(actual.slot, expected.slot);
+            }
+            assert_retained_checkpoint_unchanged(&driver, &before);
+            assert!(Arc::ptr_eq(
+                &canonical_cache,
+                &driver.processor.read().unwrap().global_program_cache
+            ));
+            assert_eq!(
+                cached_sysvars,
+                format!("{:?}", driver.processor.read().unwrap().sysvar_cache())
+            );
+            assert_eq!(driver.current_slot(), 2);
+            assert!(driver.take_slot_write_delta(slot).is_none());
+            parent = bank;
+        }
+        drop(parent);
+        drop(driver);
+        drop(control);
+        worker.join().unwrap();
+        control_worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(control_dir).unwrap();
+    }
+
+    #[test]
+    fn retained_parent_resolution_refuses_injected_duplicate_block_identity() {
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let mut forks = crate::observer::ObserverForks::new();
+        forks.set_canonical(anchor.clone());
+        let mut metadata = retained_metadata(3, 2, anchor.metadata.block_id);
+        let child = retained_metadata(4, 3, metadata.block_id);
+        for duplicate in [false, true] {
+            if duplicate {
+                metadata.version_tag = Hash::new_unique();
+            }
+            forks
+                .note_completion(3, 2, metadata.version_tag, &driver.store)
+                .unwrap();
+            let entries = retained_entries(driver.last_blockhash().unwrap(), None);
+            let bank = driver
+                .with_retained_parent(&anchor, metadata, || {
+                    replay_slot(3, 2, entries, &driver, &pool, &pool, 1, 0)
+                })
+                .unwrap()
+                .unwrap()
+                .bank
+                .unwrap();
+            assert!(forks.mark_frozen(bank));
+            if !duplicate {
+                assert_eq!(
+                    forks
+                        .exact_parent(&child)
+                        .unwrap()
+                        .unwrap()
+                        .metadata
+                        .version_tag,
+                    metadata.version_tag
+                );
+            }
+        }
+        assert!(
+            forks.exact_parent(&child).is_err(),
+            "never choose the first matching version, even when computed hashes agree"
+        );
+        drop(forks);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_svm_siblings_fund_spend_and_keep_old_views_after_canonical_flush() {
+        let payer = Keypair::new_from_array([23; 32]);
+        let wallet = Keypair::new_from_array([24; 32]);
+        let sink = Pubkey::new_from_array([25; 32]);
+        let system = solana_sdk_ids::system_program::id();
+        let accounts = vec![
+            (
+                payer.pubkey(),
+                AccountSharedData::new(2_000_000, 0, &system),
+            ),
+            (
+                system,
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"system".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let cache = driver
+            .processor
+            .read()
+            .unwrap()
+            .global_program_cache
+            .clone();
+        let cache_before = format!("{:?}", cache.read().unwrap());
+        let mut banks = Vec::new();
+        let mut branch_entries = Vec::new();
+        // Same numerical slots, independently executed branches and controls.
+        for funded in [true, false] {
+            let tx = funded.then(|| {
+                Transaction::new_signed_with_payer(
+                    &[solana_system_interface::instruction::transfer(
+                        &payer.pubkey(),
+                        &wallet.pubkey(),
+                        1_995_000,
+                    )],
+                    Some(&payer.pubkey()),
+                    &[&payer],
+                    driver.last_blockhash().unwrap(),
+                )
+            });
+            let entries = retained_entries(driver.last_blockhash().unwrap(), tx);
+            let metadata = retained_metadata(3, 2, anchor.metadata.block_id);
+            let result = driver
+                .with_retained_parent(&anchor, metadata, || {
+                    replay_slot(3, 2, entries.clone(), &driver, &pool, &pool, 1, 0)
+                })
+                .unwrap()
+                .unwrap();
+            let bank = result.bank.unwrap();
+            assert_eq!(
+                bank.accounts
+                    .get(&wallet.pubkey())
+                    .unwrap()
+                    .map(|a| a.account.lamports()),
+                funded.then_some(1_995_000)
+            );
+            assert_eq!(
+                bank.accounts.get(&payer.pubkey()).unwrap().is_none(),
+                funded,
+                "actual SVM self-closing drain"
+            );
+            banks.push(bank);
+            branch_entries.push(entries);
+            assert_retained_checkpoint_unchanged(&driver, &before);
+        }
+        assert_ne!(banks[0].hash, banks[1].hash);
+        let mut children = Vec::new();
+        for (index, parent) in banks.iter().enumerate() {
+            let blockhash = branch_entries[index].last().unwrap().hash;
+            let tx = Transaction::new_signed_with_payer(
+                &[solana_system_interface::instruction::transfer(
+                    &wallet.pubkey(),
+                    &sink,
+                    1_000_000,
+                )],
+                Some(&wallet.pubkey()),
+                &[&wallet],
+                blockhash,
+            );
+            let entries = retained_entries(blockhash, Some(tx));
+            let metadata = retained_metadata(4, 3, parent.metadata.block_id);
+            let result = driver
+                .with_retained_parent(parent, metadata, || {
+                    replay_slot(4, 3, entries.clone(), &driver, &pool, &pool, 1, 0)
+                })
+                .unwrap()
+                .unwrap();
+            let bank = result.bank.unwrap();
+            assert_eq!(
+                bank.accounts
+                    .get(&sink)
+                    .unwrap()
+                    .map(|a| a.account.lamports()),
+                (index == 0).then_some(1_000_000)
+            );
+            assert_eq!(
+                bank.accounts
+                    .get(&wallet.pubkey())
+                    .unwrap()
+                    .map(|a| a.account.lamports()),
+                (index == 0).then_some(990_000)
+            );
+            let (control, control_worker, control_dir, _) =
+                replay_test_driver_with_accounts(&accounts, 2);
+            drop(retained_anchor(&control, &pool));
+            for (slot, payload) in [(3, branch_entries[index].clone()), (4, entries)] {
+                let outcome =
+                    replay_slot(slot, slot - 1, payload, &control, &pool, &pool, 1, 0).unwrap();
+                control.promote_scratch(slot).unwrap();
+                control.set_slot(slot);
+                if slot == 4 {
+                    assert_eq!(bank.hash, outcome.computed_hash);
+                }
+            }
+            assert_retained_checkpoint_unchanged(&driver, &before);
+            assert!(Arc::ptr_eq(
+                &cache,
+                &driver.processor.read().unwrap().global_program_cache
+            ));
+            assert_eq!(cache_before, format!("{:?}", cache.read().unwrap()));
+            children.push(bank);
+            drop(control);
+            control_worker.join().unwrap();
+            std::fs::remove_dir_all(control_dir).unwrap();
+        }
+        assert_ne!(children[0].hash, children[1].hash);
+        // Canonical still re-executes and promotes its own scratch, not A's.
+        let outcome =
+            replay_slot(3, 2, branch_entries[0].clone(), &driver, &pool, &pool, 1, 0).unwrap();
+        assert_eq!(outcome.computed_hash, banks[0].hash);
+        driver.promote_scratch(3).unwrap();
+        driver.set_slot(3);
+        driver.set_applied_root(3);
+        driver.seal_slot(2).unwrap();
+        driver.seal_slot(3).unwrap();
+        driver.store.drain_for_fatal_evidence().unwrap();
+        let refused = driver
+            .with_retained_parent(
+                &banks[0],
+                children[0].metadata,
+                || -> Result<(), ReplayFeedError> {
+                    panic!("stale execution entered");
+                },
+            )
+            .unwrap();
+        assert!(refused.is_none());
+        assert_eq!(
+            banks[1]
+                .accounts
+                .get(&payer.pubkey())
+                .unwrap()
+                .unwrap()
+                .account
+                .lamports(),
+            2_000_000
+        );
+        assert!(banks[1].accounts.get(&wallet.pubkey()).unwrap().is_none());
+        assert!(banks[0].accounts.get(&payer.pubkey()).unwrap().is_none());
+        assert_eq!(
+            children[0]
+                .accounts
+                .get(&wallet.pubkey())
+                .unwrap()
+                .unwrap()
+                .account
+                .lamports(),
+            990_000
+        );
+        let held_view = children[1].accounts.clone();
+        drop(children);
+        drop(banks);
+        drop(anchor);
+        drop(driver);
+        // A frozen external reader must not keep the flush sender alive.
+        worker.join().unwrap();
+        assert!(held_view.get(&wallet.pubkey()).unwrap().is_none());
+        drop(held_view);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_svm_nonce_reads_exact_parent_and_retains_failed_transaction_advance() {
+        use solana_nonce::state::DurableNonce;
+        let payer = Keypair::new_from_array([33; 32]);
+        let nonce = Keypair::new_from_array([34; 32]);
+        let sink = Pubkey::new_from_array([35; 32]);
+        let system = solana_sdk_ids::system_program::id();
+        let accounts = vec![
+            (
+                payer.pubkey(),
+                AccountSharedData::new(50_000_000, 0, &system),
+            ),
+            (
+                system,
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"system".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let parent_blockhash = driver.last_blockhash().unwrap();
+        let nonce_hash = *DurableNonce::from_blockhash(&parent_blockhash).as_hash();
+        let create = Transaction::new_signed_with_payer(
+            &solana_system_interface::instruction::create_nonce_account(
+                &payer.pubkey(),
+                &nonce.pubkey(),
+                &payer.pubkey(),
+                2_000_000,
+            ),
+            Some(&payer.pubkey()),
+            &[&payer, &nonce],
+            parent_blockhash,
+        );
+        let payload = retained_entries(parent_blockhash, Some(create));
+        let blockhash = payload.last().unwrap().hash;
+        let a = driver
+            .with_retained_parent(
+                &anchor,
+                retained_metadata(3, 2, anchor.metadata.block_id),
+                || replay_slot(3, 2, payload, &driver, &pool, &pool, 1, 0),
+            )
+            .unwrap()
+            .unwrap()
+            .bank
+            .unwrap();
+        let nonce_account = a
+            .accounts
+            .get(&nonce.pubkey())
+            .unwrap()
+            .expect("SVM nonce initialization succeeded")
+            .account;
+        assert!(solana_nonce_account::verify_nonce_account(&nonce_account, &nonce_hash).is_some());
+        let b_payload = retained_entries(parent_blockhash, None);
+        let b_hash = b_payload.last().unwrap().hash;
+        let b = driver
+            .with_retained_parent(
+                &anchor,
+                retained_metadata(3, 2, anchor.metadata.block_id),
+                || replay_slot(3, 2, b_payload, &driver, &pool, &pool, 1, 0),
+            )
+            .unwrap()
+            .unwrap()
+            .bank
+            .unwrap();
+        for (parent, parent_hash, amount, processed) in [
+            (&a, blockhash, 1_000_000, true),
+            (&a, blockhash, u64::MAX, true),
+            (&b, b_hash, 1_000_000, false),
+        ] {
+            let tx = Transaction::new_signed_with_payer(
+                &[
+                    solana_system_interface::instruction::advance_nonce_account(
+                        &nonce.pubkey(),
+                        &payer.pubkey(),
+                    ),
+                    solana_system_interface::instruction::transfer(&payer.pubkey(), &sink, amount),
+                ],
+                Some(&payer.pubkey()),
+                &[&payer],
+                nonce_hash,
+            );
+            let payload = retained_entries(parent_hash, Some(tx));
+            let bank = driver
+                .with_retained_parent(
+                    parent,
+                    retained_metadata(4, 3, parent.metadata.block_id),
+                    || replay_slot(4, 3, payload, &driver, &pool, &pool, 1, 0),
+                )
+                .unwrap()
+                .unwrap()
+                .bank
+                .unwrap();
+            let payer_before = parent
+                .accounts
+                .get(&payer.pubkey())
+                .unwrap()
+                .unwrap()
+                .account
+                .lamports();
+            let transferred = if processed && amount != u64::MAX {
+                amount
+            } else {
+                0
+            };
+            assert_eq!(
+                bank.accounts
+                    .get(&payer.pubkey())
+                    .unwrap()
+                    .unwrap()
+                    .account
+                    .lamports(),
+                payer_before - transferred - if processed { 5000 } else { 0 }
+            );
+            assert_eq!(
+                bank.accounts
+                    .get(&sink)
+                    .unwrap()
+                    .map(|a| a.account.lamports()),
+                (transferred > 0).then_some(transferred)
+            );
+            if processed {
+                let advanced = bank.accounts.get(&nonce.pubkey()).unwrap().unwrap().account;
+                assert!(
+                    solana_nonce_account::verify_nonce_account(
+                        &advanced,
+                        DurableNonce::from_blockhash(&parent_hash).as_hash()
+                    )
+                    .is_some(),
+                    "success AND executed failure advance the nonce"
+                );
+                assert!(
+                    solana_nonce_account::verify_nonce_account(&advanced, &nonce_hash).is_none()
+                );
+            } else {
+                assert!(bank.accounts.get(&nonce.pubkey()).unwrap().is_none());
+            }
+            assert_retained_checkpoint_unchanged(&driver, &before);
+        }
+        assert!(driver.store.get(&nonce.pubkey()).unwrap().is_none());
+        drop(a);
+        drop(b);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_svm_votes_inherit_branch_cache_and_exact_slot_hashes() {
+        use solana_stake_interface::{
+            stake_flags::StakeFlags,
+            state::{Delegation, Meta, Stake, StakeStateV2},
+        };
+        use solana_vote_program::vote_state::{
+            BLS_PUBLIC_KEY_COMPRESSED_SIZE, TowerSync, VoteStateV4,
+            create_v4_account_with_authorized,
+        };
+        let payer = Keypair::new_from_array([63; 32]);
+        let authorized = Keypair::new_from_array([8; 32]);
+        let voter = Pubkey::new_from_array([7; 32]);
+        let vote = create_v4_account_with_authorized(
+            &payer.pubkey(),
+            &authorized.pubkey(),
+            [7; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+            &payer.pubkey(),
+            0,
+            &voter,
+            0,
+            &payer.pubkey(),
+            Rent::default().minimum_balance(VoteStateV4::size_of()) + 1_000_000_000,
+        );
+        let stake_state = StakeStateV2::Stake(
+            Meta::default(),
+            Stake {
+                delegation: Delegation::new(&voter, 42, u64::MAX),
+                credits_observed: 0,
+            },
+            StakeFlags::empty(),
+        );
+        let mut stake_data = bincode::serialize(&stake_state).unwrap();
+        stake_data.resize(StakeStateV2::size_of(), 0);
+        let accounts = vec![
+            (voter, vote),
+            (
+                Pubkey::new_unique(),
+                solana_account::Account {
+                    lamports: 10_000_000,
+                    data: stake_data,
+                    owner: solana_sdk_ids::stake::id(),
+                    executable: false,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+            (
+                payer.pubkey(),
+                AccountSharedData::new(50_000_000, 0, &solana_sdk_ids::system_program::id()),
+            ),
+            (
+                solana_sdk_ids::vote::id(),
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"vote".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let vote_tx = |slot, attested, blockhash| {
+            let mut tower = TowerSync::new_from_slot(slot, attested);
+            tower.timestamp = Some(10 + slot as i64);
+            Transaction::new_signed_with_payer(
+                &[solana_vote_program::vote_instruction::tower_sync(
+                    &voter,
+                    &authorized.pubkey(),
+                    tower,
+                )],
+                Some(&payer.pubkey()),
+                &[&payer, &authorized],
+                blockhash,
+            )
+        };
+        let mut parents = Vec::new();
+        for successful in [true, false] {
+            let blockhash = driver.last_blockhash().unwrap();
+            let tx = successful.then(|| vote_tx(2, anchor.hash, blockhash));
+            let entries = retained_entries(blockhash, tx);
+            let last = entries.last().unwrap().hash;
+            let result = driver
+                .with_retained_parent(
+                    &anchor,
+                    retained_metadata(3, 2, anchor.metadata.block_id),
+                    || replay_slot(3, 2, entries, &driver, &pool, &pool, 1, 0),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.outcome.votes.len(), usize::from(successful));
+            let bank = result.bank.unwrap();
+            let cached = solana_vote::vote_account::VoteAccount::try_from(
+                bank.accounts.get(&voter).unwrap().unwrap().account,
+            )
+            .unwrap();
+            assert_eq!(
+                result.outcome.bank_vote_lockouts,
+                crate::shadow::BankVoteLockouts::collect(
+                    3,
+                    &HashMap::from([(voter, (42, cached))])
+                )
+            );
+            parents.push((bank, last));
+        }
+        for (index, (parent, blockhash)) in parents.iter().enumerate() {
+            // The same attested A hash must succeed on A and fail on B.
+            let tx = vote_tx(3, parents[0].0.hash, *blockhash);
+            let entries = retained_entries(*blockhash, Some(tx));
+            let result = driver
+                .with_retained_parent(
+                    parent,
+                    retained_metadata(4, 3, parent.metadata.block_id),
+                    || replay_slot(4, 3, entries, &driver, &pool, &pool, 1, 0),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.outcome.votes.len(), usize::from(index == 0));
+            let bank = result.bank.unwrap();
+            let cached = solana_vote::vote_account::VoteAccount::try_from(
+                bank.accounts.get(&voter).unwrap().unwrap().account,
+            )
+            .unwrap();
+            assert_eq!(
+                result.outcome.bank_vote_lockouts,
+                crate::shadow::BankVoteLockouts::collect(
+                    4,
+                    &HashMap::from([(voter, (42, cached))])
+                )
+            );
+            assert_retained_checkpoint_unchanged(&driver, &before);
+        }
+        drop(parents);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_svm_program_upgrade_close_and_same_slot_sibling_isolation() {
+        use solana_loader_v3_interface::{
+            get_program_data_address, instruction, state::UpgradeableLoaderState,
+        };
+        let elf = include_bytes!("../../../bin/bm/tests/fixtures/noop_aligned.so");
+        let payer = Keypair::new_from_array([43; 32]);
+        let program = Pubkey::new_from_array([44; 32]);
+        let programdata = get_program_data_address(&program);
+        let future_program = Pubkey::new_from_array([47; 32]);
+        let future_programdata = get_program_data_address(&future_program);
+        let buffer = Pubkey::new_from_array([45; 32]);
+        let sink = Pubkey::new_from_array([46; 32]);
+        let system = solana_sdk_ids::system_program::id();
+        let loader = solana_sdk_ids::bpf_loader_upgradeable::id();
+        let account = |data: Vec<u8>, owner, executable| {
+            AccountSharedData::from(solana_account::Account {
+                lamports: Rent::default().minimum_balance(data.len()),
+                data,
+                owner,
+                executable,
+                rent_epoch: 0,
+            })
+        };
+        let mut program_bytes = bincode::serialize(&UpgradeableLoaderState::Program {
+            programdata_address: programdata,
+        })
+        .unwrap();
+        program_bytes.resize(UpgradeableLoaderState::size_of_program(), 0);
+        let mut programdata_bytes = bincode::serialize(&UpgradeableLoaderState::ProgramData {
+            slot: 1,
+            upgrade_authority_address: Some(payer.pubkey()),
+        })
+        .unwrap();
+        programdata_bytes.resize(UpgradeableLoaderState::size_of_programdata_metadata(), 0);
+        programdata_bytes.extend_from_slice(elf);
+        let mut buffer_bytes = bincode::serialize(&UpgradeableLoaderState::Buffer {
+            authority_address: Some(payer.pubkey()),
+        })
+        .unwrap();
+        buffer_bytes.resize(UpgradeableLoaderState::size_of_buffer_metadata(), 0);
+        buffer_bytes.extend_from_slice(elf);
+        let future_program_bytes = bincode::serialize(&UpgradeableLoaderState::Program {
+            programdata_address: future_programdata,
+        })
+        .unwrap();
+        let mut future_data = programdata_bytes.clone();
+        bincode::serialize_into(
+            &mut future_data[..],
+            &UpgradeableLoaderState::ProgramData {
+                slot: 20,
+                upgrade_authority_address: Some(payer.pubkey()),
+            },
+        )
+        .unwrap();
+        let accounts = vec![
+            (
+                payer.pubkey(),
+                AccountSharedData::new(500_000_000, 0, &system),
+            ),
+            (
+                system,
+                account(
+                    b"system".to_vec(),
+                    solana_sdk_ids::native_loader::id(),
+                    true,
+                ),
+            ),
+            (
+                loader,
+                account(
+                    b"loader".to_vec(),
+                    solana_sdk_ids::native_loader::id(),
+                    true,
+                ),
+            ),
+            (program, account(program_bytes, loader, true)),
+            (programdata, account(programdata_bytes, loader, false)),
+            (buffer, account(buffer_bytes, loader, false)),
+            (future_program, account(future_program_bytes, loader, true)),
+            (future_programdata, account(future_data, loader, false)),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 3);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let canonical_cache = driver
+            .processor
+            .read()
+            .unwrap()
+            .global_program_cache
+            .clone();
+        let cache_before = format!("{:?}", canonical_cache.read().unwrap());
+        let invoke = |blockhash| {
+            Transaction::new_signed_with_payer(
+                &[
+                    Instruction {
+                        program_id: program,
+                        accounts: vec![],
+                        data: vec![],
+                    },
+                    solana_system_interface::instruction::transfer(
+                        &payer.pubkey(),
+                        &sink,
+                        1_000_000,
+                    ),
+                ],
+                Some(&payer.pubkey()),
+                &[&payer],
+                blockhash,
+            )
+        };
+        let mut parents = Vec::new();
+        for action in 0..3 {
+            let blockhash = driver.last_blockhash().unwrap();
+            let management = match action {
+                0 => Some(instruction::upgrade(
+                    &program,
+                    &buffer,
+                    &payer.pubkey(),
+                    &payer.pubkey(),
+                )),
+                1 => Some(instruction::close_any(
+                    &programdata,
+                    &payer.pubkey(),
+                    Some(&payer.pubkey()),
+                    Some(&program),
+                )),
+                _ => None,
+            };
+            let mut payload = Vec::new();
+            let mut hash = blockhash;
+            if let Some(ix) = management {
+                let tx = Transaction::new_signed_with_payer(
+                    &[ix],
+                    Some(&payer.pubkey()),
+                    &[&payer],
+                    blockhash,
+                );
+                let entry = Entry::new(&hash, 1, vec![tx]);
+                hash = entry.hash;
+                payload.push(entry);
+            }
+            let entry = Entry::new(&hash, 1, vec![invoke(blockhash)]);
+            hash = entry.hash;
+            payload.push(entry);
+            let tick = Entry::new(&hash, 3 - payload.len() as u64, vec![]);
+            let child_blockhash = tick.hash;
+            payload.push(tick);
+            let result = driver
+                .with_retained_parent(
+                    &anchor,
+                    retained_metadata(3, 2, anchor.metadata.block_id),
+                    || replay_slot(3, 2, payload, &driver, &pool, &pool, 1, 0),
+                )
+                .unwrap()
+                .unwrap();
+            let bank = result.bank.unwrap();
+            assert_eq!(
+                bank.accounts
+                    .get(&sink)
+                    .unwrap()
+                    .map(|a| a.account.lamports()),
+                (action == 2).then_some(1_000_000),
+                "upgrade has delayed visibility; close cannot execute"
+            );
+            if action == 0 {
+                let data = bank.accounts.get(&programdata).unwrap().unwrap().account;
+                assert!(matches!(
+                    bincode::deserialize::<UpgradeableLoaderState>(data.data()).unwrap(),
+                    UpgradeableLoaderState::ProgramData { slot: 3, .. }
+                ));
+                assert!(bank.accounts.get(&buffer).unwrap().is_none());
+            } else if action == 1 {
+                assert!(bank.accounts.get(&programdata).unwrap().is_none());
+            }
+            parents.push((bank, child_blockhash));
+            assert_retained_checkpoint_unchanged(&driver, &before);
+        }
+        for (index, (parent, blockhash)) in parents.iter().enumerate().rev() {
+            let entry = Entry::new(blockhash, 1, vec![invoke(*blockhash)]);
+            let tick = Entry::new(&entry.hash, 2, vec![]);
+            let result = driver
+                .with_retained_parent(
+                    parent,
+                    retained_metadata(4, 3, parent.metadata.block_id),
+                    || replay_slot(4, 3, vec![entry, tick], &driver, &pool, &pool, 1, 0),
+                )
+                .unwrap()
+                .unwrap();
+            let bank = result.bank.unwrap();
+            let expected = match index {
+                0 => Some(1_000_000),
+                1 => None,
+                _ => Some(2_000_000),
+            };
+            assert_eq!(
+                bank.accounts
+                    .get(&sink)
+                    .unwrap()
+                    .map(|a| a.account.lamports()),
+                expected
+            );
+            assert_retained_checkpoint_unchanged(&driver, &before);
+            assert!(Arc::ptr_eq(
+                &canonical_cache,
+                &driver.processor.read().unwrap().global_program_cache
+            ));
+            assert_eq!(
+                cache_before,
+                format!("{:?}", canonical_cache.read().unwrap())
+            );
+        }
+        // A deployment absent from the exact path must terminate rather than
+        // enter the pinned cooperative-load retry loop indefinitely.
+        let blockhash = driver.last_blockhash().unwrap();
+        let tx = Transaction::new_signed_with_payer(
+            &[Instruction {
+                program_id: future_program,
+                accounts: vec![],
+                data: vec![],
+            }],
+            Some(&payer.pubkey()),
+            &[&payer],
+            blockhash,
+        );
+        let entry = Entry::new(&blockhash, 1, vec![tx]);
+        let tick = Entry::new(&entry.hash, 2, vec![]);
+        let refused = driver.with_retained_parent(
+            &anchor,
+            retained_metadata(3, 2, anchor.metadata.block_id),
+            || replay_slot(3, 2, vec![entry, tick], &driver, &pool, &pool, 1, 0),
+        );
+        assert!(matches!(
+            refused,
+            Err(ReplayFeedError::SlotReplayPanicked { slot: 3 })
+        ));
+        assert_retained_checkpoint_unchanged(&driver, &before);
+        assert!(Arc::ptr_eq(
+            &canonical_cache,
+            &driver.processor.read().unwrap().global_program_cache
+        ));
+        drop(parents);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_cooperative_loading_panic_wakes_all_handlers() {
+        // A regressed scope join cannot safely be abandoned in this test
+        // process. Kill/reap the isolated test process on timeout, including all
+        // of its handler/verification/flush threads.
+        const CHILD: &str = "BM_TEST_COOPERATIVE_LOADING_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for mode in ["finish", "extract"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "feed::tests::retained_cooperative_loading_panic_wakes_all_handlers",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, mode)
+                    .spawn()
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        assert!(
+                            status.success(),
+                            "cooperative-loading {mode} child failed: {status}"
+                        );
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        panic!(
+                            "cooperative-loading {mode} handlers failed to join within 10 seconds"
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            return;
+        }
+        let during_extract = std::env::var_os(CHILD).is_some_and(|mode| mode == "extract");
+
+        use solana_loader_v3_interface::{get_program_data_address, state::UpgradeableLoaderState};
+        use solana_program_runtime::program_cache_entry::{
+            ProgramCacheEntry, ProgramCacheEntryOwner, ProgramCacheEntryType,
+        };
+        let program = Pubkey::new_from_array([103; 32]);
+        let extra_program = Pubkey::new_from_array([106; 32]);
+        let programdata = get_program_data_address(&program);
+        let loader = solana_sdk_ids::bpf_loader_upgradeable::id();
+        let payers = [
+            Keypair::new_from_array([104; 32]),
+            Keypair::new_from_array([105; 32]),
+        ];
+        let account = |data: Vec<u8>, executable| {
+            AccountSharedData::from(solana_account::Account {
+                lamports: Rent::default().minimum_balance(data.len()),
+                data,
+                owner: loader,
+                executable,
+                rent_epoch: 0,
+            })
+        };
+        let program_bytes = bincode::serialize(&UpgradeableLoaderState::Program {
+            programdata_address: programdata,
+        })
+        .unwrap();
+        let mut programdata_bytes = bincode::serialize(&UpgradeableLoaderState::ProgramData {
+            slot: 20,
+            upgrade_authority_address: None,
+        })
+        .unwrap();
+        programdata_bytes.resize(UpgradeableLoaderState::size_of_programdata_metadata(), 0);
+        programdata_bytes.extend_from_slice(include_bytes!(
+            "../../../bin/bm/tests/fixtures/noop_aligned.so"
+        ));
+        let mut accounts = vec![
+            (extra_program, account(program_bytes.clone(), true)),
+            (program, account(program_bytes, true)),
+            (programdata, account(programdata_bytes, false)),
+        ];
+        accounts.extend(payers.iter().map(|payer| {
+            (
+                payer.pubkey(),
+                AccountSharedData::new(50_000_000, 0, &solana_sdk_ids::system_program::id()),
+            )
+        }));
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 3);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let canonical_cache = driver
+            .processor
+            .read()
+            .unwrap()
+            .global_program_cache
+            .clone();
+        let cache_before = format!("{:?}", canonical_cache.read().unwrap());
+        let sysvars_before = format!("{:?}", driver.processor.read().unwrap().sysvar_cache());
+        let blockhash = driver.last_blockhash().unwrap();
+        let mut entries = Vec::new();
+        let mut hash = blockhash;
+        for (index, payer) in payers.iter().enumerate() {
+            let mut instructions = vec![Instruction {
+                program_id: program,
+                accounts: vec![],
+                data: vec![],
+            }];
+            if during_extract && index == 0 {
+                instructions.push(Instruction {
+                    program_id: extra_program,
+                    accounts: vec![],
+                    data: vec![],
+                });
+            }
+            let tx = Transaction::new_signed_with_payer(
+                &instructions,
+                Some(&payer.pubkey()),
+                &[payer],
+                blockhash,
+            );
+            let entry = Entry::new(&hash, 1, vec![tx]);
+            hash = entry.hash;
+            entries.push(entry);
+        }
+        entries.push(Entry::new(&hash, 1, vec![]));
+        let readers = Arc::new(std::sync::Barrier::new(2));
+        let entered = Arc::new(AtomicU64::new(0));
+        let strict_failure = Arc::new(AtomicBool::new(false));
+        let first_has_task = Arc::new(AtomicBool::new(false));
+        let first_payer = payers[0].pubkey();
+        let metadata = retained_metadata(3, 2, anchor.metadata.block_id);
+        let result = driver.with_retained_parent(&anchor, metadata, || {
+            let processor = driver.processor.read().unwrap();
+            let private_cache = processor.global_program_cache.clone();
+            let mut cache = private_cache.write().unwrap();
+            let waiter = cache.loading_task_waiter.clone();
+            let cookie = waiter.cookie();
+            // The unknown deployment (20) is cold. A stale Closed marker (3)
+            // cannot satisfy DeployedOnOrAfterSlot(20); it provides a graph hook
+            // inside each real SVM extract, without changing protocol relations.
+            cache.assign_program(
+                &processor.program_runtime_environment,
+                program,
+                3,
+                Arc::new(ProgramCacheEntry::new_tombstone(
+                    3,
+                    ProgramCacheEntryOwner::LoaderV3,
+                    ProgramCacheEntryType::Closed,
+                )),
+            );
+            if during_extract {
+                // Extract claims the first program's task, then encounters this
+                // unknown deployment while still holding only a READ lock.
+                cache.assign_program(
+                    &processor.program_runtime_environment,
+                    extra_program,
+                    4,
+                    Arc::new(ProgramCacheEntry::new_tombstone(
+                        4,
+                        ProgramCacheEntryOwner::LoaderV3,
+                        ProgramCacheEntryType::Closed,
+                    )),
+                );
+            }
+            let graph = cache.fork_graph.as_ref().unwrap().upgrade().unwrap();
+            drop(cache);
+            drop(processor);
+            graph.write().unwrap().relationship_test_hook = Some(Arc::new({
+                let entered = entered.clone();
+                let strict_failure = strict_failure.clone();
+                let private_cache = private_cache.clone();
+                move |deployment, current| {
+                    if (deployment, current) == (3, 3) {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        if !during_extract {
+                            readers.wait();
+                        } else if crate::driver::TEST_ENTRY_PAYER.get() != Some(first_payer) {
+                            while !first_has_task.load(Ordering::Acquire) {
+                                std::thread::yield_now();
+                            }
+                        }
+                    } else if during_extract && (deployment, current) == (4, 3) {
+                        assert_eq!(crate::driver::TEST_ENTRY_PAYER.get(), Some(first_payer));
+                        first_has_task.store(true, Ordering::Release);
+                        // The other entry must finish its extract for the task
+                        // already owned by this thread. No writer is pending:
+                        // its only missing program is the orphan-to-be, and this
+                        // thread still holds a shared extract lock.
+                        while private_cache
+                            .read()
+                            .unwrap()
+                            .stats
+                            .misses
+                            .load(Ordering::Relaxed)
+                            == 0
+                        {
+                            std::thread::yield_now();
+                        }
+                        assert_eq!(entered.load(Ordering::SeqCst), 2);
+                        strict_failure.store(true, Ordering::SeqCst);
+                    } else if (deployment, current) == (20, 3) {
+                        assert!(
+                            !during_extract,
+                            "expected the extraction failure before loading"
+                        );
+                        assert_eq!(entered.load(Ordering::SeqCst), 2);
+                        // finish holds the cache WRITE lock here. Both extracts
+                        // held READ locks at the barrier, so the loser must have
+                        // obtained its old cookie and released its read lock
+                        // before this writer could enter. It is now a cooperative
+                        // waiter (possibly just about to park), not a late reader.
+                        strict_failure.store(true, Ordering::SeqCst);
+                    }
+                }
+            }));
+            let result = replay_slot(3, 2, entries, &driver, &pool, &pool, 2, 0);
+            assert_eq!(private_cache.is_poisoned(), !during_extract);
+            if during_extract {
+                assert!(private_cache.read().unwrap().fork_graph.is_none());
+            }
+            assert_ne!(
+                waiter.cookie(),
+                cookie,
+                "panic must notify the independent waiter"
+            );
+            result
+        });
+        let error = match result {
+            Err(error @ ReplayFeedError::SlotReplayPanicked { slot: 3 }) => error,
+            _ => panic!("loading panic was not a terminal feed error"),
+        };
+        assert!(strict_failure.load(Ordering::SeqCst));
+        assert_eq!(entered.load(Ordering::SeqCst), 2);
+        assert_retained_checkpoint_unchanged(&driver, &before);
+        assert_eq!(driver.current_slot(), 2);
+        assert!(Arc::ptr_eq(
+            &canonical_cache,
+            &driver.processor.read().unwrap().global_program_cache
+        ));
+        assert!(!canonical_cache.is_poisoned());
+        assert_eq!(
+            cache_before,
+            format!("{:?}", canonical_cache.read().unwrap())
+        );
+        assert_eq!(
+            sysvars_before,
+            format!("{:?}", driver.processor.read().unwrap().sysvar_cache())
+        );
+        let exit = Arc::new(AtomicBool::new(false));
+        let fatal = Arc::new(AtomicBool::new(false));
+        fatal_halt(&exit, &fatal, fatal_reason(&error));
+        assert!(exit.load(Ordering::Relaxed) && fatal.load(Ordering::Relaxed));
+        assert_eq!(fatal_reason(&error), "svm_panic");
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_handler_capacity_refusal_does_not_cancel_program_cache() {
+        let payer = Keypair::new_from_array([107; 32]);
+        let system = solana_sdk_ids::system_program::id();
+        let accounts = vec![
+            (
+                payer.pubkey(),
+                AccountSharedData::new(2_000_000, 0, &system),
+            ),
+            (
+                system,
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"system".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let tx = Transaction::new_signed_with_payer(
+            &[solana_system_interface::instruction::transfer(
+                &payer.pubkey(),
+                &Pubkey::new_unique(),
+                1_000_000,
+            )],
+            Some(&payer.pubkey()),
+            &[&payer],
+            driver.last_blockhash().unwrap(),
+        );
+        let entry = Entry::new(&driver.last_blockhash().unwrap(), 1, vec![tx]);
+        let result = driver.with_retained_parent(
+            &anchor,
+            retained_metadata(3, 2, anchor.metadata.block_id),
+            || {
+                driver.prepare_slot(3, 2)?;
+                let (txs, _) = sanitize_entry(
+                    &entry,
+                    &driver.address_loader(3),
+                    &driver.sanitize_params(),
+                    &pool,
+                    &driver,
+                )?;
+                let locks = EntryLocks::from_entry(&txs, driver.relax_intrabatch_locks())?;
+                let cache = driver
+                    .processor
+                    .read()
+                    .unwrap()
+                    .global_program_cache
+                    .clone();
+                let waiter = cache.read().unwrap().loading_task_waiter.clone();
+                let cookie = waiter.cookie();
+                // Exhaust after prepare, so the ordinary typed capacity refusal
+                // comes from an actual SVM handler commit, not slot construction.
+                let exhausted = driver.store.reserve_retained_bytes(
+                    crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes(),
+                )?;
+                let result = execute_slot_dataflow(
+                    3,
+                    &driver,
+                    &driver.slot_exec_env(),
+                    2,
+                    vec![txs],
+                    &[locks],
+                    &mut [0],
+                    &mut SlotProfile::default(),
+                    &mut Vec::new(),
+                );
+                drop(exhausted);
+                assert!(matches!(
+                    result,
+                    Err(ReplayFeedError::Overlay(
+                        OverlayError::RetentionExceeded { .. }
+                    ))
+                ));
+                assert!(!cache.is_poisoned());
+                assert!(cache.read().unwrap().fork_graph.is_some());
+                assert_eq!(
+                    waiter.cookie(),
+                    cookie,
+                    "normal capacity refusal must not invoke panic cancellation"
+                );
+                result
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(ReplayFeedError::Overlay(
+                OverlayError::RetentionExceeded { .. }
+            ))
+        ));
+        assert_retained_checkpoint_unchanged(&driver, &before);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_feed_peeks_primary_and_sibling_descendants_with_exact_parent_hashes() {
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        let payer = Keypair::new_from_array([53; 32]);
+        let wallet = Keypair::new_from_array([54; 32]);
+        let sink = Pubkey::new_from_array([55; 32]);
+        let system = solana_sdk_ids::system_program::id();
+        let accounts = vec![
+            (
+                payer.pubkey(),
+                AccountSharedData::new(50_000_000, 0, &system),
+            ),
+            (
+                system,
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"system".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+        ];
+        let (driver, worker, dir, initial_hash) = replay_test_driver_with_accounts(&accounts, 2);
+        let window_dir = dir.join("retained-shreds");
+        let window = ShredWindow::open(
+            &window_dir,
+            bm_shred::WindowConfig {
+                ram_slots: 4096,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let leader = Keypair::new();
+        let insert = |slot, parent, entries: &[Entry], parent_block_id| {
+            let (data, _) = Shredder::new(slot, parent, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &leader,
+                    entries,
+                    true,
+                    parent_block_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            let tag = data[0].merkle_root().unwrap();
+            for shred in data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            window.peek_slot_version(slot, tag).unwrap().unwrap().0
+        };
+        let p_entries = retained_entries(initial_hash, None);
+        let p_metadata = insert(2, 1, &p_entries, Hash::new_from_array([56; 32]));
+        let p_hash = p_entries.last().unwrap().hash;
+        let mut versions = Vec::new();
+        for amount in [2_000_000, 3_000_000] {
+            let tx = Transaction::new_signed_with_payer(
+                &[solana_system_interface::instruction::transfer(
+                    &payer.pubkey(),
+                    &wallet.pubkey(),
+                    amount,
+                )],
+                Some(&payer.pubkey()),
+                &[&payer],
+                p_hash,
+            );
+            let entries = retained_entries(p_hash, Some(tx));
+            let metadata = insert(3, 2, &entries, p_metadata.block_id);
+            let last_hash = entries.last().unwrap().hash;
+            let tx = Transaction::new_signed_with_payer(
+                &[solana_system_interface::instruction::transfer(
+                    &wallet.pubkey(),
+                    &sink,
+                    amount - 5000,
+                )],
+                Some(&wallet.pubkey()),
+                &[&wallet],
+                last_hash,
+            );
+            let child_entries = retained_entries(last_hash, Some(tx));
+            let child = insert(4, 3, &child_entries, metadata.block_id);
+            versions.push((metadata, entries, child, child_entries));
+        }
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(1, driver.chain_head().1, driver.epoch_schedule());
+        let mut tower = crate::shadow::ShadowTower::new(1);
+        let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+        let bridge = Bridge::new();
+        let mut confirmed = crate::confirmed::ConfirmedChain::new();
+        let slots = BTreeMap::from([(3, 2), (4, 3)]);
+        run_speculative_step(
+            &slots,
+            &window,
+            &driver,
+            &pool,
+            &pool,
+            1,
+            &mut forks,
+            &mut shadow,
+            &mut tower,
+            &commitment,
+            &bridge,
+            &mut confirmed,
+        )
+        .unwrap();
+        assert!(
+            forks.canonical.is_none(),
+            "no snapshot-anchor identity guess"
+        );
+        // Real validated metadata is captured BEFORE the canonical take.
+        let (metadata, observed) = window
+            .peek_slot_version(2, p_metadata.version_tag)
+            .unwrap()
+            .unwrap();
+        let (_, taken) = window.take_slot(2).unwrap().unwrap();
+        assert_eq!(taken, observed);
+        let outcome = replay_slot(2, 1, taken, &driver, &pool, &pool, 1, 0).unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+        driver.note_canonical_block(metadata, outcome.computed_hash);
+        shadow.on_frozen_bank(
+            2,
+            outcome.computed_hash,
+            (1, driver.bank_hash_at(1).unwrap()),
+        );
+        let before = driver.shutdown_checkpoint(2);
+        let exhausted = driver
+            .store
+            .reserve_retained_bytes(
+                crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes(),
+            )
+            .unwrap();
+        assert!(matches!(
+            run_speculative_step(
+                &slots,
+                &window,
+                &driver,
+                &pool,
+                &pool,
+                1,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                &commitment,
+                &bridge,
+                &mut confirmed
+            ),
+            Ok(())
+        ));
+        assert_eq!(forks.dead_len(), 0, "budget failure is not a dead bank");
+        assert_retained_checkpoint_unchanged(&driver, &before);
+        drop(exhausted);
+        for _ in 0..16 {
+            run_speculative_step(
+                &slots,
+                &window,
+                &driver,
+                &pool,
+                &pool,
+                1,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                &commitment,
+                &bridge,
+                &mut confirmed,
+            )
+            .unwrap();
+            assert!(forks.last_visit_peeks <= SPECULATIVE_PEEKS_PER_WAIT);
+            assert_retained_checkpoint_unchanged(&driver, &before);
+            if forks.frozen_hashes_at(3).len() == 2 && forks.frozen_hashes_at(4).len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(forks.frozen_hashes_at(3).len(), 2);
+        assert_eq!(forks.frozen_hashes_at(4).len(), 2);
+        assert_eq!(forks.max_branch_depth(), 2);
+        let invalid = vec![Entry::new(&Hash::new_unique(), 2, vec![])];
+        let invalid_metadata = insert(5, 3, &invalid, versions[0].0.block_id);
+        let missing_metadata = insert(6, 3, &invalid, Hash::new_unique());
+        let mut with_invalid = slots.clone();
+        with_invalid.insert(5, 3);
+        with_invalid.insert(6, 3);
+        for _ in 0..16 {
+            run_speculative_step(
+                &with_invalid,
+                &window,
+                &driver,
+                &pool,
+                &pool,
+                1,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                &commitment,
+                &bridge,
+                &mut confirmed,
+            )
+            .unwrap();
+            assert!(forks.last_visit_peeks <= SPECULATIVE_PEEKS_PER_WAIT);
+            if forks.dead_len() == 1 && forks.known_candidate(6, missing_metadata.version_tag) {
+                break;
+            }
+        }
+        assert_eq!(
+            forks.dead_len(),
+            1,
+            "block validation retains dead-bank taxonomy"
+        );
+        assert!(forks.frozen_hashes_at(5).is_empty());
+        run_speculative_step(
+            &with_invalid,
+            &window,
+            &driver,
+            &pool,
+            &pool,
+            1,
+            &mut forks,
+            &mut shadow,
+            &mut tower,
+            &commitment,
+            &bridge,
+            &mut confirmed,
+        )
+        .unwrap();
+        assert!(forks.exact_parent(&missing_metadata).unwrap().is_none());
+        assert!(forks.known_candidate(5, invalid_metadata.version_tag));
+        assert!(forks.frozen_hashes_at(6).is_empty());
+        assert_eq!(
+            forks.dead_len(),
+            1,
+            "missing exact parent waits, not guessed or killed"
+        );
+        assert_retained_checkpoint_unchanged(&driver, &before);
+        for (parent, entries, child, child_entries) in versions {
+            let parent_hash = forks
+                .frozen_hashes_at(3)
+                .into_iter()
+                .find(|(tag, _)| *tag == parent.version_tag)
+                .unwrap()
+                .1;
+            let child_hash = forks
+                .frozen_hashes_at(4)
+                .into_iter()
+                .find(|(tag, _)| *tag == child.version_tag)
+                .unwrap()
+                .1;
+            assert!(
+                shadow
+                    .hsf()
+                    .ancestors((4, child_hash))
+                    .contains(&(3, parent_hash))
+            );
+            assert_eq!(
+                window.peek_slot_version(3, parent.version_tag).unwrap(),
+                Some((parent, entries))
+            );
+            assert_eq!(
+                window.peek_slot_version(4, child.version_tag).unwrap(),
+                Some((child, child_entries))
+            );
+        }
+        assert_eq!(
+            window.take_slot(3).unwrap().unwrap().0,
+            2,
+            "canonical still owns primary take"
+        );
+        forks.set_root(3);
+        assert_eq!(forks.max_branch_depth(), 0);
+        assert!(forks.canonical.is_none());
+        drop(forks);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn stakes_10() -> (HashMap<Pubkey, u64>, u64) {

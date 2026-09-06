@@ -73,6 +73,20 @@ pub struct SlotComplete {
     pub merkle_root: Hash,
 }
 
+/// Identity of the exact payload returned by [`ShredWindow::peek_slot_version`].
+/// Block IDs follow pinned Agave's TowerBFT last-shred chaining, not bank hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletedSlotVersion {
+    pub slot: Slot,
+    /// Window lookup tag: primary set-0 root or sibling divergence-set root.
+    pub version_tag: Hash,
+    pub parent_slot: Slot,
+    /// Chained Merkle root of data shred 0; the claimed parent's block ID.
+    pub parent_block_id: Hash,
+    /// Merkle root of the terminal LAST data shred.
+    pub block_id: Hash,
+}
+
 #[derive(Debug, Clone)]
 pub struct RepairTarget {
     pub slot: Slot,
@@ -151,6 +165,14 @@ pub enum WindowError {
     },
     #[error("slot {slot} is incomplete")]
     IncompleteSlot { slot: Slot },
+    #[error("slot {slot} has multiple candidates for version tag {version_tag}")]
+    AmbiguousSlotVersion { slot: Slot, version_tag: Hash },
+    #[error("slot {slot} version {version_tag} is invalid: {reason}")]
+    InvalidSlotVersion {
+        slot: Slot,
+        version_tag: Hash,
+        reason: &'static str,
+    },
     #[error("entry decode failed: {0}")]
     EntryDecode(String),
     #[error(
@@ -940,6 +962,204 @@ impl ShredWindow {
         }
         versions.extend(meta.siblings.iter().filter(|s| s.completed).map(|s| s.root));
         versions
+    }
+
+    /// Snapshot and validate a completed primary or sibling WITHOUT consuming it.
+    /// Returns `None` for an absent slot/tag, `IncompleteSlot` for an unfinished
+    /// candidate, and refuses ambiguous tags or inconsistent assembled payloads.
+    /// Unlike `completed_versions`, this checks the entire actual FEC chain.
+    /// The parent block ID is a claim from the shreds; the caller must match it
+    /// to an exact executable parent. Canonical take/prune still discard versions.
+    pub fn peek_slot_version(
+        &self,
+        slot: Slot,
+        version_tag: Hash,
+    ) -> Result<Option<(CompletedSlotVersion, Vec<Entry>)>> {
+        let invalid = |reason| WindowError::InvalidSlotVersion {
+            slot,
+            version_tag,
+            reason,
+        };
+        let (payloads, expected_parent, expected_last, first_index, primary) = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(meta) = inner.slots.get(&slot) else {
+                return Ok(None);
+            };
+            let primary = meta.set_roots.get(&0) == Some(&version_tag);
+            let mut matches = meta.siblings.iter().filter(|s| s.root == version_tag);
+            let sibling = matches.next();
+            if (primary && sibling.is_some()) || matches.next().is_some() {
+                return Err(WindowError::AmbiguousSlotVersion { slot, version_tag });
+            }
+            let (expected_parent, expected_last, first_index, mut payloads) = if primary {
+                if !meta.is_complete() {
+                    return Err(WindowError::IncompleteSlot { slot });
+                }
+                (meta.parent_slot, meta.last_index, 0, Vec::new())
+            } else if let Some(sibling) = sibling {
+                if !sibling.completed {
+                    return Err(WindowError::IncompleteSlot { slot });
+                }
+                (
+                    sibling.parent_slot,
+                    sibling.last_index,
+                    sibling.first_index,
+                    sibling.payloads.clone(),
+                )
+            } else {
+                return Ok(None);
+            };
+            // Keep disk locations protected until the snapshot owns every byte;
+            // a concurrent take/prune may reclaim entire segment files.
+            match &meta.store {
+                SlotStore::Resident(map) => payloads.extend(
+                    map.iter()
+                        .filter(|(index, _)| primary || **index < first_index)
+                        .map(|(_, payload)| payload.clone()),
+                ),
+                SlotStore::Spilled(map) => {
+                    let locations: Vec<_> = map
+                        .iter()
+                        .filter(|(index, _)| primary || **index < first_index)
+                        .map(|(&index, &location)| (index, location))
+                        .collect();
+                    if !locations.is_empty() {
+                        inner.writer.flush()?;
+                        payloads.extend(read_payloads(&inner.segments_dir, &locations)?);
+                    }
+                }
+            }
+            (
+                payloads,
+                expected_parent,
+                expected_last,
+                first_index,
+                primary,
+            )
+        };
+
+        // Agave's typed constructor sanitizes headers, parent, data and proof
+        // layout. Validation and deshred operate only on the owned snapshot.
+        let mut shreds = payloads
+            .into_iter()
+            .map(|payload| {
+                Shred::new_from_serialized_shred(payload)
+                    .map_err(|error| WindowError::Shred(error.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        shreds.sort_unstable_by_key(Shred::index);
+        let first = shreds.first().ok_or_else(|| invalid("empty payload"))?;
+        let parent_slot = first
+            .parent()
+            .map_err(|error| WindowError::Shred(error.to_string()))?;
+        if expected_parent != Some(parent_slot) {
+            return Err(invalid("parent metadata does not match payload"));
+        }
+        let parent_block_id = first
+            .chained_merkle_root()
+            .map_err(|error| WindowError::Shred(error.to_string()))?;
+        let last = shreds.last().ok_or_else(|| invalid("empty payload"))?;
+        if expected_last != Some(last.index()) {
+            return Err(invalid("last-index metadata does not match payload"));
+        }
+        let mut previous_set = None;
+        let mut tag_seen = false;
+        for (position, shred) in shreds.iter().enumerate() {
+            if !shred.is_data() || shred.slot() != slot || shred.index() as usize != position {
+                return Err(invalid(
+                    "data shreds must cover this slot contiguously from index 0",
+                ));
+            }
+            if shred.version() != first.version() {
+                return Err(invalid("inconsistent shred version"));
+            }
+            let parent = shred
+                .parent()
+                .map_err(|error| WindowError::Shred(error.to_string()))?;
+            if parent != parent_slot {
+                return Err(WindowError::ConflictingParentSlots {
+                    slot,
+                    first: parent_slot,
+                    second: parent,
+                });
+            }
+            if shred.last_in_slot() != (position + 1 == shreds.len()) {
+                return Err(invalid(
+                    "expected a single LAST flag on the terminal data shred",
+                ));
+            }
+            // Agave 3e51643 shred/filter.rs:378-390,454-471 applies these
+            // unconditionally; typed Shred::sanitize does not enforce them.
+            let width = DATA_SHREDS_PER_FEC_BLOCK as u32;
+            if shred.last_in_slot() && !(shred.index() + 1).is_multiple_of(width) {
+                return Err(invalid("LAST data index is not fixed-FEC aligned"));
+            }
+            let fec = shred.fec_set_index();
+            if !fec.checked_add(width).is_some_and(|end| {
+                shred.index() >= fec && shred.index() < end && fec.is_multiple_of(width)
+            }) {
+                return Err(invalid("data shred violates pinned fixed-FEC layout"));
+            }
+            let root = shred
+                .merkle_root()
+                .map_err(|error| WindowError::Shred(error.to_string()))?;
+            let chained = shred
+                .chained_merkle_root()
+                .map_err(|error| WindowError::Shred(error.to_string()))?;
+            match previous_set {
+                Some((base, previous_root, previous_chained)) if base == fec => {
+                    if root != previous_root || chained != previous_chained {
+                        return Err(invalid("inconsistent Merkle identity within a FEC set"));
+                    }
+                }
+                previous => {
+                    // Check actual boundaries and chaining as well as fixed-FEC
+                    // bounds, without trusting cached primary/sibling root maps.
+                    if fec != shred.index() {
+                        return Err(invalid("FEC set does not start at its first data index"));
+                    }
+                    if let Some((base, previous_root, _)) = previous
+                        && (fec <= base || chained != previous_root)
+                    {
+                        return Err(invalid("consecutive FEC sets do not chain"));
+                    }
+                }
+            }
+            if shred.index() == first_index && fec != first_index {
+                return Err(invalid("shared head ends inside a FEC set"));
+            }
+            if root == version_tag && ((primary && fec == 0) || (!primary && fec >= first_index)) {
+                tag_seen = true;
+            }
+            previous_set = Some((fec, root, chained));
+        }
+        if !tag_seen {
+            return Err(invalid("version tag does not match selected payload"));
+        }
+        let block_id = last
+            .merkle_root()
+            .map_err(|error| WindowError::Shred(error.to_string()))?;
+        let mut entries = Vec::new();
+        // Data-completion boundaries belong to these bytes. In particular,
+        // primary-tail boundaries must not split a head-sharing sibling's tail.
+        for range in shreds.split_inclusive(Shred::data_complete) {
+            let bytes = Shredder::deshred(range.iter().map(Shred::payload))
+                .map_err(|error| WindowError::Shred(error.to_string()))?;
+            entries.extend(
+                <WincodeVec<Entry, MaxDataShredsLen>>::deserialize(&bytes)
+                    .map_err(|error| WindowError::EntryDecode(error.to_string()))?,
+            );
+        }
+        Ok(Some((
+            CompletedSlotVersion {
+                slot,
+                version_tag,
+                parent_slot,
+                parent_block_id,
+                block_id,
+            },
+            entries,
+        )))
     }
 
     /// Take ONE version of a slot by its version identity (`SlotComplete`
@@ -2617,6 +2837,7 @@ mod tests {
     use solana_hash::Hash;
     use solana_keypair::Keypair;
     use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shred, Shredder};
+    use solana_signer::Signer;
 
     use super::*;
 
@@ -2945,6 +3166,571 @@ mod tests {
             &mut ProcessShredsStats::default(),
         );
         data
+    }
+
+    fn build_chained_batches(
+        keypair: &Keypair,
+        slot: Slot,
+        parent: Slot,
+        batches: &[Vec<Entry>],
+        mut chained: Hash,
+    ) -> Vec<Shred> {
+        let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
+        let rs_cache = ReedSolomonCache::default();
+        let mut data = Vec::new();
+        let mut next_code = 0;
+        for (index, entries) in batches.iter().enumerate() {
+            let (batch, coding) = shredder.entries_to_merkle_shreds_for_tests(
+                keypair,
+                entries,
+                index + 1 == batches.len(),
+                chained,
+                data.len() as u32,
+                next_code,
+                &rs_cache,
+                &mut ProcessShredsStats::default(),
+            );
+            chained = batch.last().unwrap().merkle_root().unwrap();
+            next_code = coding.last().unwrap().index() + 1;
+            data.extend(batch);
+        }
+        data
+    }
+
+    #[test]
+    fn peek_slot_version_follows_genuine_parent_child_grandchild_block_ids() {
+        use solana_entry::entry::create_ticks;
+
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let keypair = Keypair::new();
+        let mut parent_block_id = Hash::new_unique(); // Explicit outer fixture anchor.
+        let mut poh = Hash::new_unique();
+        let mut expected = Vec::new();
+        for (slot, parent) in [(20, 19), (22, 20), (25, 22)] {
+            let entries = create_ticks(2_000, 1, poh);
+            poh = entries.last().unwrap().hash;
+            let (data, coding) = Shredder::new(slot, parent, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &keypair,
+                    &entries,
+                    true,
+                    parent_block_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            let tag = data[0].merkle_root().unwrap();
+            assert!(data.last().unwrap().last_in_slot());
+            let block_id = data.last().unwrap().merkle_root().unwrap();
+            assert_ne!(
+                tag, block_id,
+                "multi-FEC fixtures distinguish tag from block ID"
+            );
+            assert_eq!(data[0].chained_merkle_root().unwrap(), parent_block_id);
+            assert!(window.peek_slot_version(slot, tag).unwrap().is_none());
+            window.insert_payload(data[0].payload()).unwrap();
+            assert!(matches!(
+                window.peek_slot_version(slot, tag),
+                Err(WindowError::IncompleteSlot { .. })
+            ));
+            for shred in data[1..].iter().rev() {
+                // Lose the final member of each FEC set, including LAST.
+                if (shred.index() + 1).is_multiple_of(DATA_SHREDS_PER_FEC_BLOCK as u32) {
+                    continue;
+                }
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            assert!(window.completed_versions(slot).is_empty());
+            let recovered = window.recovered_total();
+            for shred in &coding {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            assert_eq!(
+                window.recovered_total() - recovered,
+                (data.len() / DATA_SHREDS_PER_FEC_BLOCK) as u64,
+            );
+            let metadata = CompletedSlotVersion {
+                slot,
+                version_tag: tag,
+                parent_slot: parent,
+                parent_block_id,
+                block_id,
+            };
+            for _ in 0..2 {
+                assert_eq!(
+                    window.peek_slot_version(slot, tag).unwrap(),
+                    Some((metadata, entries.clone()))
+                );
+                assert_eq!(window.completed_versions(slot), vec![tag]);
+            }
+            parent_block_id = block_id;
+            expected.push((metadata, entries));
+        }
+        for (metadata, entries) in expected {
+            assert_eq!(
+                window.take_slot(metadata.slot).unwrap(),
+                Some((metadata.parent_slot, entries))
+            );
+            assert!(
+                window
+                    .peek_slot_version(metadata.slot, metadata.version_tag)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peek_slot_version_distinguishes_parent_blocks_at_the_same_slot_without_consuming() {
+        use solana_entry::entry::create_ticks;
+
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let keypair = Keypair::new();
+        let anchor = Hash::new_unique();
+        let mut versions = Vec::new();
+        for _ in 0..2 {
+            let parent_entries = create_ticks(8, 1, Hash::new_unique());
+            let parent = build_from_entries(&keypair, 20, 19, &parent_entries, anchor);
+            let parent_block_id = parent.last().unwrap().merkle_root().unwrap();
+            let entries = create_ticks(8, 1, parent_entries.last().unwrap().hash);
+            let data = build_from_entries(&keypair, 21, 20, &entries, parent_block_id);
+            for shred in &data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            versions.push((
+                CompletedSlotVersion {
+                    slot: 21,
+                    version_tag: data[0].merkle_root().unwrap(),
+                    parent_slot: 20,
+                    parent_block_id,
+                    block_id: data.last().unwrap().merkle_root().unwrap(),
+                },
+                entries,
+            ));
+        }
+        assert_ne!(versions[0].0.parent_block_id, versions[1].0.parent_block_id);
+        let tags: Vec<_> = versions.iter().map(|(meta, _)| meta.version_tag).collect();
+        let stats = window.sibling_stats();
+        let bytes = window.resident_bytes();
+        for _ in 0..2 {
+            for (metadata, entries) in &versions {
+                assert_eq!(
+                    window.peek_slot_version(21, metadata.version_tag).unwrap(),
+                    Some((*metadata, entries.clone()))
+                );
+            }
+            assert_eq!(window.completed_versions(21), tags);
+            assert_eq!(window.sibling_stats(), stats);
+            assert_eq!(window.resident_bytes(), bytes);
+        }
+        assert!(
+            window
+                .peek_slot_version(21, Hash::new_unique())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            window.take_slot(21).unwrap(),
+            Some((20, versions[0].1.clone()))
+        );
+        // The prerequisite does not change canonical take's sibling retirement.
+        assert!(window.peek_slot_version(21, tags[1]).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peek_slot_version_head_sharing_uses_actual_flags_in_ram_and_on_disk() {
+        use solana_entry::entry::create_ticks;
+
+        let keypair = Keypair::new();
+        let anchor = Hash::new_unique();
+        let head = create_ticks(8, 1, Hash::new_unique());
+        let middle = create_ticks(8, 1, head.last().unwrap().hash);
+        let end = create_ticks(8, 1, middle.last().unwrap().hash);
+        let a_batches = [head.clone(), middle, end];
+        let b_batches = [
+            head.clone(),
+            create_ticks(2_000, 1, head.last().unwrap().hash),
+        ];
+        let a = build_chained_batches(&keypair, 20, 19, &a_batches, anchor);
+        let b = build_chained_batches(&keypair, 20, 19, &b_batches, anchor);
+        let floor = DATA_SHREDS_PER_FEC_BLOCK;
+        assert_eq!(&a[..floor], &b[..floor]);
+        assert!(a[2 * floor - 1].data_complete());
+        assert!(
+            !b[2 * floor - 1].data_complete(),
+            "primary boundary lies inside sibling data"
+        );
+        let a_tag = a[0].merkle_root().unwrap();
+        let b_tag = b[floor].merkle_root().unwrap();
+        assert_ne!(b_tag, b.last().unwrap().merkle_root().unwrap());
+
+        for config in [
+            ram_only(8192),
+            WindowConfig {
+                ram_slots: 0,
+                ram_bytes: 1,
+            },
+        ] {
+            let dir = temp_dir();
+            let window = ShredWindow::open(&dir, config, 19).unwrap();
+            for shred in a.iter().chain(&b) {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            assert_eq!(window.completed_versions(20), vec![a_tag, b_tag]);
+            assert_eq!(window.disk_bytes() > 0, config.ram_bytes != 0);
+            let disk_bytes = window.disk_bytes();
+            let resident_bytes = window.resident_bytes();
+            let stats = window.sibling_stats();
+            for _ in 0..2 {
+                for (data, batches, tag) in [
+                    (&a, a_batches.as_slice(), a_tag),
+                    (&b, b_batches.as_slice(), b_tag),
+                ] {
+                    assert_eq!(
+                        window.peek_slot_version(20, tag).unwrap(),
+                        Some((
+                            CompletedSlotVersion {
+                                slot: 20,
+                                version_tag: tag,
+                                parent_slot: 19,
+                                parent_block_id: anchor,
+                                block_id: data.last().unwrap().merkle_root().unwrap(),
+                            },
+                            batches.iter().flatten().cloned().collect(),
+                        ))
+                    );
+                }
+                assert_eq!(window.disk_bytes(), disk_bytes);
+                assert_eq!(window.resident_bytes(), resident_bytes);
+                assert_eq!(window.sibling_stats(), stats);
+            }
+            assert_eq!(window.prefetch_faults_total(), 0);
+            assert_eq!(
+                window.take_slot(20).unwrap(),
+                Some((19, a_batches.iter().flatten().cloned().collect()))
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn peek_slot_version_refuses_genuine_but_mischained_fec_sets() {
+        use solana_entry::entry::create_ticks;
+
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let keypair = Keypair::new();
+        let anchor = Hash::new_unique();
+        let a = build_from_entries(
+            &keypair,
+            20,
+            19,
+            &create_ticks(2_000, 1, Hash::new_unique()),
+            anchor,
+        );
+        let b = build_from_entries(
+            &keypair,
+            20,
+            19,
+            &create_ticks(2_000, 1, Hash::new_unique()),
+            anchor,
+        );
+        let floor = DATA_SHREDS_PER_FEC_BLOCK;
+        let tag = a[0].merkle_root().unwrap();
+        for shred in a[..floor].iter().chain(&b[floor..]) {
+            assert!(shred.verify(&keypair.pubkey()));
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        // Legacy completion is unchanged; strict peek independently refuses it.
+        assert_eq!(window.completed_versions(20), vec![tag]);
+        for _ in 0..2 {
+            assert!(matches!(
+                window.peek_slot_version(20, tag),
+                Err(WindowError::InvalidSlotVersion {
+                    reason: "consecutive FEC sets do not chain",
+                    ..
+                })
+            ));
+        }
+        assert_eq!(window.completed_versions(20), vec![tag]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peek_slot_version_refuses_signed_non_fixed_fec_layouts() {
+        use solana_entry::entry::create_ticks;
+        use solana_ledger::shred::{
+            SIZE_OF_DATA_SHRED_HEADERS, ShredData,
+            merkle_tree::{MerkleTree, SIZE_OF_MERKLE_PROOF_ENTRY, get_proof_size},
+        };
+        use solana_sha256_hasher::hashv;
+        use solana_signature::SIGNATURE_BYTES;
+
+        let keypair = Keypair::new();
+        let parent_entries = create_ticks(8, 1, Hash::new_unique());
+        let parent = build_from_entries(&keypair, 19, 18, &parent_entries, Hash::new_unique());
+        let parent_id = parent.last().unwrap().merkle_root().unwrap();
+        let (_, template, _) = build_shreds(20, 19, false, 0);
+        let width = DATA_SHREDS_PER_FEC_BLOCK;
+        let mut accepted = Vec::new();
+        for (name, lengths) in [
+            ("short terminal set", vec![width, width - 1]),
+            ("misaligned base", vec![1, width, width - 1]),
+            ("missing member before next set", vec![width - 1, width + 1]),
+            ("extra member before next set", vec![width + 1, width - 1]),
+        ] {
+            let dir = temp_dir();
+            let window = ShredWindow::open(&dir, ram_only(8192), 18).unwrap();
+            let mut chained = parent_id;
+            let mut poh = parent_entries.last().unwrap().hash;
+            let mut base = 0u32;
+            let mut data = Vec::new();
+            let mut entries = Vec::new();
+            for (set, &count) in lengths.iter().enumerate() {
+                let batch_entries = create_ticks(1, 1, poh);
+                poh = batch_entries.last().unwrap().hash;
+                let serialized = wincode::serialize(&batch_entries).unwrap();
+                entries.extend(batch_entries);
+                let proof_size = get_proof_size(count);
+                let chain_offset =
+                    SIZE_OF_DATA_SHRED_HEADERS + ShredData::capacity(proof_size, false).unwrap();
+                let proof_offset = chain_offset + std::mem::size_of::<Hash>();
+                // Signed, Merkle-valid data-only sets of deliberately invalid
+                // lengths. Rebuild proofs, not just headers on signed shreds.
+                // Layout/hash domain: Agave 3e51643 shred.rs:249-279 and
+                // shred/merkle.rs:337-356,662-666. No coding/recovery claim.
+                let mut payloads = Vec::new();
+                for position in 0..count {
+                    let mut payload = template[0].payload().to_vec();
+                    payload[SIGNATURE_BYTES] = (payload[SIGNATURE_BYTES] & 0xf0) | proof_size;
+                    set_shred_index(&mut payload, base + position as u32);
+                    payload[79..83].copy_from_slice(&base.to_le_bytes());
+                    let flags = if position + 1 != count {
+                        ShredFlags::empty()
+                    } else if set + 1 == lengths.len() {
+                        ShredFlags::LAST_SHRED_IN_SLOT
+                    } else {
+                        ShredFlags::DATA_COMPLETE_SHRED
+                    };
+                    payload[85] = flags.bits();
+                    let bytes = if position == 0 {
+                        serialized.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let size = SIZE_OF_DATA_SHRED_HEADERS + bytes.len();
+                    payload[86..88].copy_from_slice(&(size as u16).to_le_bytes());
+                    payload[SIZE_OF_DATA_SHRED_HEADERS..].fill(0);
+                    payload[SIZE_OF_DATA_SHRED_HEADERS..size].copy_from_slice(bytes);
+                    payload[chain_offset..proof_offset].copy_from_slice(chained.as_ref());
+                    payloads.push(payload);
+                }
+                let tree = MerkleTree::try_new_with_len(
+                    payloads.iter().map(|payload| {
+                        Ok(hashv(&[
+                            b"\x00SOLANA_MERKLE_SHREDS_LEAF",
+                            &payload[SIGNATURE_BYTES..proof_offset],
+                        ]))
+                    }),
+                    count,
+                )
+                .unwrap();
+                let signature = keypair.sign_message(tree.root().as_ref());
+                for (position, mut payload) in payloads.into_iter().enumerate() {
+                    payload[..SIGNATURE_BYTES].copy_from_slice(signature.as_ref());
+                    for (level, proof) in tree.make_merkle_proof(position, count).enumerate() {
+                        let offset = proof_offset + level * SIZE_OF_MERKLE_PROOF_ENTRY;
+                        payload[offset..offset + SIZE_OF_MERKLE_PROOF_ENTRY]
+                            .copy_from_slice(proof.unwrap());
+                    }
+                    let shred = Shred::new_from_serialized_shred(payload).unwrap();
+                    shred.sanitize().unwrap();
+                    assert!(shred.verify(&keypair.pubkey()), "{name}");
+                    assert_eq!(shred.merkle_root().unwrap(), *tree.root());
+                    assert_eq!(shred.chained_merkle_root().unwrap(), chained);
+                    data.push(shred);
+                }
+                chained = *tree.root();
+                base += count as u32;
+            }
+            for shred in &data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            let tag = data[0].merkle_root().unwrap();
+            assert_eq!(window.completed_versions(20), vec![tag]);
+            let bytes = window.resident_bytes();
+            let result = window.peek_slot_version(20, tag);
+            let expected_reason = if name == "short terminal set" {
+                "LAST data index is not fixed-FEC aligned"
+            } else {
+                "data shred violates pinned fixed-FEC layout"
+            };
+            if !matches!(result, Err(WindowError::InvalidSlotVersion { reason, .. }) if reason == expected_reason)
+            {
+                accepted.push((
+                    name,
+                    result.map(|value| value.map(|(metadata, _)| metadata)),
+                ));
+            }
+            assert_eq!(window.completed_versions(20), vec![tag]);
+            assert_eq!(window.resident_bytes(), bytes);
+            // Even refusal must preserve legacy take and the exact entry bytes.
+            assert_eq!(window.take_slot(20).unwrap(), Some((19, entries)));
+            fs::remove_dir_all(dir).unwrap();
+        }
+        assert!(
+            accepted.is_empty(),
+            "strict peek accepted signed non-fixed layouts: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn peek_slot_version_refuses_ambiguous_tags() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let (a, _, _) = build_version(20, 19, 100, Hash::new_unique());
+        let (b, _, _) = build_version(20, 19, 200, Hash::new_unique());
+        for shred in a.iter().chain(&b) {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let a_tag = a[0].merkle_root().unwrap();
+        let b_tag = b[0].merkle_root().unwrap();
+        {
+            let mut inner = window.inner.lock().unwrap();
+            inner.slots.get_mut(&20).unwrap().siblings[0].root = a_tag;
+        }
+        assert!(matches!(
+            window.peek_slot_version(20, a_tag),
+            Err(WindowError::AmbiguousSlotVersion { .. })
+        ));
+        {
+            let mut inner = window.inner.lock().unwrap();
+            let siblings = &mut inner.slots.get_mut(&20).unwrap().siblings;
+            siblings[0].root = b_tag;
+            siblings.push(SiblingVersion::new(b_tag, Some(19), 0));
+        }
+        assert!(matches!(
+            window.peek_slot_version(20, b_tag),
+            Err(WindowError::AmbiguousSlotVersion { .. })
+        ));
+        assert!(window.peek_slot_version(20, a_tag).unwrap().is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peek_slot_version_revalidates_payload_despite_cached_completion() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let (a, _, entries) = build_version(20, 19, 100, Hash::new_unique());
+        let (b, _, _) = build_version(20, 19, 200, Hash::new_unique());
+        let (foreign_parent, _, _) = build_version(20, 18, 100, Hash::new_unique());
+        let (_, unfinished, _) = build_shreds(20, 19, false, 0);
+        for shred in &a {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let tag = a[0].merkle_root().unwrap();
+        let last = a.last().unwrap().index();
+        let original: Vec<_> = a.iter().map(|shred| shred.payload().to_vec()).collect();
+        let mut cases = Vec::new();
+        let mut payloads = original.clone();
+        payloads.remove(1);
+        cases.push(("gap", payloads, last));
+        let mut payloads = original.clone();
+        payloads[1] = payloads[0].clone();
+        cases.push(("duplicate index", payloads, last));
+        let mut payloads = original.clone();
+        payloads[1] = b[1].payload().to_vec();
+        cases.push(("mixed FEC roots", payloads, last));
+        let mut payloads = original.clone();
+        payloads[1] = foreign_parent[1].payload().to_vec();
+        cases.push(("parent disagreement", payloads, last));
+        let mut payloads = original.clone();
+        payloads[1].truncate(8);
+        cases.push(("malformed typed shred", payloads, last));
+        cases.push((
+            "no LAST",
+            unfinished
+                .iter()
+                .map(|shred| shred.payload().to_vec())
+                .collect(),
+            last,
+        ));
+        let (tail, _) = Shredder::new(20, 19, 0, 0)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                &Keypair::new(),
+                &entries,
+                true,
+                a.last().unwrap().merkle_root().unwrap(),
+                last + 1,
+                last + 1,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            );
+        let mut payloads = original.clone();
+        payloads.extend(tail.iter().map(|shred| shred.payload().to_vec()));
+        cases.push(("two LAST flags", payloads, tail.last().unwrap().index()));
+
+        for (name, payloads, last_index) in cases {
+            {
+                let mut inner = window.inner.lock().unwrap();
+                let meta = inner.slots.get_mut(&20).unwrap();
+                meta.store = SlotStore::Resident(
+                    payloads
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, p)| (i as u32, p))
+                        .collect(),
+                );
+                meta.last_index = Some(last_index);
+                meta.consumed = last_index + 1;
+            }
+            let error = window.peek_slot_version(20, tag).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    WindowError::InvalidSlotVersion { .. }
+                        | WindowError::ConflictingParentSlots { .. }
+                        | WindowError::Shred(_)
+                ),
+                "{name}: {error}"
+            );
+            assert_eq!(
+                window.peek_slot_version(20, tag).unwrap_err().to_string(),
+                error.to_string(),
+                "{name}"
+            );
+            assert_eq!(window.completed_versions(20), vec![tag], "{name}");
+        }
+        {
+            let mut inner = window.inner.lock().unwrap();
+            let meta = inner.slots.get_mut(&20).unwrap();
+            meta.store = SlotStore::Resident(
+                original
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| (i as u32, p))
+                    .collect(),
+            );
+            meta.last_index = Some(last);
+            meta.consumed = last + 1;
+            meta.set_roots.insert(0, Hash::new_unique());
+        }
+        let stale_tag = window.completed_versions(20)[0];
+        assert!(matches!(
+            window.peek_slot_version(20, stale_tag),
+            Err(WindowError::InvalidSlotVersion {
+                reason: "version tag does not match selected payload",
+                ..
+            })
+        ));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Build N entry lists sharing one head: `head` entries byte-identical in

@@ -9,7 +9,7 @@ use agave_feature_set::{
     raise_cpi_nesting_limit_to_8, relax_intrabatch_account_locks,
 };
 use agave_reserved_account_keys::ReservedAccountKeys;
-use bm_shred::{EpochStakeCatalog, EpochStakeContext};
+use bm_shred::{CompletedSlotVersion, EpochStakeCatalog, EpochStakeContext};
 use rayon::prelude::*;
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
 use solana_builtins::BUILTINS;
@@ -75,10 +75,10 @@ use crate::bankhash::{self, AccountsLtHash};
 use crate::callback::StoreCallback;
 use crate::features;
 use crate::fees::{self, FeeCollector};
-use crate::overlay::{OverlayError, OverlayStore};
+use crate::overlay::{OverlayError, OverlayStore, RetainedCharge};
 use crate::rewards::{self, DelegatedVoteState, PointValue, StakeRewardItem};
 use crate::slot_params::{SlotParamsArchive, archive_for_snapshot, check_matches_slot_params};
-use crate::stakes::{ReplayStakesCache, ReplayVoteAccounts};
+use crate::stakes::{BranchStakesDelta, ReplayStakesCache, ReplayVoteAccounts};
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
 /// Exact observed fork ancestry (Phase 2): the `(slot → parent)` edges the
@@ -108,6 +108,11 @@ pub struct ForkAncestry {
     root: Slot,
     /// Observed `slot → parent` edges for slots strictly above `root`.
     parents: HashMap<Slot, Slot>,
+    /// A private cache contains only one exact retained path. Unknown visibility
+    /// there is an account/ancestry fault, not permission to retry forever.
+    strict: bool,
+    #[cfg(test)]
+    pub(crate) relationship_test_hook: Option<Arc<dyn Fn(Slot, Slot) + Send + Sync>>,
 }
 
 /// Walk bound for `relationship` — the design's branch-depth retention cap
@@ -115,11 +120,21 @@ pub struct ForkAncestry {
 /// program visibility; the bound only stops pathological input.
 const MAX_ANCESTRY_HOPS: usize = 512;
 
+#[cfg(test)]
+std::thread_local! {
+    // Correlate a graph test hook with an entry, not a nondeterministically
+    // assigned handler number. No runtime protocol state is changed.
+    pub(crate) static TEST_ENTRY_PAYER: std::cell::Cell<Option<Pubkey>> = const { std::cell::Cell::new(None) };
+}
+
 impl ForkAncestry {
     pub fn new(root: Slot) -> Self {
         Self {
             root,
             parents: HashMap::new(),
+            strict: false,
+            #[cfg(test)]
+            relationship_test_hook: None,
         }
     }
 
@@ -192,7 +207,20 @@ impl ForkGraph for ForkAncestry {
     /// See [`ForkAncestry`] — the exactness contract replacing the
     /// single-fork pure-ordering answer.
     fn relationship(&self, a: Slot, b: Slot) -> BlockRelation {
-        self.relation(a, b)
+        #[cfg(test)]
+        if let Some(hook) = &self.relationship_test_hook {
+            hook(a, b);
+        }
+        let relation = self.relation(a, b);
+        assert!(
+            !self.strict
+                || matches!(
+                    relation,
+                    BlockRelation::Equal | BlockRelation::Ancestor | BlockRelation::Descendant
+                ),
+            "unprovable private program deployment ancestry: {a} vs {b}: {relation:?}"
+        );
+        relation
     }
 }
 
@@ -447,16 +475,11 @@ impl DriverSeed {
     }
 }
 
-/// Per-epoch + running state for bit-identical bank-hash tracking.
-/// The exact branch state a speculative observer bank may mutate,
-/// snapshotted by `begin_speculative` and restored by `end_speculative`.
-/// Everything else the speculative replay touches is either reset by the
-/// next canonical `prepare_slot` (W1 per-slot fields, fee collector, cost
-/// tracker, processor slot view), owned by its scratch (writes), or
-/// immutable during non-boundary slots (epoch context, leaders, frozen stakes
-/// tables — boundary slots refuse speculation). The live stake cache uses its
-/// own sparse undo journal for this same serial window.
-pub(crate) struct SpeculativeSnapshot {
+/// Inherited frozen state. Slot-local fees, costs and hash scratch never inherit.
+#[derive(Clone)]
+struct FrozenBranchState {
+    slot: Slot,
+    epoch: Epoch,
     capitalization: u64,
     block_height: u64,
     recent_blockhashes: VecDeque<Hash>,
@@ -464,6 +487,45 @@ pub(crate) struct SpeculativeSnapshot {
     accumulator: AccountsLtHash,
     bank_hashes: HashMap<Slot, Hash>,
     vote_timestamps: HashMap<Pubkey, (Slot, UnixTimestamp)>,
+}
+
+/// Exact executed bank, usable only while its canonical cache anchor is current.
+/// Account views can independently outlive execution eligibility and own no sender.
+/// User programs cold-load from these exact accounts for each execution. Pinned
+/// v3/v4 account metadata carries deployment slots; v1/v2 management is refused
+/// by the pinned loader. Compiled entries/tombstones never cross sibling caches.
+pub(crate) struct RetainedExecution {
+    pub metadata: CompletedSlotVersion,
+    pub hash: Hash,
+    pub anchor: (Slot, Hash),
+    pub accounts: Arc<crate::observer::FrozenAccountView>,
+    state: FrozenBranchState,
+    stakes: Option<BranchStakesDelta>,
+    ancestry: Vec<(Slot, Slot)>,
+    _charge: RetainedCharge,
+}
+
+pub(crate) struct SpeculativeOutcome<T> {
+    pub outcome: T,
+    pub bank: Option<Arc<RetainedExecution>>,
+    pub overcost: bool,
+}
+
+/// Canonical workspace saved by move where possible, restored before returning
+/// even a failed candidate. Epoch/reward transitions are refused, not copied.
+pub(crate) struct SpeculativeSnapshot {
+    state: FrozenBranchState,
+    processor: TransactionBatchProcessor<ForkAncestry>,
+    fee_collector: FeeCollector,
+    signature_count: u64,
+    touched: HashSet<Pubkey>,
+    slot_initial: HashMap<Pubkey, Option<AccountSharedData>>,
+    slot_final: HashMap<Pubkey, AccountSharedData>,
+    cost_tracker: CostTracker,
+    actual_cost_tracker: CostTracker,
+    actual_cost_exceeded: bool,
+    vote_timestamp_ns: u64,
+    fatal_capture: Option<FatalTxCapture>,
 }
 
 struct BankHashState {
@@ -476,13 +538,9 @@ struct BankHashState {
     /// is derived from `EpochContext::bank_stakes` for the sysvar API.
     epoch_stakes: HashMap<Pubkey, (u64, ())>,
     leaders: Arc<HashMap<Slot, SlotLeader>>,
-    /// WS1: resident `vote_pubkey -> (last_voted_slot, timestamp)` map, seeded
-    /// once from the store's vote accounts and updated in commit order from
-    /// vote-program writes at each freeze. Makes `gather_recent_timestamps` a
-    /// pure in-RAM filter — no per-slot ~2k-vote-account store scan (the
-    /// `prepare_slot` regression, docs/design/bounded-slab-delta.md WS1).
-    /// Byte-identical to a fresh store scan: it mirrors committed writes in
-    /// replay order, never the ahead-of-frontier vote harvest.
+    /// Timestamp projection refreshed from the installed live vote cache before
+    /// Clock synthesis and at freeze. Owner history can make that cache differ
+    /// from final account images; raw descendant votes never feed this projection.
     vote_timestamps: HashMap<Pubkey, (Slot, UnixTimestamp)>,
     // --- reset every slot in `prepare_slot` ---
     fee_collector: FeeCollector,
@@ -655,13 +713,18 @@ pub struct ReplayDriver {
     /// worker. `None` during construction/restore and between replay slots;
     /// only construction/restore may stage directly to the overlay.
     active_scratch: Mutex<Option<Arc<crate::observer::SpeculativeScratch>>>,
+    active_parent: Mutex<Option<Arc<crate::observer::FrozenAccountView>>>,
+    active_fork_graph: Mutex<Option<SvmArc<SvmRwLock<ForkAncestry>>>>,
+    /// Set only from validated payload metadata captured before canonical take.
+    canonical_block: Mutex<Option<(CompletedSlotVersion, Hash)>>,
+    /// Immutable template payload charge, measured rather than assuming trusted
+    /// snapshot accounts have only the usual padded sysvar sizes.
+    sysvar_template_bytes: u64,
     /// Set permanently by the first prepare, including speculative replay.
     /// Discard/promotion must never restore the bootstrap direct-write allowance.
     replay_started: AtomicBool,
-    /// True while a SPECULATIVE observer bank executes (feed Wait-state,
-    /// one at a time, never concurrent with canonical replay): the stakes
-    /// cache skips its writes (a losing branch must not move delegated
-    /// stakes) and the end-of-run restore unwinds everything else.
+    /// Serial speculative execution borrows the live stakes cache under sparse
+    /// undo and uses a private processor/cache. No canonical publication occurs.
     speculative: AtomicBool,
     /// The highest slot whose writes reached the durable store (Phase 5
     /// root application): advances only on verified cluster supermajority
@@ -689,12 +752,8 @@ pub struct ReplayDriver {
     /// Static hard-fork registrations restored from the mandatory manifest.
     /// Shared by every-slot LastRestartSlot updates and bank-hash assembly.
     hard_forks: Arc<HardForks>,
-    /// Branch-local bank state (Phase 2 observer-bank groundwork): the
-    /// mutable-per-slot cluster that becomes per-branch state when observer
-    /// banks hold competing forks in RAM. Grouped as one struct with each
-    /// field's original synchronization primitive, so this regrouping is
-    /// behavior-neutral — the feed remains its sole writer, exactly as the
-    /// per-field docs below recorded.
+    /// Active serial bank workspace. Scoped retained execution installs inherited
+    /// state and restores the canonical workspace before returning to the feed.
     branch: BranchLocalState,
     /// Genesis `ticks_per_slot` PoH constant for `verify_ticks` (agave
     /// `blockstore_processor.rs:1090`); constant for the whole run (a genesis
@@ -713,15 +772,8 @@ pub struct ReplayDriver {
     fatal_evidence_dir: Mutex<Option<std::path::PathBuf>>,
 }
 
-/// The branch-local bank state of the current single-fork runtime (Phase 2
-/// observer-bank groundwork). Every field here is the per-slot running state
-/// that an observer bank will own per branch: capitalization, block height,
-/// reward machine, the processor's slot view, sysvars, the bank-hash/LT-hash
-/// machinery, vote-timestamp accounting, the blockhash queue, and the frozen
-/// write-set stash. The synchronization primitives are unchanged from their
-/// previous homes directly on `ReplayDriver` — this is a grouping, not a
-/// concurrency redesign (per-branch copy-on-write follows with observer
-/// banks).
+/// Active bank workspace plus canonical-only reward/publication state. Execution
+/// windows are serial; entry handlers can still run concurrently within a bank.
 struct BranchLocalState {
     /// Running total lamport supply — seeded from the manifest/checkpoint and
     /// maintained every slot (fee burn ↓ at freeze; reward mint ↑ at a boundary).
@@ -871,6 +923,9 @@ pub(crate) struct EntryExec {
     /// every message account loaded by a successful executed transaction.
     /// Failed executions and fees-only results contribute no entries.
     stake_cache_updates: Vec<(Pubkey, AccountSharedData)>,
+    /// Successful program-management results, in transaction order. The SVM
+    /// updates only its batch-local cache; Bank commit must merge these too.
+    program_updates: Vec<HashMap<Pubkey, SvmArc<ProgramCacheEntry>>>,
     pub(crate) check_ns: u64,
     pub(crate) svm_ns: u64,
     /// Phase 0: nanoseconds of `svm_ns` spent in the store load path (the SVM
@@ -1105,13 +1160,26 @@ impl ReplayDriver {
                 window
             }
         };
+        let clock_account = read_sysvar_account(&store, &sysvar::clock::id());
+        let slot_hashes_account = read_sysvar_account(&store, &sysvar::slot_hashes::id());
+        let slot_history_account = read_sysvar_account(&store, &sysvar::slot_history::id());
+        let sysvar_template_bytes = [
+            &clock_account,
+            &slot_hashes_account,
+            &slot_history_account,
+            &recent_blockhashes_account,
+        ]
+        .into_iter()
+        .map(|account| crate::overlay::retained_account_bytes(Some(account)))
+        .fold(0u64, u64::saturating_add)
+        .saturating_mul(2);
         let sysvars = SlotSysvars::new(
             clock,
-            read_sysvar_account(&store, &sysvar::clock::id()),
+            clock_account,
             read_slot_hashes(&store),
-            read_sysvar_account(&store, &sysvar::slot_hashes::id()),
+            slot_hashes_account,
             read_slot_history(&store),
-            read_sysvar_account(&store, &sysvar::slot_history::id()),
+            slot_history_account,
             recent_blockhashes_account,
             epoch_schedule.clone(),
             slot_params.clone(),
@@ -1192,6 +1260,10 @@ impl ReplayDriver {
             processor: RwLock::new(processor),
             fork_graph,
             active_scratch: Mutex::new(None),
+            active_parent: Mutex::new(None),
+            active_fork_graph: Mutex::new(None),
+            canonical_block: Mutex::new(None),
+            sysvar_template_bytes,
             replay_started: AtomicBool::new(false),
             speculative: AtomicBool::new(false),
             applied_root: AtomicU64::new(slot),
@@ -1602,6 +1674,10 @@ impl ReplayDriver {
     /// active EpochRewards sysvar, the restored StakesCache, and frozen epoch
     /// vote-account snapshots (`recalculate_partitioned_rewards_if_active`).
     pub fn restore_partitioned_rewards_if_active(&self) -> Result<(), String> {
+        assert!(
+            !self.is_speculative(),
+            "reward restore during retained execution"
+        );
         let epoch_rewards_id = sysvar::epoch_rewards::id();
         let epoch_rewards = self
             .store
@@ -1849,6 +1925,10 @@ impl ReplayDriver {
     /// applies their gate-account writes at the boundary block. No
     /// epoch-boundary bank hash has yet been live-validated on this candidate.
     pub fn advance_epoch(&self, boundary_slot: Slot) -> Result<bool, String> {
+        assert!(
+            !self.is_speculative(),
+            "epoch activation during retained execution"
+        );
         let new_epoch = self.epoch_schedule.get_epoch(boundary_slot);
         if !self.stakes_cache_ready() {
             return Ok(false);
@@ -2268,6 +2348,34 @@ impl ReplayDriver {
     /// BEFORE the slot's transactions execute (mirrors agave's
     /// `prepare_for_block_execution` / sysvar updates in `new_from_parent`).
     pub fn prepare_slot(&self, slot: Slot, parent_slot: Slot) -> Result<(), OverlayError> {
+        if self.is_speculative() {
+            let epoch = self.epoch_ctx().epoch;
+            assert_eq!(
+                self.epoch_schedule.get_epoch(slot),
+                epoch,
+                "speculative epoch transition"
+            );
+            assert_eq!(
+                self.epoch_schedule.get_epoch(parent_slot),
+                epoch,
+                "speculative parent epoch"
+            );
+            assert!(
+                matches!(
+                    *self.branch.reward_status.lock().unwrap(),
+                    crate::rewards::RewardStatus::Inactive
+                ),
+                "speculative rewards active"
+            );
+            self.active_fork_graph
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("private processor graph missing")
+                .write()
+                .unwrap()
+                .insert_edge(slot, parent_slot);
+        }
         // Fresh private write view for the slot BEFORE anything can write:
         // every subsequent write this slot (sysvars, rewards, SVM groups)
         // stages here and reaches the overlay only via `promote_scratch`
@@ -2279,11 +2387,15 @@ impl ReplayDriver {
                 scratch.is_none(),
                 "prepare_slot({slot}) with an unpromoted scratch"
             );
-            let live = Arc::new(crate::observer::SpeculativeScratch::for_bank(
+            let mut live = crate::observer::SpeculativeScratch::for_bank(
                 self.store.clone(),
                 slot,
                 self.is_speculative(),
-            ));
+            );
+            if let Some(parent) = self.active_parent.lock().unwrap().clone() {
+                live = live.with_parent(parent);
+            }
+            let live = Arc::new(live);
             tracing::debug!(
                 slot,
                 scratch_id = live.id(),
@@ -2993,7 +3105,7 @@ impl ReplayDriver {
     /// this slot differs from the stored sysvar value.
     fn update_last_restart_slot(&self, slot: Slot) -> Result<(), OverlayError> {
         let id = sysvar::last_restart_slot::id();
-        let current_account = self.store.get(&id)?.map(|entry| entry.account);
+        let current_account = self.active_view(&id, slot)?.map(|entry| entry.account);
         let current_last_restart_slot = current_account
             .as_ref()
             .and_then(|account| bincode::deserialize::<LastRestartSlot>(account.data()).ok())
@@ -3734,7 +3846,11 @@ impl ReplayDriver {
         parent_slot: Slot,
     ) -> Vec<(Pubkey, solana_account::AccountSharedData)> {
         let slots_per_epoch = self.epoch_schedule.slots_per_epoch;
-        let bh = lock_recover(&self.branch.bankhash);
+        let cached_timestamps = self.cached_vote_timestamps();
+        let mut bh = lock_recover(&self.branch.bankhash);
+        if let Some(timestamps) = cached_timestamps {
+            bh.vote_timestamps = timestamps;
+        }
         let mut sysvars = self.branch.sysvars.lock().unwrap();
         // The parent is the replay frontier, which fork choice only advances onto
         // a confirmed child — so its hash is always in the chain. An absent parent
@@ -3890,6 +4006,8 @@ impl ReplayDriver {
         slot: Slot,
         txs: &[ReplayTransaction],
     ) -> Result<EntryExec, OverlayError> {
+        #[cfg(test)]
+        TEST_ENTRY_PAYER.set(txs.first().map(|tx| *tx.fee_payer()));
         let ec = self.epoch_ctx();
         let cb = StoreCallback::with_scratch(
             self.store.clone(),
@@ -3990,6 +4108,7 @@ impl ReplayDriver {
         let mut writes: HashMap<Pubkey, solana_account::AccountSharedData> = HashMap::new();
         let mut successful_tx_indices = Vec::new();
         let mut stake_cache_updates = Vec::new();
+        let mut program_updates = Vec::new();
         let mut vote_funnel = [[0u64; VOTE_FUNNEL_ERRORS.len()]; VOTE_FUNNEL_VERDICTS.len()];
         for (tx_index, (tx, result)) in txs.iter().zip(output.processing_results.iter()).enumerate()
         {
@@ -4103,6 +4222,9 @@ impl ReplayDriver {
                 ProcessedTransaction::Executed(executed) => {
                     if executed.was_successful() {
                         successful_tx_indices.push(tx_index);
+                        if !executed.programs_modified_by_tx.is_empty() {
+                            program_updates.push(executed.programs_modified_by_tx.clone());
+                        }
                         stake_cache_updates.extend(
                             executed
                                 .loaded_transaction
@@ -4165,6 +4287,7 @@ impl ReplayDriver {
             fee: FeeDetails::new(transaction_fee, prioritization_fee),
             successful_tx_indices,
             stake_cache_updates,
+            program_updates,
             check_ns,
             svm_ns,
             load_ns: cb.load_ns.load(std::sync::atomic::Ordering::Relaxed),
@@ -4209,6 +4332,13 @@ impl ReplayDriver {
                         self.new_warmup_cooldown_rate_epoch(),
                         self.use_fixed_point_stake_math(),
                     );
+                }
+            }
+            if !entry.program_updates.is_empty() {
+                let processor = self.processor.read().unwrap();
+                let mut cache = processor.global_program_cache.write().unwrap();
+                for updates in entry.program_updates {
+                    cache.merge(&processor.program_runtime_environment, slot, &updates);
                 }
             }
             profile.ns = profile.ns.saturating_add(applied.ns);
@@ -4296,8 +4426,11 @@ impl ReplayDriver {
         // A StoreError here is FATAL (masking it as `None` would misclassify the
         // tx as non-nonce and diverge); a genuinely absent account returns None.
         let nonce_account = self
-            .store
-            .get(nonce_address)
+            .active_view(
+                nonce_address,
+                self.active_scratch()
+                    .map_or(self.current_slot(), |scratch| scratch.birth_slot()),
+            )
             .unwrap_or_else(|e| {
                 panic!("fatal store error reading nonce account {nonce_address}: {e}")
             })?
@@ -4380,7 +4513,7 @@ impl ReplayDriver {
 
         // Snapshot the per-slot state we need (release the lock before overlay
         // reads / apply_writes, which re-acquires it).
-        let (deposit, burn, leader, signature_count, incinerator_touched, parent_hash) = {
+        let (deposit, burn, leader, signature_count, parent_hash) = {
             let bh = lock_recover(&self.branch.bankhash);
             let (deposit, burn) = bh.fee_collector.deposit_and_burn();
             (
@@ -4388,7 +4521,6 @@ impl ReplayDriver {
                 burn,
                 bh.leaders.get(&slot).copied(),
                 bh.signature_count,
-                bh.touched.contains(&incinerator::id()),
                 *bh.bank_hashes.get(&parent_slot).unwrap_or_else(|| {
                     panic!(
                         "parent bank hash for slot {parent_slot} absent from chain while \
@@ -4472,7 +4604,13 @@ impl ReplayDriver {
         }
         // Incinerator: if credited this slot, its balance is burned to zero — and
         // that balance leaves the total supply.
-        if incinerator_touched {
+        // A fee collector can itself be the incinerator. The deposit must land
+        // before testing modification and reading its balance (pinned freeze).
+        self.apply_writes(slot, std::mem::take(&mut writes), None)?;
+        if lock_recover(&self.branch.bankhash)
+            .touched
+            .contains(&incinerator::id())
+        {
             let incinerator_balance = self
                 .active_view(&incinerator::id(), slot)?
                 .map(|overlay| overlay.account.lamports())
@@ -4510,6 +4648,7 @@ impl ReplayDriver {
         // publication (see `take_slot_write_delta`). Speculative changes
         // must not leak into this slot-keyed stash. The stash write happens with
         // the bank-hash lock released — never nest the two.
+        let cached_timestamps = self.cached_vote_timestamps();
         let changed = {
             let mut guard = lock_recover(&self.branch.bankhash);
             let bh = &mut *guard;
@@ -4525,6 +4664,9 @@ impl ReplayDriver {
                 scratch.freeze(&bh.slot_final);
             }
             let changed = Self::mix_slot_delta(bh, pool);
+            if let Some(timestamps) = cached_timestamps {
+                bh.vote_timestamps = timestamps;
+            }
             let bank_hash = bankhash::bank_hash(
                 &parent_hash,
                 signature_count,
@@ -4661,7 +4803,47 @@ impl ReplayDriver {
     /// active reward distribution (its `ActiveRewards` progress is not
     /// cheaply snapshottable; the ~375-slot window per epoch simply skips
     /// speculation).
+    #[cfg(test)]
     pub(crate) fn begin_speculative(&self) -> Option<SpeculativeSnapshot> {
+        self.begin_speculative_from(None)
+    }
+
+    fn capture_branch_state(&self, slot: Slot) -> FrozenBranchState {
+        let bh = lock_recover(&self.branch.bankhash);
+        FrozenBranchState {
+            slot,
+            epoch: self.epoch_ctx().epoch,
+            capitalization: self.capitalization(),
+            block_height: self.block_height(),
+            recent_blockhashes: self.branch.recent_blockhashes.lock().unwrap().clone(),
+            sysvars: self.branch.sysvars.lock().unwrap().clone(),
+            accumulator: bh.accumulator.clone(),
+            bank_hashes: bh.bank_hashes.clone(),
+            vote_timestamps: bh.vote_timestamps.clone(),
+        }
+    }
+
+    fn install_branch_state(&self, state: FrozenBranchState) {
+        assert_eq!(state.epoch, self.epoch_ctx().epoch, "branch epoch changed");
+        self.set_slot(state.slot);
+        self.branch
+            .capitalization
+            .store(state.capitalization, Ordering::Relaxed);
+        self.branch
+            .block_height
+            .store(state.block_height, Ordering::Relaxed);
+        *lock_recover(&self.branch.recent_blockhashes) = state.recent_blockhashes;
+        *lock_recover(&self.branch.sysvars) = state.sysvars;
+        let mut bh = lock_recover(&self.branch.bankhash);
+        bh.accumulator = state.accumulator;
+        bh.bank_hashes = state.bank_hashes;
+        bh.vote_timestamps = state.vote_timestamps;
+    }
+
+    fn begin_speculative_from(
+        &self,
+        parent: Option<&RetainedExecution>,
+    ) -> Option<SpeculativeSnapshot> {
         {
             let scratch = self.active_scratch.lock().unwrap();
             assert!(
@@ -4670,42 +4852,68 @@ impl ReplayDriver {
             );
             assert!(!self.is_speculative(), "nested speculative execution");
         }
-        self.speculative.store(true, Ordering::Relaxed);
         let reward_active = !matches!(
             *self.branch.reward_status.lock().unwrap(),
             crate::rewards::RewardStatus::Inactive
         );
         if reward_active {
-            // Clear the window before refusing so canonical replay is untouched.
-            self.end_speculative_noop();
             return None;
         }
-        let (capitalization, block_height, recent_blockhashes, sysvars) = (
-            self.branch.capitalization.load(Ordering::Relaxed),
-            self.branch.block_height.load(Ordering::Relaxed),
-            self.branch.recent_blockhashes.lock().unwrap().clone(),
-            self.branch.sysvars.lock().unwrap().clone(),
+        let ec = self.epoch_ctx();
+        let state = self.capture_branch_state(self.current_slot());
+        let mut graph = ForkAncestry::new(parent.map_or(state.slot, |parent| parent.anchor.0));
+        graph.strict = true;
+        if let Some(parent) = parent {
+            for &(slot, ancestor) in &parent.ancestry {
+                graph.insert_edge(slot, ancestor);
+            }
+        }
+        let graph = SvmArc::new(SvmRwLock::new(graph));
+        let mut processor = TransactionBatchProcessor::new_uninitialized(state.slot, ec.epoch);
+        processor.program_runtime_environment = self
+            .processor
+            .read()
+            .unwrap()
+            .program_runtime_environment
+            .clone();
+        processor.set_execution_cost(
+            ComputeBudget::new_with_defaults(ec.svm_feature_set.raise_cpi_nesting_limit_to_8)
+                .to_cost(),
         );
-        let (accumulator, bank_hashes, vote_timestamps) = {
-            let bh = lock_recover(&self.branch.bankhash);
-            (
-                bh.accumulator.clone(),
-                bh.bank_hashes.clone(),
-                bh.vote_timestamps.clone(),
-            )
+        {
+            let mut cache = processor.global_program_cache.write().unwrap();
+            cache.latest_root_slot = parent.map_or(state.slot, |parent| parent.anchor.0);
+            cache.set_fork_graph(SvmArc::downgrade(&graph));
+        }
+        register_builtins(&processor, &ec.feature_set);
+        let cache = self
+            .ready_stakes_cache()
+            .expect("speculative execution requires the live stake cache");
+        match parent.and_then(|parent| parent.stakes.as_ref()) {
+            Some(delta) => cache.begin_speculative_from(delta),
+            None => cache.begin_speculative(),
+        }
+        let mut bh = lock_recover(&self.branch.bankhash);
+        let snapshot = SpeculativeSnapshot {
+            state,
+            processor: std::mem::replace(&mut *self.processor.write().unwrap(), processor),
+            fee_collector: bh.fee_collector,
+            signature_count: bh.signature_count,
+            touched: std::mem::take(&mut bh.touched),
+            slot_initial: std::mem::take(&mut bh.slot_initial),
+            slot_final: std::mem::take(&mut bh.slot_final),
+            cost_tracker: std::mem::take(&mut *self.branch.cost_tracker.lock().unwrap()),
+            actual_cost_tracker: std::mem::take(
+                &mut *self.branch.actual_cost_tracker.lock().unwrap(),
+            ),
+            actual_cost_exceeded: self.actual_cost_exceeded(),
+            vote_timestamp_ns: self.branch.vote_timestamp_ns.load(Ordering::Relaxed),
+            fatal_capture: self.fatal_capture.lock().unwrap().take(),
         };
-        self.ready_stakes_cache()
-            .expect("speculative execution requires the live stake cache")
-            .begin_speculative();
-        Some(SpeculativeSnapshot {
-            capitalization,
-            block_height,
-            recent_blockhashes,
-            sysvars,
-            accumulator,
-            bank_hashes,
-            vote_timestamps,
-        })
+        *self.active_fork_graph.lock().unwrap() = Some(graph);
+        *self.active_parent.lock().unwrap() = parent.map(|parent| parent.accounts.clone());
+        self.speculative.store(true, Ordering::Relaxed);
+        Some(snapshot)
     }
 
     fn end_speculative_noop(&self) {
@@ -4719,35 +4927,192 @@ impl ReplayDriver {
         self.speculative.store(false, Ordering::Relaxed);
     }
 
-    /// End the speculative window: drop the scratch (its delta is the
-    /// frozen bank's state — never promoted) and restore the snapshotted
-    /// branch state so the canonical chain continues byte-identically.
+    /// Restore canonical workspace immediately. A successful retained capture
+    /// already detached its scratch; failures discard the remaining private view.
     pub(crate) fn end_speculative(&self, snapshot: SpeculativeSnapshot) {
-        self.ready_stakes_cache()
-            .expect("speculative execution requires the live stake cache")
-            .end_speculative();
+        // Restore driver state even if a shared cache lock was poisoned. Such a
+        // fault is terminal, never downgraded to a dead speculative candidate.
+        let cache_restore = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.ready_stakes_cache()
+                .expect("speculative execution requires the live stake cache")
+                .end_speculative();
+        }));
         self.end_speculative_noop();
-        let SpeculativeSnapshot {
-            capitalization,
-            block_height,
-            recent_blockhashes,
-            sysvars,
-            accumulator,
-            bank_hashes,
-            vote_timestamps,
-        } = snapshot;
+        self.install_branch_state(snapshot.state);
+        *self
+            .processor
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.processor;
+        *lock_recover(&self.active_parent) = None;
+        *lock_recover(&self.active_fork_graph) = None;
+        *lock_recover(&self.branch.cost_tracker) = snapshot.cost_tracker;
+        *lock_recover(&self.branch.actual_cost_tracker) = snapshot.actual_cost_tracker;
         self.branch
-            .capitalization
-            .store(capitalization, Ordering::Relaxed);
+            .actual_cost_exceeded
+            .store(snapshot.actual_cost_exceeded, Ordering::Relaxed);
         self.branch
-            .block_height
-            .store(block_height, Ordering::Relaxed);
-        *self.branch.recent_blockhashes.lock().unwrap() = recent_blockhashes;
-        *self.branch.sysvars.lock().unwrap() = sysvars;
+            .vote_timestamp_ns
+            .store(snapshot.vote_timestamp_ns, Ordering::Relaxed);
+        *lock_recover(&self.fatal_capture) = snapshot.fatal_capture;
         let mut bh = lock_recover(&self.branch.bankhash);
-        bh.accumulator = accumulator;
-        bh.bank_hashes = bank_hashes;
-        bh.vote_timestamps = vote_timestamps;
+        bh.fee_collector = snapshot.fee_collector;
+        bh.signature_count = snapshot.signature_count;
+        bh.touched = snapshot.touched;
+        bh.slot_initial = snapshot.slot_initial;
+        bh.slot_final = snapshot.slot_final;
+        drop(bh);
+        if let Err(panic) = cache_restore {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    pub(crate) fn note_canonical_block(&self, metadata: CompletedSlotVersion, hash: Hash) {
+        assert!(!self.is_speculative());
+        assert_eq!((metadata.slot, hash), self.chain_head());
+        assert_eq!(metadata.slot, self.current_slot());
+        *self.canonical_block.lock().unwrap() = Some((metadata, hash));
+    }
+
+    pub(crate) fn retained_canonical_identity(&self) -> Option<(CompletedSlotVersion, Hash)> {
+        (*self.canonical_block.lock().unwrap()).filter(|(metadata, hash)| {
+            (metadata.slot, *hash) == self.chain_head() && metadata.slot == self.current_slot()
+        })
+    }
+
+    pub(crate) fn retained_canonical_parent(
+        &self,
+    ) -> Result<Option<Arc<RetainedExecution>>, OverlayError> {
+        let Some((metadata, hash)) = self.retained_canonical_identity() else {
+            return Ok(None);
+        };
+        let accounts =
+            crate::observer::FrozenAccountView::anchor(metadata.slot, self.store.pin_current()?)?;
+        let state = self.capture_branch_state(metadata.slot);
+        let charge = accounts
+            .anchor
+            .reserve_retained_bytes(self.retained_state_bytes(&state, None, 0))?;
+        Ok(Some(Arc::new(RetainedExecution {
+            metadata,
+            hash,
+            anchor: (metadata.slot, hash),
+            accounts,
+            state,
+            stakes: None,
+            ancestry: Vec::new(),
+            _charge: charge,
+        })))
+    }
+
+    fn retained_state_bytes(
+        &self,
+        state: &FrozenBranchState,
+        stakes: Option<&BranchStakesDelta>,
+        depth: usize,
+    ) -> u64 {
+        // Fixed rings occupy <1 MiB; additionally count original template payloads
+        // and deserialized state, map slack, stake payloads and actual ancestry.
+        (1u64 << 20)
+            .saturating_add(self.sysvar_template_bytes)
+            .saturating_add((state.bank_hashes.capacity() as u64).saturating_mul(128))
+            .saturating_add((state.vote_timestamps.capacity() as u64).saturating_mul(128))
+            .saturating_add(stakes.map_or(0, |delta| delta.retained_bytes() as u64))
+            .saturating_add((depth as u64).saturating_mul(64))
+    }
+
+    pub(crate) fn retained_parent_eligible(
+        &self,
+        parent: &RetainedExecution,
+        metadata: &CompletedSlotVersion,
+    ) -> bool {
+        parent.anchor == self.chain_head()
+            && parent.anchor.0 == self.current_slot()
+            && parent.accounts.anchor.is_current()
+            && metadata.parent_slot == parent.metadata.slot
+            && metadata.parent_block_id == parent.metadata.block_id
+            && parent.accounts.depth < crate::observer::MAX_BRANCH_DEPTH
+            && parent.state.epoch == self.epoch_ctx().epoch
+            && self.retained_slot_supported(metadata)
+    }
+
+    /// Metadata-only scope test, before allocating an anchor or deserializing
+    /// cached candidates' payloads again. Deployment may need the next epoch.
+    pub(crate) fn retained_slot_supported(&self, metadata: &CompletedSlotVersion) -> bool {
+        let epoch = self.epoch_ctx().epoch;
+        metadata.slot > metadata.parent_slot
+            && metadata.slot > self.current_slot()
+            && self.epoch_schedule.get_epoch(metadata.parent_slot) == epoch
+            && self
+                .epoch_schedule
+                .get_epoch(metadata.slot.saturating_add(DELAY_VISIBILITY_SLOT_OFFSET))
+                == epoch
+            && matches!(
+                *self.branch.reward_status.lock().unwrap(),
+                crate::rewards::RewardStatus::Inactive
+            )
+    }
+
+    /// The only production speculative entry point. The callback executes and
+    /// freezes through normal replay; every return/error/unwind restores canonical
+    /// state. Protocol validation errors are classified by the feed, not here.
+    pub(crate) fn with_retained_parent<T, E: From<OverlayError>>(
+        &self,
+        parent: &RetainedExecution,
+        metadata: CompletedSlotVersion,
+        replay: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<SpeculativeOutcome<T>>, E> {
+        self.store.check_flush_worker()?;
+        if !self.retained_parent_eligible(parent, &metadata) {
+            return Ok(None);
+        }
+        let Some(snapshot) = self.begin_speculative_from(Some(parent)) else {
+            return Ok(None);
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.install_branch_state(parent.state.clone());
+            let outcome = replay()?;
+            self.store.check_flush_worker()?;
+            let overcost = self.actual_cost_exceeded();
+            let bank =
+                if overcost {
+                    None
+                } else {
+                    let state = self.capture_branch_state(metadata.slot);
+                    let hash = *state
+                        .bank_hashes
+                        .get(&metadata.slot)
+                        .expect("retained bank was not frozen");
+                    let stakes = self.ready_stakes_cache().unwrap().capture_speculative();
+                    let mut ancestry = parent.ancestry.clone();
+                    ancestry.push((metadata.slot, metadata.parent_slot));
+                    let charge = parent.accounts.anchor.reserve_retained_bytes(
+                        self.retained_state_bytes(&state, Some(&stakes), ancestry.len()),
+                    )?;
+                    let scratch = self.active_scratch().expect("frozen bank has no scratch");
+                    assert_eq!(scratch.birth_slot(), metadata.slot);
+                    let accounts = scratch.take_frozen_view()?;
+                    self.active_scratch.lock().unwrap().take();
+                    Some(Arc::new(RetainedExecution {
+                        metadata,
+                        hash,
+                        anchor: parent.anchor,
+                        accounts,
+                        state,
+                        stakes: Some(stakes),
+                        ancestry,
+                        _charge: charge,
+                    }))
+                };
+            Ok(SpeculativeOutcome {
+                outcome,
+                bank,
+                overcost,
+            })
+        }));
+        self.end_speculative(snapshot);
+        match result {
+            Ok(result) => result.map(Some),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     /// The active scratch, if canonical replay is mid-slot. Shared with the
@@ -4756,11 +5121,8 @@ impl ReplayDriver {
         self.active_scratch.lock().unwrap().clone()
     }
 
-    /// Read an account through the view execution saw: the active scratch
-    /// first (this slot's writes shadow the committed view), falling
-    /// through to the overlay — the exact read semantics of the pre-scratch
-    /// hot tier. For finalize-time reads of accounts the slot may have
-    /// written (leader/collector fees, incinerator).
+    /// The active slot and its exact parent, or the canonical overlay outside a
+    /// retained window. Used by nonce checks, direct-write initials and freeze.
     fn active_view(
         &self,
         pubkey: &Pubkey,
@@ -4768,7 +5130,10 @@ impl ReplayDriver {
     ) -> bm_store::Result<Option<crate::overlay::OverlayAccount>> {
         match self.active_scratch() {
             Some(scratch) => scratch.get(pubkey, slot),
-            None => self.store.get(pubkey),
+            None => match self.active_parent.lock().unwrap().as_ref() {
+                Some(parent) => parent.get(pubkey),
+                None => self.store.get(pubkey),
+            },
         }
     }
 
@@ -4803,7 +5168,7 @@ impl ReplayDriver {
                     "scratch staging mode mismatch"
                 );
                 for (pubkey, account) in writes {
-                    scratch.stage_write(pubkey, account);
+                    scratch.try_stage_write(pubkey, account)?;
                 }
                 Ok(())
             }
@@ -4983,7 +5348,8 @@ impl ReplayDriver {
                 for pubkey in &need_capture {
                     prevs.push((
                         *pubkey,
-                        self.store.get(pubkey)?.map(|overlay| overlay.account),
+                        self.active_view(pubkey, slot)?
+                            .map(|overlay| overlay.account),
                     ));
                 }
                 let mut bh = lock_recover(&self.branch.bankhash);
@@ -5024,6 +5390,24 @@ impl ReplayDriver {
             .expect("frozen bank vote statistics require the live stake cache")
             .vote_accounts();
         crate::shadow::BankVoteLockouts::collect(slot, &accounts)
+    }
+
+    fn cached_vote_timestamps(&self) -> Option<HashMap<Pubkey, (Slot, UnixTimestamp)>> {
+        let cache = self.ready_stakes_cache()?;
+        let ec = self.epoch_ctx();
+        Some(
+            cache
+                .vote_accounts()
+                .into_iter()
+                .filter_map(|(key, (_, vote))| {
+                    if !ec.bank_stakes.stakes().contains_key(&key) {
+                        return None;
+                    }
+                    let last = vote.vote_state_view().last_timestamp();
+                    Some((key, (last.slot, last.timestamp)))
+                })
+                .collect(),
+        )
     }
 
     fn ready_stakes_cache(&self) -> Option<&ReplayStakesCache> {
@@ -5222,7 +5606,7 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// WS1: filter the resident vote-timestamp map to the accounts whose last vote
 /// is within the epoch window, for the stake-weighted Clock estimate. Pure
 /// in-RAM (no store reads) — the resident map (`BankHashState::vote_timestamps`)
-/// is kept byte-identical to a fresh store scan by `update_vote_timestamp`.
+/// is refreshed from the installed live vote cache by `cached_vote_timestamps`.
 /// Iterating the frozen staked set is byte-identical to agave: an unstaked vote
 /// account contributes zero weight and cannot move the stake-weighted median.
 fn gather_recent_timestamps(
@@ -6473,6 +6857,277 @@ mod tests {
     }
 
     #[test]
+    fn retained_scope_restores_workspace_on_success_error_panic_cost_and_budget_failure() {
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        driver.prepare_slot(2, 1).unwrap();
+        let hash = driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+        let metadata = CompletedSlotVersion {
+            slot: 2,
+            parent_slot: 1,
+            version_tag: Hash::new_unique(),
+            parent_block_id: Hash::new_unique(),
+            block_id: Hash::new_unique(),
+        };
+        driver.note_canonical_block(metadata, hash);
+        let parent = driver.retained_canonical_parent().unwrap().unwrap();
+        let candidate = CompletedSlotVersion {
+            slot: 3,
+            parent_slot: 2,
+            parent_block_id: metadata.block_id,
+            version_tag: Hash::new_unique(),
+            block_id: Hash::new_unique(),
+        };
+        driver.record_fatal_tx(FatalTxCapture {
+            slot: 2,
+            entry_index: 0,
+            signature: None,
+            error: "canonical".into(),
+            tx_bytes: vec![],
+            referenced_tables: vec![],
+        });
+        let before = driver.shutdown_checkpoint(2);
+        let before_cost = format!("{:?}", driver.branch.cost_tracker.lock().unwrap());
+        let before_actual_cost = format!("{:?}", driver.branch.actual_cost_tracker.lock().unwrap());
+        let before_processor_sysvars =
+            format!("{:?}", driver.processor.read().unwrap().sysvar_cache());
+        let program_cache = driver
+            .processor
+            .read()
+            .unwrap()
+            .global_program_cache
+            .clone();
+        let epoch_preparation = driver
+            .processor
+            .read()
+            .unwrap()
+            .epoch_boundary_preparation
+            .clone();
+        let before_workspace = {
+            let bh = lock_recover(&driver.branch.bankhash);
+            (
+                bh.signature_count,
+                bh.fee_collector.deposit_and_burn(),
+                bh.touched.clone(),
+                bh.slot_initial.clone(),
+                bh.slot_final.clone(),
+            )
+        };
+        for exit in 0..6 {
+            let mut exhaustion = if exit == 4 {
+                Some(
+                    driver
+                        .store
+                        .reserve_retained_bytes(
+                            crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes(),
+                        )
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                driver.with_retained_parent(&parent, candidate, || -> Result<(), OverlayError> {
+                    driver.prepare_slot(3, 2)?;
+                    assert!(!Arc::ptr_eq(
+                        &program_cache,
+                        &driver.processor.read().unwrap().global_program_cache
+                    ));
+                    driver.apply_writes(
+                        3,
+                        vec![(
+                            Pubkey::new_unique(),
+                            test_stake_account(Pubkey::new_unique()),
+                        )],
+                        None,
+                    )?;
+                    assert_eq!(cache.stake_account_count(), 1);
+                    driver.record_fatal_tx(FatalTxCapture {
+                        slot: 3,
+                        entry_index: 0,
+                        signature: None,
+                        error: "candidate".into(),
+                        tx_bytes: vec![],
+                        referenced_tables: vec![],
+                    });
+                    if exit == 1 {
+                        return Err(OverlayError::FlushFailed("injected shared fault".into()));
+                    }
+                    if exit == 2 {
+                        panic!("injected candidate invariant");
+                    }
+                    driver.finalize_slot(3, 2, Hash::new_unique(), &pool)?;
+                    if exit == 3 {
+                        driver
+                            .branch
+                            .actual_cost_exceeded
+                            .store(true, Ordering::Relaxed);
+                    }
+                    if exit == 5 {
+                        exhaustion = Some(driver.store.reserve_retained_bytes(
+                            crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes(),
+                        )?);
+                    }
+                    Ok(())
+                })
+            }));
+            match (exit, result) {
+                (0, Ok(Ok(Some(result)))) => {
+                    assert!(result.bank.is_some());
+                    assert!(!result.overcost);
+                }
+                (3, Ok(Ok(Some(result)))) => {
+                    assert!(result.bank.is_none());
+                    assert!(result.overcost);
+                }
+                (1, Ok(Err(OverlayError::FlushFailed(_)))) | (2, Err(_)) => {}
+                (4 | 5, Ok(Err(OverlayError::RetentionExceeded { .. }))) => {}
+                _ => panic!("unexpected retained exit {exit}"),
+            }
+            drop(exhaustion);
+            let after = driver.shutdown_checkpoint(2);
+            assert_eq!(after.lt_hash, before.lt_hash);
+            assert_eq!(after.bank_hashes, before.bank_hashes);
+            assert_eq!(after.recent_blockhashes, before.recent_blockhashes);
+            assert_eq!(after.running_state, before.running_state);
+            assert_eq!(after.sections, before.sections);
+            assert_eq!(driver.current_slot(), 2);
+            assert_eq!(cache.stake_account_count(), 0);
+            assert!(!driver.actual_cost_exceeded());
+            assert!(!driver.is_speculative());
+            assert!(driver.active_scratch().is_none());
+            assert!(driver.active_parent.lock().unwrap().is_none());
+            assert!(driver.replay_started.load(Ordering::Acquire));
+            assert_eq!(
+                driver.fatal_capture.lock().unwrap().as_ref().unwrap().error,
+                "canonical"
+            );
+            assert_eq!(
+                before_cost,
+                format!("{:?}", driver.branch.cost_tracker.lock().unwrap())
+            );
+            assert_eq!(
+                before_actual_cost,
+                format!("{:?}", driver.branch.actual_cost_tracker.lock().unwrap())
+            );
+            assert_eq!(
+                before_processor_sysvars,
+                format!("{:?}", driver.processor.read().unwrap().sysvar_cache())
+            );
+            assert!(Arc::ptr_eq(
+                &program_cache,
+                &driver.processor.read().unwrap().global_program_cache
+            ));
+            assert!(Arc::ptr_eq(
+                &epoch_preparation,
+                &driver.processor.read().unwrap().epoch_boundary_preparation
+            ));
+            let bh = lock_recover(&driver.branch.bankhash);
+            assert_eq!(
+                (
+                    bh.signature_count,
+                    bh.fee_collector.deposit_and_burn(),
+                    bh.touched.clone(),
+                    bh.slot_initial.clone(),
+                    bh.slot_final.clone()
+                ),
+                before_workspace
+            );
+        }
+        let mut wrong_parent = candidate;
+        wrong_parent.parent_block_id = Hash::new_unique();
+        assert!(!driver.retained_parent_eligible(&parent, &wrong_parent));
+        let mut cross_epoch = candidate;
+        cross_epoch.slot = driver.epoch_schedule.get_first_slot_in_epoch(1);
+        assert!(!driver.retained_parent_eligible(&parent, &cross_epoch));
+        cross_epoch.slot -= 1;
+        assert!(
+            !driver.retained_parent_eligible(&parent, &cross_epoch),
+            "unknown next-epoch deployment environment"
+        );
+        *driver.branch.reward_status.lock().unwrap() =
+            crate::rewards::RewardStatus::Active(crate::rewards::ActiveRewards {
+                distribution_starting_block_height: 4,
+                parent_blockhash: Hash::new_unique(),
+                num_partitions: 1,
+                all_stake_rewards: vec![],
+                partitions: None,
+                total_points: 1,
+                total_rewards: 1,
+                distributed_rewards: 0,
+            });
+        assert!(!driver.retained_parent_eligible(&parent, &candidate));
+        assert!(
+            driver
+                .with_retained_parent(&parent, candidate, || -> Result<(), OverlayError> {
+                    panic!("active rewards entered speculation");
+                })
+                .unwrap()
+                .is_none()
+        );
+        *driver.branch.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+        drop(parent);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fee_deposit_to_incinerator_is_visible_before_freeze_burn() {
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let vote = Pubkey::new_unique();
+        {
+            let mut epoch = driver.epoch.write().unwrap();
+            let ec = Arc::get_mut(&mut *epoch).unwrap();
+            Arc::make_mut(&mut ec.feature_set)
+                .activate(&agave_feature_set::custom_commission_collector::id(), 0);
+            assert!(
+                ec.block_revenue_collectors
+                    .set(Arc::new(HashMap::from([(vote, Some(incinerator::id()))])))
+                    .is_ok()
+            );
+        }
+        Arc::make_mut(&mut lock_recover(&driver.branch.bankhash).leaders).insert(
+            2,
+            SlotLeader {
+                id: Pubkey::new_unique(),
+                vote_address: vote,
+            },
+        );
+        driver
+            .branch
+            .capitalization
+            .store(100_000, Ordering::Relaxed);
+        driver.prepare_slot(2, 1).unwrap();
+        let before = driver.capitalization(); // prepare may create LastRestartSlot
+        lock_recover(&driver.branch.bankhash)
+            .fee_collector
+            .accumulate(&FeeDetails::new(10_000, 2_000));
+        driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        assert_eq!(driver.capitalization(), before - 12_000);
+        assert!(driver.active_view(&incinerator::id(), 2).unwrap().is_none());
+        driver.promote_scratch(2).unwrap();
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn finalize_stashes_net_changed_write_set_for_the_bridge() {
         let (driver, _cache, _worker, _dir) = stake_cache_test_driver();
         let pool = rayon::ThreadPoolBuilder::new()
@@ -7018,6 +7673,7 @@ mod tests {
                             signature_count: 0,
                             fee: FeeDetails::new(0, 0),
                             successful_tx_indices: vec![0, 1],
+                            program_updates: Vec::new(),
                             stake_cache_updates: vec![
                                 (
                                     voter,
@@ -7116,6 +7772,7 @@ mod tests {
                     fee: FeeDetails::new(0, 0),
                     successful_tx_indices: Vec::new(),
                     stake_cache_updates: Vec::new(),
+                    program_updates: Vec::new(),
                     check_ns: 0,
                     svm_ns: 0,
                     load_ns: 0,

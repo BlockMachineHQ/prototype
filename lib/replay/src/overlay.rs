@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::str::FromStr as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{Builder, JoinHandle};
 
 use ::metrics::counter;
@@ -21,6 +21,9 @@ use crate::read_cache::ReadCache;
 /// account changes.
 const FLUSH_QUEUE_CAPACITY: usize = 64;
 
+/// Shared, conservative retained-account budget, not a full-process RSS bound.
+pub const MAX_RETAINED_BYTES: u64 = 8 << 30;
+
 #[derive(Debug, Error)]
 pub enum OverlayError {
     #[error(transparent)]
@@ -29,9 +32,83 @@ pub enum OverlayError {
     FlushStopped,
     #[error("flush worker failed: {0}")]
     FlushFailed(String),
+    #[error("retained account budget exceeded: requested {requested}, used {used}, limit {limit}")]
+    RetentionExceeded {
+        requested: u64,
+        used: u64,
+        limit: u64,
+    },
 }
 
 type Result<T> = std::result::Result<T, OverlayError>;
+
+#[derive(Debug)]
+struct RetainedBudget {
+    used: AtomicU64,
+    limit: u64,
+}
+
+impl Default for RetainedBudget {
+    fn default() -> Self {
+        Self {
+            used: AtomicU64::new(0),
+            limit: MAX_RETAINED_BYTES,
+        }
+    }
+}
+
+impl RetainedBudget {
+    fn reserve(self: &Arc<Self>, bytes: u64) -> Result<RetainedCharge> {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes).filter(|&next| next <= self.limit)
+            })
+            .map_err(|used| OverlayError::RetentionExceeded {
+                requested: bytes,
+                used,
+                limit: self.limit,
+            })?;
+        Ok(RetainedCharge(Arc::new(RetainedReservation {
+            budget: self.clone(),
+            bytes,
+        })))
+    }
+}
+
+/// Sender-free RAII reservation. Clones share one charge until the last drops.
+/// Keep this with the retained allocation, not with each bank referencing it.
+#[derive(Clone, Debug)]
+pub struct RetainedCharge(Arc<RetainedReservation>);
+
+#[derive(Debug)]
+struct RetainedReservation {
+    budget: Arc<RetainedBudget>,
+    bytes: u64,
+}
+
+impl RetainedCharge {
+    pub fn bytes(&self) -> u64 {
+        self.0.bytes
+    }
+}
+
+impl Drop for RetainedReservation {
+    fn drop(&mut self) {
+        // Never acquire overlay locks here: the last owner can drop under hot.
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// Conservative per-key retention estimate, including deletes/absence, account
+/// headers, allocation headers and small-map capacity slack. Distinct retained
+/// objects may overcount shared data; this deliberately is not an RSS census.
+pub(crate) fn retained_account_bytes(account: Option<&AccountSharedData>) -> u64 {
+    let metadata = 4 * (size_of::<(Pubkey, Option<OverlayAccount>, RetainedCharge)>() + 1)
+        + size_of::<RetainedReservation>()
+        + size_of::<Vec<u8>>()
+        + 4 * size_of::<usize>();
+    (metadata as u64).saturating_add(account.map_or(0, |account| account.capacity() as u64))
+}
 
 #[derive(Clone)]
 pub struct OverlayAccount {
@@ -46,6 +123,8 @@ pub enum OverlayAccountLocation {
     /// Resolved from the active slot's speculative scratch (canonical
     /// replay's private write view), never from the overlay itself.
     Scratch,
+    /// Historical canonical value (or saved absence) retained by a RAM pin.
+    PinnedPreimage,
     ReadCache,
     Delta,
     DeltaTombstone,
@@ -82,6 +161,7 @@ pub struct OverlayFlushWorker {
 struct OverlayInner {
     base: Arc<AccountsStore>,
     writes: RwLock<HotState>,
+    retained: Arc<RetainedBudget>,
     /// Per-slot net write-sets, accumulated across every `stage_commit`
     /// (prepare-sysvars + per-entry commits + finalize fees) and drained
     /// one-per-slot by `seal_slot` at root application. Slot-granular
@@ -168,13 +248,40 @@ enum HotEntry {
     },
 }
 
-/// Account changes that have not yet reached the canonical delta. Flushed values
-/// are handed directly to the read cache and removed, so this map is bounded by
-/// the current slot plus the store writer's queue rather than a second durable
-/// account cache.
+/// Account changes not yet handed off to the canonical delta. Unsealed root-lag
+/// state can outlive the bounded flush queue; pins retain their own history.
 #[derive(Default)]
 struct HotState {
     entries: HashMap<Pubkey, HotEntry>,
+    generation: u64,
+    // Keep registration/header bytes charged until lazy weak-reference reaping.
+    anchors: Vec<(Weak<SnapshotAnchor>, RetainedCharge)>,
+}
+
+struct SnapshotAnchor {
+    generation: u64,
+    preimages: Mutex<HashMap<Pubkey, PinnedEntry>>,
+}
+
+struct PinnedEntry {
+    saved: Arc<SavedPreimage>,
+    _charge: RetainedCharge,
+}
+
+struct SavedPreimage {
+    value: Option<OverlayAccount>,
+    _charge: RetainedCharge,
+}
+
+/// An immutable view of the canonical accounts at registration, without a full
+/// snapshot or a flush sender. Descendants may share this handle. Callers must
+/// rotate/drop old anchors as roots advance; retained history is budgeted, not
+/// automatically evicted. Direct AccountsStore account mutations bypass pins
+/// and are unsupported after registration.
+#[derive(Clone)]
+pub struct PinnedOverlayReader {
+    inner: Arc<OverlayInner>,
+    anchor: Arc<SnapshotAnchor>,
 }
 
 /// Sender-free overlay reader (see [`OverlayStore::read_handle`]).
@@ -191,6 +298,17 @@ impl OverlayInner {
         // base read can refill the cache after promotion and flush have installed
         // a newer value (or deleted the account), resurrecting stale state.
         let hot = self.writes.read().unwrap();
+        self.resolve_with_hot(&hot, pubkey, true)
+    }
+
+    /// Caller keeps hot read/write locked through resolution, even without W2.
+    /// Never re-lock hot here (in particular when called by stage preflight).
+    fn resolve_with_hot(
+        &self,
+        hot: &HotState,
+        pubkey: &Pubkey,
+        refill: bool,
+    ) -> StoreResult<(Option<OverlayAccount>, OverlayAccountLocation)> {
         if let Some(entry) = hot.entries.get(pubkey).cloned() {
             self.read_stats.get_hot.fetch_add(1, Ordering::Relaxed);
             return Ok(match entry {
@@ -199,33 +317,81 @@ impl OverlayInner {
             });
         }
         self.read_stats.get_base.fetch_add(1, Ordering::Relaxed);
-        if let Some(cache) = &self.read_cache {
-            if let Some((account, slot)) = cache.load(pubkey) {
-                return Ok((
-                    Some(OverlayAccount { account, slot }),
-                    OverlayAccountLocation::ReadCache,
-                ));
-            }
-            return self.base.get_with_location(pubkey).map(|(view, location)| {
-                let overlay = view.map(|view| {
-                    let overlay = account_from_view(view);
-                    #[cfg(test)]
-                    tests::BEFORE_CACHE_FILL.with(|hook| {
-                        if let Some(hook) = hook.borrow_mut().take() {
-                            hook();
-                        }
-                    });
-                    cache.store(*pubkey, overlay.account.clone(), overlay.slot);
-                    overlay
-                });
-                (overlay, overlay_location(location))
-            });
+        if let Some(cache) = &self.read_cache
+            && let Some((account, slot)) = cache.load(pubkey)
+        {
+            return Ok((
+                Some(OverlayAccount { account, slot }),
+                OverlayAccountLocation::ReadCache,
+            ));
         }
-        drop(hot);
         self.base.get_with_location(pubkey).map(|(view, location)| {
             let overlay = view.map(account_from_view);
+            #[cfg(test)]
+            tests::AFTER_BASE_READ.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+            if refill && let (Some(cache), Some(overlay)) = (&self.read_cache, &overlay) {
+                #[cfg(test)]
+                tests::BEFORE_CACHE_FILL.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().take() {
+                        hook();
+                    }
+                });
+                cache.store(*pubkey, overlay.account.clone(), overlay.slot);
+            }
             (overlay, overlay_location(location))
         })
+    }
+}
+
+impl PinnedOverlayReader {
+    /// Preserve the complete account and its original modification slot. A
+    /// saved absence terminates lookup; it never falls through to newer state.
+    pub fn get(&self, pubkey: &Pubkey) -> StoreResult<Option<OverlayAccount>> {
+        self.get_with_location(pubkey).map(|(account, _)| account)
+    }
+
+    pub fn get_with_location(
+        &self,
+        pubkey: &Pubkey,
+    ) -> StoreResult<(Option<OverlayAccount>, OverlayAccountLocation)> {
+        // Lock order is hot -> anchor. Release anchor before the cache/base
+        // lookup, but retain hot so a miss cannot cross canonical staging.
+        let hot = self.inner.writes.read().unwrap();
+        if let Some(entry) = self.anchor.preimages.lock().unwrap().get(pubkey) {
+            return Ok((
+                entry.saved.value.clone(),
+                OverlayAccountLocation::PinnedPreimage,
+            ));
+        }
+        #[cfg(test)]
+        tests::BEFORE_PIN_FALLBACK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        self.inner.resolve_with_hot(&hot, pubkey, true)
+    }
+
+    /// Point-in-time check of staging generation, not bank identity or an
+    /// authorization to race a later stage. Every successful stage, including
+    /// an empty batch, advances generation; failed stages and flushes do not.
+    pub fn is_current(&self) -> bool {
+        self.inner.writes.read().unwrap().generation == self.anchor.generation
+    }
+
+    /// Same shared pool and lifetime contract as
+    /// [`OverlayStore::reserve_retained_bytes`], without retaining a sender.
+    pub fn reserve_retained_bytes(&self, bytes: u64) -> Result<RetainedCharge> {
+        self.inner.retained.reserve(bytes)
+    }
+
+    /// Shared pool usage; see [`OverlayStore::retained_bytes`] for exclusions.
+    pub fn retained_bytes(&self) -> u64 {
+        self.inner.retained.used.load(Ordering::Acquire)
     }
 }
 
@@ -290,6 +456,7 @@ impl OverlayStore {
         let inner = Arc::new(OverlayInner {
             base,
             writes: RwLock::new(HotState::default()),
+            retained: Arc::new(RetainedBudget::default()),
             pending: Mutex::new(BTreeMap::new()),
             sealed_floor: AtomicU64::new(0),
             flush_failed: AtomicBool::new(false),
@@ -332,6 +499,55 @@ impl OverlayStore {
         OverlayReader {
             inner: Arc::clone(&self.inner),
         }
+    }
+
+    /// Pin the current account view, not an arbitrary historical slot. The
+    /// coordinator must call at the desired canonical bank boundary. Pins in
+    /// the same staging generation share one empty-on-registration anchor.
+    pub fn pin_current(&self) -> Result<PinnedOverlayReader> {
+        self.check_flush_error()?;
+        let mut hot = self.inner.writes.write().unwrap();
+        hot.anchors.retain(|(anchor, _)| anchor.strong_count() != 0);
+        let capacity = hot.anchors.len().saturating_mul(2);
+        hot.anchors.shrink_to(capacity);
+        let current = hot
+            .anchors
+            .last()
+            .and_then(|(anchor, _)| anchor.upgrade())
+            .filter(|anchor| anchor.generation == hot.generation);
+        let anchor = match current {
+            Some(anchor) => anchor,
+            None => {
+                let bytes = size_of::<SnapshotAnchor>()
+                    + 4 * size_of::<(Weak<SnapshotAnchor>, RetainedCharge)>()
+                    + size_of::<RetainedReservation>()
+                    + 4 * size_of::<usize>();
+                let charge = self.reserve_retained_bytes(bytes as u64)?;
+                let anchor = Arc::new(SnapshotAnchor {
+                    generation: hot.generation,
+                    preimages: Mutex::new(HashMap::new()),
+                });
+                hot.anchors.push((Arc::downgrade(&anchor), charge));
+                anchor
+            }
+        };
+        Ok(PinnedOverlayReader {
+            inner: self.inner.clone(),
+            anchor,
+        })
+    }
+
+    /// Reserve from the same conservative 8-GiB pool as pin history. Callers
+    /// retaining frozen deltas must include their metadata and own the charge
+    /// for the allocation's lifetime. No eviction/recovery is performed here.
+    pub fn reserve_retained_bytes(&self, bytes: u64) -> Result<RetainedCharge> {
+        self.inner.retained.reserve(bytes)
+    }
+
+    /// Charged retained bytes, including dead weak registrations until reaped.
+    /// Excludes ordinary hot/pending/W2 state and transient read/flush buffers.
+    pub fn retained_bytes(&self) -> u64 {
+        self.inner.retained.used.load(Ordering::Acquire)
     }
 
     /// One account's full view state through every tier (blocker-3
@@ -454,6 +670,10 @@ impl OverlayStore {
     /// deferred to `seal_slot`: nothing is sent to the flush worker here, so a
     /// slot lands as exactly one atomic `commit_slot`. A zero-lamport write is a
     /// delete (the only way an account is removed during replay).
+    /// Pin preimage reads and budget reservations finish before canonical
+    /// mutation. A returned error leaves hot/pending values, W2 contents and
+    /// staging generation unchanged; the caller remains responsible for fatal
+    /// handling rather than retrying a consumed canonical scratch.
     pub fn stage_commit(&self, slot: Slot, writes: Vec<(Pubkey, AccountSharedData)>) -> Result<()> {
         self.check_flush_error()?;
 
@@ -468,9 +688,75 @@ impl OverlayStore {
             );
         }
         let mut pending = self.inner.pending.lock().unwrap();
-        let pending_slot = pending.entry(slot).or_default();
-
         let mut hot = self.inner.writes.write().unwrap();
+        let next_generation = hot
+            .generation
+            .checked_add(1)
+            .expect("staging generation overflow");
+        if !hot.anchors.is_empty() {
+            let mut anchors = Vec::new();
+            hot.anchors.retain(|(anchor, _)| {
+                if let Some(anchor) = anchor.upgrade() {
+                    anchors.push(anchor);
+                    true
+                } else {
+                    false
+                }
+            });
+            let capacity = hot.anchors.len().saturating_mul(2);
+            hot.anchors.shrink_to(capacity);
+            if !anchors.is_empty() {
+                // Preflight ALL reads/reservations before changing canonical
+                // hot/pending/cache state or any anchor. Failed plans refund on
+                // drop. Lock order: pending -> hot -> one anchor (or cache/base).
+                let mut seen = HashSet::new();
+                let mut captures = Vec::new();
+                for (pubkey, _) in &writes {
+                    if !seen.insert(*pubkey) {
+                        continue;
+                    }
+                    let mut saved: Option<Arc<SavedPreimage>> = None;
+                    for (index, anchor) in anchors.iter().enumerate() {
+                        if anchor.preimages.lock().unwrap().contains_key(pubkey) {
+                            continue;
+                        }
+                        let saved = match &saved {
+                            Some(saved) => saved.clone(),
+                            None => {
+                                let value = self.inner.resolve_with_hot(&hot, pubkey, false)?.0;
+                                let charge =
+                                    self.reserve_retained_bytes(retained_account_bytes(
+                                        value.as_ref().map(|value| &value.account),
+                                    ))?;
+                                let captured = Arc::new(SavedPreimage {
+                                    value,
+                                    _charge: charge,
+                                });
+                                saved = Some(captured.clone());
+                                captured
+                            }
+                        };
+                        let charge = self.reserve_retained_bytes(retained_account_bytes(None))?;
+                        captures.push((
+                            index,
+                            *pubkey,
+                            PinnedEntry {
+                                saved,
+                                _charge: charge,
+                            },
+                        ));
+                    }
+                }
+                for (index, pubkey, entry) in captures {
+                    anchors[index]
+                        .preimages
+                        .lock()
+                        .unwrap()
+                        .insert(pubkey, entry);
+                }
+            }
+        }
+        let pending_slot = pending.entry(slot).or_default();
         for (pubkey, account) in writes {
             // W2: invalidate the base read cache the instant an account is
             // written. While its hot entry lives, reads are served from `hot`
@@ -502,10 +788,17 @@ impl OverlayStore {
                 entry
             };
             hot.entries.insert(pubkey, new_entry);
+            #[cfg(test)]
+            tests::AFTER_STAGE_WRITE.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
             if traced_delete {
                 tracing::warn!(slot, %pubkey, action = "DELETE", "TRACE stage_commit");
             }
         }
+        hot.generation = next_generation;
         Ok(())
     }
 
@@ -623,8 +916,9 @@ impl OverlayStore {
         self.inner.writes.read().unwrap().entries.len()
     }
 
-    /// Read-only access to the immutable base store — used by the fatal
-    /// evidence capture to scan the durable delta.
+    /// Underlying single-version store for durability/fatal diagnostics. Direct
+    /// account mutation bypasses cache/pin invariants; replay must stage/seal
+    /// through this overlay rather than calling `AccountsStore::commit_slot`.
     pub fn base(&self) -> &Arc<AccountsStore> {
         &self.inner.base
     }
@@ -865,8 +1159,567 @@ mod tests {
     thread_local! {
         pub(super) static BEFORE_CACHE_FILL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        pub(super) static AFTER_BASE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+        pub(super) static BEFORE_PIN_FALLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+        pub(super) static AFTER_STAGE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
         pub(super) static AFTER_BARRIER_QUEUED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    fn test_account(lamports: u64, data: &[u8]) -> AccountSharedData {
+        AccountSharedData::from(solana_account::Account {
+            lamports,
+            data: data.to_vec(),
+            owner: Pubkey::new_unique(),
+            executable: true,
+            rent_epoch: 17,
+        })
+    }
+
+    // The store's base_round_trip_through_landed_appendvec fixture, reduced to
+    // supplied keys. An invalid index offset injects a read error before staging.
+    fn landed_base(
+        accounts: &[(Pubkey, AccountSharedData)],
+        corrupt: Option<Pubkey>,
+    ) -> (Arc<AccountsStore>, std::path::PathBuf) {
+        let dir = temp_store_dir();
+        let accounts_dir = bm_store::accounts_dir(&dir).unwrap();
+        let mut av = Vec::new();
+        let mut shards: BTreeMap<u8, Vec<bm_store::IndexEntry>> = BTreeMap::new();
+        for (key, account) in accounts {
+            let offset = av.len() as u64;
+            av.extend_from_slice(&0u64.to_le_bytes());
+            av.extend_from_slice(&(account.data().len() as u64).to_le_bytes());
+            av.extend_from_slice(key.as_ref());
+            av.extend_from_slice(&account.lamports().to_le_bytes());
+            av.extend_from_slice(&account.rent_epoch().to_le_bytes());
+            av.extend_from_slice(account.owner().as_ref());
+            av.push(u8::from(account.executable()));
+            av.extend_from_slice(&[0; 7 + 32]);
+            av.extend_from_slice(account.data());
+            av.resize(av.len().next_multiple_of(8), 0);
+            shards
+                .entry(key.as_ref()[0])
+                .or_default()
+                .push(bm_store::IndexEntry {
+                    pubkey: key.to_bytes(),
+                    av_index: 0,
+                    _pad: 0,
+                    offset: if corrupt == Some(*key) {
+                        u64::MAX
+                    } else {
+                        offset
+                    },
+                });
+        }
+        std::fs::write(accounts_dir.join("100.0"), av).unwrap();
+        for (shard, mut entries) in shards {
+            entries.sort_by_key(|entry| entry.pubkey);
+            bm_store::write_base_shard_index(&dir, shard, &entries).unwrap();
+        }
+        bm_store::write_base_registry(&dir, &["100.0".to_owned()]).unwrap();
+        bm_store::write_bootstrap_meta(&dir, 100).unwrap();
+        (Arc::new(AccountsStore::open(&dir).unwrap()), dir)
+    }
+
+    fn assert_account(
+        actual: Option<OverlayAccount>,
+        expected: Option<(&AccountSharedData, Slot)>,
+    ) {
+        assert_eq!(
+            actual.map(|value| (value.account, value.slot)),
+            expected.map(|(account, slot)| (account.clone(), slot)),
+        );
+    }
+
+    #[test]
+    fn pinned_unread_base_values_and_absence_survive_flush_and_recreation() {
+        for cache_bytes in [0, 1 << 20] {
+            let written = Pubkey::new_unique();
+            let deleted = Pubkey::new_unique();
+            let created = Pubkey::new_unique();
+            let unchanged = Pubkey::new_unique();
+            let old = test_account(10, b"snapshot value");
+            let new = test_account(20, b"canonical value");
+            let (base, dir) = landed_base(
+                &[
+                    (written, old.clone()),
+                    (deleted, old.clone()),
+                    (unchanged, old.clone()),
+                ],
+                None,
+            );
+            let (mut overlay, rx) = overlay_without_worker(base.clone());
+            Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
+                (cache_bytes != 0).then(|| ReadCache::new(cache_bytes));
+            let pin = overlay.pin_current().unwrap();
+            assert!(pin.anchor.preimages.lock().unwrap().is_empty());
+            overlay
+                .stage_commit(
+                    101,
+                    vec![
+                        (written, new.clone()),
+                        (deleted, AccountSharedData::default()),
+                        (created, new.clone()),
+                    ],
+                )
+                .unwrap();
+            assert!(!pin.is_current());
+            overlay.seal_slot(101).unwrap();
+            flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+
+            // None of these keys was read through the pin before advancement.
+            for key in [written, deleted] {
+                let (value, location) = pin.get_with_location(&key).unwrap();
+                assert_account(value, Some((&old, 100)));
+                assert_eq!(location, OverlayAccountLocation::PinnedPreimage);
+            }
+            assert!(pin.get(&created).unwrap().is_none());
+            assert_account(pin.get(&unchanged).unwrap(), Some((&old, 100)));
+            assert_account(overlay.get(&written).unwrap(), Some((&new, 101)));
+            assert!(overlay.get(&deleted).unwrap().is_none());
+            assert_account(overlay.get(&created).unwrap(), Some((&new, 101)));
+            assert_eq!(
+                base.get_with_location(&deleted).unwrap().1,
+                AccountLocation::DeltaTombstone
+            );
+
+            let after_delete = overlay.pin_current().unwrap();
+            overlay
+                .stage_commit(
+                    102,
+                    vec![
+                        (deleted, new.clone()),
+                        (created, AccountSharedData::default()),
+                    ],
+                )
+                .unwrap();
+            overlay.seal_slot(102).unwrap();
+            flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+            assert!(after_delete.get(&deleted).unwrap().is_none());
+            assert_account(after_delete.get(&created).unwrap(), Some((&new, 101)));
+            assert_account(pin.get(&deleted).unwrap(), Some((&old, 100)));
+            assert!(pin.get(&created).unwrap().is_none());
+            assert_eq!(
+                base.get_with_location(&created).unwrap().1,
+                AccountLocation::Absent
+            );
+            // Historical reads never seed W2 with a preimage.
+            assert_account(overlay.get(&deleted).unwrap(), Some((&new, 102)));
+            assert!(overlay.get(&created).unwrap().is_none());
+            drop(after_delete);
+            drop(pin);
+            drop(overlay);
+            drop(rx);
+            drop(base);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn pins_share_captures_and_keep_first_value_across_generations_and_old_flushes() {
+        for cache_bytes in [0, 1 << 20] {
+            let dir = temp_store_dir();
+            let base = Arc::new(AccountsStore::open(&dir).unwrap());
+            let (mut overlay, rx) = overlay_without_worker(base.clone());
+            Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
+                (cache_bytes != 0).then(|| ReadCache::new(cache_bytes));
+            let key = Pubkey::new_unique();
+            let old = test_account(1, b"hot original");
+            let intermediate = test_account(2, b"intermediate");
+            let new = test_account(3, b"final");
+            overlay.stage_commit(1, vec![(key, old.clone())]).unwrap();
+            let a = overlay.pin_current().unwrap();
+            overlay.stage_commit(2, Vec::new()).unwrap();
+            let b = overlay.pin_current().unwrap();
+            assert!(!a.is_current());
+            assert!(b.is_current());
+            overlay
+                .stage_commit(3, vec![(key, intermediate), (key, new.clone())])
+                .unwrap();
+            {
+                let a_entries = a.anchor.preimages.lock().unwrap();
+                let b_entries = b.anchor.preimages.lock().unwrap();
+                assert_eq!(a_entries.len(), 1);
+                assert_eq!(b_entries.len(), 1);
+                assert!(Arc::ptr_eq(&a_entries[&key].saved, &b_entries[&key].saved));
+                assert!(
+                    Arc::ptr_eq(
+                        &a_entries[&key]
+                            .saved
+                            .value
+                            .as_ref()
+                            .unwrap()
+                            .account
+                            .data_clone(),
+                        &old.data_clone(),
+                    ),
+                    "capture must not copy hot account data"
+                );
+            }
+            for slot in 1..=3 {
+                overlay.seal_slot(slot).unwrap();
+                flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+                assert_account(overlay.get(&key).unwrap(), Some((&new, 3)));
+                assert_account(a.get(&key).unwrap(), Some((&old, 1)));
+            }
+            assert!(overlay.is_empty());
+            let c = overlay.pin_current().unwrap();
+            overlay
+                .stage_commit(4, vec![(key, AccountSharedData::default())])
+                .unwrap();
+            let deleted = overlay.pin_current().unwrap();
+            overlay.stage_commit(5, vec![(key, old.clone())]).unwrap();
+            for slot in 4..=5 {
+                overlay.seal_slot(slot).unwrap();
+                flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+                assert_account(overlay.get(&key).unwrap(), Some((&old, 5)));
+            }
+            assert_account(c.get(&key).unwrap(), Some((&new, 3)));
+            assert!(deleted.get(&key).unwrap().is_none());
+            assert_account(b.get(&key).unwrap(), Some((&old, 1)));
+            drop((a, b, c, deleted));
+            drop(overlay);
+            drop(rx);
+            drop(base);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn pinned_fallback_and_refill_hold_hot_guard_with_and_without_w2() {
+        for cache_bytes in [0, 1 << 20] {
+            for before_base in [false, true] {
+                let key = Pubkey::new_unique();
+                let old = test_account(10, b"old");
+                let (base, dir) = landed_base(&[(key, old.clone())], None);
+                let (mut overlay, rx) = overlay_without_worker(base.clone());
+                Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
+                    (cache_bytes != 0).then(|| ReadCache::new(cache_bytes));
+                let pin = overlay.pin_current().unwrap();
+                let reader = pin.clone();
+                let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+                let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+                let (result_tx, result_rx) = crossbeam_channel::bounded(1);
+                let thread = std::thread::spawn(move || {
+                    let hook: Box<dyn FnOnce()> = Box::new(move || {
+                        ready_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    });
+                    if before_base {
+                        BEFORE_PIN_FALLBACK.with(|cell| *cell.borrow_mut() = Some(hook));
+                    } else {
+                        AFTER_BASE_READ.with(|cell| *cell.borrow_mut() = Some(hook));
+                    }
+                    result_tx.send(reader.get(&key)).unwrap();
+                });
+                ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let writer_blocked = overlay.inner.writes.try_write().is_err();
+                let anchor_unlocked = pin.anchor.preimages.try_lock().is_ok();
+                release_tx.send(()).unwrap();
+                let result = result_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                thread.join().unwrap();
+                assert!(writer_blocked, "fallback/refill must not release hot");
+                assert!(anchor_unlocked, "do not hold anchor during storage lookup");
+                assert_account(result, Some((&old, 100)));
+                overlay
+                    .stage_commit(101, vec![(key, AccountSharedData::default())])
+                    .unwrap();
+                overlay.seal_slot(101).unwrap();
+                flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+                assert_account(pin.get(&key).unwrap(), Some((&old, 100)));
+                assert!(overlay.get(&key).unwrap().is_none());
+                drop(pin);
+                drop(overlay);
+                drop(rx);
+                drop(base);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn pin_registration_cannot_observe_a_partial_stage_batch() {
+        let dir = temp_store_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, rx) = overlay_without_worker(base.clone());
+        let overlay = Arc::new(overlay);
+        let before = overlay.pin_current().unwrap();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        let value = test_account(10, b"new");
+        let writer = overlay.clone();
+        let writes = vec![(a, value.clone()), (b, value.clone())];
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let write_thread = std::thread::spawn(move || {
+            AFTER_STAGE_WRITE.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }))
+            });
+            done_tx.send(writer.stage_commit(1, writes)).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let blocked = overlay.inner.writes.try_write().is_err();
+        let reader = overlay.clone();
+        let (pin_tx, pin_rx) = crossbeam_channel::bounded(1);
+        let pin_thread = std::thread::spawn(move || pin_tx.send(reader.pin_current()).unwrap());
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let after = pin_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        write_thread.join().unwrap();
+        pin_thread.join().unwrap();
+        assert!(blocked);
+        for key in [a, b] {
+            assert!(before.get(&key).unwrap().is_none());
+            assert_account(after.get(&key).unwrap(), Some((&value, 1)));
+        }
+        assert!(!before.is_current());
+        assert!(after.is_current());
+        drop((before, after));
+        drop(overlay);
+        drop(rx);
+        drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pin_clones_share_budget_and_dead_registrations_reap_lazily() {
+        let dir = temp_store_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, rx) = overlay_without_worker(base.clone());
+        let a = overlay.pin_current().unwrap();
+        let registration_bytes = overlay.retained_bytes();
+        assert!(registration_bytes > 0);
+        let b = overlay.pin_current().unwrap();
+        let child = b.clone();
+        assert!(Arc::ptr_eq(&a.anchor, &b.anchor));
+        assert_eq!(overlay.retained_bytes(), registration_bytes);
+        let charge = child.reserve_retained_bytes(123).unwrap();
+        let charge_clone = charge.clone();
+        assert_eq!(charge.bytes(), 123);
+        assert_eq!(child.retained_bytes(), registration_bytes + 123);
+        drop(charge);
+        assert_eq!(overlay.retained_bytes(), registration_bytes + 123);
+        drop(charge_clone);
+        let key = Pubkey::new_unique();
+        overlay
+            .stage_commit(1, vec![(key, test_account(1, b""))])
+            .unwrap();
+        let retained = overlay.retained_bytes();
+        assert!(
+            retained > registration_bytes,
+            "saved absence costs metadata bytes"
+        );
+        let weak = Arc::downgrade(&a.anchor);
+        drop((a, b));
+        assert!(weak.upgrade().is_some());
+        assert_eq!(overlay.retained_bytes(), retained);
+        assert!(child.get(&key).unwrap().is_none());
+        drop(child);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(overlay.retained_bytes(), registration_bytes);
+        assert_eq!(overlay.inner.writes.read().unwrap().anchors.len(), 1);
+        let next = overlay.pin_current().unwrap();
+        assert_eq!(overlay.retained_bytes(), registration_bytes);
+        assert_eq!(overlay.inner.writes.read().unwrap().anchors.len(), 1);
+        drop(next);
+        overlay.stage_commit(2, Vec::new()).unwrap();
+        assert_eq!(overlay.retained_bytes(), 0);
+        assert!(overlay.inner.writes.read().unwrap().anchors.is_empty());
+        drop(overlay);
+        drop(rx);
+        drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pin_budget_refusal_is_atomic_and_reservations_refund() {
+        for cache_bytes in [0, 1 << 20] {
+            let a = Pubkey::new_unique();
+            let b = Pubkey::new_unique();
+            let old = test_account(10, b"old");
+            let new = test_account(20, b"new");
+            let (base, dir) = landed_base(&[(a, old.clone()), (b, old.clone())], None);
+            let (mut overlay, rx) = overlay_without_worker(base.clone());
+            let inner = Arc::get_mut(&mut overlay.inner).unwrap();
+            inner.retained = Arc::new(RetainedBudget {
+                used: AtomicU64::new(0),
+                limit: 4096,
+            });
+            inner.read_cache = (cache_bytes != 0).then(|| ReadCache::new(cache_bytes));
+            let pin = overlay.pin_current().unwrap();
+            for key in [a, b] {
+                assert_account(overlay.get(&key).unwrap(), Some((&old, 100)));
+            }
+            let one_capture = retained_account_bytes(Some(&old)) + retained_account_bytes(None);
+            let blocker = overlay
+                .reserve_retained_bytes(4096 - overlay.retained_bytes() - one_capture)
+                .unwrap();
+            let before = overlay.retained_bytes();
+            let result = overlay.stage_commit(101, vec![(a, new.clone()), (b, new.clone())]);
+            assert!(matches!(
+                result,
+                Err(OverlayError::RetentionExceeded { limit: 4096, .. })
+            ));
+            assert_eq!(
+                overlay.retained_bytes(),
+                before,
+                "partial preflight refunded"
+            );
+            assert!(pin.is_current());
+            assert!(pin.anchor.preimages.lock().unwrap().is_empty());
+            assert!(overlay.is_empty());
+            assert_eq!(overlay.unsealed_slots(), 0);
+            assert_eq!(overlay.inner.sealed_floor.load(Ordering::Acquire), 0);
+            assert_eq!(base.bank_slot(), 100);
+            assert!(rx.try_recv().is_err());
+            for key in [a, b] {
+                if let Some(cache) = &overlay.inner.read_cache {
+                    assert!(cache.load(&key).is_some(), "no invalidation on refusal");
+                }
+                assert_account(overlay.get(&key).unwrap(), Some((&old, 100)));
+            }
+            assert!(matches!(
+                overlay.reserve_retained_bytes(u64::MAX),
+                Err(OverlayError::RetentionExceeded {
+                    requested: u64::MAX,
+                    ..
+                })
+            ));
+            assert_eq!(overlay.retained_bytes(), before);
+            drop(blocker);
+            overlay
+                .stage_commit(101, vec![(a, new.clone()), (b, new.clone())])
+                .unwrap();
+            assert_account(pin.get(&a).unwrap(), Some((&old, 100)));
+            assert_account(overlay.get(&a).unwrap(), Some((&new, 101)));
+            drop(pin);
+            drop(overlay);
+            drop(rx);
+            drop(base);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn preimage_store_error_leaves_all_views_and_budget_unchanged() {
+        let a = Pubkey::new_unique();
+        let bad = Pubkey::new_unique();
+        let old = test_account(10, b"old");
+        let (base, dir) = landed_base(&[(a, old.clone()), (bad, old.clone())], Some(bad));
+        let (mut overlay, rx) = overlay_without_worker(base.clone());
+        Arc::get_mut(&mut overlay.inner).unwrap().read_cache = Some(ReadCache::new(1 << 20));
+        let pin = overlay.pin_current().unwrap();
+        let before = overlay.retained_bytes();
+        let result = overlay.stage_commit(101, vec![(a, old.clone()), (bad, old.clone())]);
+        assert!(matches!(result, Err(OverlayError::Store(_))));
+        assert_eq!(overlay.retained_bytes(), before);
+        assert!(pin.is_current());
+        assert!(pin.anchor.preimages.lock().unwrap().is_empty());
+        assert!(overlay.is_empty());
+        assert_eq!(overlay.unsealed_slots(), 0);
+        assert!(rx.try_recv().is_err());
+        assert!(
+            overlay
+                .inner
+                .read_cache
+                .as_ref()
+                .unwrap()
+                .load(&a)
+                .is_none(),
+            "preflight must not refill W2"
+        );
+        assert_account(pin.get(&a).unwrap(), Some((&old, 100)));
+        assert!(pin.get(&bad).is_err(), "store errors are not saved absence");
+        drop(pin);
+        drop(overlay);
+        drop(rx);
+        drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_live_anchor_staging_needs_neither_budget_nor_preimage_reads() {
+        let key = Pubkey::new_unique();
+        let account = test_account(1, b"new");
+        let (base, dir) = landed_base(&[(key, account.clone())], Some(key));
+        let (overlay, rx) = overlay_without_worker(base.clone());
+        let pin = overlay.pin_current().unwrap();
+        drop(pin);
+        overlay.stage_commit(101, Vec::new()).unwrap();
+        assert_eq!(overlay.retained_bytes(), 0);
+        let charge = overlay.reserve_retained_bytes(MAX_RETAINED_BYTES).unwrap();
+        assert!(matches!(
+            overlay.pin_current(),
+            Err(OverlayError::RetentionExceeded { .. })
+        ));
+        assert!(overlay.inner.writes.read().unwrap().anchors.is_empty());
+        overlay
+            .stage_commit(102, vec![(key, account.clone())])
+            .unwrap();
+        assert_account(overlay.get(&key).unwrap(), Some((&account, 102)));
+        drop(charge);
+        assert_eq!(overlay.retained_bytes(), 0);
+        drop(overlay);
+        drop(rx);
+        drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pins_and_charges_do_not_keep_flush_sender_or_store_alive() {
+        let dir = temp_store_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, worker) = OverlayStore::spawn(base.clone(), 1 << 20);
+        let key = Pubkey::new_unique();
+        let pin = overlay.pin_current().unwrap();
+        let charge = pin.reserve_retained_bytes(123).unwrap();
+        let charge_clone = charge.clone();
+        let weak_inner = Arc::downgrade(&overlay.inner);
+        overlay
+            .stage_commit(1, vec![(key, test_account(1, b"new"))])
+            .unwrap();
+        let current = overlay.pin_current().unwrap();
+        overlay.seal_slot(1).unwrap();
+        drop(overlay);
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let thread = std::thread::spawn(move || done_tx.send(worker.join()).unwrap());
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("retained readers must not strand worker join")
+            .unwrap();
+        thread.join().unwrap();
+        assert!(pin.get(&key).unwrap().is_none());
+        assert!(
+            current.is_current(),
+            "flush alone does not advance generation"
+        );
+        assert_eq!(current.get(&key).unwrap().unwrap().slot, 1);
+        assert_eq!(base.bank_slot(), 1);
+        drop((pin, current));
+        assert!(weak_inner.upgrade().is_none(), "leases own only the budget");
+        assert_eq!(charge.0.budget.used.load(Ordering::Acquire), 123);
+        drop(charge);
+        assert_eq!(charge_clone.0.budget.used.load(Ordering::Acquire), 123);
+        drop(charge_clone);
+        drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1207,6 +2060,7 @@ mod tests {
         let inner = Arc::new(OverlayInner {
             base: base.clone(),
             writes: RwLock::new(HotState::default()),
+            retained: Arc::new(RetainedBudget::default()),
             pending: Mutex::new(BTreeMap::new()),
             sealed_floor: AtomicU64::new(0),
             flush_failed: AtomicBool::new(false),
@@ -1300,6 +2154,7 @@ mod tests {
         let inner = Arc::new(OverlayInner {
             base,
             writes: RwLock::new(HotState::default()),
+            retained: Arc::new(RetainedBudget::default()),
             pending: Mutex::new(BTreeMap::new()),
             sealed_floor: AtomicU64::new(0),
             flush_failed: AtomicBool::new(false),

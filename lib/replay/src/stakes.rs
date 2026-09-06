@@ -153,7 +153,7 @@ pub fn clone_and_filter_vote_accounts_for_vat(
     top_entries
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct CachedStakeAccount {
     account: AccountSharedData,
     state: StakeStateV2,
@@ -207,6 +207,56 @@ struct SpeculativeStakesUndo {
     vote_accounts: ReplayVoteAccounts,
     delegated_stakes: ReplayDelegatedStakes,
     entries: HashMap<Pubkey, (Option<CachedStakeAccount>, bool)>,
+}
+
+/// Cumulative same-epoch cache images relative to the original canonical cache.
+/// The caller must enforce that exact canonical anchor and inactive rewards.
+/// Missing keys inherit canonical state; `None` explicitly removes membership.
+/// Cloning shares VoteAccount and AccountSharedData payloads through their Arcs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BranchStakesDelta {
+    epoch: Epoch,
+    vote_accounts: HashMap<Pubkey, Option<(u64, VoteAccount)>>,
+    stake_accounts: HashMap<Pubkey, Option<CachedStakeAccount>>,
+    delegated_stakes: HashMap<Pubkey, Option<u64>>,
+    exception_candidates: HashMap<Pubkey, Option<()>>,
+}
+
+impl BranchStakesDelta {
+    /// Conservative budget charge, counting shared account allocations in full.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        fn map_bytes<T>(map: &HashMap<Pubkey, T>) -> usize {
+            // Allow for hash-table slack, control bytes and allocation headers.
+            map.capacity()
+                .saturating_mul(2)
+                .saturating_mul(size_of::<(Pubkey, T)>().saturating_add(32))
+                .saturating_add(64)
+        }
+
+        let headers = [
+            map_bytes(&self.vote_accounts),
+            map_bytes(&self.stake_accounts),
+            map_bytes(&self.delegated_stakes),
+            map_bytes(&self.exception_candidates),
+        ];
+        // 1024 covers the pinned VoteAccount inner/view and Arc/Vec headers;
+        // the stake account/state is inline, leaving only its Arc/Vec headers.
+        let votes = self
+            .vote_accounts
+            .values()
+            .flatten()
+            .map(|(_, vote)| 1024usize.saturating_add(vote.account().capacity()));
+        let stakes = self
+            .stake_accounts
+            .values()
+            .flatten()
+            .map(|stake| 64usize.saturating_add(stake.account.capacity()));
+        headers
+            .into_iter()
+            .chain(votes)
+            .chain(stakes)
+            .fold(size_of::<Self>(), usize::saturating_add)
+    }
 }
 
 /// The live stake cache updated by replayed account writes.
@@ -336,6 +386,121 @@ impl ReplayStakesCache {
         });
     }
 
+    /// Opens a serial speculative window from a retained parent's raw cache
+    /// images. Never replay account writes here: their order and owner history
+    /// cannot be recovered from final account images.
+    pub(crate) fn begin_speculative_from(&self, parent: &BranchStakesDelta) {
+        self.begin_speculative();
+        let mut state = self.write();
+        let undo = state
+            .speculative_undo
+            .as_ref()
+            .expect("missing speculative stake undo");
+        assert_eq!(
+            state.epoch, undo.epoch,
+            "speculative stake cache crossed epoch"
+        );
+        assert_eq!(
+            parent.epoch, state.epoch,
+            "branch stake delta epoch mismatch"
+        );
+
+        // Save canonical before-images before installing ANY inherited images.
+        for pubkey in parent
+            .stake_accounts
+            .keys()
+            .chain(parent.exception_candidates.keys())
+        {
+            state.record_speculative_undo(pubkey);
+        }
+        for (&pubkey, account) in &parent.vote_accounts {
+            match account {
+                Some(account) => {
+                    state.vote_accounts.insert(pubkey, account.clone());
+                }
+                None => {
+                    state.vote_accounts.remove(&pubkey);
+                }
+            }
+        }
+        for (&pubkey, account) in &parent.stake_accounts {
+            match account {
+                Some(account) => {
+                    state.stake_accounts.insert(pubkey, account.clone());
+                }
+                None => {
+                    state.stake_accounts.remove(&pubkey);
+                }
+            }
+        }
+        for (&pubkey, stake) in &parent.delegated_stakes {
+            match stake {
+                Some(stake) => {
+                    state.delegated_stakes.insert(pubkey, *stake);
+                }
+                None => {
+                    state.delegated_stakes.remove(&pubkey);
+                }
+            }
+        }
+        for (&pubkey, membership) in &parent.exception_candidates {
+            if membership.is_some() {
+                state.exception_candidates.insert(pubkey);
+            } else {
+                state.exception_candidates.remove(&pubkey);
+            }
+        }
+    }
+
+    /// Captures cumulative changes without closing the window. Only the small
+    /// voter maps and journaled (including inherited) stake/exception keys are
+    /// inspected, never the full stake catalog. Call before `end_speculative`.
+    pub(crate) fn capture_speculative(&self) -> BranchStakesDelta {
+        fn overrides<T: Clone + PartialEq>(
+            current: &HashMap<Pubkey, T>,
+            before: &HashMap<Pubkey, T>,
+        ) -> HashMap<Pubkey, Option<T>> {
+            current
+                .keys()
+                .chain(before.keys().filter(|key| !current.contains_key(*key)))
+                .filter_map(|key| {
+                    let value = current.get(key);
+                    (value != before.get(key)).then(|| (*key, value.cloned()))
+                })
+                .collect()
+        }
+
+        let state = self.read();
+        let undo = state
+            .speculative_undo
+            .as_ref()
+            .expect("missing speculative stake undo");
+        assert_eq!(
+            state.epoch, undo.epoch,
+            "speculative stake cache crossed epoch"
+        );
+        let mut delta = BranchStakesDelta {
+            epoch: state.epoch,
+            vote_accounts: overrides(&state.vote_accounts, &undo.vote_accounts),
+            stake_accounts: HashMap::new(),
+            delegated_stakes: overrides(&state.delegated_stakes, &undo.delegated_stakes),
+            exception_candidates: HashMap::new(),
+        };
+        for (&pubkey, (before, was_exception)) in &undo.entries {
+            let account = state.stake_accounts.get(&pubkey);
+            if account != before.as_ref() {
+                delta.stake_accounts.insert(pubkey, account.cloned());
+            }
+            let is_exception = state.exception_candidates.contains(&pubkey);
+            if is_exception != *was_exception {
+                delta
+                    .exception_candidates
+                    .insert(pubkey, is_exception.then_some(()));
+            }
+        }
+        delta
+    }
+
     pub(crate) fn end_speculative(&self) {
         let mut state = self.write();
         let undo = state
@@ -357,7 +522,9 @@ impl ReplayStakesCache {
                     state.stake_accounts.remove(&pubkey);
                 }
             }
-            if !was_exception {
+            if was_exception {
+                state.exception_candidates.insert(pubkey);
+            } else {
                 state.exception_candidates.remove(&pubkey);
             }
         }
@@ -1175,6 +1342,435 @@ mod tests {
         accounts: &HashMap<Pubkey, AccountSharedData>,
     ) -> Result<ReplayStakesCache, ReplayStakesError> {
         ReplayStakesCache::from_seed(seed, false, |pubkey| accounts.get(pubkey).cloned())
+    }
+
+    fn assert_cache_matches(cache: &ReplayStakesCache, expected: &ReplayStakesCache) {
+        let actual = cache.read();
+        let expected_state = expected.read();
+        assert_eq!(actual.vote_accounts, expected_state.vote_accounts);
+        assert_eq!(actual.stake_accounts, expected_state.stake_accounts);
+        assert_eq!(actual.delegated_stakes, expected_state.delegated_stakes);
+        assert_eq!(
+            actual.exception_candidates,
+            expected_state.exception_candidates
+        );
+        assert_eq!(actual.epoch, expected_state.epoch);
+        assert_eq!(actual.stake_history, expected_state.stake_history);
+        assert_eq!(actual.unused, expected_state.unused);
+        assert_eq!(cache.manifest_fingerprint, expected.manifest_fingerprint);
+    }
+
+    #[test]
+    fn branch_stakes_cumulative_descendants_and_siblings_redelegate_exactly() {
+        for fixed_point in [false, true] {
+            let (mut seed, mut accounts, v1, stake_key, _) = one_stake_fixture(42);
+            let v2 = Pubkey::new_unique();
+            let v3 = Pubkey::new_unique();
+            for voter in [v2, v3] {
+                let account = vote_account(voter, 99);
+                seed.vote_accounts.insert(voter, (0, account.clone()));
+                accounts.insert(voter, account);
+            }
+            let cache = load_cache(seed.clone(), &accounts).unwrap();
+            let canonical = load_cache(seed.clone(), &accounts).unwrap();
+            let model_a = load_cache(seed.clone(), &accounts).unwrap();
+            let model_a2 = load_cache(seed.clone(), &accounts).unwrap();
+            let model_b = load_cache(seed, &accounts).unwrap();
+            let checkpoint = cache.checkpoint_blob(100);
+            let inherited_key = Pubkey::new_unique();
+            let a_stake = stake_account(bootstrap_delegation(v2, 84), 85);
+            let inherited_stake = stake_account(bootstrap_delegation(v2, 7), 8);
+            let a2_stake = stake_account(bootstrap_delegation(v3, 126), 127);
+            let b_stake = stake_account(bootstrap_delegation(v1, 21), 22);
+
+            cache.begin_speculative();
+            for target in [&cache, &model_a, &model_a2] {
+                target.check_and_store(&stake_key, &a_stake, None, fixed_point);
+                target.check_and_store(&inherited_key, &inherited_stake, None, fixed_point);
+            }
+            let a = cache.capture_speculative();
+            assert_cache_matches(&cache, &model_a);
+            cache.end_speculative();
+            assert_cache_matches(&cache, &canonical);
+            assert_eq!(cache.checkpoint_blob(100), checkpoint);
+
+            cache.begin_speculative_from(&a);
+            assert_cache_matches(&cache, &model_a);
+            for target in [&cache, &model_a2] {
+                target.check_and_store(&stake_key, &a2_stake, None, fixed_point);
+            }
+            let a2 = cache.capture_speculative();
+            assert_cache_matches(&cache, &model_a2);
+            assert_eq!(
+                cache.current_effective_vote_stakes(),
+                HashMap::from([(v1, 0), (v2, 7), (v3, 126),])
+            );
+            assert_eq!(
+                a2.stake_accounts.len(),
+                2,
+                "untouched parent entry retained"
+            );
+            assert_eq!(a2.delegated_stakes[&v1], None);
+            cache.end_speculative();
+            assert_cache_matches(&cache, &canonical);
+            assert_eq!(cache.checkpoint_blob(100), checkpoint);
+
+            cache.begin_speculative();
+            for target in [&cache, &model_b] {
+                target.check_and_store(&stake_key, &b_stake, None, fixed_point);
+            }
+            let b = cache.capture_speculative();
+            assert_cache_matches(&cache, &model_b);
+            assert_eq!(b.stake_accounts.len(), 1);
+            cache.end_speculative();
+
+            // A2 is self-contained; neither A nor B must be installed first.
+            cache.begin_speculative_from(&a2);
+            assert_cache_matches(&cache, &model_a2);
+            assert_eq!(cache.capture_speculative(), a2);
+            // Returning to canonical removes inherited overrides, not just the
+            // child's writes. A tombstone also journals an inherited creation.
+            cache.check_and_store(&stake_key, &accounts[&stake_key], None, fixed_point);
+            cache.apply_tombstone(&inherited_key, None, fixed_point);
+            let a3 = cache.capture_speculative();
+            assert!(a3.vote_accounts.is_empty());
+            assert!(a3.stake_accounts.is_empty());
+            assert!(a3.delegated_stakes.is_empty());
+            assert!(a3.exception_candidates.is_empty());
+            cache.end_speculative();
+
+            for (delta, model) in [(&a, &model_a), (&b, &model_b)] {
+                cache.begin_speculative_from(delta);
+                assert_cache_matches(&cache, model);
+                cache.end_speculative();
+                assert_cache_matches(&cache, &canonical);
+                assert_eq!(cache.checkpoint_blob(100), checkpoint);
+            }
+        }
+    }
+
+    #[test]
+    fn branch_stakes_removal_then_unrelated_owner_retains_history() {
+        let (seed, accounts, voter, stake_key, _) = one_stake_fixture(42);
+        let cache = load_cache(seed.clone(), &accounts).unwrap();
+        let canonical = load_cache(seed, &accounts).unwrap();
+        let checkpoint = cache.checkpoint_blob(100);
+        let system = AccountSharedData::new(1, 0, &solana_system_program::id());
+        cache.begin_speculative();
+        cache.check_and_store(
+            &stake_key,
+            &AccountSharedData::new(0, 0, &stake_program::id()),
+            None,
+            false,
+        );
+        cache.check_and_store(
+            &voter,
+            &AccountSharedData::new(1, 0, &solana_vote_program::id()),
+            None,
+            false,
+        );
+        let removed = cache.capture_speculative();
+        assert_eq!(removed.stake_accounts[&stake_key], None);
+        assert_eq!(removed.vote_accounts[&voter], None);
+        assert_eq!(removed.delegated_stakes[&voter], None);
+        assert_eq!(
+            removed.exception_candidates,
+            HashMap::from([(voter, Some(())), (stake_key, Some(())),])
+        );
+        cache.end_speculative();
+
+        cache.begin_speculative_from(&removed);
+        for key in [voter, stake_key] {
+            cache.check_and_store(&key, &system, None, false);
+        }
+        assert_eq!(cache.vote_account_count(), 0);
+        assert_eq!(cache.stake_account_count(), 0);
+        assert_eq!(cache.capture_speculative(), removed);
+        cache.end_speculative();
+        assert_cache_matches(&cache, &canonical);
+        assert_eq!(cache.checkpoint_blob(100), checkpoint);
+
+        // A sibling with only the final unrelated-owner images keeps stale
+        // canonical entries, unlike the remove-then-reuse descendant.
+        cache.begin_speculative();
+        for key in [voter, stake_key] {
+            cache.check_and_store(&key, &system, None, false);
+        }
+        let stale = cache.capture_speculative();
+        assert!(stale.vote_accounts.is_empty());
+        assert!(stale.stake_accounts.is_empty());
+        assert!(stale.delegated_stakes.is_empty());
+        assert_eq!(stale.exception_candidates, removed.exception_candidates);
+        cache.end_speculative();
+        cache.begin_speculative_from(&stale);
+        assert_eq!(cache.vote_accounts(), canonical.vote_accounts());
+        assert_eq!(cache.stake_accounts(), canonical.stake_accounts());
+        assert_eq!(cache.capture_speculative(), stale);
+        cache.end_speculative();
+        assert_cache_matches(&cache, &canonical);
+        assert_eq!(cache.checkpoint_blob(100), checkpoint);
+    }
+
+    #[test]
+    fn branch_stakes_captures_successful_readonly_stream_and_shares_payloads() {
+        let (seed, accounts, voter, stake_key, _) = one_stake_fixture(42);
+        let cache = load_cache(seed.clone(), &accounts).unwrap();
+        let canonical = load_cache(seed.clone(), &accounts).unwrap();
+        let expected = load_cache(seed, &accounts).unwrap();
+        for target in [&cache, &canonical] {
+            target.apply_tombstone(&stake_key, None, false);
+            target.apply_tombstone(&voter, None, false);
+        }
+        let checkpoint = cache.checkpoint_blob(100);
+        // Model Bank::update_stakes_cache: successful message accounts in
+        // transaction/account order, including read-only accounts, not writes.
+        let stream = [
+            (
+                true,
+                vec![
+                    (voter, false, accounts[&voter].clone()),
+                    (stake_key, false, accounts[&stake_key].clone()),
+                ],
+            ),
+            (
+                false,
+                vec![(
+                    stake_key,
+                    true,
+                    stake_account(bootstrap_delegation(voter, 99), 100),
+                )],
+            ),
+        ];
+        let mut writes = Vec::new();
+        cache.begin_speculative();
+        for (successful, loaded) in stream {
+            if successful {
+                for (pubkey, writable, account) in loaded {
+                    if writable {
+                        writes.push((pubkey, account.clone()));
+                    }
+                    cache.check_and_store(&pubkey, &account, None, false);
+                }
+            }
+        }
+        assert!(writes.is_empty());
+        assert_cache_matches(&cache, &expected);
+        let delta = cache.capture_speculative();
+        let cloned = delta.clone();
+        assert_eq!(cloned, delta);
+        let vote = &delta.vote_accounts[&voter].as_ref().unwrap().1;
+        let cloned_vote = &cloned.vote_accounts[&voter].as_ref().unwrap().1;
+        assert!(std::ptr::eq(vote.account(), cloned_vote.account()));
+        let stake = &delta.stake_accounts[&stake_key].as_ref().unwrap().account;
+        let cloned_stake = &cloned.stake_accounts[&stake_key].as_ref().unwrap().account;
+        assert_eq!(stake.data().as_ptr(), cloned_stake.data().as_ptr());
+        assert_eq!(stake.data().as_ptr(), accounts[&stake_key].data().as_ptr());
+        assert!(delta.retained_bytes() > vote.account().capacity() + stake.capacity());
+        assert_eq!(delta.retained_bytes(), cloned.retained_bytes());
+        cache.end_speculative();
+        assert_cache_matches(&cache, &canonical);
+        assert_eq!(cache.checkpoint_blob(100), checkpoint);
+        cache.begin_speculative_from(&cloned);
+        assert_cache_matches(&cache, &expected);
+        assert_eq!(cache.capture_speculative(), delta);
+        cache.end_speculative();
+        assert_cache_matches(&cache, &canonical);
+        assert_eq!(cache.checkpoint_blob(100), checkpoint);
+    }
+
+    #[test]
+    fn branch_stakes_raw_images_preserve_zero_absence_and_exception_removal() {
+        let (seed, accounts, voter, stake_key, _) = one_stake_fixture(42);
+        let cache = load_cache(seed, &accounts).unwrap();
+        let absent = Pubkey::new_unique();
+        let zero_before = Pubkey::new_unique();
+        {
+            let mut state = cache.write();
+            state.delegated_stakes.insert(zero_before, 0);
+            state.exception_candidates.insert(stake_key);
+        }
+        let before_votes = cache.vote_accounts();
+        let before_stakes = cache.stake_accounts();
+        let before_delegated = cache.delegated_stakes();
+        let checkpoint = cache.checkpoint_blob(100);
+        cache.begin_speculative();
+        {
+            let mut state = cache.write();
+            state.record_speculative_undo(&stake_key);
+            state.stake_accounts.remove(&stake_key);
+            state.exception_candidates.remove(&stake_key);
+            state.vote_accounts.get_mut(&voter).unwrap().0 = 0;
+            state.delegated_stakes.remove(&voter);
+            state.delegated_stakes.remove(&zero_before);
+            state.delegated_stakes.insert(absent, 0);
+        }
+        let delta = cache.capture_speculative();
+        assert_eq!(delta.vote_accounts[&voter].as_ref().unwrap().0, 0);
+        assert_eq!(delta.stake_accounts[&stake_key], None);
+        assert_eq!(delta.delegated_stakes[&voter], None);
+        assert_eq!(delta.delegated_stakes[&zero_before], None);
+        assert_eq!(delta.delegated_stakes[&absent], Some(0));
+        assert_eq!(delta.exception_candidates[&stake_key], None);
+        cache.end_speculative();
+
+        cache.begin_speculative_from(&delta);
+        assert_eq!(cache.capture_speculative(), delta);
+        assert_eq!(cache.delegated_stakes().get(&absent), Some(&0));
+        assert!(!cache.delegated_stakes().contains_key(&zero_before));
+        assert!(!cache.read().exception_candidates.contains(&stake_key));
+        assert_eq!(
+            cache
+                .read()
+                .speculative_undo
+                .as_ref()
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+        cache.end_speculative();
+        assert_eq!(cache.vote_accounts(), before_votes);
+        assert_eq!(cache.stake_accounts(), before_stakes);
+        assert_eq!(cache.delegated_stakes(), before_delegated);
+        assert_eq!(
+            cache.read().exception_candidates,
+            HashSet::from([stake_key])
+        );
+        assert_eq!(cache.checkpoint_blob(100), checkpoint);
+    }
+
+    #[test]
+    fn branch_stakes_journal_and_budget_scale_with_touched_keys() {
+        let mut charges = Vec::new();
+        for count in [1, 4096] {
+            let (mut seed, mut accounts, voter, stake_key, delegation) = one_stake_fixture(42);
+            for _ in 1..count {
+                let key = Pubkey::new_unique();
+                seed.stake_delegations.push((key, delegation));
+                accounts.insert(key, accounts[&stake_key].clone());
+            }
+            seed.vote_accounts.get_mut(&voter).unwrap().0 = 42 * count;
+            let cache = load_cache(seed, &accounts).unwrap();
+            let checkpoint = cache.checkpoint_blob(100);
+            let system = AccountSharedData::new(1, 0, &solana_system_program::id());
+            cache.begin_speculative();
+            assert!(cache.capture_speculative().stake_accounts.is_empty());
+            assert!(
+                cache
+                    .read()
+                    .speculative_undo
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+            for _ in 0..100 {
+                cache.check_and_store(
+                    &stake_key,
+                    &stake_account(bootstrap_delegation(voter, 84), 85),
+                    None,
+                    false,
+                );
+            }
+            cache.check_and_store(&voter, &system, None, false);
+            assert_eq!(
+                cache
+                    .read()
+                    .speculative_undo
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .len(),
+                2
+            );
+            let parent = cache.capture_speculative();
+            cache.end_speculative();
+            cache.begin_speculative_from(&parent);
+            assert_eq!(
+                cache
+                    .read()
+                    .speculative_undo
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .len(),
+                2
+            );
+            cache.check_and_store(
+                &stake_key,
+                &stake_account(bootstrap_delegation(voter, 126), 127),
+                None,
+                false,
+            );
+            let child = cache.capture_speculative();
+            assert_eq!(cache.stake_account_count(), count as usize);
+            assert_eq!(
+                cache
+                    .read()
+                    .speculative_undo
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .len(),
+                2
+            );
+            assert_eq!(child.stake_accounts.len(), 1);
+            assert_eq!(child.vote_accounts.len(), 1);
+            assert_eq!(child.delegated_stakes.len(), 1);
+            assert_eq!(child.exception_candidates.len(), 1);
+            charges.push(child.retained_bytes());
+            cache.end_speculative();
+            assert_eq!(
+                cache.stake_account(&stake_key),
+                Some(accounts[&stake_key].clone())
+            );
+            assert_eq!(cache.current_effective_vote_stakes()[&voter], 42 * count);
+            assert_eq!(cache.delegated_stakes()[&voter], 42 * count);
+            assert_eq!(cache.checkpoint_blob(100), checkpoint);
+        }
+        assert_eq!(
+            charges[0], charges[1],
+            "budget must not charge the canonical catalog"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "missing speculative stake undo")]
+    fn branch_stakes_capture_requires_active_undo() {
+        let (seed, accounts, _, _, _) = one_stake_fixture(42);
+        load_cache(seed, &accounts).unwrap().capture_speculative();
+    }
+
+    #[test]
+    #[should_panic(expected = "speculative stake cache crossed epoch")]
+    fn branch_stakes_capture_rejects_epoch_change() {
+        let (seed, accounts, _, _, _) = one_stake_fixture(42);
+        let cache = load_cache(seed, &accounts).unwrap();
+        cache.begin_speculative();
+        cache.write().epoch += 1;
+        cache.capture_speculative();
+    }
+
+    #[test]
+    #[should_panic(expected = "branch stake delta epoch mismatch")]
+    fn branch_stakes_install_rejects_wrong_epoch() {
+        let (seed, accounts, _, _, _) = one_stake_fixture(42);
+        let cache = load_cache(seed, &accounts).unwrap();
+        cache.begin_speculative();
+        let mut delta = cache.capture_speculative();
+        cache.end_speculative();
+        delta.epoch += 1;
+        cache.begin_speculative_from(&delta);
+    }
+
+    #[test]
+    #[should_panic(expected = "nested speculative stake cache")]
+    fn branch_stakes_install_rejects_nested_window() {
+        let (seed, accounts, _, _, _) = one_stake_fixture(42);
+        let cache = load_cache(seed, &accounts).unwrap();
+        cache.begin_speculative();
+        let delta = cache.capture_speculative();
+        cache.begin_speculative_from(&delta);
     }
 
     #[test]
