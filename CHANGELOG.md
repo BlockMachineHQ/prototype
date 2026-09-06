@@ -1,5 +1,27 @@
 # bm — changelog
 
+## 2026-09-06 (2) — capacity bench branch + D1 reactivation
+
+- Stood up `v0.1-capacity-bench` (from `v0.1-spec-replay @ 87e46b5`) to answer
+  the sellable-capacity question for Yellowstone gRPC + JSON-RPC access:
+  ported the head-to-head `bm-bench` forward (`a03310e`), added bridge/plugin
+  server-side metrics — hub subscriber/eviction counters, stream
+  subscription/delivery/eviction counters with hoisted per-forwarder handles,
+  closed-label-set RPC request/error counters (`0830fbb`), added the
+  `bm-bench capacity` staircase (profiles, per-level SLO gate, markdown +
+  JSON reports, `/metrics` scrapes, generator self-check, minimal keep-alive
+  HTTP/1.1 client — no new lockfile nodes; `3daa388`), and the
+  [runbook](docs/development/capacity-bench.md) (`c8d9d37`). Full local gate
+  green (40 suites) including an in-process capacity smoke against live
+  bm-stream + bm-plugin-rpc servers.
+- Operator decisions (2026-09-06): D1 becomes the capacity-bench host with
+  the load generator running remotely from the operator workstation
+  (8100/8101 already open in D1's live firewall; 9100 scraped via ssh
+  tunnel), and the closed D1 stores were deleted to free the ~530 GiB a
+  fresh current-line bootstrap needs. bm launched in tmux `bm-bench-run`
+  on D1 (`v0.1-capacity-bench`, fresh `~/.blockmachine-bench/` paths);
+  results land as a dated report when the staircase completes.
+
 ## 2026-09-06 (candidate pushed; A1 rotation selected)
 
 - Committed and pushed the validated blocker candidate as `30c8027` on
