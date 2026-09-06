@@ -195,6 +195,18 @@ struct ReplayStakes {
     /// cache updates by the replacement account's owner, so owner transitions
     /// can intentionally leave stale vote and/or stake entries behind.
     exception_candidates: HashSet<Pubkey>,
+    speculative_undo: Option<SpeculativeStakesUndo>,
+}
+
+/// The serial same-epoch speculative window borrows the live cache. Only the
+/// small voter maps are cloned; stake accounts and exception membership are
+/// saved on first mutation, never by scanning the delegation catalog.
+#[derive(Debug)]
+struct SpeculativeStakesUndo {
+    epoch: Epoch,
+    vote_accounts: ReplayVoteAccounts,
+    delegated_stakes: ReplayDelegatedStakes,
+    entries: HashMap<Pubkey, (Option<CachedStakeAccount>, bool)>,
 }
 
 /// The live stake cache updated by replayed account writes.
@@ -304,9 +316,51 @@ impl ReplayStakesCache {
                 epoch,
                 stake_history,
                 exception_candidates: HashSet::new(),
+                speculative_undo: None,
             }),
             manifest_fingerprint,
         })
+    }
+
+    pub(crate) fn begin_speculative(&self) {
+        let mut state = self.write();
+        assert!(
+            state.speculative_undo.is_none(),
+            "nested speculative stake cache"
+        );
+        state.speculative_undo = Some(SpeculativeStakesUndo {
+            epoch: state.epoch,
+            vote_accounts: state.vote_accounts.clone(),
+            delegated_stakes: state.delegated_stakes.clone(),
+            entries: HashMap::new(),
+        });
+    }
+
+    pub(crate) fn end_speculative(&self) {
+        let mut state = self.write();
+        let undo = state
+            .speculative_undo
+            .take()
+            .expect("missing speculative stake undo");
+        assert_eq!(
+            state.epoch, undo.epoch,
+            "speculative stake cache crossed epoch"
+        );
+        state.vote_accounts = undo.vote_accounts;
+        state.delegated_stakes = undo.delegated_stakes;
+        for (pubkey, (account, was_exception)) in undo.entries {
+            match account {
+                Some(account) => {
+                    state.stake_accounts.insert(pubkey, account);
+                }
+                None => {
+                    state.stake_accounts.remove(&pubkey);
+                }
+            }
+            if !was_exception {
+                state.exception_candidates.remove(&pubkey);
+            }
+        }
     }
 
     /// Applies one replayed account write using Agave 4.1.1's owner-directed
@@ -322,6 +376,7 @@ impl ReplayStakesCache {
         if account.lamports() == 0 {
             if solana_vote_program::check_id(owner) {
                 let mut state = self.write();
+                state.record_speculative_undo(pubkey);
                 // Any removal of a current member is history the final durable
                 // image cannot always reproduce: if this pubkey is later reused
                 // under an unrelated owner, that final image hits the
@@ -336,6 +391,7 @@ impl ReplayStakesCache {
                 state.vote_accounts.remove(pubkey);
             } else if stake_program::check_id(owner) {
                 let mut state = self.write();
+                state.record_speculative_undo(pubkey);
                 if state.vote_accounts.contains_key(pubkey)
                     || state.stake_accounts.contains_key(pubkey)
                 {
@@ -358,6 +414,7 @@ impl ReplayStakesCache {
                 None
             };
             let mut state = self.write();
+            state.record_speculative_undo(pubkey);
             // Cross-map contamination, or a MALFORMED replacement removing a
             // current member (remove-then-owner-transition histories escape
             // final-image reconstruction, same as the zero-lamport removals).
@@ -374,6 +431,7 @@ impl ReplayStakesCache {
         } else if stake_program::check_id(owner) {
             let stake_account = CachedStakeAccount::try_from_account(*pubkey, account.clone()).ok();
             let mut state = self.write();
+            state.record_speculative_undo(pubkey);
             if state.vote_accounts.contains_key(pubkey)
                 || (stake_account.is_none() && state.stake_accounts.contains_key(pubkey))
             {
@@ -397,6 +455,7 @@ impl ReplayStakesCache {
             let mut state = self.write();
             if state.vote_accounts.contains_key(pubkey) || state.stake_accounts.contains_key(pubkey)
             {
+                state.record_speculative_undo(pubkey);
                 state.exception_candidates.insert(*pubkey);
             }
         }
@@ -415,6 +474,7 @@ impl ReplayStakesCache {
         use_fixed_point_stake_math: bool,
     ) {
         let mut state = self.write();
+        state.record_speculative_undo(pubkey);
         state.vote_accounts.remove(pubkey);
         state.remove_stake_delegation(
             pubkey,
@@ -488,6 +548,10 @@ impl ReplayStakesCache {
         delegated_stakes: ReplayDelegatedStakes,
     ) {
         let mut state = self.write();
+        assert!(
+            state.speculative_undo.is_none(),
+            "epoch activation during speculation"
+        );
         state.epoch = next_epoch;
         state.stake_history = stake_history;
         state.vote_accounts = vote_accounts;
@@ -502,6 +566,10 @@ impl ReplayStakesCache {
         use_fixed_point_stake_math: bool,
     ) {
         let mut state = self.write();
+        assert!(
+            state.speculative_undo.is_none(),
+            "stake refresh during speculation"
+        );
         state.delegated_stakes = calculate_delegated_stakes(
             state.stake_accounts.values(),
             state.epoch,
@@ -515,6 +583,10 @@ impl ReplayStakesCache {
     /// whose cache history is not recoverable from the final account image.
     pub fn checkpoint_blob(&self, slot: Slot) -> Vec<u8> {
         let state = self.read();
+        assert!(
+            state.speculative_undo.is_none(),
+            "checkpoint during speculation"
+        );
         let mut pubkeys: Vec<_> = state.exception_candidates.iter().copied().collect();
         pubkeys.sort_unstable();
         let overrides = pubkeys
@@ -585,6 +657,10 @@ impl ReplayStakesCache {
         }
 
         let mut state = self.write();
+        assert!(
+            state.speculative_undo.is_none(),
+            "checkpoint restore during speculation"
+        );
         let mut prior = None;
         for entry in checkpoint.overrides {
             if prior.is_some_and(|prior| prior >= entry.pubkey) {
@@ -691,6 +767,17 @@ impl ReplayStakesCache {
 }
 
 impl ReplayStakes {
+    fn record_speculative_undo(&mut self, pubkey: &Pubkey) {
+        if let Some(undo) = &mut self.speculative_undo {
+            undo.entries.entry(*pubkey).or_insert_with(|| {
+                (
+                    self.stake_accounts.get(pubkey).cloned(),
+                    self.exception_candidates.contains(pubkey),
+                )
+            });
+        }
+    }
+
     fn rebuild_derived_stakes(
         &mut self,
         new_rate_activation_epoch: Option<Epoch>,
@@ -1088,6 +1175,103 @@ mod tests {
         accounts: &HashMap<Pubkey, AccountSharedData>,
     ) -> Result<ReplayStakesCache, ReplayStakesError> {
         ReplayStakesCache::from_seed(seed, false, |pubkey| accounts.get(pubkey).cloned())
+    }
+
+    #[test]
+    fn speculative_stakes_restore_sparse_updates_and_owner_history() {
+        for fixed_point in [false, true] {
+            let (seed, accounts, voter, stake_key, _) = one_stake_fixture(42);
+            let cache = load_cache(seed, &accounts).unwrap();
+            let other = Pubkey::new_unique();
+            let created_stake = Pubkey::new_unique();
+            let system = AccountSharedData::new(1, 0, &solana_system_program::id());
+            // Preserve a pre-existing owner-transition exception as well as
+            // rolling back the exceptions created by the losing branch.
+            cache.check_and_store(&voter, &system, None, fixed_point);
+            let before_votes = cache.vote_accounts();
+            let before_stakes = cache.stake_accounts();
+            let before_delegated = cache.delegated_stakes();
+            let before_checkpoint = cache.checkpoint_blob(100);
+            cache.begin_speculative();
+            assert!(
+                cache
+                    .read()
+                    .speculative_undo
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+
+            cache.check_and_store(&other, &vote_account(other, 99), None, fixed_point);
+            cache.check_and_store(
+                &stake_key,
+                &stake_account(bootstrap_delegation(other, 84), 85),
+                None,
+                fixed_point,
+            );
+            assert_eq!(cache.current_effective_vote_stakes()[&voter], 0);
+            assert_eq!(cache.current_effective_vote_stakes()[&other], 84);
+            cache.check_and_store(
+                &stake_key,
+                &AccountSharedData::new(0, 0, &stake_program::id()),
+                None,
+                fixed_point,
+            );
+            assert!(cache.stake_account(&stake_key).is_none());
+            assert_eq!(cache.current_effective_vote_stakes()[&other], 0);
+            cache.check_and_store(
+                &created_stake,
+                &stake_account(bootstrap_delegation(other, 7), 8),
+                None,
+                fixed_point,
+            );
+            cache.check_and_store(&created_stake, &system, None, fixed_point);
+            assert_eq!(
+                cache.current_effective_vote_stakes()[&other],
+                7,
+                "pinned owner transition retains the cached delegation"
+            );
+            cache.check_and_store(
+                &other,
+                &AccountSharedData::new(0, 0, &solana_vote_program::id()),
+                None,
+                fixed_point,
+            );
+            assert!(!cache.vote_accounts().contains_key(&other));
+            assert_eq!(cache.delegated_stakes()[&other], 7);
+            cache.check_and_store(&other, &vote_account(other, 123), None, fixed_point);
+            assert_eq!(cache.current_effective_vote_stakes()[&other], 7);
+            cache.check_and_store(
+                &voter,
+                &AccountSharedData::new(1, 0, &solana_vote_program::id()),
+                None,
+                fixed_point,
+            );
+            assert!(
+                !cache.vote_accounts().contains_key(&voter),
+                "malformed replacement evicts"
+            );
+            cache.check_and_store(&Pubkey::new_unique(), &system, None, fixed_point);
+            assert_eq!(
+                cache
+                    .read()
+                    .speculative_undo
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .len(),
+                4,
+                "only touched cache keys are journaled"
+            );
+            cache.end_speculative();
+            assert_eq!(cache.vote_accounts(), before_votes);
+            assert_eq!(cache.stake_accounts(), before_stakes);
+            assert_eq!(cache.delegated_stakes(), before_delegated);
+            assert_eq!(cache.checkpoint_blob(100), before_checkpoint);
+            assert_eq!(cache.epoch(), 4);
+            assert_eq!(cache.history(), StakeHistory::default());
+        }
     }
 
     #[test]

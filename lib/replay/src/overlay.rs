@@ -70,6 +70,8 @@ pub enum HotTierSummary {
 pub struct OverlayStore {
     inner: Arc<OverlayInner>,
     flush_tx: Sender<FlushRequest>,
+    /// Disconnected on worker exit, independently of queued request lifetimes.
+    flush_stopped: Receiver<()>,
 }
 
 pub struct OverlayFlushWorker {
@@ -283,6 +285,7 @@ impl OverlayStore {
     /// `read_cache_bytes` is the W2 base read-cache byte budget; `0` disables it.
     pub fn spawn(base: Arc<AccountsStore>, read_cache_bytes: usize) -> (Self, OverlayFlushWorker) {
         let (flush_tx, flush_rx) = crossbeam_channel::bounded(FLUSH_QUEUE_CAPACITY);
+        let (stopped_tx, flush_stopped) = crossbeam_channel::bounded(0);
         let read_cache = (read_cache_bytes > 0).then(|| ReadCache::new(read_cache_bytes));
         let inner = Arc::new(OverlayInner {
             base,
@@ -298,13 +301,17 @@ impl OverlayStore {
         let worker_inner = inner.clone();
         let thread = Builder::new()
             .name("bmReplayFlush".into())
-            .spawn(move || run_flush_worker(worker_inner, flush_rx))
+            .spawn(move || {
+                run_flush_worker(worker_inner, flush_rx);
+                drop(stopped_tx);
+            })
             .expect("spawn replay flush worker");
 
         (
             Self {
                 inner: inner.clone(),
                 flush_tx,
+                flush_stopped,
             },
             OverlayFlushWorker { thread, inner },
         )
@@ -556,6 +563,7 @@ impl OverlayStore {
     /// Drain all sealed-slot writes before reading the durable delta for a
     /// fatal-evidence artifact. Current unsealed writes remain in the hot tier.
     pub fn drain_for_fatal_evidence(&self) -> Result<()> {
+        self.check_flush_error()?;
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         self.flush_tx
             .send(FlushRequest {
@@ -565,9 +573,25 @@ impl OverlayStore {
                 checkpoint: None,
                 barrier: Some(done_tx),
             })
-            .map_err(|_| OverlayError::FlushStopped)?;
-        done_rx.recv().map_err(|_| OverlayError::FlushStopped)?;
-        self.check_flush_error()
+            .map_err(|_| {
+                self.check_flush_error()
+                    .err()
+                    .unwrap_or(OverlayError::FlushStopped)
+            })?;
+        #[cfg(test)]
+        tests::AFTER_BARRIER_QUEUED.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        // Dropping the queue receiver does not drop buffered requests while
+        // flush_tx lives. A queued done_tx therefore cannot signal worker exit.
+        let result = crossbeam_channel::select! {
+            recv(done_rx) -> done => done.map_err(|_| OverlayError::FlushStopped),
+            recv(self.flush_stopped) -> _ => Err(OverlayError::FlushStopped),
+        };
+        self.check_flush_error()?;
+        result
     }
 
     pub fn check_flush_error(&self) -> Result<()> {
@@ -579,6 +603,19 @@ impl OverlayStore {
         match self.inner.flush_error.lock().unwrap().clone() {
             Some(error) => Err(OverlayError::FlushFailed(error)),
             None => Ok(()),
+        }
+    }
+
+    /// Shutdown status probe: also detect worker exits without a stored error.
+    /// Keep channel probing out of the per-entry `check_flush_error` fast path.
+    pub(crate) fn check_flush_worker(&self) -> Result<()> {
+        self.check_flush_error()?;
+        match self.flush_stopped.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => Ok(()),
+            _ => {
+                self.check_flush_error()?;
+                Err(OverlayError::FlushStopped)
+            }
         }
     }
 
@@ -664,6 +701,12 @@ impl OverlayStore {
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.hot_len() == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_flush_handoff_blocked_for_test(&self, f: impl FnOnce()) {
+        let _hot = self.inner.writes.write().unwrap();
+        f();
     }
 }
 
@@ -815,13 +858,164 @@ fn account_from_view(view: AccountView) -> OverlayAccount {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::*;
 
     thread_local! {
         pub(super) static BEFORE_CACHE_FILL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        pub(super) static AFTER_BARRIER_QUEUED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn fatal_barrier_returns_error_when_previous_flush_fails() {
+        let dir = temp_store_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, worker) = OverlayStore::spawn(base.clone(), 0);
+        let overlay = Arc::new(overlay);
+        // Hold error publication until the barrier is queued behind a real
+        // store rejection. The worker is the ONLY flush-queue receiver.
+        let error_guard = overlay.inner.flush_error.lock().unwrap();
+        overlay
+            .checkpoint_on_shutdown(
+                1,
+                Checkpoint {
+                    lt_hash: Vec::new(),
+                    bank_hashes: Vec::new(),
+                    recent_blockhashes: Vec::new(),
+                    running_state: Vec::new(),
+                    sections: Vec::new(),
+                },
+            )
+            .unwrap();
+        let (queued_tx, queued_rx) = crossbeam_channel::bounded(1);
+        let (result_tx, result_rx) = crossbeam_channel::bounded(1);
+        let drain_overlay = overlay.clone();
+        // Never join a blocked waiter on timeout: the pre-fix failure must not
+        // hang the test suite through a scoped-thread join.
+        let drain = std::thread::spawn(move || {
+            AFTER_BARRIER_QUEUED.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || queued_tx.send(()).unwrap()));
+            });
+            result_tx
+                .send(drain_overlay.drain_for_fatal_evidence())
+                .unwrap();
+        });
+        queued_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(error_guard);
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued fatal barrier must wake when the previous flush fails");
+        drain.join().unwrap();
+        let late_result = overlay.drain_for_fatal_evidence();
+        let status = overlay.check_flush_worker();
+        drop(overlay);
+        let join_result = worker.join();
+        for result in [result, late_result, status, join_result] {
+            assert!(
+                matches!(result, Err(OverlayError::FlushFailed(ref error)) if error.contains("running_state is empty")),
+                "preserve the store failure, got {result:?}"
+            );
+        }
+        drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fatal_barrier_waits_for_previous_flush_completion() {
+        let dir = temp_store_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, worker) = OverlayStore::spawn(base.clone(), 0);
+        let overlay = Arc::new(overlay);
+        let pubkey = Pubkey::new_unique();
+        overlay
+            .stage_commit(1, vec![(pubkey, AccountSharedData::new(10, 0, &pubkey))])
+            .unwrap();
+        // The store commit alone is not completion: block its hot-tier handoff.
+        let hot_guard = overlay.inner.writes.write().unwrap();
+        overlay.seal_slot(1).unwrap();
+        let (queued_tx, queued_rx) = crossbeam_channel::bounded(1);
+        let (result_tx, result_rx) = crossbeam_channel::bounded(1);
+        let drain_overlay = overlay.clone();
+        let drain = std::thread::spawn(move || {
+            AFTER_BARRIER_QUEUED.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || queued_tx.send(()).unwrap()));
+            });
+            result_tx
+                .send(drain_overlay.drain_for_fatal_evidence())
+                .unwrap();
+        });
+        queued_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let blocked = result_rx.recv_timeout(Duration::from_millis(100));
+        overlay.check_flush_worker().unwrap();
+        drop(hot_guard);
+        assert!(matches!(
+            blocked,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        ));
+        result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("barrier must wake after the actual flush completes")
+            .unwrap();
+        drain.join().unwrap();
+        assert_eq!(base.bank_slot(), 1);
+        assert_eq!(base.get(&pubkey).unwrap().unwrap().lamports, 10);
+        assert!(overlay.is_empty(), "hot-tier handoff must precede the ack");
+        drop(overlay);
+        worker.join().unwrap();
+        drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fatal_barrier_wakes_when_previous_flush_panics() {
+        let dir = temp_store_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (overlay, worker) = OverlayStore::spawn(base.clone(), 0);
+        let overlay = Arc::new(overlay);
+        let hot_guard = overlay.inner.writes.write().unwrap();
+        overlay.seal_slot(1).unwrap();
+        let (queued_tx, queued_rx) = crossbeam_channel::bounded(1);
+        let (result_tx, result_rx) = crossbeam_channel::bounded(1);
+        let drain_overlay = overlay.clone();
+        let drain = std::thread::spawn(move || {
+            AFTER_BARRIER_QUEUED.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || queued_tx.send(()).unwrap()));
+            });
+            result_tx
+                .send(drain_overlay.drain_for_fatal_evidence())
+                .unwrap();
+        });
+        queued_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Poison the blocked handoff only after the barrier is queued. The
+        // worker must unwind without publishing a normal flush_error.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = hot_guard;
+            panic!("inject hot-tier lock poisoning");
+        }));
+        assert!(poisoned.is_err());
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued fatal barrier must wake on worker unwind");
+        drain.join().unwrap();
+        assert!(matches!(result, Err(OverlayError::FlushStopped)));
+        assert!(matches!(
+            overlay.check_flush_worker(),
+            Err(OverlayError::FlushStopped)
+        ));
+        assert!(matches!(
+            overlay.drain_for_fatal_evidence(),
+            Err(OverlayError::FlushStopped)
+        ));
+        drop(overlay);
+        assert!(matches!(
+            worker.join(),
+            Err(OverlayError::FlushFailed(error)) if error == "flush worker panicked"
+        ));
+        drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1021,7 +1215,11 @@ mod tests {
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
         });
-        let overlay = OverlayStore { inner, flush_tx };
+        let overlay = OverlayStore {
+            inner,
+            flush_tx,
+            flush_stopped: crossbeam_channel::never(),
+        };
 
         // Slot 5: write A and flush it into the cache as it leaves hot state.
         let mut a = AccountSharedData::new(10, 0, &owner);
@@ -1110,7 +1308,14 @@ mod tests {
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
         });
-        (OverlayStore { inner, flush_tx }, flush_rx)
+        (
+            OverlayStore {
+                inner,
+                flush_tx,
+                flush_stopped: crossbeam_channel::never(),
+            },
+            flush_rx,
+        )
     }
 
     fn temp_store_dir() -> std::path::PathBuf {

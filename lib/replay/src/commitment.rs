@@ -1,7 +1,7 @@
 //! Cluster optimistic-confirmation tracker — bm's port of agave's exact-hash
 //! `confirmed` commitment source (`core/src/cluster_info_vote_listener.rs::
 //! track_optimistic_confirmation_vote` + the slot-keyed publication of
-//! `core/src/rpc/src/optimistically_confirmed_bank_tracker.rs`).
+//! `rpc/src/optimistically_confirmed_bank_tracker.rs`).
 //!
 //! `confirmed` is the highest slot whose exact `(slot, bank hash)` received
 //! direct last-vote attestations from strictly more than two-thirds of the
@@ -31,12 +31,14 @@
 //! frozen `(slot, H')`, bm publishes the slot anyway and serves H' — exactly
 //! as the slot-keyed reference would; the exact-hash discipline lives in the
 //! tally, not the freeze gate. Crossings on slots bm never freezes stay
-//! pending (fail-closed). Committing a slot remains a catch-up publication
-//! path ([`Self::note_committed`]) for crossings that latch after the freeze.
+//! pending (fail-closed). Frozen slots are remembered so catch-up votes can
+//! publish immediately. A commit proves only its own exact slot froze, not
+//! every slot below the frontier ([`Self::note_committed`]).
 //!
 //! The tracker is session-local RAM state (the design's RAM confirmed chain
 //! input): it is not checkpointed. A restart re-seeds visibility at the
-//! checkpoint slot and re-crosses from live votes.
+//! checkpoint slot in the caller; the tracker seeds that exact frozen slot
+//! and re-crosses from live votes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -46,8 +48,8 @@ use solana_clock::Slot;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
-/// Latched confirmations retained for observability (the confirmed commitment
-/// itself is the monotone max; older entries are history).
+/// Published crossing history budget. Pending hashes and crossings still
+/// inside the vote window are required evidence, not evictable history.
 const CONFIRMED_RETENTION: usize = 8192;
 
 /// How far behind bm's committed frontier a vote's slot may lie and still
@@ -62,15 +64,13 @@ const VOTE_RETENTION_SLOTS: Slot = 8192;
 pub struct CommitmentStats {
     /// `(slot, hash)` crossings latched (each slot at most once).
     pub confirmed_total: u64,
-    /// Votes dropped because their slot is at/below the committed frontier
-    /// (stale by the time they arrived).
+    /// Votes dropped because their slot is outside the retained window
+    /// behind the committed frontier.
     pub stale_votes: u64,
     /// Votes whose slot's epoch had no stake context (mirrors agave dropping
     /// votes whose epoch stakes are unavailable).
     pub unknown_epoch_votes: u64,
-    /// Crossings that latched while the slot was not yet committed — the
-    /// pending publication path doing its job (routine at tip; the vote
-    /// crossing typically precedes bm's commit of the voted slot).
+    /// Crossings that latched before an exact-slot freeze was recorded.
     pub pending_publications: u64,
 }
 
@@ -103,23 +103,26 @@ struct RootAggregation {
 
 pub struct CommitmentTracker {
     /// Per-slot distinct-voter tallies, held until the >2/3 crossing latches
-    /// (then dropped — both latches are monotone, the tally is dead weight).
+    /// (then dropped; `confirmed` preserves the latch), or until vote age-out.
     tallies: HashMap<Slot, SlotConfirm>,
-    /// Latched `(slot → crossing hash)`, ascending. The `confirmed`
-    /// commitment is the last key.
+    /// Latched `(slot -> crossing hash)`, ascending. Also suppresses repeated
+    /// votes after the tally is dropped; live-window latches must not evict.
     confirmed: BTreeMap<Slot, Hash>,
     /// Crossed but not yet frozen-at-slot; published (removed) when bm
-    /// freezes a bank at the slot ([`Self::note_frozen`]) or commits it
-    /// ([`Self::note_committed`], the catch-up flush). Kept separately from
+    /// freezes a bank at the slot ([`Self::note_frozen`]) or commits that
+    /// exact slot ([`Self::note_committed`]). Kept separately from
     /// `confirmed` so `confirmed_slot()` reports only VISIBLE confirmations,
     /// matching agave's freeze-gated visibility.
     pending: BTreeSet<Slot>,
+    /// Exact slots with a recorded frozen bank, regardless of bank hash.
+    /// Retained throughout the vote window for late catch-up crossings.
+    frozen: BTreeSet<Slot>,
     /// The highest VISIBLE confirmed slot — the monotone max of every
-    /// publication path (freeze-keyed, commit catch-up, and the
-    /// already-committed crossing return). This, not the frontier-clamped
+    /// publication path (freeze-keyed, exact commit, and the
+    /// already-frozen crossing return). This, not the frontier-clamped
     /// map range, is the `confirmed` commitment tip.
     visible_tip: Option<Slot>,
-    /// bm's committed frontier — the catch-up publication watermark.
+    /// bm's committed frontier, used for vote retention and finalized clamping.
     committed_frontier: Slot,
     /// Vote-account root aggregation backing the finalized commitment.
     roots: RootAggregation,
@@ -133,6 +136,9 @@ impl CommitmentTracker {
             tallies: HashMap::new(),
             confirmed: BTreeMap::new(),
             pending: BTreeSet::new(),
+            // Only the bootstrap/checkpoint bank is known frozen on startup;
+            // a snapshot does not establish banks for every earlier slot.
+            frozen: BTreeSet::from([committed_frontier]),
             visible_tip: None,
             committed_frontier,
             roots: RootAggregation {
@@ -153,14 +159,16 @@ impl CommitmentTracker {
 
     /// Fold one attested `(voter, voted_slot, bank_hash)` vote into the exact
     /// tally. Returns the slot whose >2/3 crossing just latched AND is
-    /// VISIBLE NOW (bm already committed it — the catch-up case); a crossing
-    /// on an uncommitted slot pends internally until
-    /// [`Self::note_committed`] flushes it. Votes for slots far behind the
-    /// frontier are dropped-counted; an unknown-epoch slot credits zero stake
-    /// (never crosses).
+    /// VISIBLE NOW (bm already froze a bank at that exact slot); otherwise
+    /// the crossing pends until [`Self::note_frozen`] or an exact commit.
+    /// Votes far behind the frontier are dropped-counted; an unknown-epoch
+    /// slot credits zero stake (never crosses).
     pub fn observe_vote(&mut self, voter: Pubkey, slot: Slot, hash: Hash) -> Option<Slot> {
         if slot <= self.committed_frontier.saturating_sub(VOTE_RETENTION_SLOTS) {
             self.stats.stale_votes += 1;
+            return None;
+        }
+        if self.confirmed.contains_key(&slot) {
             return None;
         }
         let context = match self.stake_catalog.for_slot(slot) {
@@ -193,9 +201,8 @@ impl CommitmentTracker {
         // The tally is dead once both thresholds latched; 2/3 > 1/2, so the
         // duplicate crossing fired first or in this same vote.
         self.tallies.remove(&slot);
-        if slot <= self.committed_frontier {
-            // bm already committed the slot (catch-up: the attesting blocks
-            // replayed after it) — the crossing is visible immediately.
+        if self.frozen.contains(&slot) {
+            // This includes speculative siblings above the committed frontier.
             self.visible_tip = self.visible_tip.max(Some(slot));
             return Some(slot);
         }
@@ -211,6 +218,9 @@ impl CommitmentTracker {
     /// whatever bank it froze at the slot). Exact-slot: crossings on other
     /// still-unfrozen slots stay pending even below this one.
     pub fn note_frozen(&mut self, slot: Slot) -> Vec<Slot> {
+        if slot > self.committed_frontier.saturating_sub(VOTE_RETENTION_SLOTS) {
+            self.frozen.insert(slot);
+        }
         if self.pending.remove(&slot) {
             self.visible_tip = self.visible_tip.max(Some(slot));
             vec![slot]
@@ -219,29 +229,17 @@ impl CommitmentTracker {
         }
     }
 
-    /// Record that bm committed `slot` and return every newly VISIBLE
-    /// confirmation in ascending order: the catch-up flush of pending
-    /// crossings at/below the new frontier (a canonical slot normally
-    /// published at its freeze in [`Self::note_frozen`]; this path covers
-    /// crossings that latched after it), plus the slot itself if it had
-    /// crossed.
+    /// Record that bm committed `slot`, which proves that exact bank froze.
+    /// Normally [`Self::note_frozen`] already published it; preserve the exact
+    /// commit publication path for callers, but never infer skipped-slot banks
+    /// from the frontier. Advances vote retention, not the applied root.
     pub fn note_committed(&mut self, slot: Slot) -> Vec<Slot> {
         if slot <= self.committed_frontier {
             return Vec::new();
         }
         self.committed_frontier = slot;
-        let mut visible = Vec::new();
-        while let Some(&first) = self.pending.first() {
-            if first > slot {
-                break;
-            }
-            self.pending.remove(&first);
-            visible.push(first);
-        }
-        for &published in &visible {
-            self.visible_tip = self.visible_tip.max(Some(published));
-        }
-        self.prune_confirmed();
+        let visible = self.note_frozen(slot);
+        self.prune();
         visible
     }
 
@@ -327,7 +325,7 @@ impl CommitmentTracker {
     }
 
     /// Iterate the latched crossings ascending — the confirmed-chain sync's
-    /// pull source (every crossing ever latched, visible or still pending;
+    /// pull source (retained crossings, visible or still pending;
     /// the chain records an entry only once its slot's bank froze).
     pub fn confirmed_entries(&self) -> impl Iterator<Item = (Slot, Hash)> + '_ {
         self.confirmed.iter().map(|(&slot, &hash)| (slot, hash))
@@ -338,7 +336,7 @@ impl CommitmentTracker {
         self.confirmed.get(&slot).copied()
     }
 
-    /// Crossings awaiting their commit (observability).
+    /// Crossings awaiting an exact-slot freeze (observability).
     pub fn pending_len(&self) -> usize {
         self.pending.len()
     }
@@ -347,14 +345,21 @@ impl CommitmentTracker {
         &self.stats
     }
 
-    fn prune_confirmed(&mut self) {
-        while self.confirmed.len() > CONFIRMED_RETENTION {
-            let oldest = *self
-                .confirmed
-                .keys()
-                .next()
-                .expect("confirmed exceeds retention");
-            self.confirmed.remove(&oldest);
+    fn prune(&mut self) {
+        let stale_through = self.committed_frontier.saturating_sub(VOTE_RETENTION_SLOTS);
+        self.tallies.retain(|&slot, _| slot > stale_through);
+        self.frozen.retain(|&slot| slot > stale_through);
+        // Forget a latch only when no future accepted vote can reconstruct it.
+        // Pending hashes remain necessary for freeze/chain sync even when old;
+        // retiring them requires applied-root knowledge this tracker lacks.
+        let obsolete: Vec<_> = self
+            .confirmed
+            .range(..=stale_through)
+            .filter_map(|(&slot, _)| (!self.pending.contains(&slot)).then_some(slot))
+            .take(self.confirmed.len().saturating_sub(CONFIRMED_RETENTION))
+            .collect();
+        for slot in obsolete {
+            self.confirmed.remove(&slot);
         }
     }
 }
@@ -441,6 +446,68 @@ mod tests {
     }
 
     #[test]
+    fn crossing_after_sibling_freeze_above_commit_is_immediately_visible() {
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        // The sibling froze before any votes arrived. Freeze carries no hash:
+        // visibility does not depend on matching the later attested version.
+        assert!(tracker.note_frozen(104).is_empty());
+        for i in 0..6u8 {
+            assert_eq!(tracker.observe_vote(pk(i), 104, h(4)), None);
+        }
+        assert_eq!(tracker.observe_vote(pk(6), 104, h(4)), Some(104));
+        assert_eq!(tracker.confirmed_slot(), Some(104));
+        assert_eq!(tracker.pending_len(), 0);
+        assert_eq!(tracker.stats().pending_publications, 0);
+        assert!(tracker.note_frozen(104).is_empty());
+        assert!(tracker.note_committed(104).is_empty());
+        assert!(tracker.note_frozen(102).is_empty());
+        for i in 0..6u8 {
+            assert_eq!(tracker.observe_vote(pk(i), 102, h(2)), None);
+        }
+        // A lower, distinct crossing still notifies without lowering the tip.
+        assert_eq!(tracker.observe_vote(pk(6), 102, h(2)), Some(102));
+        assert_eq!(tracker.confirmed_slot(), Some(104));
+    }
+
+    #[test]
+    fn repeated_votes_never_recross_pending_or_visible_slots() {
+        for freeze_first in [false, true] {
+            let mut tracker = CommitmentTracker::new(100, catalog_10());
+            if freeze_first {
+                assert!(tracker.note_frozen(101).is_empty());
+            }
+            for i in 0..7u8 {
+                tracker.observe_vote(pk(i), 101, h(7));
+            }
+            // Repeated source batches and even a conflicting hash cannot
+            // reconstruct a dropped tally or replace the first crossing hash.
+            for hash in [h(7), h(8)] {
+                for i in 0..10u8 {
+                    assert_eq!(tracker.observe_vote(pk(i), 101, hash), None);
+                }
+            }
+            assert_eq!(tracker.stats().confirmed_total, 1);
+            assert_eq!(tracker.confirmed_hash(101), Some(h(7)));
+            assert!(tracker.tallies.is_empty());
+            assert_eq!(tracker.pending_len(), usize::from(!freeze_first));
+            assert_eq!(
+                tracker.stats().pending_publications,
+                u64::from(!freeze_first)
+            );
+            assert_eq!(
+                tracker.note_frozen(101),
+                if freeze_first { vec![] } else { vec![101] }
+            );
+            assert!(tracker.note_committed(101).is_empty());
+            for i in 0..10u8 {
+                assert_eq!(tracker.observe_vote(pk(i), 101, h(7)), None);
+            }
+            assert!(tracker.note_frozen(101).is_empty());
+            assert_eq!(tracker.stats().confirmed_total, 1);
+        }
+    }
+
+    #[test]
     fn freeze_publication_leads_the_committed_frontier() {
         // Phase 4: the visible confirmed tip may run ahead of bm's
         // committed frontier when a confirmed slot's bank froze first (or
@@ -483,7 +550,10 @@ mod tests {
         // During catch-up bm commits slot 101 before the blocks carrying its
         // attesting votes replay; those late votes must still tally, cross,
         // and publish immediately.
-        let mut tracker = CommitmentTracker::new(105, catalog_10());
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        assert!(tracker.note_frozen(101).is_empty());
+        assert!(tracker.note_committed(101).is_empty());
+        assert!(tracker.note_committed(105).is_empty());
         for i in 0..6u8 {
             assert_eq!(tracker.observe_vote(pk(i), 101, h(7)), None);
         }
@@ -491,6 +561,23 @@ mod tests {
         assert_eq!(tracker.observe_vote(pk(6), 101, h(7)), Some(101));
         assert_eq!(tracker.pending_len(), 0);
         assert_eq!(tracker.confirmed_slot(), Some(101));
+    }
+
+    #[test]
+    fn bootstrap_freeze_is_exact_not_all_slots_below_the_root() {
+        let mut tracker = CommitmentTracker::new(105, catalog_10());
+        assert_eq!(tracker.confirmed_slot(), None);
+        for i in 0..7u8 {
+            assert_eq!(tracker.observe_vote(pk(i), 101, h(1)), None);
+        }
+        assert_eq!(tracker.pending_len(), 1);
+        for i in 0..6u8 {
+            assert_eq!(tracker.observe_vote(pk(i), 105, h(5)), None);
+        }
+        assert_eq!(tracker.observe_vote(pk(6), 105, h(5)), Some(105));
+        assert_eq!(tracker.confirmed_slot(), Some(105));
+        assert_eq!(tracker.pending_len(), 1);
+        assert!(tracker.note_committed(105).is_empty());
     }
 
     #[test]
@@ -551,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_slots_publish_immediately_and_in_order() {
+    fn later_commit_does_not_publish_a_skipped_pending_slot() {
         let mut tracker = CommitmentTracker::new(100, catalog_10());
         // 102 and 103 cross while 101 has not.
         for i in 0..7u8 {
@@ -559,9 +646,102 @@ mod tests {
             tracker.observe_vote(pk(i), 103, h(3));
         }
         assert_eq!(tracker.pending_len(), 2);
-        // Committing 103 flushes both pending crossings ascending.
-        assert_eq!(tracker.note_committed(103), vec![102, 103]);
+        // A commit proves only its exact slot froze, not skipped slot 102.
+        assert_eq!(tracker.note_committed(103), vec![103]);
         assert_eq!(tracker.confirmed_slot(), Some(103));
+        assert_eq!(tracker.pending_len(), 1);
+        assert_eq!(tracker.confirmed_hash(102), Some(h(2)));
+        // A distinct, lower publication does not regress the visible tip.
+        assert_eq!(tracker.note_frozen(102), vec![102]);
+        assert_eq!(tracker.confirmed_slot(), Some(103));
+        assert!(tracker.note_committed(104).is_empty());
+    }
+
+    #[test]
+    fn skipped_slot_crossing_after_later_commit_still_waits_for_freeze() {
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        assert!(tracker.note_frozen(103).is_empty());
+        assert!(tracker.note_committed(103).is_empty());
+        for i in 0..7u8 {
+            assert_eq!(tracker.observe_vote(pk(i), 102, h(2)), None);
+        }
+        assert_eq!(tracker.confirmed_slot(), None);
+        assert_eq!(tracker.pending_len(), 1);
+        assert!(tracker.note_committed(104).is_empty());
+        assert_eq!(tracker.note_frozen(102), vec![102]);
+        assert_eq!(tracker.confirmed_slot(), Some(102));
+    }
+
+    #[test]
+    fn retention_keeps_pending_hashes_until_exact_freeze() {
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        for slot in 101..=101 + CONFIRMED_RETENTION as Slot {
+            for i in 0..7u8 {
+                tracker.observe_vote(pk(i), slot, h(7));
+            }
+        }
+        // Even old pending crossings need their hash for confirmed-chain sync.
+        assert!(tracker.note_committed(20_000).is_empty());
+        assert_eq!(tracker.pending_len(), CONFIRMED_RETENTION + 1);
+        assert_eq!(tracker.confirmed_entries().count(), CONFIRMED_RETENTION + 1);
+        assert_eq!(tracker.confirmed_hash(101), Some(h(7)));
+        assert_eq!(tracker.note_frozen(101), vec![101]);
+        assert!(tracker.note_committed(20_001).is_empty());
+        assert_eq!(tracker.confirmed_entries().count(), CONFIRMED_RETENTION);
+        assert_eq!(tracker.confirmed_hash(101), None);
+        assert_eq!(tracker.confirmed_slot(), Some(101));
+        assert_eq!(tracker.observe_vote(pk(0), 101, h(8)), None);
+        assert!(tracker.note_frozen(101).is_empty());
+    }
+
+    #[test]
+    fn retention_does_not_allow_recent_crossings_to_be_reconstructed() {
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        // Future crossings can exceed the history budget before catch-up.
+        for slot in 101..=101 + CONFIRMED_RETENTION as Slot {
+            tracker.note_frozen(slot);
+            for i in 0..7u8 {
+                tracker.observe_vote(pk(i), slot, h(7));
+            }
+        }
+        tracker.note_committed(102);
+        assert_eq!(tracker.confirmed_hash(101), Some(h(7)));
+        for i in 0..10u8 {
+            assert_eq!(tracker.observe_vote(pk(i), 101, h(8)), None);
+        }
+        assert_eq!(
+            tracker.stats().confirmed_total,
+            (CONFIRMED_RETENTION + 1) as u64
+        );
+        // Once stale, a published hash can leave history without re-crossing.
+        tracker.note_committed(101 + VOTE_RETENTION_SLOTS);
+        assert_eq!(tracker.confirmed_hash(101), None);
+        assert_eq!(tracker.confirmed_entries().count(), CONFIRMED_RETENTION);
+        assert_eq!(tracker.observe_vote(pk(0), 101, h(8)), None);
+    }
+
+    #[test]
+    fn retention_prunes_stale_tallies_but_keeps_the_catchup_boundary() {
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        for slot in [101, 102] {
+            tracker.note_frozen(slot);
+            for i in 0..6u8 {
+                assert_eq!(tracker.observe_vote(pk(i), slot, h(7)), None);
+            }
+        }
+        tracker.note_committed(101 + VOTE_RETENTION_SLOTS);
+        assert!(!tracker.tallies.contains_key(&101));
+        assert!(tracker.tallies.contains_key(&102));
+        assert!(!tracker.frozen.contains(&101));
+        assert!(tracker.frozen.contains(&102));
+        assert!(tracker.note_frozen(101).is_empty());
+        assert!(
+            !tracker.frozen.contains(&101),
+            "stale freeze is not retained"
+        );
+        assert_eq!(tracker.observe_vote(pk(6), 101, h(7)), None);
+        assert_eq!(tracker.stats().stale_votes, 1);
+        assert_eq!(tracker.observe_vote(pk(6), 102, h(7)), Some(102));
     }
 
     #[test]

@@ -1,13 +1,16 @@
-//! Node-tier trace comparison CLI for the Phase 0 differential oracle.
+//! Node-tier trace CLI: strict bank-identity evidence or legacy slot diagnostics.
+//!
+//! `bm-parity-trace strict --bm-trace FILE --reference-trace FILE
+//! --reference-revision FULL_SHA` compares the strict NDJSON v1 contract in
+//! `bm_parity::trace`. JSON status and exit code: pass=0, fail=1, incomplete=2
+//! (also for invalid arguments/unreadable evidence). Only processed/confirmed
+//! are in scope. No timestamp clipping, hash inference, or restart stitching.
 //!
 //! `bm-parity-trace diff --bm-log FILE --poller FILE [--bank-frozen FILE]
-//! [--since-ts TS] [--until-ts TS]` normalizes both sides of a matched
-//! window and emits a JSON report on stdout: per-side sequence stats
-//! (length, slot range, discontinuities), the reference frozen-bank
-//! inventory when given, and one [`SequenceDiff`] per commitment level —
-//! bm's single 52%-gate commit sequence (from `slot replayed` lines)
-//! against the reference's processed/confirmed/finalized first-seen
-//! sequences. Timing is tolerated to differ; ordering carries the meaning.
+//! [--since-ts TS] [--until-ts TS]` retains shipped slot-only diagnostics and
+//! successful-execution exit code 0. Its JSON always says `incomplete`, never
+//! parity pass/fail. `processed` is a legacy label for replay events, not bank
+//! selection. Frozen-bank logs are inventory only and are never joined to slots.
 //!
 //! The `--since-ts`/`--until-ts` window is a coarse lexicographic RFC3339
 //! bound applied to both sides before comparison (equal-length prefixes
@@ -17,8 +20,8 @@
 use std::path::PathBuf;
 
 use bm_parity::trace::{
-    Commitment, SequenceDiff, TransitionTrace, diff_sequences, parse_bank_frozen_log,
-    parse_bm_commitments_log, parse_poller_ndjson,
+    Commitment, SequenceDiff, StrictTraceReport, TransitionTrace, compare_strict_traces,
+    diff_sequences, parse_bank_frozen_log, parse_bm_commitments_log, parse_poller_ndjson,
 };
 use serde::Serialize;
 
@@ -61,13 +64,77 @@ fn in_window(ts: &str, since: &Option<String>, until: &Option<String>) -> bool {
     true
 }
 
+fn strict_report(mut args: impl Iterator<Item = String>) -> Result<StrictTraceReport, String> {
+    let mut flags = std::collections::BTreeMap::new();
+    while let Some(flag) = args.next() {
+        if !matches!(
+            flag.as_str(),
+            "--bm-trace" | "--reference-trace" | "--reference-revision"
+        ) {
+            return Err(format!("unknown strict argument: {flag}"));
+        }
+        let value = args
+            .next()
+            .filter(|v| !v.starts_with("--"))
+            .ok_or_else(|| format!("{flag} needs a value"))?;
+        if flags.insert(flag.clone(), value).is_some() {
+            return Err(format!("duplicate strict argument: {flag}"));
+        }
+    }
+    let required = |flag| flags.get(flag).ok_or_else(|| format!("missing {flag}"));
+    let bm = required("--bm-trace")?;
+    let reference = required("--reference-trace")?;
+    let revision = required("--reference-revision")?;
+    let bm_text = std::fs::read_to_string(bm).map_err(|e| format!("{bm}: {e}"))?;
+    let reference_text =
+        std::fs::read_to_string(reference).map_err(|e| format!("{reference}: {e}"))?;
+    Ok(compare_strict_traces(
+        bm,
+        &bm_text,
+        reference,
+        &reference_text,
+        revision,
+    ))
+}
+
 fn main() {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|a| a == "strict") {
+        args.next();
+        let (code, report) = match strict_report(args) {
+            Ok(report) => (
+                report.status.exit_code(),
+                serde_json::to_value(report).expect("report serializes"),
+            ),
+            Err(issue) => (
+                2,
+                serde_json::json!({
+                    "mode": "strict_processed_confirmed", "status": "incomplete", "issues": [issue]
+                }),
+            ),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("report serializes")
+        );
+        std::process::exit(code);
+    }
+    if args.peek().is_some_and(|a| a == "--help" || a == "-h") {
+        println!(
+            "bm-parity-trace strict --bm-trace FILE --reference-trace FILE --reference-revision FULL_SHA\n\
+            Strict NDJSON v1: begin (provenance + initial processed/confirmed banks), transition (run_id, seq, ts, commitment, slot, bank_hash), end (run_id, seq).\n\
+            Requires lossless actual commitment-bank changes, not notifications or poll samples. See lib/parity/src/trace.rs for the exact contract.\n\
+            Exit: pass=0, fail=1, incomplete=2. Finalized is not compared.\n\n\
+            bm-parity-trace diff --bm-log FILE --poller FILE [--bank-frozen FILE] [--since-ts TS] [--until-ts TS]\n\
+            Diagnostic slot-only report; status always incomplete, exit 0 means execution only."
+        );
+        return;
+    }
     let mut bm_log: Option<PathBuf> = None;
     let mut poller: Option<PathBuf> = None;
     let mut bank_frozen: Option<PathBuf> = None;
     let mut since_ts: Option<String> = None;
     let mut until_ts: Option<String> = None;
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("flag needs a value");
         match arg.as_str() {
@@ -91,6 +158,10 @@ fn main() {
         eprintln!("usage: bm-parity-trace diff --bm-log FILE --poller FILE [--bank-frozen FILE] [--since-ts TS] [--until-ts TS]");
         std::process::exit(2);
     });
+
+    eprintln!(
+        "diagnostic only: slot observations/notifications are not bank-transition parity evidence; use strict with lossless hash-qualified captures"
+    );
 
     let bm_text = std::fs::read_to_string(&bm_log).expect("read bm log");
     let bm_trace = parse_bm_commitments_log(&bm_log.display().to_string(), &bm_text);
@@ -180,6 +251,13 @@ fn main() {
     }
 
     let report = serde_json::json!({
+        "mode": "diagnostic_slot_only",
+        "status": "incomplete",
+        "issues": [
+            "Slot-only diagnostics cannot establish bank-transition parity; malformed/missing rows and run gaps may be skipped.",
+            "The legacy bm processed label means slot replayed, not selected processed bank; commitment notifications need not change the served bank.",
+            "Poll samples can miss transitions. Frozen banks are inventory, never evidence of selected bank identity."
+        ],
         "bm": {
             "source": bm_log.display().to_string(),
             "stats": bm_stats,

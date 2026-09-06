@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-06 (operator-selected A1 canary rotation).
+**Last updated:** 2026-09-06 (local landing prerequisite checkpoint; A1 read-only follow-up).
 
 ## Current state
 
@@ -152,6 +152,17 @@ See the [A1 handoff report](docs/reports/2026-09-06-a1-canary-30c8027-handoff.md
 for exact commands, metrics samples, executable identity, and the initial
 Cargo-PATH gate retry. Do not pull/build/replace this checkout while bm runs.
 
+The 07:46Z read-only follow-up found the same clean checkout, executable, PID,
+and tmux run near tip: **52,660 computed = 52,604 matched + 44 age-outs + 12
+computed pending**, zero reconciled mismatch, flush error, or prefetch fault.
+Since the 05:58Z sample, computed advanced by 20,422 and matches by 20,399;
+17 additional age-outs and six additional pending hashes explain the difference.
+Direct decode continued. This is advancing but incomplete oracle coverage,
+not acceptance or STRAND attribution. Keep Running remains in effect; no host
+mutation or checkpoint reuse occurred. The
+[follow-up report](docs/reports/2026-09-06-a1-canary-30c8027-followup.md) owns
+the bounded samples and resource/evidence limitations.
+
 **Next agent:** read blockers 1-2 below, the
 [local hardening report](docs/reports/2026-09-06-strand-oracle-local-hardening.md),
 the session-10 entries in `CHANGELOG.md`, and
@@ -160,8 +171,46 @@ The candidate adds scratch lifecycle fencing, account-view fixes, and
 real-execution oracle/restart coverage; it is not live-accepted. The rotation
 entry above owns the current host state and the operator's P1 bypass. Continue
 the A1 canary under the clean-only host procedure; terminal stores remain closed.
-Phases 4-5 (publication semantics) are code-complete; S6 divergence evidence,
-explicit S7 latch-removal approval, and S8 acceptance remain blocked on the urgent pair.
+The earlier Phases 4-5/S5 code-complete description applies only to partial
+single-chain groundwork, not the full observer-bank contract. The local landing
+checkpoint below and the urgent pair block S6, explicit S7 latch-removal
+approval, and S8 acceptance.
+
+### Local landing checkpoint (2026-09-06)
+
+The first implementation slice is locally validated and **not deployed**,
+based on `87e46b5` (runtime `30c8027`). It closes reproduced shutdown
+authorization/flush-barrier failures, corrects the Tower pre-vote threshold
+input and its bank-local stake source, preserves same-epoch speculative
+stake-cache updates with sparse rollback, and fixes exact-freeze confirmation
+ordering/idempotence. Pre-capture stores now refuse replay initialization
+instead of failing after execution begins. Strict hash-qualified comparison is
+available for declared complete captures; actual production capture remains
+unwired. Validation, initial failures, code identity, and limits are in the
+[local checkpoint report](docs/reports/2026-09-06-spec-replay-landing-prerequisites.md).
+
+Remaining implementation gates, in addition to STRAND/oracle coverage:
+
+- Retain actual frozen account deltas and branch execution state, then replay
+  ordinary primary candidates and descendants of speculative banks against
+  their exact parents. Current speculation still discards the executed scratch;
+  retained vote statistics do not make it an executable or readable bank.
+- Complete parent/block identity, duplicate validity and repair selection,
+  status-cache insertion ancestry, and the remaining switch-proof input parity.
+- Finish commitment-pinned account/context serving and actual bank-transition
+  streams. Slot watermarks are not commitment-state parity.
+- Remove the confirmed-distance root shortcut, synchronize fresh confirmation
+  evidence before root adjudication, apply actual ancestry rather than numeric
+  slot ranges, and bound retained branch/confirmation state during root stalls.
+- Wire lossless bm/pinned-observer transition capture and close the final
+  vendored-source/reference gates. Resolve the epoch-refusal dependency before
+  removing the canonical latch path; branch-local epoch artifacts remain deferred
+  pending the explicit scope/evidence decision.
+
+The latch, raw-descendant consensus path, runtime oracle source/threshold, and
+dependency/checkpoint identities are unchanged. No S6/S7/S8 pass is claimed.
+The next engineering checkpoint is retained-bank execution plus independent
+capture, while urgent account-view/coverage attribution remains ahead of rollout.
 
 ## Targets to meet
 
@@ -304,8 +353,8 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | ID | Status | Problem |
 |---|---|---|
 | P0-1 | Partial | Oracle reconciliation is persisted and age-outs are explicit, but coverage remains bounded and non-contiguous. The 2026-08-23 checkpoint ended with 26 age-outs and two pending hashes. |
-| P0-2 | Partial | Verified gossip votes supplement fork choice, but execution-unverified descendant votes still carry stake. The observed zero-subtree-stake stall remains unclassified. |
-| P0-3 | Partial | Agave admission controls and status-cache parity are absent. Historical execution-limit values are archived, and the actual executed-cost tracker is live with taxonomy semantics (speculative dead-bank / canonical evidence, `e2743f4`); both trackers still run on crate-default limits rather than the archived per-era `CostTrackerLimits` (the estimated tracker rejects nearly every mainnet slot), and admission is not enforced on the confirmed chain. |
+| P0-2 | Partial | Verified gossip votes supplement fork choice, but execution-unverified descendant votes still carry stake until the S7 cutover. The feed-completion stall was fixed and accepted; blocker 6 owns that result. |
+| P0-3 | Partial | Status-cache insertion ancestry remains absent. Estimated and actual cost trackers apply the archived per-era limits (`540a7f1`); actual over-cost rejection kills speculative candidates, while canonical admission remains evidence-only. Full dead-bank/admission parity is not accepted. |
 | P0-4 | Guarded | Only a successfully published clean-shutdown checkpoint is reusable. Crash, fatal, OOM, interrupted publication, or dirty state requires a fresh snapshot. The corrected stop wrapper passed live checkpoint publication. |
 | P0-5 | Open | Downloaded snapshot identity and account state are trusted rather than cryptographically verified. |
 | P0-6 | Partial | Supported Tower-era transitions are implemented or guarded, but a live generated/restored `1007 -> 1008` transition and clean reopen remain unproved. |

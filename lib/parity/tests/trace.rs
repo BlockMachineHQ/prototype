@@ -7,9 +7,16 @@ use bm_parity::trace::{
     parse_poller_ndjson,
 };
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 fn write_temp(name: &str, text: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(name);
+    let path = std::env::temp_dir().join(format!(
+        "{}-{}-{name}",
+        std::process::id(),
+        TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut f = std::fs::File::create(&path).unwrap();
     f.write_all(text.as_bytes()).unwrap();
     path
@@ -170,4 +177,372 @@ fn bm_commitments_log_parses_all_three_sequences() {
     assert_eq!(slots(Commitment::Processed), vec![100, 101]);
     assert_eq!(slots(Commitment::Confirmed), vec![99, 101]);
     assert_eq!(slots(Commitment::Finalized), vec![64]);
+}
+
+// Synthetic bank identities, not a production capture or evidence of node parity.
+const REFERENCE_REVISION: &str = "3e516432e5d4029c16ee88c59a9bda02e997cb5a";
+
+fn strict_rows(node: &str) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let hash = |byte| solana_hash::Hash::new_from_array([byte; 32]).to_string();
+    let run = format!("{node}-leg-1");
+    let mut rows = vec![json!({
+        "type": "begin", "schema": 1, "node": node,
+        "revision": if node == "agave" { REFERENCE_REVISION } else { "1111111111111111111111111111111111111111" },
+        "run_id": run, "window_id": "synthetic-shared-input-window-1",
+        "semantics": "commitment_bank_transitions",
+        "initial": {
+            "processed": {"slot": 9, "bank_hash": hash(1)},
+            "confirmed": {"slot": 9, "bank_hash": hash(1)}
+        }
+    })];
+    for (commitment, slot, byte) in [
+        ("processed", 10, 1),
+        ("confirmed", 10, 1),
+        ("processed", 11, 2),
+        ("confirmed", 11, 2),
+        ("processed", 10, 1), // A -> B -> A must survive normalization.
+        ("confirmed", 12, 3),
+    ] {
+        rows.push(json!({
+            "type": "transition", "run_id": run, "seq": rows.len(),
+            "ts": format!("{node}-t{}", rows.len()),
+            "commitment": commitment, "slot": slot, "bank_hash": hash(byte)
+        }));
+    }
+    rows.push(json!({"type": "end", "run_id": run, "seq": rows.len()}));
+    rows
+}
+
+fn ndjson(rows: &[serde_json::Value]) -> String {
+    rows.iter().map(|row| format!("{row}\n")).collect()
+}
+
+fn strict_cli(bm: &str, reference: &str) -> (i32, serde_json::Value) {
+    let bm = write_temp("strict-bm.ndjson", bm);
+    let reference = write_temp("strict-reference.ndjson", reference);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_bm-parity-trace"))
+        .args(["strict", "--bm-trace"])
+        .arg(&bm)
+        .arg("--reference-trace")
+        .arg(&reference)
+        .args(["--reference-revision", REFERENCE_REVISION])
+        .output()
+        .unwrap();
+    std::fs::remove_file(bm).unwrap();
+    std::fs::remove_file(reference).unwrap();
+    let report = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "no JSON report: {err}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.code().unwrap(), report)
+}
+
+#[test]
+fn strict_pass_preserves_returns_and_ignores_timing_and_cross_commitment_interleaving() {
+    let mut bm = strict_rows("bm");
+    let mut reference = strict_rows("agave");
+    reference.swap(1, 2); // Independent commitment streams need not interleave identically.
+    reference[1]["seq"] = 1.into();
+    reference[2]["seq"] = 2.into();
+    let (code, report) = strict_cli(&ndjson(&bm), &ndjson(&reference));
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["status"], "pass");
+    assert_eq!(report["diffs"]["processed"]["common_prefix"], 4); // Includes initial state.
+    assert_eq!(
+        report["reference_provenance"]["revision"],
+        REFERENCE_REVISION
+    );
+    assert_eq!(report["reference_provenance"]["run_id"], "agave-leg-1");
+
+    // A -> B -> A at the SAME slot is still three distinct transitions.
+    bm[3]["slot"] = 10.into();
+    reference[3]["slot"] = 10.into();
+    let (code, report) = strict_cli(&ndjson(&bm), &ndjson(&reference));
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["diffs"]["processed"]["common_prefix"], 4);
+}
+
+#[test]
+fn strict_fails_wrong_hash_at_same_slot_for_each_commitment_and_initial_state() {
+    for commitment in ["processed", "confirmed"] {
+        for initial in [false, true] {
+            let mut bm = strict_rows("bm");
+            let wrong = solana_hash::Hash::new_from_array([99; 32]).to_string();
+            if initial {
+                bm[0]["initial"][commitment]["bank_hash"] = wrong.into();
+            } else {
+                let index = if commitment == "processed" { 3 } else { 4 };
+                bm[index]["bank_hash"] = wrong.into();
+            }
+            let (code, report) = strict_cli(&ndjson(&bm), &ndjson(&strict_rows("agave")));
+            assert_eq!(code, 1, "{report}");
+            assert_eq!(report["status"], "fail");
+            let diff = &report["diffs"][commitment];
+            assert_eq!(diff["status"], "fail");
+            assert_eq!(diff["common_prefix"], if initial { 0 } else { 2 });
+            assert_eq!(
+                diff["bm_divergence"]["slot"],
+                diff["reference_divergence"]["slot"]
+            );
+            assert_ne!(
+                diff["bm_divergence"]["bank_hash"],
+                diff["reference_divergence"]["bank_hash"]
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_fails_reordering_and_missing_transition_in_declared_complete_capture() {
+    for mutation in ["reorder", "missing_return", "missing_middle"] {
+        let mut bm = strict_rows("bm");
+        match mutation {
+            "reorder" => bm.swap(2, 4),
+            "missing_return" => {
+                bm.remove(5);
+            }
+            "missing_middle" => {
+                bm.remove(4);
+            }
+            _ => unreachable!(),
+        }
+        // Renumbering declares a complete capture of a different state sequence.
+        for (seq, row) in bm.iter_mut().enumerate().skip(1) {
+            row["seq"] = seq.into();
+        }
+        let (code, report) = strict_cli(&ndjson(&bm), &ndjson(&strict_rows("agave")));
+        assert_eq!(code, 1, "{mutation}: {report}");
+        assert_eq!(report["status"], "fail");
+    }
+}
+
+#[test]
+fn strict_incomplete_for_untrustworthy_or_missing_evidence_on_either_side() {
+    use serde_json::json;
+    for node in ["bm", "agave"] {
+        for mutation in [
+            "empty",
+            "no_transitions",
+            "missing_commitment",
+            "malformed",
+            "blank_row",
+            "truncated_json",
+            "missing_end",
+            "missing_newline",
+            "missing_event",
+            "missing_begin",
+            "restart_begin",
+            "restart_event",
+            "restart_end",
+            "concatenated_runs",
+            "duplicate_sequence",
+            "reordered_sequence",
+            "notification",
+            "repeated_bank",
+            "missing_hash",
+            "invalid_hash",
+            "unknown_field",
+            "wrong_window",
+            "wrong_node",
+            "missing_revision",
+            "invalid_revision",
+            "wrong_semantics",
+            "empty_run",
+            "empty_window",
+            "wrong_schema",
+            "empty_timestamp",
+            "duplicate_initial",
+            "missing_initial",
+            "invalid_initial_hash",
+        ] {
+            let mut rows = strict_rows(node);
+            match mutation {
+                "no_transitions" => {
+                    rows.drain(1..7);
+                    rows[1]["seq"] = 1.into();
+                }
+                "missing_commitment" => {
+                    rows.retain(|r| r["commitment"] != "confirmed");
+                    for (seq, row) in rows.iter_mut().enumerate().skip(1) {
+                        row["seq"] = seq.into();
+                    }
+                }
+                "missing_end" => {
+                    rows.pop();
+                }
+                "missing_event" => {
+                    rows.remove(3);
+                }
+                "missing_begin" => {
+                    rows.remove(0);
+                }
+                "restart_begin" => {
+                    rows.insert(3, rows[0].clone());
+                }
+                "restart_event" => rows[3]["run_id"] = "leg-2".into(),
+                "restart_end" => rows[7]["run_id"] = "leg-2".into(),
+                "concatenated_runs" => rows.extend(strict_rows(node)),
+                "duplicate_sequence" => rows[3]["seq"] = 2.into(),
+                "reordered_sequence" => rows.swap(1, 3),
+                "notification" => rows[3]["type"] = "notification".into(),
+                "repeated_bank" => {
+                    rows[3]["slot"] = rows[1]["slot"].clone();
+                    rows[3]["bank_hash"] = rows[1]["bank_hash"].clone();
+                }
+                "missing_hash" => {
+                    rows[3].as_object_mut().unwrap().remove("bank_hash");
+                }
+                "invalid_hash" => rows[3]["bank_hash"] = "not-a-bank-hash".into(),
+                "unknown_field" => rows[3]["dropped"] = json!(1),
+                "wrong_window" => rows[0]["window_id"] = "other-input-window".into(),
+                "wrong_node" => rows[0]["node"] = "public-rpc".into(),
+                "missing_revision" => {
+                    rows[0].as_object_mut().unwrap().remove("revision");
+                }
+                "invalid_revision" => rows[0]["revision"] = "main".into(),
+                "wrong_semantics" => rows[0]["semantics"] = "slot_notifications".into(),
+                "empty_run" => rows[0]["run_id"] = " ".into(),
+                "empty_window" => rows[0]["window_id"] = "".into(),
+                "wrong_schema" => rows[0]["schema"] = 2.into(),
+                "empty_timestamp" => rows[3]["ts"] = "".into(),
+                "missing_initial" => {
+                    rows[0]["initial"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("confirmed");
+                }
+                "invalid_initial_hash" => {
+                    rows[0]["initial"]["processed"]["bank_hash"] = "bad".into()
+                }
+                _ => {}
+            }
+            let text = match mutation {
+                "empty" => String::new(),
+                "malformed" => format!("{}not json\n{}", ndjson(&rows[..3]), ndjson(&rows[3..])),
+                "blank_row" => format!("{}\n{}", ndjson(&rows[..3]), ndjson(&rows[3..])),
+                "truncated_json" => format!("{}{{\"type\":\"end\"", ndjson(&rows[..7])),
+                "missing_newline" => ndjson(&rows).trim_end().to_string(),
+                "duplicate_initial" => ndjson(&rows).replacen(
+                    "\"initial\":{",
+                    &format!(
+                        "\"initial\":{{\"processed\":{},",
+                        rows[0]["initial"]["processed"]
+                    ),
+                    1,
+                ),
+                _ => ndjson(&rows),
+            };
+            let (code, report) = if node == "bm" {
+                strict_cli(&text, &ndjson(&strict_rows("agave")))
+            } else {
+                strict_cli(&ndjson(&strict_rows("bm")), &text)
+            };
+            assert_eq!(code, 2, "{node}/{mutation}: {report}");
+            assert_eq!(
+                report["status"], "incomplete",
+                "{node}/{mutation}: {report}"
+            );
+            assert!(!report["issues"].as_array().unwrap().is_empty(), "{report}");
+        }
+    }
+}
+
+#[test]
+fn strict_requires_expected_reference_revision_not_just_equal_traces() {
+    let mut reference = strict_rows("agave");
+    reference[0]["revision"] = "2222222222222222222222222222222222222222".into();
+    let (code, report) = strict_cli(&ndjson(&strict_rows("bm")), &ndjson(&reference));
+    assert_eq!(code, 2, "{report}");
+    assert_eq!(report["status"], "incomplete");
+    assert!(report["issues"].to_string().contains("revision"));
+}
+
+#[test]
+fn strict_never_passes_two_empty_captures_and_compares_new_legs_separately() {
+    let (code, report) = strict_cli("", "");
+    assert_eq!(code, 2, "{report}");
+    let mut bm = strict_rows("bm");
+    let mut reference = strict_rows("agave");
+    for rows in [&mut bm, &mut reference] {
+        for row in rows {
+            row["run_id"] = format!("{}-next-leg", row["run_id"].as_str().unwrap()).into();
+        }
+    }
+    let (code, report) = strict_cli(&ndjson(&bm), &ndjson(&reference));
+    assert_eq!(code, 0, "{report}");
+    bm.drain(1..7);
+    reference.drain(1..7);
+    bm[1]["seq"] = 1.into();
+    reference[1]["seq"] = 1.into();
+    let (code, report) = strict_cli(&ndjson(&bm), &ndjson(&reference));
+    assert_eq!(code, 2, "{report}");
+}
+
+#[test]
+fn strict_cli_reports_usage_and_io_errors_as_incomplete_json() {
+    for args in [
+        vec!["strict"],
+        vec!["strict", "--bm-trace"],
+        vec!["strict", "--bm-trace", "--reference-trace"],
+        vec!["strict", "--poller", "unused"],
+        vec!["strict", "--bm-trace", "unused", "--bm-trace", "unused"],
+        vec![
+            "strict",
+            "--bm-trace",
+            "/dev/null",
+            "--reference-trace",
+            "/dev/null",
+        ],
+        // A file cannot have a child, so this path cannot be readable evidence.
+        vec![
+            "strict",
+            "--bm-trace",
+            "/dev/null/missing",
+            "--reference-trace",
+            "/dev/null",
+            "--reference-revision",
+            REFERENCE_REVISION,
+        ],
+        vec![
+            "strict",
+            "--bm-trace",
+            "/dev/null",
+            "--reference-trace",
+            "/dev/null",
+            "--reference-revision",
+            "main",
+        ],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_bm-parity-trace"))
+            .args(&args)
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {report}");
+        assert_eq!(report["status"], "incomplete");
+        assert!(!report["issues"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn legacy_cli_is_explicitly_diagnostic_even_for_empty_or_malformed_inputs() {
+    let bm = write_temp("legacy-bm.log", "");
+    let poller = write_temp("legacy-poller.ndjson", "bad poller row\n");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_bm-parity-trace"))
+        .args(["diff", "--bm-log"])
+        .arg(&bm)
+        .arg("--poller")
+        .arg(&poller)
+        .output()
+        .unwrap();
+    std::fs::remove_file(bm).unwrap();
+    std::fs::remove_file(poller).unwrap();
+    assert!(output.status.success()); // Shipped diagnostic exit behavior remains.
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["mode"], "diagnostic_slot_only");
+    assert_eq!(report["status"], "incomplete");
+    assert!(!report["issues"].as_array().unwrap().is_empty());
 }

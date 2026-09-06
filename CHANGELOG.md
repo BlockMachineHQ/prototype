@@ -1,5 +1,26 @@
 # bm — changelog
 
+## 2026-09-06 (local landing prerequisites; not deployed)
+
+- Validated the first speculative-landing slice on the working tree based on
+  `87e46b5`: fail-closed root drain/checkpoint authorization, listener lifetime,
+  failed/panicked flush-barrier handling, exact-freeze confirmation, and corrected
+  Tower thresholds with bank-local vote statistics and same-epoch sparse cache
+  rollback. Missing live stake-capture input now refuses startup. Added strict
+  hash-qualified trace comparison with explicit incomplete evidence; production
+  capture remains unwired. The final full `make gate` passed **522 tests** plus
+  formatting/check/Clippy/release build after clearing stale local parity build
+  artifacts; the initial integrated gate failure is preserved in the
+  [checkpoint report](docs/reports/2026-09-06-spec-replay-landing-prerequisites.md).
+  No deployment, latch removal, or checkpoint-format change. The operator
+  subsequently selected this validated checkpoint for commit and push.
+- Read-only A1 follow-up at 07:46Z found the unchanged `30c8027` canary near tip:
+  **52,660 computed = 52,604 matched + 44 age-outs + 12 pending**, zero
+  reconciled mismatch/flush error/prefetch fault, and continuing direct decode.
+  Additional age-outs keep coverage acceptance open. P1 remained idle at the
+  earlier check. No host or store mutation; Keep Running remains selected.
+  [Evidence](docs/reports/2026-09-06-a1-canary-30c8027-followup.md).
+
 ## 2026-09-06 (candidate pushed; A1 rotation selected)
 
 - Committed and pushed the validated blocker candidate as `30c8027` on

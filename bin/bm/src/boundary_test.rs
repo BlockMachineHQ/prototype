@@ -1560,6 +1560,46 @@ fn run_leg(
 }
 
 #[test]
+fn replay_init_refuses_missing_live_stake_capture_before_execution() {
+    let fixture = build_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    build_store_dir(
+        dir.path(),
+        &base_accounts(
+            &fixture.validators,
+            &(fixture.orphan_pubkey, fixture.orphan_stake_account.clone()),
+            &fixture.payer,
+        ),
+    );
+    // Reproduce a genuine pre-capture store, not a lost sidecar with a marker.
+    std::fs::remove_file(dir.path().join("db/stake-capture.bin")).unwrap();
+    std::fs::remove_file(dir.path().join("db/stake-capture.capable")).unwrap();
+    let store = Arc::new(bm_snapshot::open_store(dir.path()).unwrap().unwrap());
+    match init_replay(
+        &store,
+        dir.path(),
+        &fixture.manifest,
+        SNAPSHOT_SLOT,
+        0,
+        None,
+    ) {
+        Err(error) => assert!(
+            error.to_string().contains("live stake cache is required"),
+            "unexpected startup refusal: {error}"
+        ),
+        Ok(init) => {
+            drop(init.driver);
+            drop(init.overlay_store);
+            init.overlay_flush.join().unwrap();
+            panic!("replay must not start without bank-local vote statistics");
+        }
+    }
+    assert_eq!(store.bank_slot(), SNAPSHOT_SLOT);
+    assert_eq!(store.checkpoint_slot(), None);
+    assert!(!dir.path().join("db/delta/dirty").exists());
+}
+
+#[test]
 fn integrated_boundary_replay_restart_is_deterministic() {
     let fixture = build_fixture();
 

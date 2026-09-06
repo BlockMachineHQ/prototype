@@ -672,11 +672,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // evidence; the vendored parking structure there decides what counts).
     let (shadow_votes_tx, shadow_votes_rx) =
         crossbeam_channel::unbounded::<bm_replay::shadow::GossipVoteBatch>();
-    // Phase 5 shutdown root-drain keep-alive: while the feed drains cluster
-    // roots after `exit` is set, the gossip vote listener must keep running
-    // (root aggregation advances from verified gossip roots); the listener
-    // exits only when exit && !draining.
-    let draining = Arc::new(AtomicBool::new(false));
+    // Independent of global exit: retain verified gossip through feed join,
+    // including its root drain. Disconnection also stops the listener if setup
+    // fails or main unwinds before the feed starts (cold or adopted spool).
+    let (vote_listener_lifetime, vote_listener_stop) = crossbeam_channel::bounded(0);
     stage.attach_thread(vote_listener::spawn(
         Arc::clone(&*gossip_table),
         epoch_stake_catalog.clone(),
@@ -684,8 +683,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         commitment.clone(),
         bridge.clone(),
         shadow_votes_tx,
-        draining.clone(),
-        exit.clone(),
+        vote_listener_stop,
     ));
 
     // Set by the feed on a fatal replay divergence: unlike a raw process::exit,
@@ -714,6 +712,23 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         stage.slot_pubkeys.clone(),
     )?;
 
+    // Complete fallible setup before starting the feed, so every started feed
+    // reaches the join below with its gossip listener lifetime still held.
+    if repair_enabled {
+        let cluster_info = Arc::clone(&*gossip_table);
+        let repair_thread = bm_shred::repair::spawn(
+            bm_shred::repair::RepairConfig::steady_state(repair_port, repair_validators),
+            cluster_info,
+            identity.clone(),
+            shred_window.clone(),
+            stage.slot_pubkeys.clone(),
+            stage.repair_insert_sender(),
+            fork_choice.clone(),
+            exit.clone(),
+        )?;
+        stage.attach_thread(repair_thread);
+    }
+
     // Held separately (not `attach_thread`) so the run loop can supervise it:
     // the feed is the one thread whose silent death would otherwise leave the
     // whole process alive but inert.
@@ -732,7 +747,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         replay_exec_threads,
         legacy_stake_weights,
         shadow_votes_rx,
-        draining,
     );
     metrics::set_phase(metrics::Phase::Replay);
     // Close any still-open bootstrap lanes (covers the reuse/local path, which
@@ -740,25 +754,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     metrics::set_stage(metrics::stage::INIT_REPLAY, false);
     metrics::set_stage(metrics::stage::HANDOFF, false);
     metrics::set_stage(metrics::stage::REPLAY, true);
-    // Steady-state repair for the catch-up + live phase — the ONLY repair bm runs.
-    // Fork-choice-driven, it fills the residual FEC-unrecoverable holes behind the
-    // live turbine edge as replay drains the [frontier, tip] gap. There is no
-    // bootstrap-phase repair: the [S, tip] interior is un-repairable during the
-    // download (docs/design/continuous-spool-to-tip.md).
-    if repair_enabled {
-        let cluster_info = Arc::clone(&*gossip_table);
-        let repair_thread = bm_shred::repair::spawn(
-            bm_shred::repair::RepairConfig::steady_state(repair_port, repair_validators),
-            cluster_info,
-            identity.clone(),
-            shred_window.clone(),
-            stage.slot_pubkeys.clone(),
-            stage.repair_insert_sender(),
-            fork_choice.clone(),
-            exit.clone(),
-        )?;
-        stage.attach_thread(repair_thread);
-    }
     drop(overlay_store);
 
     // ---- Block until a process signal or an orderly/fatal replay halt.
@@ -776,6 +771,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 if let Err(error) = overlay_flush.check_error() {
                     ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
                     tracing::error!(%error, "replay flush worker failed; shutting down");
+                    fatal.store(true, Ordering::Relaxed);
+                    if let Err(error) = store.record_fatal_exit() {
+                        tracing::error!(%error, "failed to durably mark fatal store unreusable");
+                    }
                     flush_failed_during_run = true;
                     break;
                 }
@@ -786,14 +785,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     break;
                 }
                 if exit.load(Ordering::Relaxed) {
-                    // The feed flipped `exit`. `fatal` distinguishes a divergence
-                    // (exit non-zero below) from a clean scope-limit stop like the
-                    // epoch boundary (persist + exit zero).
+                    // Nonfatal stop requests still need the feed's root drain
+                    // and typed checkpoint authorization before persistence.
                     if fatal.load(Ordering::Relaxed) {
                         tracing::warn!("fatal replay halt — shutting down workers");
                     } else {
                         tracing::info!(
-                            "replay halt (clean) — shutting down to persist last valid slot"
+                            "replay stop requested; waiting for root drain and checkpoint authorization"
                         );
                     }
                     break;
@@ -824,6 +822,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             None
         }
     };
+    // The same ordering covers clean, fatal, and panicked feed completion.
+    drop(vote_listener_lifetime);
     if matches!(feed_exit, Some(bm_replay::FeedExit::Fatal)) {
         tracing::error!("replay feed exited fatal without checkpoint authorization");
         fatal.store(true, Ordering::Relaxed);
@@ -848,6 +848,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     } else {
+        if let Err(error) = store.record_fatal_exit() {
+            tracing::error!(%error, "failed to durably mark unauthorized shutdown unreusable");
+        }
         tracing::error!(
             ?feed_exit,
             shutdown_failed,
@@ -1468,21 +1471,14 @@ fn init_replay(
 
     let stakes_cache = build_replay_stakes_cache(store, manifest_seed, extract_dir)?;
     let stakes_checkpoint = store.checkpoint_section(bm_replay::STAKES_CHECKPOINT_SECTION);
-    if stakes_cache.is_none() && stakes_checkpoint.is_some() {
-        return Err(format!(
-            "checkpoint contains {} but the required stake-capture sidecar is absent",
-            bm_replay::STAKES_CHECKPOINT_SECTION,
-        )
-        .into());
-    }
-    // The inverse is equally inconsistent: every checkpoint written by a
+    // Every checkpoint written by a
     // capture-capable build carries the stakes section (the cache is ready
     // before the feed starts), and a pre-capture build cannot run on a store
     // with a v2 sidecar (its loader refuses the version). A forward checkpoint
     // on a sidecar store that LACKS the section is therefore a stripped or
     // corrupt checkpoint — resuming it would silently discard the
     // exception-override repairs and diverge restart cache membership.
-    if stakes_cache.is_some() && store.checkpoint_slot().is_some() && stakes_checkpoint.is_none() {
+    if store.checkpoint_slot().is_some() && stakes_checkpoint.is_none() {
         return Err(format!(
             "store carries a stake-capture sidecar and a resume checkpoint at slot {bank_slot}, \
              but the checkpoint lacks the required {} section — refusing the resume (re-extract \
@@ -1491,15 +1487,9 @@ fn init_replay(
         )
         .into());
     }
-    let durable_stake_delta = if stakes_cache.is_some() {
-        Some(
-            store
-                .delta_accounts()
-                .map_err(|error| format!("scan durable stake-cache delta: {error}"))?,
-        )
-    } else {
-        None
-    };
+    let durable_stake_delta = store
+        .delta_accounts()
+        .map_err(|error| format!("scan durable stake-cache delta: {error}"))?;
 
     let (overlay_store, overlay_flush) =
         bm_replay::OverlayStore::spawn(store.clone(), read_cache_bytes);
@@ -1509,35 +1499,33 @@ fn init_replay(
         clock.clone(),
         epoch_schedule.clone(),
         epoch_stake_catalog.clone(),
-        stakes_cache,
+        Some(stakes_cache),
         driver_seed,
     );
     // P0-1: on a fatal exit the feed writes a quarantine artifact (failing
     // transaction + hot-tier + bounded delta index) beside the store — a NEW
     // sidecar file; the store itself stays dirty and is never reopened.
     driver.set_fatal_evidence_dir(extract_dir.to_path_buf());
-    if let Some(delta) = durable_stake_delta {
-        let live_count = delta.live.len();
-        let tombstone_count = delta.tombstones.len();
-        driver.initialize_stakes_cache_from_durable_delta(
-            delta
-                .live
-                .into_iter()
-                .map(|(pubkey, view)| (pubkey, account_from_view(view))),
-            delta.tombstones,
-            stakes_checkpoint.as_deref(),
-        )?;
-        let (vote_accounts, stake_accounts) = driver
-            .stakes_cache_counts()
-            .expect("initialized replay stake cache must report counts");
-        tracing::info!(
-            live_delta_accounts = live_count,
-            delta_tombstones = tombstone_count,
-            vote_accounts,
-            stake_accounts,
-            "replay stake cache restored from manifest base plus durable delta",
-        );
-    }
+    let live_count = durable_stake_delta.live.len();
+    let tombstone_count = durable_stake_delta.tombstones.len();
+    driver.initialize_stakes_cache_from_durable_delta(
+        durable_stake_delta
+            .live
+            .into_iter()
+            .map(|(pubkey, view)| (pubkey, account_from_view(view))),
+        durable_stake_delta.tombstones,
+        stakes_checkpoint.as_deref(),
+    )?;
+    let (vote_accounts, stake_accounts) = driver
+        .stakes_cache_counts()
+        .expect("initialized replay stake cache must report counts");
+    tracing::info!(
+        live_delta_accounts = live_count,
+        delta_tombstones = tombstone_count,
+        vote_accounts,
+        stake_accounts,
+        "replay stake cache restored from manifest base plus durable delta",
+    );
     driver.refresh_sysvar_cache(bank_slot);
     tracing::info!(
         bank_slot,
@@ -1710,16 +1698,16 @@ fn build_replay_stakes_cache(
     store: &AccountsStore,
     manifest: &ManifestSeed,
     extract_dir: &std::path::Path,
-) -> Result<Option<Arc<bm_replay::ReplayStakesCache>>, String> {
+) -> Result<Arc<bm_replay::ReplayStakesCache>, String> {
     let Some(captured) = bm_snapshot::load_stake_capture(extract_dir)
         .map_err(|error| format!("load extraction stake capture: {error:#}"))?
     else {
-        tracing::warn!(
-            path = %extract_dir.join("db/stake-capture.bin").display(),
-            "store predates stake capture; replay remains intra-epoch and will halt cleanly at \
-             the boundary",
-        );
-        return Ok(None);
+        return Err(format!(
+            "live stake cache is required for bank-local Tower selection, but {} is absent; \
+             replay cannot start on this pre-capture store. Use a fresh network snapshot \
+             in separately selected paths; do not modify this store",
+            extract_dir.join("db/stake-capture.bin").display(),
+        ));
     };
 
     let seed = bm_replay::ReplayStakesSeed {
@@ -1771,7 +1759,7 @@ fn build_replay_stakes_cache(
         stake_accounts = cache.stake_account_count(),
         "manifest replay stake cache restored",
     );
-    Ok(Some(Arc::new(cache)))
+    Ok(Arc::new(cache))
 }
 
 fn account_from_view(view: AccountView) -> AccountSharedData {

@@ -23,7 +23,7 @@
 //! latch frontier committed, and the transition cadence of the vendored
 //! state machine under mainnet vote load.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bm_parity::stake_table::VersionedEpochStakes;
 use bm_parity::vendored::heaviest_subtree_fork_choice::{HeaviestSubtreeForkChoice, SlotHashKey};
@@ -41,6 +41,57 @@ use solana_pubkey::Pubkey;
 /// itself decides what becomes a frozen-bank vote.
 pub type GossipVoteBatch = Vec<(Pubkey, Slot, Hash)>;
 
+/// Vote-threshold projection of pinned Tower::collect_vote_lockouts. Capture
+/// from the live bank cache before speculative rollback; ancestor expansion
+/// waits until this exact frozen bank joins the HSF. No vote accounts survive
+/// this projection, and switch-proof intervals remain a separate concern.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BankVoteLockouts {
+    bank_slot: Slot,
+    total_stake: u64,
+    voted_stakes: parity_tower_selection::VotedStakes,
+    vote_slots: HashSet<Slot>,
+}
+
+impl BankVoteLockouts {
+    pub(crate) fn collect(bank_slot: Slot, accounts: &crate::stakes::ReplayVoteAccounts) -> Self {
+        let mut result = Self {
+            bank_slot,
+            total_stake: 0,
+            voted_stakes: Default::default(),
+            vote_slots: HashSet::new(),
+        };
+        for (stake, account) in accounts.values() {
+            if *stake == 0 {
+                continue;
+            }
+            let mut vote_state = TowerVoteState::from(account.vote_state_view());
+            let start_root = vote_state.root_slot;
+            vote_state.process_next_vote_slot(bank_slot);
+            result
+                .vote_slots
+                .extend(vote_state.votes.iter().map(|v| v.slot()));
+            if start_root != vote_state.root_slot {
+                result.vote_slots.extend(start_root);
+            }
+            result.vote_slots.extend(vote_state.root_slot);
+            assert_eq!(vote_state.last_voted_slot(), Some(bank_slot));
+            // The newest vote is simulated, not landed. Only the next vote
+            // that survived expiration contributes stake (consensus.rs:519-541).
+            if let Some(vote) = vote_state.nth_recent_lockout(1) {
+                *result.voted_stakes.entry(vote.slot()).or_default() += stake;
+            }
+            result.total_stake += stake;
+        }
+        result
+    }
+}
+
+struct BankVoteStats {
+    total_stake: u64,
+    voted_stakes: parity_tower_selection::VotedStakes,
+}
+
 /// The shadow selector: the vendored HSF over the canonical frozen chain,
 /// with a lazily extended epoch-stake table and the vendored latest-votes
 /// pair feeding switch-threshold proofs.
@@ -55,6 +106,7 @@ pub struct ShadowSelector {
     /// Gossip votes for banks not yet frozen, parked by exact
     /// `(slot, hash)` until a matching freeze drains them.
     unfrozen_gossip: UnfrozenGossipVerifiedVoteHashes,
+    bank_vote_stats: HashMap<SlotHashKey, BankVoteStats>,
     /// Cumulative differential counters (mirrored to metrics by the feed).
     pub transitions: u64,
     pub agrees: u64,
@@ -73,6 +125,7 @@ impl ShadowSelector {
             last_best: (root, root_hash),
             latest_votes: LatestValidatorVotesForFrozenBanks::default(),
             unfrozen_gossip: UnfrozenGossipVerifiedVoteHashes::default(),
+            bank_vote_stats: HashMap::new(),
             transitions: 0,
             agrees: 0,
             diverges: 0,
@@ -104,6 +157,80 @@ impl ShadowSelector {
                     .check_add_vote(voter, slot, Some(hash), false);
             }
         }
+    }
+
+    pub(crate) fn record_bank_vote_lockouts(
+        &mut self,
+        bank: SlotHashKey,
+        lockouts: &BankVoteLockouts,
+    ) {
+        assert_eq!(bank.0, lockouts.bank_slot, "foreign bank vote statistics");
+        assert!(
+            self.hsf.contains_block(&bank),
+            "vote statistics for an unfrozen bank"
+        );
+        let root = self.hsf.tree_root().0;
+        let vote_slots: HashSet<_> = lockouts
+            .vote_slots
+            .iter()
+            .copied()
+            .filter(|slot| *slot > root)
+            .collect();
+        let needed: HashSet<_> = vote_slots
+            .iter()
+            .chain(lockouts.voted_stakes.keys())
+            .copied()
+            .collect();
+        let mut ancestors: HashMap<Slot, HashSet<Slot>> = HashMap::new();
+        // Upstream's BankForks is slot-keyed; HSF can retain duplicate versions.
+        // Equal slot ancestry is unambiguous here, but differing parents must
+        // fail closed rather than choosing a version and claiming duplicate parity.
+        // Only keys are used below, never HSF's subtree stake.
+        for (key, _) in self.hsf.all_slots_stake_voted_subtree() {
+            if needed.contains(&key.0) {
+                let slots: HashSet<_> = self
+                    .hsf
+                    .ancestors(*key)
+                    .into_iter()
+                    .map(|key| key.0)
+                    .collect();
+                if let Some(old) = ancestors.get(&key.0) {
+                    assert_eq!(
+                        old, &slots,
+                        "ambiguous vote-stat ancestry at slot {}",
+                        key.0
+                    );
+                } else {
+                    ancestors.insert(key.0, slots);
+                }
+            }
+        }
+        let mut voted_stakes = parity_tower_selection::VotedStakes::default();
+        // Pinned update_ancestor_voted_stakes, followed by
+        // populate_ancestor_voted_stakes (including observed zero entries).
+        for (&slot, &stake) in &lockouts.voted_stakes {
+            if let Some(parents) = ancestors.get(&slot) {
+                *voted_stakes.entry(slot).or_default() += stake;
+                for parent in parents {
+                    *voted_stakes.entry(*parent).or_default() += stake;
+                }
+            }
+        }
+        for slot in vote_slots {
+            if let Some(parents) = ancestors.get(&slot) {
+                voted_stakes.entry(slot).or_default();
+                for parent in parents {
+                    voted_stakes.entry(*parent).or_default();
+                }
+            }
+        }
+        self.bank_vote_stats.insert(
+            bank,
+            BankVoteStats {
+                total_stake: lockouts.total_stake,
+                voted_stakes,
+            },
+        );
     }
 
     /// Feed the block's successfully replayed votes
@@ -177,6 +304,8 @@ impl ShadowSelector {
         }
         if self.hsf.contains_block(&(slot, hash)) {
             self.hsf.set_tree_root((slot, hash));
+            self.bank_vote_stats
+                .retain(|key, _| self.hsf.contains_block(key));
         }
     }
 
@@ -223,15 +352,6 @@ impl ShadowSelector {
             replay_frozen_votes: self.latest_votes.max_replay_frozen_votes(),
             epoch_stakes: stakes,
         })
-    }
-
-    /// The epoch total stake applying to `slot`'s epoch (0 when the
-    /// stakes table does not cover it yet).
-    pub fn total_stake_for(&self, slot: Slot) -> u64 {
-        self.epoch_stakes
-            .get(&self.epoch_schedule.get_epoch(slot))
-            .map(|stakes| stakes.total_stake())
-            .unwrap_or(0)
     }
 }
 
@@ -341,17 +461,25 @@ impl ShadowTower {
 
     /// Run one selection over the shadow HSF, agave's
     /// `select_vote_and_reset_forks` order. Returns the voted candidate
-    /// (the shadow `processed` bank) when one passes. `total_stake` is the
-    /// candidate epoch's total (zero skips the threshold and switch
-    /// checks — no stake context yet, matching upstream's refusal to
-    /// weight unknown epochs).
-    pub fn select(
-        &mut self,
-        hsf: &HeaviestSubtreeForkChoice,
-        views: Option<&ShadowVoteViews<'_>>,
-        total_stake: u64,
-    ) -> Option<SlotHashKey> {
+    /// (the shadow `processed` bank) when one passes. Vote thresholds use
+    /// the exact frozen bank's live-cache statistics; switch proofs use
+    /// the candidate epoch's frozen stakes, never the live-cache total.
+    pub fn select(&mut self, shadow: &ShadowSelector) -> Option<SlotHashKey> {
+        let hsf = &shadow.hsf;
         let candidate = hsf.best_overall_slot();
+        let Some(stats) = shadow.bank_vote_stats.get(&candidate) else {
+            tracing::warn!(
+                ?candidate,
+                "shadow selection refused: missing bank vote statistics"
+            );
+            self.vetoed_threshold += 1;
+            return None;
+        };
+        if stats.total_stake == 0 {
+            tracing::warn!(?candidate, "shadow selection refused: zero live bank stake");
+            self.vetoed_threshold += 1;
+            return None;
+        }
         let ancestry = hsf.ancestors(candidate);
         let ancestor_slots: std::collections::HashSet<Slot> =
             ancestry.iter().map(|key| key.0).collect();
@@ -364,24 +492,26 @@ impl ShadowTower {
         let diverging =
             last_voted.is_some_and(|last| last != candidate && !ancestry.contains(&last));
         let decision = if diverging {
-            match (views, total_stake > 0) {
-                (Some(views), true) => parity_tower_selection::make_switch_threshold_decision(
-                    hsf,
-                    candidate,
-                    &parity_tower_selection::SwitchThresholdInputs {
-                        last_voted,
-                        total_stake,
-                        epoch_stakes: views.epoch_stakes,
-                        gossip_frozen_votes: views.gossip_frozen_votes,
-                        replay_frozen_votes: views.replay_frozen_votes,
-                    },
-                ),
-                // No stakes for the candidate's epoch: refuse the switch.
-                _ => parity_tower_selection::SwitchForkDecision::FailedSwitchThreshold(
-                    0,
-                    total_stake,
-                ),
+            let Some(views) = shadow.vote_views(candidate.0) else {
+                self.switch_refused += 1;
+                return None;
+            };
+            let total_stake = views.epoch_stakes.total_stake();
+            if total_stake == 0 {
+                self.switch_refused += 1;
+                return None;
             }
+            parity_tower_selection::make_switch_threshold_decision(
+                hsf,
+                candidate,
+                &parity_tower_selection::SwitchThresholdInputs {
+                    last_voted,
+                    total_stake,
+                    epoch_stakes: views.epoch_stakes,
+                    gossip_frozen_votes: views.gossip_frozen_votes,
+                    replay_frozen_votes: views.replay_frozen_votes,
+                },
+            )
         } else {
             parity_tower_selection::SwitchForkDecision::SameFork
         };
@@ -423,25 +553,14 @@ impl ShadowTower {
             self.vetoed_lockout += 1;
             return None;
         }
-        // Threshold check over the candidate's ancestry: per-slot
-        // voted-at stake from the HSF, exactly the upstream input
-        // shape (progress-map ancestor voted stakes).
-        let voted_stakes: parity_tower_selection::VotedStakes = ancestry
-            .iter()
-            .filter_map(|key| hsf.stake_voted_at(key).map(|stake| (key.0, stake)))
-            .collect();
-        let decisions = if total_stake == 0 {
-            Vec::new()
-        } else {
-            parity_tower_selection::check_vote_stake_thresholds(
-                &self.vote_state,
-                candidate.0,
-                &voted_stakes,
-                total_stake,
-                parity_tower_selection::VOTE_THRESHOLD_DEPTH,
-                parity_tower_selection::VOTE_THRESHOLD_SIZE,
-            )
-        };
+        let decisions = parity_tower_selection::check_vote_stake_thresholds(
+            &self.vote_state,
+            candidate.0,
+            &stats.voted_stakes,
+            stats.total_stake,
+            parity_tower_selection::VOTE_THRESHOLD_DEPTH,
+            parity_tower_selection::VOTE_THRESHOLD_SIZE,
+        );
         // Only depth >= 8 failures veto: upstream ignores the shallow
         // (4/5-depth, SWITCH_FORK_THRESHOLD) experiment checks for voting
         // purposes (`can_vote_on_candidate_bank`'s `vote_depth >=
@@ -472,6 +591,39 @@ impl ShadowTower {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vote_account(
+        votes: impl IntoIterator<Item = Slot>,
+    ) -> solana_vote::vote_account::VoteAccount {
+        use solana_account::{AccountSharedData, WritableAccount};
+        use solana_vote_program::vote_state::{
+            VoteStateV4, VoteStateVersions, handler::VoteStateHandler, process_slot_vote_unchecked,
+        };
+        let mut state = VoteStateHandler::try_new_from_vote_state_versions(VoteStateVersions::V4(
+            Box::default(),
+        ))
+        .unwrap();
+        for slot in votes {
+            process_slot_vote_unchecked(&mut state, slot);
+        }
+        let mut account =
+            AccountSharedData::new(1, VoteStateV4::size_of(), &solana_vote_program::id());
+        state.serialize_into(account.data_as_mut_slice()).unwrap();
+        solana_vote::vote_account::VoteAccount::try_from(account).unwrap()
+    }
+
+    // The older lockout/switch fixtures exercise shallow towers. Give their
+    // candidate a real, funded but unvoted bank account, independent of HSF votes.
+    fn select_unvoted_bank(
+        tower: &mut ShadowTower,
+        shadow: &mut ShadowSelector,
+        total: u64,
+    ) -> Option<SlotHashKey> {
+        let bank = shadow.best();
+        let accounts = HashMap::from([(Pubkey::new_unique(), (total, vote_account([])))]);
+        shadow.record_bank_vote_lockouts(bank, &BankVoteLockouts::collect(bank.0, &accounts));
+        tower.select(shadow)
+    }
 
     fn stakes(epoch_voters: usize) -> (HashMap<Pubkey, u64>, u64) {
         let mut map = HashMap::new();
@@ -611,7 +763,7 @@ mod tests {
         // voter's 2-vote first, then its 3-vote.
         shadow.add_replayed_votes(&[(voter, 2, h2)]);
         shadow.add_replayed_votes(&[(voter, 3, h3)]);
-        let selected = tower.select(shadow.hsf(), shadow.vote_views(3).as_ref(), total);
+        let selected = select_unvoted_bank(&mut tower, &mut shadow, total);
         assert_eq!(selected, Some((3, h3)));
         assert_eq!(tower.last_voted(), Some(3));
         assert_eq!(tower.selected_total, 1);
@@ -619,11 +771,104 @@ mod tests {
         // the last vote — the recent check vetoes and this round simply
         // does not vote (upstream does not descend the ancestry for a
         // votable ancestor).
-        assert_eq!(
-            tower.select(shadow.hsf(), shadow.vote_views(3).as_ref(), total),
-            None
-        );
+        assert_eq!(select_unvoted_bank(&mut tower, &mut shadow, total), None);
         assert!(tower.vetoed_recent >= 1);
+    }
+
+    #[test]
+    fn shadow_tower_bank_local_healthy_chain() {
+        bank_local_threshold_selection(true);
+    }
+
+    #[test]
+    fn shadow_tower_bank_local_insufficient_stake() {
+        bank_local_threshold_selection(false);
+    }
+
+    fn bank_local_threshold_selection(all_voters_advance: bool) {
+        // Pinned consensus.rs::test_collect_vote_lockouts_sums/root: two
+        // one-stake accounts vote the parent, so every ancestor has stake 2.
+        // The negative control leaves one account unvoted, giving stake 1/2.
+        let voters = [Pubkey::new_unique(), Pubkey::new_unique()];
+        let mut shadow = ShadowSelector::new(0, Hash::new_unique(), EpochSchedule::default());
+        // Deliberately different from the live bank's two units of stake.
+        shadow.ensure_epoch(0, |_| Some((voters.map(|key| (key, 100)).into(), 200)));
+        let mut tower = ShadowTower::new(0);
+        let mut parent = shadow.hsf().tree_root();
+        for slot in 1..=if all_voters_advance { 12 } else { 9 } {
+            let candidate = (slot, Hash::new_unique());
+            shadow.on_frozen_bank(slot, candidate.1, parent);
+            let mut bank_accounts = crate::stakes::ReplayVoteAccounts::new();
+            let mut latest_votes = Vec::new();
+            for (index, voter) in voters.iter().enumerate() {
+                let account = vote_account(
+                    0..if all_voters_advance || index == 0 {
+                        slot
+                    } else {
+                        0
+                    },
+                );
+                let mut lockouts = TowerVoteState::from(account.vote_state_view());
+                let expected_last = (all_voters_advance || index == 0).then_some(parent.0);
+                assert_eq!(lockouts.last_voted_slot(), expected_last);
+                if let Some(last) = expected_last {
+                    latest_votes.push((*voter, last, parent.1));
+                }
+                lockouts.process_next_vote_slot(slot);
+                assert_eq!(
+                    lockouts.nth_recent_lockout(1).map(|v| v.slot()),
+                    expected_last
+                );
+                bank_accounts.insert(*voter, (1, account));
+            }
+            shadow.add_replayed_votes(&latest_votes);
+            shadow.record_bank_vote_lockouts(
+                candidate,
+                &BankVoteLockouts::collect(slot, &bank_accounts),
+            );
+            assert_eq!(shadow.best(), candidate);
+
+            // Independent pinned expected values, not HSF subtree weights:
+            // credit the last retained LANDED vote and all its ancestors;
+            // populate the simulated candidate with zero, never voted stake.
+            let support = if all_voters_advance { 2 } else { 1 };
+            let bank_voted_stakes = (0..slot)
+                .map(|ancestor| (ancestor, support))
+                .chain(std::iter::once((slot, 0)))
+                .collect();
+            let total = bank_accounts.values().map(|(stake, _)| stake).sum();
+            assert_eq!(
+                shadow.bank_vote_stats[&candidate].voted_stakes,
+                bank_voted_stakes
+            );
+            assert_eq!(shadow.bank_vote_stats[&candidate].total_stake, total);
+            let should_veto = !all_voters_advance && slot == 9;
+            let decisions = parity_tower_selection::check_vote_stake_thresholds(
+                &tower.vote_state,
+                slot,
+                &bank_voted_stakes,
+                total,
+                parity_tower_selection::VOTE_THRESHOLD_DEPTH,
+                parity_tower_selection::VOTE_THRESHOLD_SIZE,
+            );
+            assert_eq!(threshold_vetoes(&decisions), should_veto);
+            if slot == 9 {
+                let first = shadow
+                    .hsf()
+                    .ancestors(candidate)
+                    .into_iter()
+                    .find(|key| key.0 == 1)
+                    .unwrap();
+                assert_eq!(shadow.hsf().stake_voted_at(&first), Some(0));
+                assert_eq!(bank_voted_stakes[&1], support);
+            }
+            assert_eq!(
+                tower.select(&shadow),
+                (!should_veto).then_some(candidate),
+                "candidate {slot}: bank-local support {support}/{total}"
+            );
+            parent = candidate;
+        }
     }
 
     #[test]
@@ -648,7 +893,7 @@ mod tests {
         shadow.on_frozen_bank(3, h3, (2, h2));
         shadow.add_replayed_votes(&[(voter, 3, h3)]);
         assert_eq!(
-            tower.select(shadow.hsf(), shadow.vote_views(3).as_ref(), total),
+            select_unvoted_bank(&mut tower, &mut shadow, total),
             Some((3, h3))
         );
 
@@ -664,9 +909,112 @@ mod tests {
         let h4 = Hash::new_unique();
         shadow.on_frozen_bank(4, h4, (3, h3));
         shadow.add_replayed_votes(&[(voter, 4, h4)]);
-        let selected = tower.select(shadow.hsf(), shadow.vote_views(4).as_ref(), total);
+        let selected = select_unvoted_bank(&mut tower, &mut shadow, total);
         assert_eq!(selected.map(|key| key.0), Some(4));
         assert_eq!(tower.last_voted(), Some(4));
+    }
+
+    #[test]
+    fn bank_vote_stats_match_pinned_expiration_and_root_rollover() {
+        let mut shadow = ShadowSelector::new(0, Hash::new_unique(), EpochSchedule::default());
+        let mut banks = vec![shadow.hsf().tree_root()];
+        for slot in 1..=31 {
+            let bank = (slot, Hash::new_unique());
+            shadow.on_frozen_bank(slot, bank.1, banks[slot as usize - 1]);
+            banks.push(bank);
+        }
+        // consensus.rs::test_check_vote_threshold_forks: at bank 9 the
+        // three-stake validator's single vote at 6 expires, but its stake
+        // remains in the live denominator. Subtree stake cannot express this.
+        let accounts = HashMap::from([
+            (Pubkey::new_unique(), (3, vote_account([6]))),
+            (Pubkey::new_unique(), (1, vote_account(0..8))),
+            (Pubkey::new_unique(), (0, vote_account([100]))),
+        ]);
+        for (slot, support) in [(8, 4), (9, 1)] {
+            shadow.record_bank_vote_lockouts(
+                banks[slot],
+                &BankVoteLockouts::collect(slot as Slot, &accounts),
+            );
+            let stats = &shadow.bank_vote_stats[&banks[slot]];
+            assert_eq!(stats.total_stake, 4);
+            for ancestor in 0..=6 {
+                assert_eq!(stats.voted_stakes[&ancestor], support);
+            }
+            assert_eq!(stats.voted_stakes[&7], 1);
+            assert_eq!(stats.voted_stakes[&(slot as Slot)], 0);
+            assert!(!stats.voted_stakes.contains_key(&100));
+        }
+        // consensus.rs::test_collect_vote_lockouts_root: a full stack
+        // roots slot 0 during simulation; both accounts still support 0..30.
+        let accounts = HashMap::from([
+            (Pubkey::new_unique(), (1, vote_account(0..31))),
+            (Pubkey::new_unique(), (1, vote_account(0..31))),
+        ]);
+        shadow.record_bank_vote_lockouts(banks[31], &BankVoteLockouts::collect(31, &accounts));
+        let stats = &shadow.bank_vote_stats[&banks[31]];
+        assert_eq!(stats.total_stake, 2);
+        for slot in 0..31 {
+            assert_eq!(stats.voted_stakes[&slot], 2);
+        }
+        assert_eq!(stats.voted_stakes[&31], 0);
+    }
+
+    #[test]
+    fn bank_vote_stats_follow_exact_best_key_and_missing_stats_refuse() {
+        let voter = Pubkey::new_unique();
+        let mut shadow = ShadowSelector::new(0, Hash::new_unique(), EpochSchedule::default());
+        shadow.ensure_epoch(0, |_| Some((HashMap::from([(voter, 10)]), 10)));
+        let parent = (1, Hash::new_unique());
+        shadow.on_frozen_bank(1, parent.1, shadow.hsf().tree_root());
+        let primary = (2, Hash::new_unique());
+        let sibling = (2, Hash::new_unique());
+        shadow.on_frozen_bank(2, primary.1, parent);
+        shadow.on_frozen_bank(2, sibling.1, parent);
+        shadow.add_replayed_votes(&[(voter, 2, primary.1)]);
+        let mut tower = ShadowTower::new(0);
+        assert_eq!(
+            tower.select(&shadow),
+            None,
+            "no invented missing-bank statistics"
+        );
+        let accounts = HashMap::from([(voter, (2, vote_account([1])))]);
+        shadow.record_bank_vote_lockouts(primary, &BankVoteLockouts::collect(2, &accounts));
+        shadow.record_bank_vote_lockouts(sibling, &BankVoteLockouts::collect(2, &HashMap::new()));
+        assert_eq!(
+            tower.select(&shadow),
+            Some(primary),
+            "not the last bank whose statistics arrived"
+        );
+        let child = (3, Hash::new_unique());
+        shadow.on_frozen_bank(3, child.1, primary);
+        assert_eq!(tower.select(&shadow), None);
+        shadow.record_bank_vote_lockouts(child, &BankVoteLockouts::collect(3, &HashMap::new()));
+        assert_eq!(
+            tower.select(&shadow),
+            None,
+            "zero live stake does not bypass the checks"
+        );
+        shadow.on_root(2, primary.1);
+        assert!(shadow.bank_vote_stats.contains_key(&primary));
+        assert!(!shadow.bank_vote_stats.contains_key(&sibling));
+        assert_eq!(tower.last_voted(), Some(2));
+    }
+
+    #[test]
+    #[should_panic(expected = "ambiguous vote-stat ancestry at slot 2")]
+    fn bank_vote_stats_refuse_ambiguous_duplicate_ancestry() {
+        let mut shadow = ShadowSelector::new(0, Hash::new_unique(), EpochSchedule::default());
+        let root = shadow.hsf().tree_root();
+        let parent = (1, Hash::new_unique());
+        let voted = (2, Hash::new_unique());
+        let candidate = (3, Hash::new_unique());
+        shadow.on_frozen_bank(1, parent.1, root);
+        shadow.on_frozen_bank(2, voted.1, parent);
+        shadow.on_frozen_bank(2, Hash::new_unique(), root);
+        shadow.on_frozen_bank(3, candidate.1, voted);
+        let accounts = HashMap::from([(Pubkey::new_unique(), (1, vote_account([2])))]);
+        shadow.record_bank_vote_lockouts(candidate, &BankVoteLockouts::collect(3, &accounts));
     }
 
     #[test]
@@ -694,7 +1042,7 @@ mod tests {
         shadow.on_frozen_bank(3, h3, (2, h2));
         shadow.add_replayed_votes(&[(primary_voter, 3, h3)]);
         assert_eq!(
-            tower.select(shadow.hsf(), shadow.vote_views(3).as_ref(), total),
+            select_unvoted_bank(&mut tower, &mut shadow, total),
             Some((3, h3))
         );
 
@@ -712,7 +1060,7 @@ mod tests {
         }
         assert_eq!(shadow.best(), (4, s4));
         assert_eq!(
-            tower.select(shadow.hsf(), shadow.vote_views(4).as_ref(), total),
+            select_unvoted_bank(&mut tower, &mut shadow, total),
             None,
             "fresh lockouts veto the immediate switch"
         );
@@ -729,7 +1077,9 @@ mod tests {
             shadow.add_replayed_votes(&[(*voter, 6, s6)]);
         }
         assert_eq!(shadow.best(), (6, s6));
-        let selected = tower.select(shadow.hsf(), shadow.vote_views(6).as_ref(), total);
+        // The switch proof uses 300/400 epoch stake, NOT this bank's
+        // deliberately much larger live-cache total (300/10_000 would fail).
+        let selected = select_unvoted_bank(&mut tower, &mut shadow, 10_000);
         assert_eq!(selected, Some((6, s6)));
         assert_eq!(tower.switch_proofs, 1);
         assert_eq!(tower.switch_refused, 0);
@@ -757,7 +1107,7 @@ mod tests {
         shadow.on_frozen_bank(3, h3, (2, h2));
         shadow.add_replayed_votes(&[(primary_voter, 3, h3)]);
         assert_eq!(
-            tower.select(shadow.hsf(), shadow.vote_views(3).as_ref(), total),
+            select_unvoted_bank(&mut tower, &mut shadow, total),
             Some((3, h3))
         );
 
@@ -767,10 +1117,7 @@ mod tests {
             shadow.add_replayed_votes(&[(*voter, 6, s6)]);
         }
         assert_eq!(shadow.best(), (6, s6));
-        assert_eq!(
-            tower.select(shadow.hsf(), shadow.vote_views(6).as_ref(), total),
-            None
-        );
+        assert_eq!(select_unvoted_bank(&mut tower, &mut shadow, total), None);
         assert_eq!(tower.switch_refused, 1);
         assert_eq!(tower.switch_proofs, 0);
     }
@@ -798,7 +1145,7 @@ mod tests {
         shadow.on_frozen_bank(2, primary, root);
         shadow.add_replayed_votes(&[(primary_voter, 2, primary)]);
         assert_eq!(
-            tower.select(shadow.hsf(), shadow.vote_views(2).as_ref(), total),
+            select_unvoted_bank(&mut tower, &mut shadow, total),
             Some((2, primary))
         );
 
@@ -812,7 +1159,7 @@ mod tests {
             shadow.add_replayed_votes(&[(*voter, 3, sibling3)]);
         }
         assert_eq!(shadow.best(), (3, sibling3));
-        let selected = tower.select(shadow.hsf(), shadow.vote_views(3).as_ref(), total);
+        let selected = select_unvoted_bank(&mut tower, &mut shadow, total);
         assert_eq!(selected, None, "the collision shape refuses the switch");
         assert!(tower.switch_refused >= 1, "the divergence was counted");
     }
@@ -844,7 +1191,7 @@ mod tests {
         shadow.on_frozen_bank(3, h3, (2, h2));
         shadow.add_replayed_votes(&[(primary_voter, 3, h3)]);
         assert_eq!(
-            tower.select(shadow.hsf(), shadow.vote_views(3).as_ref(), total),
+            select_unvoted_bank(&mut tower, &mut shadow, total),
             Some((3, h3))
         );
 
@@ -865,7 +1212,7 @@ mod tests {
             shadow.add_replayed_votes(&[(*voter, 6, s6)]);
         }
         assert_eq!(shadow.best(), (6, s6));
-        let selected = tower.select(shadow.hsf(), shadow.vote_views(6).as_ref(), total);
+        let selected = select_unvoted_bank(&mut tower, &mut shadow, total);
         assert_eq!(
             selected,
             Some((6, s6)),

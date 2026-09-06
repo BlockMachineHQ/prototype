@@ -623,6 +623,23 @@ enum ReplayFeedError {
         attested: Option<Hash>,
         canonical: Option<Hash>,
     },
+    #[error(
+        "root drain timed out: frontier {frontier}, applied root {applied_root}, durable slot {durable_slot}"
+    )]
+    RootDrainTimeout {
+        frontier: Slot,
+        applied_root: Slot,
+        durable_slot: Slot,
+    },
+    #[error(
+        "incomplete root drain: frontier {frontier}, applied root {applied_root}, durable slot {durable_slot}, unsealed slots {unsealed_slots}"
+    )]
+    RootDrainIncomplete {
+        frontier: Slot,
+        applied_root: Slot,
+        durable_slot: Slot,
+        unsealed_slots: usize,
+    },
     #[error(transparent)]
     Transaction(#[from] solana_transaction_error::TransactionError),
     /// An entry's transactions conflict among themselves (a dead block). Fatal,
@@ -651,6 +668,8 @@ struct SlotOutcome {
     /// `(vote_account, voted_slot, attested_bank_hash)` harvested from this
     /// slot's vote txs. The vote account is the oracle's stake-weight key.
     votes: Vec<(Pubkey, Slot, Hash)>,
+    /// Live candidate-cache projection, captured before speculative rollback.
+    bank_vote_lockouts: crate::shadow::BankVoteLockouts,
     dag_job: Option<DagJob>,
 }
 
@@ -878,7 +897,6 @@ pub fn spawn_feed(
     exec_threads: usize,
     legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
     shadow_votes: Receiver<crate::shadow::GossipVoteBatch>,
-    draining: Arc<AtomicBool>,
 ) -> JoinHandle<FeedExit> {
     Builder::new()
         .name("bmReplayFeed".into())
@@ -901,7 +919,6 @@ pub fn spawn_feed(
                     exec_threads,
                     legacy_stake_weights,
                     shadow_votes,
-                    draining,
                 )
             }));
             let exit = match run_result {
@@ -968,8 +985,13 @@ fn run(
     exec_threads: usize,
     legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
     shadow_votes: Receiver<crate::shadow::GossipVoteBatch>,
-    draining: Arc<AtomicBool>,
 ) -> FeedExit {
+    let root_drain_timeout = Duration::from_secs(
+        std::env::var("BM_ROOT_DRAIN_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(ROOT_DRAIN_TIMEOUT_SECS),
+    );
     let pool = ThreadPoolBuilder::new()
         .num_threads(REPLAY_VERIFY_THREADS)
         .thread_name(|i| format!("bmReplayVerify{i:02}"))
@@ -1094,7 +1116,7 @@ fn run(
                 &mut confirmed_chain,
                 &mut shadow,
                 &mut shadow_tower,
-                &draining,
+                root_drain_timeout,
             );
             flush_metrics(
                 &mut stats,
@@ -1297,7 +1319,7 @@ fn run(
                             &mut confirmed_chain,
                             &mut shadow,
                             &mut shadow_tower,
-                            &draining,
+                            root_drain_timeout,
                         );
                         flush_metrics(
                             &mut stats,
@@ -1382,7 +1404,7 @@ fn run(
                             &mut confirmed_chain,
                             &mut shadow,
                             &mut shadow_tower,
-                            &draining,
+                            root_drain_timeout,
                         );
                         flush_metrics(
                             &mut stats,
@@ -1450,7 +1472,7 @@ fn run(
                             &mut confirmed_chain,
                             &mut shadow,
                             &mut shadow_tower,
-                            &draining,
+                            root_drain_timeout,
                         );
                         flush_metrics(
                             &mut stats,
@@ -1520,7 +1542,7 @@ fn run(
                             &mut confirmed_chain,
                             &mut shadow,
                             &mut shadow_tower,
-                            &draining,
+                            root_drain_timeout,
                         );
                         flush_metrics(
                             &mut stats,
@@ -1645,7 +1667,7 @@ fn run(
         }
     }
 
-    let feed_exit = finish_feed(
+    let feed_exit = finish_clean_feed(
         driver,
         &oracle,
         &exit,
@@ -1655,7 +1677,7 @@ fn run(
         &mut confirmed_chain,
         &mut shadow,
         &mut shadow_tower,
-        &draining,
+        root_drain_timeout,
     );
 
     // Terminal flush for the remaining exit paths (external `exit` via Ctrl+C
@@ -1710,6 +1732,8 @@ fn fatal_reason(error: &ReplayFeedError) -> &'static str {
         ReplayFeedError::MissingCompletedSlot { .. } => "missing_completed_slot",
         ReplayFeedError::BlockVerify { .. } => "block_verify",
         ReplayFeedError::RootViolation { .. } => "root_violation",
+        ReplayFeedError::RootDrainTimeout { .. } => "root_drain_timeout",
+        ReplayFeedError::RootDrainIncomplete { .. } => "root_drain_incomplete",
         ReplayFeedError::Transaction(_) => "transaction",
         ReplayFeedError::Locks(_) => "entry_locks",
         ReplayFeedError::Overlay(_) => "overlay",
@@ -1786,9 +1810,9 @@ fn queue_shutdown_checkpoint(driver: &ReplayDriver, oracle: &Oracle) -> Result<(
 
 /// Phase 5 shutdown root drain (design "Clean shutdown and restart"):
 /// replay has stopped; a reusable checkpoint exists only when the RAM
-/// confirmed chain has fully rooted and every applied write is queued.
-/// Keep the process draining — `draining` holds the gossip vote listener
-/// open so root aggregation keeps advancing from verified roots — until
+/// confirmed chain has fully rooted and every applied write has flushed.
+/// Main keeps the gossip vote listener alive until the feed is joined,
+/// so root aggregation keeps advancing from verified roots until
 /// the applied root reaches the committed frontier, the timeout expires,
 /// or a root violation surfaces. A timeout or violation publishes no
 /// checkpoint: the store stays dirty and the next start needs a fresh
@@ -1801,19 +1825,8 @@ fn drain_roots(
     confirmed_chain: &mut crate::confirmed::ConfirmedChain,
     shadow: &mut crate::shadow::ShadowSelector,
     shadow_tower: &mut crate::shadow::ShadowTower,
-    draining: &AtomicBool,
-    fatal: &AtomicBool,
-) {
-    if driver.applied_root() >= driver.current_slot() {
-        return;
-    }
-    let timeout = Duration::from_secs(
-        std::env::var("BM_ROOT_DRAIN_TIMEOUT_SECS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(ROOT_DRAIN_TIMEOUT_SECS),
-    );
-    draining.store(true, Ordering::Relaxed);
+    timeout: Duration,
+) -> Result<(), ReplayFeedError> {
     tracing::info!(
         frontier = driver.current_slot(),
         applied_root = driver.applied_root(),
@@ -1822,34 +1835,45 @@ fn drain_roots(
     );
     let started = Instant::now();
     loop {
-        if let Err(error) = apply_cluster_roots(
+        driver.store.check_flush_worker()?;
+        apply_cluster_roots(
             driver,
             bridge,
             commitment,
             confirmed_chain,
             shadow,
             shadow_tower,
-        ) {
-            tracing::error!(%error, "root violation during the shutdown drain");
-            break;
-        }
+        )?;
         if driver.applied_root() >= driver.current_slot() {
-            break;
+            let unsealed_slots = driver.store.unsealed_slots();
+            let durable_slot = driver.store.base().bank_slot();
+            if driver.applied_root() != driver.current_slot()
+                || durable_slot > driver.current_slot()
+                || unsealed_slots != 0
+            {
+                return Err(ReplayFeedError::RootDrainIncomplete {
+                    frontier: driver.current_slot(),
+                    applied_root: driver.applied_root(),
+                    durable_slot,
+                    unsealed_slots,
+                });
+            }
+            // bank_slot advances only after the single FIFO writer commits the
+            // slot's accounts. Keep checking worker exits while it catches up,
+            // including panics that did not record a store error.
+            if durable_slot == driver.current_slot() {
+                return Ok(());
+            }
         }
         if started.elapsed() >= timeout {
-            tracing::error!(
-                frontier = driver.current_slot(),
-                applied_root = driver.applied_root(),
-                timeout_secs = timeout.as_secs(),
-                "root drain timed out — no checkpoint authorization; the store stays dirty"
-            );
-            gauge!(BM_FATAL, "reason" => "root_drain_timeout").set(1.0);
-            fatal.store(true, Ordering::Relaxed);
-            break;
+            return Err(ReplayFeedError::RootDrainTimeout {
+                frontier: driver.current_slot(),
+                applied_root: driver.applied_root(),
+                durable_slot: driver.store.base().bank_slot(),
+            });
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(RECV_TIMEOUT.min(timeout.saturating_sub(started.elapsed())));
     }
-    draining.store(false, Ordering::Relaxed);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1863,64 +1887,39 @@ fn finish_clean_feed(
     confirmed_chain: &mut crate::confirmed::ConfirmedChain,
     shadow: &mut crate::shadow::ShadowSelector,
     shadow_tower: &mut crate::shadow::ShadowTower,
-    draining: &AtomicBool,
+    timeout: Duration,
 ) -> FeedExit {
     // The drain runs before any checkpoint authorization; a violation or
     // timeout marks the run fatal (no checkpoint, dirty store).
-    drain_roots(
-        driver,
-        bridge,
-        commitment,
-        confirmed_chain,
-        shadow,
-        shadow_tower,
-        draining,
-        fatal,
-    );
-    if let Err(error) = driver.store.check_flush_error() {
-        tracing::error!(%error, "cannot queue shutdown checkpoint after flush failure");
-        fatal_halt(exit, fatal, "overlay");
-        return FeedExit::Fatal;
-    }
-    match queue_shutdown_checkpoint(driver, oracle) {
-        Ok(()) => FeedExit::CleanCheckpointQueued,
-        Err(error) => {
-            tracing::error!(%error, "failed to queue shutdown checkpoint");
-            fatal_halt(exit, fatal, "overlay");
-            FeedExit::Fatal
+    if !fatal.load(Ordering::Relaxed) {
+        let result = (|| -> Result<(), ReplayFeedError> {
+            drain_roots(
+                driver,
+                bridge,
+                commitment,
+                confirmed_chain,
+                shadow,
+                shadow_tower,
+                timeout,
+            )?;
+            if !fatal.load(Ordering::Relaxed) {
+                queue_shutdown_checkpoint(driver, oracle)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) if !fatal.load(Ordering::Relaxed) => return FeedExit::CleanCheckpointQueued,
+            Ok(()) => {}
+            Err(error) => {
+                tracing::error!(%error, "shutdown root drain/checkpoint failed; no checkpoint authorization");
+                fatal_halt(exit, fatal, fatal_reason(&error));
+            }
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_feed(
-    driver: &ReplayDriver,
-    oracle: &Oracle,
-    exit: &Arc<AtomicBool>,
-    fatal: &Arc<AtomicBool>,
-    bridge: &Bridge,
-    commitment: &Mutex<CommitmentTracker>,
-    confirmed_chain: &mut crate::confirmed::ConfirmedChain,
-    shadow: &mut crate::shadow::ShadowSelector,
-    shadow_tower: &mut crate::shadow::ShadowTower,
-    draining: &AtomicBool,
-) -> FeedExit {
-    if fatal.load(Ordering::Relaxed) {
-        FeedExit::Fatal
-    } else {
-        finish_clean_feed(
-            driver,
-            oracle,
-            exit,
-            fatal,
-            bridge,
-            commitment,
-            confirmed_chain,
-            shadow,
-            shadow_tower,
-            draining,
-        )
+    if let Err(error) = driver.store.base().record_fatal_exit() {
+        tracing::error!(%error, "failed to durably mark fatal store unreusable");
     }
+    FeedExit::Fatal
 }
 
 /// Publish `ConfirmedGate` events for slots whose 52% latch just fired in
@@ -2387,13 +2386,9 @@ fn replay_ready_slots(
             parent,
             outcome.computed_hash,
             &outcome.votes,
+            &outcome.bank_vote_lockouts,
         );
-        let shadow_total = shadow.total_stake_for(shadow.best().0);
-        if let Some(processed) = shadow_tower.select(
-            shadow.hsf(),
-            shadow.vote_views(shadow.best().0).as_ref(),
-            shadow_total,
-        ) {
+        if let Some(processed) = shadow_tower.select(shadow) {
             // Phase 5 publication: the Tower-votable bank IS `processed`
             // (agave `handle_votable_bank` → the commitment cache). The
             // tower votes canonical banks on the latch chain during
@@ -2588,9 +2583,11 @@ fn shadow_observe(
     parent: Slot,
     computed: Hash,
     votes: &[(Pubkey, Slot, Hash)],
+    bank_vote_lockouts: &crate::shadow::BankVoteLockouts,
 ) -> bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey {
     if let Some(parent_hash) = driver.bank_hash_at(parent) {
         shadow.on_frozen_bank(slot, computed, (parent, parent_hash));
+        shadow.record_bank_vote_lockouts((slot, computed), bank_vote_lockouts);
     } else {
         tracing::warn!(
             slot,
@@ -2601,7 +2598,7 @@ fn shadow_observe(
     let catalog = driver.epoch_stake_catalog();
     let schedule = driver.epoch_schedule();
     let mut seen_epochs = std::collections::HashSet::new();
-    for &(_, voted_slot, _) in votes {
+    for voted_slot in votes.iter().map(|vote| vote.1).chain(std::iter::once(slot)) {
         let epoch = schedule.get_epoch(voted_slot);
         if seen_epochs.insert(epoch) {
             shadow.ensure_epoch(epoch, |e| {
@@ -2813,14 +2810,10 @@ fn run_speculative_step(
                     frontier,
                     outcome.computed_hash,
                     &outcome.votes,
+                    &outcome.bank_vote_lockouts,
                 );
                 shadow.record_differential(frontier);
-                let total = shadow.total_stake_for(shadow.best().0);
-                if let Some(processed) = shadow_tower.select(
-                    shadow.hsf(),
-                    shadow.vote_views(shadow.best().0).as_ref(),
-                    total,
-                ) {
+                if let Some(processed) = shadow_tower.select(shadow) {
                     // Phase 5 publication (a sibling vote leads the latch
                     // frontier — the processed tip advancing past commit is
                     // expected observer behavior).
@@ -3331,6 +3324,7 @@ fn replay_slot(
     // `exec_pool` (idle here — the slot's handlers joined at scope exit).
     let finalize_start = Instant::now();
     let computed_hash = driver.finalize_slot(slot, parent_slot, block_hash, exec_pool)?;
+    let bank_vote_lockouts = driver.bank_vote_lockouts(slot);
     profile.finalize_slot_ns = elapsed_ns(finalize_start);
 
     Ok(SlotOutcome {
@@ -3340,6 +3334,7 @@ fn replay_slot(
         computed_hash,
         blockhash: block_hash,
         votes,
+        bank_vote_lockouts,
         dag_job: Some(dag_job),
     })
 }
@@ -4504,12 +4499,24 @@ mod tests {
                 )
                 .unwrap();
         }
+        let cache = crate::stakes::ReplayStakesCache::from_seed(
+            crate::stakes::ReplayStakesSeed {
+                vote_accounts: HashMap::new(),
+                stake_delegations: Vec::new(),
+                unused: 0,
+                epoch: clock.epoch,
+                stake_history: Default::default(),
+            },
+            false,
+            |_| None,
+        )
+        .unwrap();
         let driver = ReplayDriver::new(
             Arc::new(overlay),
             clock,
             epoch_schedule,
             epoch_stake_catalog,
-            None,
+            Some(Arc::new(cache)),
             DriverSeed::Manifest(Box::new(BankHashSeed {
                 snapshot_slot: 1,
                 accounts_lt_hash,
@@ -4531,6 +4538,9 @@ mod tests {
                 hard_forks: Vec::new(),
             })),
         );
+        driver
+            .initialize_stakes_cache_from_durable_delta(accounts.iter().cloned(), [], None)
+            .unwrap();
         (driver, worker, dir, last_blockhash)
     }
 
@@ -4898,6 +4908,7 @@ mod tests {
                 computed_hash,
                 blockhash: last_blockhash,
                 votes: done.votes,
+                bank_vote_lockouts: driver.bank_vote_lockouts(2),
                 dag_job: None,
             };
             let successful = valid_hash && funded;
@@ -5231,9 +5242,8 @@ mod tests {
         let mut shadow =
             crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
         let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
-        let draining = Arc::new(AtomicBool::new(false));
         assert_eq!(
-            finish_feed(
+            finish_clean_feed(
                 &driver,
                 &oracle,
                 &exit,
@@ -5243,7 +5253,7 @@ mod tests {
                 &mut confirmed_chain,
                 &mut shadow,
                 &mut shadow_tower,
-                &draining,
+                Duration::ZERO,
             ),
             FeedExit::Fatal
         );
@@ -5278,9 +5288,8 @@ mod tests {
         let mut shadow =
             crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
         let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
-        let draining = Arc::new(AtomicBool::new(false));
         assert_eq!(
-            finish_feed(
+            finish_clean_feed(
                 &driver,
                 &oracle,
                 &exit,
@@ -5290,13 +5299,15 @@ mod tests {
                 &mut confirmed_chain,
                 &mut shadow,
                 &mut shadow_tower,
-                &draining,
+                Duration::ZERO,
             ),
             FeedExit::CleanCheckpointQueued
         );
-        assert_eq!(driver.store.flush_backlog(), 1);
+        let base = driver.store.base().clone();
         drop(driver);
         worker.join().unwrap();
+        assert_eq!(base.checkpoint_slot(), Some(1));
+        drop(base);
         std::fs::remove_dir_all(dir).unwrap();
         assert!(!collector.render().contains("bm_fatal"));
     }
@@ -5617,25 +5628,60 @@ mod tests {
             BridgeEvent::Slot(SlotEvent::with_parent(2, 1, SlotPhase::Rooted))
         );
 
-        // The root advances to 3: the remaining unsealed slot applies.
+        // The shutdown finish path applies the remaining root, then queues the
+        // checkpoint only after all writes have flushed. Root evidence is ready.
         commitment.lock().unwrap().observe_root(voter, Some(3), 3);
-        apply_cluster_roots(
-            &driver,
-            &bridge,
-            &commitment,
-            &mut confirmed_chain,
-            &mut shadow,
-            &mut shadow_tower,
-        )
-        .unwrap();
+        let oracle = Oracle::new_with_catalog(1, driver.epoch_stake_catalog());
+        let exit = Arc::new(AtomicBool::new(true));
+        let fatal = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            finish_clean_feed(
+                &driver,
+                &oracle,
+                &exit,
+                &fatal,
+                &bridge,
+                &commitment,
+                &mut confirmed_chain,
+                &mut shadow,
+                &mut shadow_tower,
+                Duration::from_secs(2),
+            ),
+            FeedExit::CleanCheckpointQueued
+        );
+        assert!(!fatal.load(Ordering::Relaxed));
         assert_eq!(driver.applied_root(), 3);
+        assert_eq!(driver.store.unsealed_slots(), 0);
         assert_eq!(
             sub.recv_timeout(Duration::from_millis(100)).unwrap(),
             BridgeEvent::Slot(SlotEvent::with_parent(3, 2, SlotPhase::Rooted))
         );
         assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
+        let base = driver.store.base().clone();
         drop(driver);
         worker.join().unwrap();
+        base.persist_on_shutdown().unwrap();
+        drop(base);
+        let reopened = AccountsStore::open(&dir).unwrap();
+        assert_eq!(reopened.bank_slot(), 3);
+        assert_eq!(reopened.checkpoint_slot(), Some(3));
+        assert_eq!(
+            reopened.checkpoint_section(crate::driver::APPLIED_ROOT_CHECKPOINT_SECTION),
+            Some(3u64.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            reopened.checkpoint_section(oracle::CHECKPOINT_SECTION),
+            Some(oracle.checkpoint_blob())
+        );
+        for slot in [2u8, 3] {
+            let value = reopened
+                .get(&Pubkey::new_from_array([slot; 32]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(value.lamports, 7);
+            assert_eq!(value.data, vec![0; 5]);
+        }
+        drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5720,7 +5766,7 @@ mod tests {
     }
 
     #[test]
-    fn root_violation_when_a_confirmed_slot_roots_a_different_hash() {
+    fn shutdown_root_violation_refuses_checkpoint_and_reopen() {
         // The design's same-slot-different-hash violation: the cluster
         // confirmed (2, H) but bm's canonical chain holds H' — rooting 2
         // must refuse (fatal) with durability held at the last applied
@@ -5779,9 +5825,317 @@ mod tests {
         ));
         assert_eq!(driver.applied_root(), 1, "durability held");
         assert_eq!(driver.store.flush_backlog(), 0, "nothing sealed");
-        drop(driver);
-        worker.join().unwrap();
+        assert_failed_shutdown(
+            driver,
+            worker,
+            &dir,
+            commitment,
+            confirmed_chain,
+            "root_violation",
+        );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shutdown_root_timeout_refuses_checkpoint_and_reopen() {
+        let (driver, worker, dir, _) = replay_test_driver();
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let commitment = Mutex::new(CommitmentTracker::new(
+            driver.current_slot(),
+            driver.epoch_stake_catalog(),
+        ));
+        driver.prepare_slot(2, 1).unwrap();
+        driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+        assert_failed_shutdown(
+            driver,
+            worker,
+            &dir,
+            commitment,
+            crate::confirmed::ConfirmedChain::new(),
+            "root_drain_timeout",
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shutdown_incomplete_root_refuses_checkpoint_and_reopen() {
+        let (driver, worker, dir, _) = replay_test_driver();
+        let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        driver.prepare_slot(2, 1).unwrap();
+        driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+        // Root application advances its watermark before sealing. That
+        // watermark alone cannot authorize a checkpoint with pending writes.
+        driver.set_applied_root(2);
+        assert_failed_shutdown(
+            driver,
+            worker,
+            &dir,
+            commitment,
+            crate::confirmed::ConfirmedChain::new(),
+            "root_drain_incomplete",
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shutdown_flush_failure_poisons_even_a_retained_clean_checkpoint() {
+        for failed_before_drain in [false, true] {
+            let (driver, worker, dir, _) = replay_test_driver();
+            let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+            let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            // A closed store deterministically rejects the next real flush.
+            // Its retained clean checkpoint must also be made unreusable.
+            driver
+                .store
+                .base()
+                .commit_slot(1, &[], &[], Some(&driver.shutdown_checkpoint(1)))
+                .unwrap();
+            driver.store.base().persist_on_shutdown().unwrap();
+            driver.prepare_slot(2, 1).unwrap();
+            driver
+                .finalize_slot(2, 1, Hash::new_unique(), &pool)
+                .unwrap();
+            driver.promote_scratch(2).unwrap();
+            driver.set_slot(2);
+            if failed_before_drain {
+                driver.store.seal_slot(1).unwrap();
+                let started = Instant::now();
+                while driver.store.check_flush_error().is_ok() {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(2),
+                        "injected flush must fail"
+                    );
+                    std::thread::yield_now();
+                }
+                assert!(driver.store.check_flush_error().is_err());
+            } else {
+                commitment.lock().unwrap().observe_root(
+                    Pubkey::new_from_array([7; 32]),
+                    Some(2),
+                    2,
+                );
+            }
+            assert_failed_shutdown(
+                driver,
+                worker,
+                &dir,
+                commitment,
+                crate::confirmed::ConfirmedChain::new(),
+                "overlay",
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn shutdown_flush_panic_refuses_checkpoint_without_waiting_for_roots() {
+        let (driver, worker, dir, _) = replay_test_driver();
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let owner = Pubkey::new_unique();
+        for slot in [2u8, 3] {
+            let bank_slot = Slot::from(slot);
+            driver.prepare_slot(bank_slot, bank_slot - 1).unwrap();
+            driver
+                .apply_writes(
+                    bank_slot,
+                    vec![(
+                        Pubkey::new_from_array([slot; 32]),
+                        AccountSharedData::new(7, 5, &owner),
+                    )],
+                    None,
+                )
+                .unwrap();
+            driver
+                .finalize_slot(bank_slot, bank_slot - 1, Hash::new_unique(), &pool)
+                .unwrap();
+            driver.promote_scratch(bank_slot).unwrap();
+            driver.set_slot(bank_slot);
+        }
+        driver.set_applied_root(3);
+        // Queue both slots while the first hot-tier handoff cannot finish,
+        // then poison that lock. Only slot 2 can reach the durable store.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            driver.store.with_flush_handoff_blocked_for_test(|| {
+                driver.seal_slot(2).unwrap();
+                driver.seal_slot(3).unwrap();
+                panic!("inject shutdown flush handoff panic");
+            });
+        }));
+        assert!(poisoned.is_err());
+        let (joined_tx, joined_rx) = crossbeam_channel::bounded(1);
+        let join = std::thread::spawn(move || joined_tx.send(worker.join()).unwrap());
+        let joined = joined_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("poisoned handoff must terminate the writer");
+        join.join().unwrap();
+        assert!(matches!(
+            joined,
+            Err(OverlayError::FlushFailed(error)) if error == "flush worker panicked"
+        ));
+        let store = driver.store.clone();
+        assert!(
+            store.check_flush_error().is_ok(),
+            "panic has no stored error"
+        );
+        assert_eq!(driver.applied_root(), driver.current_slot());
+        assert_eq!(store.unsealed_slots(), 0);
+        assert_eq!(store.flush_backlog(), 1, "slot 3 is stranded in the queue");
+        assert_eq!(store.base().bank_slot(), 2);
+        assert_eq!(store.checkpoint_slot(), None);
+
+        let (result_tx, result_rx) = crossbeam_channel::bounded(1);
+        // Keep the real root timeout, but never join a blocked finish thread
+        // on regression: the outer receive bounds this test to two seconds.
+        let finish = std::thread::spawn(move || {
+            let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+            let oracle = Oracle::new_with_catalog(1, driver.epoch_stake_catalog());
+            let exit = Arc::new(AtomicBool::new(true));
+            let fatal = Arc::new(AtomicBool::new(false));
+            let bridge = Bridge::new();
+            let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
+            let (head_slot, head_hash) = driver.chain_head();
+            let mut shadow =
+                crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
+            let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
+            let collector = bm_metrics::Collector::default();
+            let feed_exit = ::metrics::with_local_recorder(&collector, || {
+                finish_clean_feed(
+                    &driver,
+                    &oracle,
+                    &exit,
+                    &fatal,
+                    &bridge,
+                    &commitment,
+                    &mut confirmed_chain,
+                    &mut shadow,
+                    &mut shadow_tower,
+                    Duration::from_secs(ROOT_DRAIN_TIMEOUT_SECS),
+                )
+            });
+            result_tx
+                .send((
+                    feed_exit,
+                    exit.load(Ordering::Relaxed),
+                    fatal.load(Ordering::Relaxed),
+                    collector.render(),
+                ))
+                .unwrap();
+        });
+        let (feed_exit, exit, fatal, metrics) = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dead writer must fail shutdown promptly, not wait for the root timeout");
+        finish.join().unwrap();
+        assert_eq!(feed_exit, FeedExit::Fatal);
+        assert!(exit && fatal);
+        assert!(metrics.contains("bm_fatal{reason=\"overlay\"} 1"));
+        assert!(!metrics.contains("root_drain_timeout"));
+        assert_eq!(store.flush_backlog(), 1, "no checkpoint request queued");
+        assert_eq!(store.checkpoint_slot(), None);
+        assert_eq!(store.base().bank_slot(), 2);
+        assert_eq!(
+            store
+                .base()
+                .get(&Pubkey::new_from_array([2; 32]))
+                .unwrap()
+                .unwrap()
+                .lamports,
+            7
+        );
+        assert!(
+            store
+                .base()
+                .get(&Pubkey::new_from_array([3; 32]))
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            store.base().persist_on_shutdown(),
+            Err(bm_store::StoreError::PersistenceRefused { .. })
+        ));
+        drop(store);
+        assert!(matches!(
+            AccountsStore::open(&dir),
+            Err(bm_store::StoreError::FreshSnapshotRequired { .. })
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn assert_failed_shutdown(
+        driver: ReplayDriver,
+        worker: OverlayFlushWorker,
+        dir: &std::path::Path,
+        commitment: Mutex<CommitmentTracker>,
+        mut confirmed_chain: crate::confirmed::ConfirmedChain,
+        reason: &str,
+    ) {
+        let oracle = Oracle::new_with_catalog(1, driver.epoch_stake_catalog());
+        let exit = Arc::new(AtomicBool::new(true));
+        let fatal = Arc::new(AtomicBool::new(false));
+        let bridge = Bridge::new();
+        let (head_slot, head_hash) = driver.chain_head();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
+        let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
+        let prior_checkpoint = driver.store.checkpoint_slot();
+        let collector = bm_metrics::Collector::default();
+        let feed_exit = ::metrics::with_local_recorder(&collector, || {
+            finish_clean_feed(
+                &driver,
+                &oracle,
+                &exit,
+                &fatal,
+                &bridge,
+                &commitment,
+                &mut confirmed_chain,
+                &mut shadow,
+                &mut shadow_tower,
+                if reason == "overlay" {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::ZERO
+                },
+            )
+        });
+        // Join the real flush worker before inspecting queue effects: backlog
+        // alone races the worker and cannot prove a checkpoint was not queued.
+        let base = driver.store.base().clone();
+        drop(driver);
+        assert_eq!(worker.join().is_err(), reason == "overlay");
+        assert_eq!(feed_exit, FeedExit::Fatal, "no clean exit authorization");
+        assert!(exit.load(Ordering::Relaxed));
+        assert!(fatal.load(Ordering::Relaxed));
+        assert!(
+            collector
+                .render()
+                .contains(&format!("bm_fatal{{reason=\"{reason}\"}} 1"))
+        );
+        assert_eq!(base.bank_slot(), 1, "no unrooted durable writes");
+        assert_eq!(
+            base.checkpoint_slot(),
+            prior_checkpoint,
+            "no new checkpoint queued"
+        );
+        assert!(
+            matches!(
+                base.persist_on_shutdown(),
+                Err(bm_store::StoreError::PersistenceRefused { .. })
+            ),
+            "extraction must be poisoned, not merely missing a checkpoint"
+        );
+        drop(base);
+        assert!(matches!(
+            AccountsStore::open(dir),
+            Err(bm_store::StoreError::FreshSnapshotRequired { .. })
+        ));
     }
 
     #[test]
@@ -5795,6 +6149,7 @@ mod tests {
             computed_hash: Hash::new_unique(),
             blockhash: Hash::new_unique(),
             votes: Vec::new(),
+            bank_vote_lockouts: driver.bank_vote_lockouts(42),
             dag_job: None,
         };
         let sub = bridge.hub.subscribe_default();
@@ -5839,6 +6194,7 @@ mod tests {
             computed_hash: Hash::new_unique(),
             blockhash: Hash::new_unique(),
             votes: Vec::new(),
+            bank_vote_lockouts: driver.bank_vote_lockouts(2),
             dag_job: None,
         };
         // A subscriber on the accounts hub (a slot-only subscriber must not

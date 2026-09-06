@@ -453,8 +453,9 @@ impl DriverSeed {
 /// Everything else the speculative replay touches is either reset by the
 /// next canonical `prepare_slot` (W1 per-slot fields, fee collector, cost
 /// tracker, processor slot view), owned by its scratch (writes), or
-/// immutable during non-boundary slots (epoch context, leaders, stakes
-/// tables — boundary slots refuse speculation).
+/// immutable during non-boundary slots (epoch context, leaders, frozen stakes
+/// tables — boundary slots refuse speculation). The live stake cache uses its
+/// own sparse undo journal for this same serial window.
 pub(crate) struct SpeculativeSnapshot {
     capitalization: u64,
     block_height: u64,
@@ -4196,14 +4197,7 @@ impl ReplayDriver {
             }
         }
 
-        let stakes_cache = if self.is_speculative() {
-            // A losing branch's vote-program writes must not move the
-            // resident delegated-stakes view (epoch math and sysvars read
-            // it on the canonical chain).
-            None
-        } else {
-            self.ready_stakes_cache()
-        };
+        let stakes_cache = self.ready_stakes_cache();
         let mut profile = ApplyWritesProfile::default();
         for entry in group {
             let applied = self.apply_writes(slot, entry.writes, Some(&entry.initial_states))?;
@@ -4654,8 +4648,8 @@ impl ReplayDriver {
         self.applied_root.fetch_max(slot, Ordering::AcqRel);
     }
 
-    /// True while a speculative observer bank executes (the stakes cache
-    /// and other canonical-only consumers check this).
+    /// True while a speculative observer bank executes (canonical-only
+    /// consumers check this).
     pub fn is_speculative(&self) -> bool {
         self.speculative.load(Ordering::Relaxed)
     }
@@ -4700,6 +4694,9 @@ impl ReplayDriver {
                 bh.vote_timestamps.clone(),
             )
         };
+        self.ready_stakes_cache()
+            .expect("speculative execution requires the live stake cache")
+            .begin_speculative();
         Some(SpeculativeSnapshot {
             capitalization,
             block_height,
@@ -4726,6 +4723,9 @@ impl ReplayDriver {
     /// frozen bank's state — never promoted) and restore the snapshotted
     /// branch state so the canonical chain continues byte-identically.
     pub(crate) fn end_speculative(&self, snapshot: SpeculativeSnapshot) {
+        self.ready_stakes_cache()
+            .expect("speculative execution requires the live stake cache")
+            .end_speculative();
         self.end_speculative_noop();
         let SpeculativeSnapshot {
             capitalization,
@@ -4920,14 +4920,10 @@ impl ReplayDriver {
         // account list, never through their net write-set (which also contains
         // failed/fees-only rollback accounts). Direct Bank::store_accounts-style
         // writes use this list after stage_commit succeeds.
-        let direct_stakes_cache = if self.is_speculative() {
-            None
-        } else {
-            initials
-                .is_none()
-                .then(|| self.ready_stakes_cache())
-                .flatten()
-        };
+        let direct_stakes_cache = initials
+            .is_none()
+            .then(|| self.ready_stakes_cache())
+            .flatten();
         let direct_stake_updates = direct_stakes_cache.is_some().then(|| writes.clone());
         if let Some(map) = initials {
             let mut bh = lock_recover(&self.branch.bankhash);
@@ -5018,6 +5014,16 @@ impl ReplayDriver {
             calls: 1,
             staged_writes,
         })
+    }
+
+    /// Capture while the frozen candidate's cache is still active, before a
+    /// speculative window restores its parent. No accounts-store scan.
+    pub(crate) fn bank_vote_lockouts(&self, slot: Slot) -> crate::shadow::BankVoteLockouts {
+        let accounts = self
+            .ready_stakes_cache()
+            .expect("frozen bank vote statistics require the live stake cache")
+            .vote_accounts();
+        crate::shadow::BankVoteLockouts::collect(slot, &accounts)
     }
 
     fn ready_stakes_cache(&self) -> Option<&ReplayStakesCache> {
@@ -6948,6 +6954,148 @@ mod tests {
                 .is_ok(),
                 "block height {block_height}"
             );
+        }
+    }
+
+    #[test]
+    fn speculative_vote_cache_captures_then_restores_on_all_exits() {
+        use solana_vote_program::vote_state::{Lockout, VoteInit, VoteStateV3, VoteStateVersions};
+
+        for exit in 0..3 {
+            let (driver, cache, worker, dir) = stake_cache_test_driver();
+            let voter = Pubkey::new_unique();
+            let stake_key = Pubkey::new_unique();
+            let template = VoteStateV3::new(
+                &VoteInit {
+                    node_pubkey: Pubkey::new_unique(),
+                    authorized_voter: Pubkey::new_unique(),
+                    authorized_withdrawer: voter,
+                    commission: 0,
+                },
+                &Clock::default(),
+            );
+            let vote_account = |slot| {
+                let mut state = template.clone();
+                state.votes.push_back(Lockout::new(slot).into());
+                let mut account =
+                    AccountSharedData::new(99, VoteStateV3::size_of(), &solana_vote_program::id());
+                VoteStateV3::serialize(
+                    &VoteStateVersions::new_v3(state),
+                    account.data_as_mut_slice(),
+                )
+                .unwrap();
+                account
+            };
+            let parent_vote = vote_account(0);
+            let advanced_vote = vote_account(1);
+            driver
+                .apply_writes(
+                    1,
+                    vec![
+                        (voter, parent_vote.clone()),
+                        (stake_key, test_stake_account(voter)),
+                    ],
+                    None,
+                )
+                .unwrap();
+            let before_votes = cache.vote_accounts();
+            let before_stakes = cache.stake_accounts();
+            let before_delegated = cache.delegated_stakes();
+            let checkpoint = cache.checkpoint_blob(1);
+            let snapshot = driver.begin_speculative().unwrap();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                driver.prepare_slot(2, 1).unwrap();
+                let system = AccountSharedData::new(1, 0, &solana_system_program::id());
+                // Successful tx account order matters: delete then reuse under
+                // another owner. The final system-owned write alone would leave
+                // the old cached vote behind (pinned owner-directed behavior).
+                driver
+                    .commit_group(
+                        2,
+                        vec![EntryExec {
+                            writes: vec![(voter, system.clone())],
+                            initial_states: HashMap::from([(voter, Some(parent_vote.clone()))]),
+                            signature_count: 0,
+                            fee: FeeDetails::new(0, 0),
+                            successful_tx_indices: vec![0, 1],
+                            stake_cache_updates: vec![
+                                (
+                                    voter,
+                                    AccountSharedData::new(0, 0, &solana_vote_program::id()),
+                                ),
+                                (voter, system),
+                            ],
+                            check_ns: 0,
+                            svm_ns: 0,
+                            load_ns: 0,
+                            load_count: 0,
+                            collect_ns: 0,
+                        }],
+                    )
+                    .unwrap();
+                assert!(!cache.vote_accounts().contains_key(&voter));
+                driver
+                    .apply_writes(2, vec![(voter, advanced_vote.clone())], None)
+                    .unwrap();
+                assert_eq!(cache.vote_accounts()[&voter].1.account(), &advanced_vote);
+                assert_eq!(cache.current_effective_vote_stakes()[&voter], 42);
+                assert_eq!(
+                    driver.active_view(&voter, 2).unwrap().unwrap().account,
+                    advanced_vote
+                );
+                assert_eq!(
+                    driver.store.get(&voter).unwrap().unwrap().account,
+                    parent_vote
+                );
+                if exit == 1 {
+                    return Err("simulated replay error");
+                }
+                if exit == 2 {
+                    panic!("simulated replay panic");
+                }
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap();
+                driver
+                    .finalize_slot(2, 1, Hash::new_unique(), &pool)
+                    .unwrap();
+                Ok(driver.bank_vote_lockouts(2))
+            }));
+            driver.end_speculative(snapshot);
+            assert_eq!(cache.vote_accounts(), before_votes);
+            assert_eq!(cache.stake_accounts(), before_stakes);
+            assert_eq!(cache.delegated_stakes(), before_delegated);
+            assert_eq!(cache.checkpoint_blob(1), checkpoint);
+            assert_eq!(
+                driver.store.get(&voter).unwrap().unwrap().account,
+                parent_vote
+            );
+            assert!(driver.active_scratch().is_none());
+            assert!(!driver.is_speculative());
+            match (exit, outcome) {
+                (0, Ok(Ok(captured))) => {
+                    let expected = crate::shadow::BankVoteLockouts::collect(
+                        2,
+                        &HashMap::from([(
+                            voter,
+                            (42, VoteAccount::try_from(advanced_vote).unwrap()),
+                        )]),
+                    );
+                    assert_eq!(captured, expected);
+                    assert_ne!(
+                        captured,
+                        driver.bank_vote_lockouts(2),
+                        "capture must precede rollback"
+                    );
+                }
+                (1, Ok(Err(_))) | (2, Err(_)) => {}
+                _ => panic!("unexpected speculative exit"),
+            }
+            drop(driver);
+            drop(cache);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 

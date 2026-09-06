@@ -48,7 +48,6 @@
 //! handling, and a drop is strictly simpler than a bounded buffer that would
 //! sit unused at tip-hold.)
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
@@ -59,7 +58,7 @@ use bm_replay::commitment::CommitmentTracker;
 use bm_replay::shadow::GossipVoteBatch;
 use bm_shred::fork_choice::HARVEST_WINDOW;
 use bm_shred::{EpochStakeCatalog, ForkChoice};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use solana_clock::Slot;
 use solana_gossip::cluster_info::ClusterInfo;
 use solana_gossip::crds::Cursor;
@@ -74,7 +73,6 @@ use crate::metrics::{
     VOTELISTENER_PARSE_FAILED, VOTELISTENER_SIGVERIFY_FAILED, VOTELISTENER_UNAUTHORIZED,
     VOTELISTENER_UNSUPPORTED_EPOCH,
 };
-use crate::tip::sleep_interruptible;
 
 /// agave `GOSSIP_SLEEP_MILLIS` (`gossip/src/cluster_info.rs:99`).
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -87,8 +85,7 @@ pub fn spawn(
     commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     shadow_votes: Sender<GossipVoteBatch>,
-    draining: Arc<AtomicBool>,
-    exit: Arc<AtomicBool>,
+    stop: Receiver<()>,
 ) -> JoinHandle<()> {
     Builder::new()
         .name("bmVoteListener".into())
@@ -100,8 +97,7 @@ pub fn spawn(
                 commitment,
                 bridge,
                 shadow_votes,
-                draining,
-                exit,
+                stop,
             )
         })
         .expect("spawn gossip vote listener")
@@ -115,8 +111,7 @@ fn run(
     commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     shadow_votes: Sender<GossipVoteBatch>,
-    draining: Arc<AtomicBool>,
-    exit: Arc<AtomicBool>,
+    stop: Receiver<()>,
 ) {
     let mut cursor = Cursor::default();
     let contexts = epoch_stake_catalog.snapshot();
@@ -133,10 +128,9 @@ fn run(
         "gossip vote listener started (verified votes → fork choice)",
     );
 
-    // Phase 5: stay alive through the feed's shutdown root drain (root
-    // aggregation advances from these votes); exit only once the drain is
-    // done (or was never entered).
-    while !exit.load(Ordering::Relaxed) || draining.load(Ordering::Relaxed) {
+    // Main owns the stop sender until feed join, including its root drain.
+    // Dropping that owner also stops us on setup failure or unwinding.
+    while matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
         counter!(VOTELISTENER_HEARTBEAT).increment(1);
         let votes = cluster_info.get_votes(&mut cursor);
         if !votes.is_empty() {
@@ -175,7 +169,12 @@ fn run(
             let _ = shadow_votes.send(batch);
             stats.flush();
         }
-        sleep_interruptible(POLL_INTERVAL, &exit);
+        if !matches!(
+            stop.recv_timeout(POLL_INTERVAL),
+            Err(RecvTimeoutError::Timeout)
+        ) {
+            break;
+        }
     }
 }
 
@@ -342,6 +341,7 @@ impl TickStats {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use bm_bridge::{BridgeEvent, SlotEvent, SlotPhase};
     use bm_shred::{EpochStakeContext, EpochStakeRecord};
@@ -413,6 +413,65 @@ mod tests {
             .publish(epoch_context(epoch, vote_account, authorized_voter))
             .unwrap();
         catalog
+    }
+
+    #[test]
+    fn shutdown_before_root_drain_keeps_listener_alive() {
+        for owner_panics in [false, true] {
+            let epoch_schedule = test_epoch_schedule();
+            let (node, vote_account, voter) =
+                (Arc::new(Keypair::new()), Keypair::new(), Keypair::new());
+            let epoch = 3;
+            let slot = epoch_schedule.get_first_slot_in_epoch(epoch) + 1;
+            let catalog = catalog_with_context(&epoch_schedule, epoch, &vote_account, &voter);
+            let cluster_info = Arc::new(ClusterInfo::new(
+                solana_gossip::contact_info::ContactInfo::new(node.pubkey(), 0, 0),
+                node.clone(),
+                solana_net_utils::SocketAddrSpace::Unspecified,
+            ));
+            cluster_info.push_vote_at_index(
+                vote_tx(&node, &vote_account, &voter, slot, slot_hash(slot)),
+                0,
+                &node,
+            );
+            let commitment = Arc::new(Mutex::new(CommitmentTracker::new(
+                slot - 40,
+                catalog.clone(),
+            )));
+            let (tx, rx) = crossbeam_channel::unbounded();
+            // Force the adverse ordering: global shutdown is visible before the
+            // listener's first poll, while the feed has not entered its drain.
+            let exit = Arc::new(AtomicBool::new(true));
+            let (lifetime, stop) = crossbeam_channel::bounded(0);
+            let listener = spawn(
+                cluster_info,
+                catalog.clone(),
+                Arc::new(Mutex::new(ForkChoice::new_with_catalog(slot - 1, catalog))),
+                commitment.clone(),
+                Bridge::new(),
+                tx,
+                stop,
+            );
+            let batch = rx.recv_timeout(Duration::from_secs(2));
+            assert!(exit.load(Ordering::Relaxed));
+            assert!(
+                !listener.is_finished(),
+                "global shutdown cannot retire the listener"
+            );
+            // Normal completion drops this owner after feed join (clean, fatal,
+            // or panic). A setup error or main unwind must also retire the listener.
+            let result = std::panic::catch_unwind(move || {
+                let _lifetime = lifetime;
+                assert!(!owner_panics, "injected listener owner unwind");
+            });
+            assert_eq!(result.is_err(), owner_panics);
+            listener.join().unwrap();
+            assert_eq!(
+                batch.unwrap(),
+                vec![(vote_account.pubkey(), slot, slot_hash(slot))]
+            );
+            assert_eq!(commitment.lock().unwrap().supermajority_root(), slot - 31);
+        }
     }
 
     #[test]

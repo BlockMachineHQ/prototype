@@ -197,8 +197,8 @@ pub fn check_vote_stake_thresholds(
 ) -> Vec<ThresholdDecision> {
     let mut threshold_decisions = vec![];
     // Generate the vote state assuming this vote is included.
-    let mut vote_state = vote_state.clone();
-    vote_state.process_next_vote_slot(slot);
+    let mut simulated_vote_state = vote_state.clone();
+    simulated_vote_state.process_next_vote_slot(slot);
 
     // Assemble all the vote thresholds and depths to check.
     let vote_thresholds_and_depths = vec![
@@ -215,7 +215,7 @@ pub fn check_vote_stake_thresholds(
     for (threshold_depth, threshold_size) in vote_thresholds_and_depths {
         if let ThresholdDecision::FailedThreshold(vote_depth, stake) =
             check_vote_stake_threshold(
-                vote_state.nth_recent_lockout(threshold_depth),
+                simulated_vote_state.nth_recent_lockout(threshold_depth),
                 vote_state.votes.iter(),
                 threshold_depth,
                 threshold_size,
@@ -617,40 +617,139 @@ mod tests {
     }
 
     #[test]
-    fn stake_threshold_decisions_match_upstream_semantics() {
-        // Depth-8 threshold: a fork carrying > 2/3 of stake passes; a fork
-        // with no observed votes fails with zero stake.
+    fn stake_threshold_checks_skip_absent_depths() {
+        // After voting on slot 4, this tower is still too short for any
+        // of the depth-4/5/8 checks, even without observed stake.
         let state = tower(&[1, 2, 3], None);
-        let total = 100u64;
-        let mut voted = VotedStakes::default();
-        voted.insert(3, 67);
         let decisions = check_vote_stake_thresholds(
             &state,
             4,
-            &voted,
-            total,
+            &VotedStakes::default(),
+            100,
             VOTE_THRESHOLD_DEPTH,
             VOTE_THRESHOLD_SIZE,
         );
-        // vote_state after processing slot 4 has votes [1..=4]; the depth-8
-        // check sees no lockout that deep (tower not that deep) so only the
-        // shallow checks can fire; with stake only on slot 3 the shallow
-        // depth-4/5 lookups find nothing to fail on this tiny tower.
         assert!(decisions.is_empty());
+    }
 
-        // Same-fork stake on the newest slot: still no failure (bypass
-        // matches the identical confirmation count).
-        let mut voted2 = VotedStakes::default();
-        voted2.insert(4, 100);
-        let decisions = check_vote_stake_thresholds(
-            &state,
-            4,
-            &voted2,
-            total,
-            VOTE_THRESHOLD_DEPTH,
-            VOTE_THRESHOLD_SIZE,
+    #[test]
+    fn stake_threshold_deep_insufficient_stake_cannot_bypass_increased_lockout() {
+        // Pinned consensus.rs::test_check_vote_threshold_deep_below_threshold,
+        // with BOTH shallow slots funded so only the depth-8 check can fail.
+        let state = tower(&(0..8).collect::<Vec<_>>(), None);
+        let original = state.clone();
+        let mut simulated = state.clone();
+        simulated.process_next_vote_slot(8);
+        let threshold_vote = simulated.nth_recent_lockout(VOTE_THRESHOLD_DEPTH).unwrap();
+        assert_eq!(threshold_vote.slot(), 0);
+        assert_eq!(state.votes[0].confirmation_count(), 8);
+        assert_eq!(threshold_vote.confirmation_count(), 9);
+
+        for (stake, total, expected) in [
+            (Some(6), 10, vec![ThresholdDecision::FailedThreshold(8, 6)]),
+            (Some(0), 10, vec![ThresholdDecision::FailedThreshold(8, 0)]),
+            (None, 10, vec![ThresholdDecision::FailedThreshold(8, 0)]),
+            (Some(2), 3, vec![ThresholdDecision::FailedThreshold(8, 2)]),
+            (Some(7), 10, vec![]),
+        ] {
+            let mut voted: VotedStakes = [(3, 4), (4, 4)].into_iter().collect();
+            if total == 3 {
+                voted = [(3, 2), (4, 2)].into_iter().collect();
+            }
+            if let Some(stake) = stake {
+                voted.insert(0, stake);
+            }
+            assert_eq!(
+                check_vote_stake_thresholds(
+                    &state,
+                    8,
+                    &voted,
+                    total,
+                    VOTE_THRESHOLD_DEPTH,
+                    VOTE_THRESHOLD_SIZE,
+                ),
+                expected,
+                "deep stake {stake:?}/{total}"
+            );
+            assert_eq!(state, original, "the candidate vote must only be simulated");
+        }
+    }
+
+    #[test]
+    fn stake_threshold_bypasses_unchanged_lockout_after_expiration() {
+        // Generalize pinned consensus.rs::test_check_vote_threshold_lockouts_not_updated
+        // to depth 8: expire two recent votes without increasing retained lockouts.
+        let state = tower(&(0..10).collect::<Vec<_>>(), None);
+        let original = state.clone();
+        let mut simulated = state.clone();
+        simulated.process_next_vote_slot(13);
+        assert_eq!(simulated.tower(), vec![0, 1, 2, 3, 4, 5, 6, 7, 13]);
+        assert_eq!(state.votes[0].confirmation_count(), 10);
+        for (depth, slot) in [(4, 4), (5, 3), (8, 0)] {
+            assert_eq!(
+                simulated.nth_recent_lockout(depth).unwrap(),
+                &state.votes[slot],
+            );
+        }
+
+        // Every checked slot has observed stake, but all are below threshold.
+        let mut voted: VotedStakes = [(0, 6), (3, 1), (4, 1)].into_iter().collect();
+        assert!(
+            check_vote_stake_thresholds(
+                &state,
+                13,
+                &voted,
+                10,
+                VOTE_THRESHOLD_DEPTH,
+                VOTE_THRESHOLD_SIZE,
+            )
+            .is_empty()
         );
-        assert!(decisions.is_empty());
+
+        // Upstream rejects absent stake before considering the bypass.
+        voted.remove(&0);
+        assert_eq!(
+            check_vote_stake_thresholds(
+                &state,
+                13,
+                &voted,
+                10,
+                VOTE_THRESHOLD_DEPTH,
+                VOTE_THRESHOLD_SIZE,
+            ),
+            vec![ThresholdDecision::FailedThreshold(8, 0)],
+        );
+        assert_eq!(state, original, "the candidate vote must only be simulated");
+    }
+
+    #[test]
+    fn stake_threshold_shallow_boundaries_preserve_failure_depths_and_order() {
+        // Pinned consensus.rs::test_check_vote_threshold_shallow_below_threshold:
+        // fund depth 8 above 2/3 and check the shallow strict > 38% boundary.
+        let state = tower(&(0..8).collect::<Vec<_>>(), None);
+        for (stake, expected) in [
+            (
+                38,
+                vec![
+                    ThresholdDecision::FailedThreshold(4, 38),
+                    ThresholdDecision::FailedThreshold(5, 38),
+                ],
+            ),
+            (39, vec![]),
+        ] {
+            let voted = [(0, 67), (3, stake), (4, stake)].into_iter().collect();
+            assert_eq!(
+                check_vote_stake_thresholds(
+                    &state,
+                    8,
+                    &voted,
+                    100,
+                    VOTE_THRESHOLD_DEPTH,
+                    VOTE_THRESHOLD_SIZE,
+                ),
+                expected,
+            );
+        }
     }
 
     #[test]
