@@ -45,11 +45,32 @@ BENCH_B_ENDPOINT ?= grpc://152.53.162.73:8101
 BENCH_A_LABEL    ?= agave
 BENCH_B_LABEL    ?= bm
 BENCH_DURATION   ?= 60
-BENCH_FLAGS ?= --a-endpoint $(BENCH_A_ENDPOINT) \
+BENCH_FLAGS ?= head-to-head \
+	--a-endpoint $(BENCH_A_ENDPOINT) \
 	--b-endpoint $(BENCH_B_ENDPOINT) \
 	--a-label $(BENCH_A_LABEL) \
 	--b-label $(BENCH_B_LABEL) \
 	--duration $(BENCH_DURATION)
+
+# ── Capacity bench (bm-bench capacity) ──────────────────────────────
+# Concurrent-user staircase against one bm host (runbook:
+# docs/development/capacity-bench.md). Defaults point at the bench host's
+# public 8100/8101/9100 surfaces; override CAP_* per run.
+CAP_GRPC    ?= grpc://127.0.0.1:8101
+CAP_RPC     ?= http://127.0.0.1:8100
+CAP_METRICS ?= http://127.0.0.1:9100
+CAP_PROFILE ?= slots
+CAP_LEVELS  ?= 10,25,50,100,200,400,800
+CAP_HOLD    ?= 120
+CAP_OUT     ?= ~/.blockmachine/bench
+CAPACITY_FLAGS ?= capacity \
+	--grpc-endpoint $(CAP_GRPC) \
+	--rpc-endpoint $(CAP_RPC) \
+	--metrics-endpoint $(CAP_METRICS) \
+	--profile $(CAP_PROFILE) \
+	--levels $(CAP_LEVELS) \
+	--hold-secs $(CAP_HOLD) \
+	--out $(CAP_OUT)/$(CAP_PROFILE)-$$(date -u +%Y%m%dT%H%M%SZ)
 
 # ── Local state dirs (CLI defaults, overridable) ────────────────────
 LOGS_DIR     ?= ~/.blockmachine/logs
@@ -80,7 +101,7 @@ EXTRA_FLAGS ?=
 # escalates — a checkpoint stop can legitimately take tens of seconds.
 STOP_TIMEOUT ?= 900
 
-.PHONY: help all build run stop bench test clean fmt-check check clippy gate
+.PHONY: help all build run stop bench bench-capacity test clean fmt-check check clippy gate
 
 help: ## show this help
 	@awk 'BEGIN { FS = ":.*## " } \
@@ -154,8 +175,11 @@ stop: ## signal bm directly (one SIGINT), wait, verify its clean checkpoint
 	echo "$$exit_line"; \
 	echo "clean checkpoint verified: $$db/state.bin"
 
-bench: ## run bm-bench slot-stream comparison (endpoints/labels/duration via BENCH_*)
+bench: ## run bm-bench head-to-head slot-stream comparison (BENCH_* vars)
 	cargo run -p bm-bench --release --locked -- $(BENCH_FLAGS)
+
+bench-capacity: ## run bm-bench capacity staircase (CAP_* vars; runbook docs/development/capacity-bench.md)
+	cargo run -p bm-bench --release --locked -- $(CAPACITY_FLAGS)
 
 test: ## cargo test (release, locked)
 	ulimit -n 65536 && cargo test --workspace --release --locked

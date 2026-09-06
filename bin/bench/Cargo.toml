@@ -3,17 +3,17 @@ name = "bm-bench"
 version.workspace = true
 edition.workspace = true
 
-# Head-to-head Yellowstone slot-stream bench (see src/lib.rs). A standalone
-# client tool: it never links the bm substrate, only the stream plugin's
-# public generated GeyserClient — both endpoints get byte-identical
-# SubscribeRequests, which is the apples-to-apples guarantee.
+# bm-bench — Yellowstone-facing bench tool (see src/lib.rs): head-to-head
+# slot-stream comparison + the capacity staircase. A standalone client
+# tool: it never links the bm substrate, only the stream plugin's public
+# generated GeyserClient.
 
 [dependencies]
 # Reuses the vendored Yellowstone-shaped geyser contract and its generated
 # client (fanout/stream/src/proto.rs). No new lockfile nodes: every crate
 # below is already resolved at these exact versions.
 bm-stream = { workspace = true }
-# Private multi-thread runtime for the two collector tasks plus the window
+# Private multi-thread runtime for the fleet tasks plus the window
 # loop. Same pins bm-stream resolves.
 tokio = { version = "=1.53.1", features = [
     "rt-multi-thread",
@@ -26,7 +26,14 @@ tonic = "=0.14.6"
 tokio-stream = "=0.1.19"
 clap = { workspace = true }
 anyhow = { workspace = true }
+# JSON-RPC request bodies + results.json/report rendering. Already locked at
+# =1.0.151 via bm-plugin-rpc; this pin must add no lockfile nodes.
+serde_json = "=1.0.151"
 
 [dev-dependencies]
-# Integration fixture: two in-process bm-stream servers over live bridges.
+# Integration fixtures: in-process bm-stream + bm-plugin-rpc servers over
+# live bridges, plus bs58 to decode the default filter targets into the
+# synthetic publisher's writes.
 bm-bridge = { workspace = true }
+bm-plugin-rpc = { workspace = true }
+bs58 = { workspace = true }

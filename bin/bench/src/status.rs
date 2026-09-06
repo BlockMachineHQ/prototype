@@ -59,6 +59,19 @@ impl StatusKey {
         }
     }
 
+    /// Stable index into the capacity bench's per-status counter arrays.
+    pub fn idx(self) -> usize {
+        match self {
+            Self::Processed => 0,
+            Self::Confirmed => 1,
+            Self::Completed => 2,
+            Self::Finalized => 3,
+            Self::FirstShred => 4,
+            Self::CreatedBank => 5,
+            Self::Dead => 6,
+        }
+    }
+
     /// Parse a `--primary-status` value (see [`Self::PRIMARY_CHOICES`]).
     pub fn parse_primary(raw: &str) -> Result<Self, String> {
         for choice in Self::PRIMARY_CHOICES {
@@ -75,6 +88,12 @@ impl StatusKey {
             "unknown primary status {raw:?}: expected one of {}",
             Self::PRIMARY_CHOICES.join("|")
         ))
+    }
+}
+
+impl std::fmt::Display for StatusKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
     }
 }
 
