@@ -6,9 +6,31 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-06 (retained-bank local gate; P1 canary and A1 soak authorized).
+**Last updated:** 2026-09-06 (22:00Z A1 retained-bank diagnostic soak handoff).
 
 ## Current state
+
+### Active host handoff (2026-09-06 22:00Z)
+
+**A1 is running `cb2a9e5`** in tmux `bm-a1-soak-cb2a9e5`, pid `1840105`,
+from the clean `/home/bm/prototype` checkout. The fresh run root is
+`/home/bm/.blockmachine/soak-retained-cb2a9e5`; its log is
+`logs/bm-20260906T211104Z.log`. It passed snapshot self-check and the diagnostic
+20-minute near-tip window. Latest exact accounting:
+`7,107 computed = 7,100 matched + 7 pending`, zero mismatch or age-out; old
+pending holes remain. Eighty speculative banks executed, with no observed fatal,
+prefetch fault, or flush error. This is not independent-reference or S6/S7/S8
+acceptance. Leave the healthy soak running; no automatic stop/restart/watchdog
+is installed. **Do not pull, gate, build, or replace A1's checkout while bm runs.**
+
+P1 is idle after its supported clean stop on the same candidate; its isolated
+checkpoint is closed and not selected for reuse. P1's tip-hold criterion did not
+pass and was explicitly waived only for the A1 diagnostic. The old A1
+`canary-30c8027` ledger/snapshots were removed under the separate cleanup decision;
+its logs, the historical default ledger, and P1 state remain preserved. The
+[A1 report](docs/reports/2026-09-06-retained-bank-a1-diagnostic-soak.md) owns exact
+identity, environment, commands, samples, and stop instructions; the
+[P1 report](docs/reports/2026-09-06-retained-bank-p1-canary.md) owns its limitation.
 
 ### Branches
 
@@ -167,10 +189,12 @@ the bounded samples and resource/evidence limitations.
 [local hardening report](docs/reports/2026-09-06-strand-oracle-local-hardening.md),
 the session-10 entries in `CHANGELOG.md`, and
 [the view-hole findings](docs/reports/2026-09-04-alt-view-hole-findings.md).
-The candidate adds scratch lifecycle fencing, account-view fixes, and
-real-execution oracle/restart coverage; it is not live-accepted. The rotation
-entry above owns the current host state and the operator's P1 bypass. Continue
-the A1 canary under the clean-only host procedure; terminal stores remain closed.
+The original candidate added scratch lifecycle fencing, account-view fixes, and
+real-execution oracle/restart coverage; historical STRAND attribution remains open.
+The active host handoff at the top now owns current state; subsequent retained-bank
+deployment decisions below supersede the initial rotation. Continue observation
+under the clean-only host procedure; terminal stores remain closed unless their
+specific disposition was separately approved.
 The earlier Phases 4-5/S5 code-complete description applies only to partial
 single-chain groundwork, not the full observer-bank contract. The local landing
 checkpoint below and the urgent pair block S6, explicit S7 latch-removal
@@ -178,8 +202,9 @@ approval, and S8 acceptance.
 
 ### Local landing checkpoint (2026-09-06)
 
-The first implementation slice (`e65e56c`) is locally validated and **not deployed**,
-based on `87e46b5` (runtime `30c8027`). It closes reproduced shutdown
+The first implementation slice (`e65e56c`), based on `87e46b5` (runtime `30c8027`),
+was locally validated and is incorporated into the running `cb2a9e5` candidate.
+It closes reproduced shutdown
 authorization/flush-barrier failures, corrects the Tower pre-vote threshold
 input and its bank-local stake source, preserves same-epoch speculative
 stake-cache updates with sparse rollback, and fixes exact-freeze confirmation
@@ -213,8 +238,8 @@ Independent capture and urgent account-view/coverage attribution remain open.
 
 ### Retained-bank candidate and deployment decision (2026-09-06)
 
-The next local candidate, based on `e65e56c`, passed the full gate and is ready
-for host validation, not runtime acceptance. It retains actual frozen deltas,
+Candidate `cb2a9e5`, based on `e65e56c`, passed local and host gates and is running
+the A1 diagnostic above, not runtime acceptance. It retains actual frozen deltas,
 branch state, and sparse cumulative stake-cache images; resolves parents by
 protocol block identity; executes primary/sibling descendants through bounded
 serial scheduling; and isolates speculative program caches. Sender-free account
@@ -234,7 +259,48 @@ At the 18:30Z preflight P1 was idle at clean `a0bc17a`; its interrupted default
 extraction remains untouched. A1 still ran the exact `30c8027` executable near
 tip with `174,623 = 174,387 matched + 220 age-outs + 16 pending`, zero reconciled
 mismatch/flush error/prefetch fault, and direct ingress. No new candidate was
-running at that preflight. P1 validation must pass before A1 checkout mutation.
+running at that preflight.
+
+P1's first gate failed under tmpfs exhaustion, reproduced with the exact workspace
+binary and explicit `ENOSPC`/128-MiB allocation failures. The unchanged full gate
+then passed with disk-backed `TMPDIR` under its isolated canary root; assertions
+and concurrency were unchanged and failed fixtures were preserved. Its fresh
+`cb2a9e5` leg passed self-check, executed 77 speculative banks, and clean-stopped
+at `444875654` (19:53Z), with `5,476 = 5,468 matched + 8 pending`, zero mismatch,
+age-out, prefetch fault, or flush error. It did **not** reach the planned
+15-minute near-tip window: lag remained about 1,200 slots while preserved tmpfs
+data occupied about 15 GiB of host RAM. The clean checkpoint is closed and not
+selected for reuse. [P1 report](docs/reports/2026-09-06-retained-bank-p1-canary.md).
+
+After this result, the operator separately selected **Proceed A1 Diagnostic**:
+rotate through supported clean stop to a fresh isolated `cb2a9e5` diagnostic soak
+on the intended 64-GB host, explicitly without a P1 tip-hold pass. This deviation
+does not waive runtime/parity acceptance gates, authorize old-state cleanup/reuse,
+or permit signal escalation. A1 rotation is now authorized subject to clean
+executable identity, successful old-leg stop, and the candidate's full host gate.
+
+The old A1 `30c8027` stop then failed: its vote listener exited before root drain,
+the applied root stayed 35 slots behind the frontier for 840 seconds, and bm
+exited 1 at 20:28Z. No process survived, but that leg's store became terminal/dirty
+without a checkpoint. Final accounting was `194,200 = 193,940 matched + 246
+age-outs + 14 pending`, zero reconciled mismatch. The candidate's listener
+lifetime fix was not running on that old leg. Rotation halted without a pull,
+build, or launch; [rotation report](docs/reports/2026-09-06-retained-bank-a1-diagnostic-soak.md).
+
+The operator then explicitly confirmed **Cleanup And Fresh**: after no-process
+and path verification and preservation of logs/any fatal artifacts, remove only
+`/home/bm/.blockmachine/canary-30c8027/ledger` and its sibling `snapshots`
+directory. Preserve the rest of that run root, the historical default ledger,
+and all P1 state. Pull/gate exact `cb2a9e5`, then launch a separate fresh
+`/home/bm/.blockmachine/soak-retained-cb2a9e5` leg with disk-backed `TMPDIR`,
+default F1 ingress and gossip discovery. Identity mismatch, gate failure, or a
+new fatal stops the flow; no signal escalation or reuse of failed state.
+
+That cleanup completed at 21:06Z after evidence/path checks; only the two approved
+directories were removed. A1's disk-backed full gate passed 570 tests and the
+release build. The new fresh leg launched at 21:11:04Z, passed self-check at
+`444893887`, and met its A1 diagnostic observation target. Exact deployment and
+running handoff evidence is in the active host entry and A1 report above.
 
 ## Targets to meet
 

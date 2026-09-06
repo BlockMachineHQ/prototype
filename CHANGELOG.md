@@ -1,5 +1,24 @@
 # bm — changelog
 
+## 2026-09-06 (retained-bank host diagnostics; A1 left running)
+
+- Candidate `cb2a9e5` passed the full 570-test gate on both hosts using isolated
+  disk-backed `TMPDIR`. P1's initial failure was followed by same-workspace-binary
+  `ENOSPC` reproduction; no tests were weakened and no old tmp state was cleaned.
+  P1 fresh replay exact-matched 5,468 banks, exercised 77 speculative executions,
+  and clean-stopped at `444875654`, but missed near-tip validation. The operator
+  explicitly selected an A1 diagnostic despite that P1 limitation.
+  [P1 evidence](docs/reports/2026-09-06-retained-bank-p1-canary.md).
+- A1's old `30c8027` supported stop hit its 840-second root-drain timeout after
+  the vote listener exited early. No signal escalation occurred. The operator
+  separately approved deleting only that run's ledger/snapshots after evidence
+  preservation; logs/default ledger/P1 state were retained. The new `cb2a9e5`
+  leg launched fresh at 21:11Z, passed self-check and a 20-minute near-tip window,
+  and remains running in `bm-a1-soak-cb2a9e5`. At 22:00Z:
+  **7,107 = 7,100 matched + 7 pending**, zero mismatch/age-out/prefetch/flush error,
+  80 speculative executions. This is diagnostic evidence, not parity or 48-hour
+  acceptance. [A1 handoff](docs/reports/2026-09-06-retained-bank-a1-diagnostic-soak.md).
+
 ## 2026-09-06 (retained-bank local validation; host rollout authorized)
 
 - Added current-anchor retained primary/sibling/descendant execution: immutable
