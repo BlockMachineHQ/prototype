@@ -1,5 +1,28 @@
 # bm — changelog
 
+## 2026-09-06 (4) — fan-out mux: 512-cap removed, capacity re-measured
+
+- Landed `0230553`: sharded `crossbeam_channel::Select` multiplexer pools
+  replace one parked `spawn_blocking` thread per subscription (the
+  measured 512-cap), pending deques preserve the bridge backlog/eviction
+  contract exactly (loud `resource_exhausted`, retried on the poll tick
+  until it lands behind the accepted backlog — a naive best-effort send
+  silently clean-closed, caught by the new regression test), and both
+  plugin runtimes scale off `available_parallelism` instead of one worker.
+  520-stream regression + loud-eviction tests; full gate green (41 suites).
+- Re-measured on D1 (fresh snapshot, at tip, replay healthy throughout):
+  slots **400 → ≥2400** (2400/2400 live, lag p99 211 ms, 0 evictions,
+  14.9k upd/s — ladder top unbroken), interslot **400 → ≥800 WAN / 1200
+  localhost (p99 10 ms)**, mixed **200 → 800** (top tested), owner and
+  unary paths unchanged (per-client flow / untouched). New findings
+  recorded: the default 1024 fd limit fails the *server* at ~1000 conns
+  (EMFILE → flush-worker fatal → dirty store; relaunch ran `ulimit -n
+  65536`), connect-storm resets under simultaneous dials, and the
+  generator's WAN path (not the server) produced the 22 s interslot tail.
+  Also recorded: the pre-fix run's supported stop failed (root-drain
+  timeout, no checkpoint authorization) and bm ignores SIGINT during
+  snapshot download → [report](docs/reports/2026-09-06-fanout-mux-capacity.md).
+
 ## 2026-09-06 (3) — D1 capacity headline numbers
 
 - Executed the full capacity staircase against D1 from the operator

@@ -45,6 +45,18 @@ cores and RSS ≈ 23 GiB. Follow-up (separate decision): parked-thread-per-
 subscription does not scale to thousands; the durable fix is a
 waker/select-loop fan-out (or raising the blocking cap as a stopgap).
 
+## Post-run incident: the supported stop failed (recorded for the active line)
+
+The end-of-day `make stop` on this healthy, tip-holding, zero-mismatch run
+did **not** publish a checkpoint: the root drain timed out after 840 s with
+no checkpoint authorization (`frontier_stall_secs=840`, `bankhash_pending=11`,
+`applied_root` 23 slots behind the frontier), the feed halted
+`replay_fatal=true`, and bm exited 1 leaving the store dirty. All serving
+capacity numbers above were collected before this; the store was terminal
+and (operator decision) deleted for the mux-fix relaunch. Classification of
+the shutdown root-drain timeout belongs to the active line's blocker work,
+not this bench branch.
+
 ## Product notes for selling this access
 
 - The network floor dominates perceived latency from outside the region:
