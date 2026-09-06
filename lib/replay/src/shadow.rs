@@ -912,10 +912,7 @@ mod tests {
         // Two votes in ONE batch: an older 2-vote then a 3-vote on a chain
         // that does not exist — the latest (3) wins without asserting.
         shadow.on_frozen_bank(3, Hash::new_unique(), (2, h2));
-        let best = shadow.add_replayed_votes(&[
-            (voter, 2, h2),
-            (voter, 3, Hash::new_unique()),
-        ]);
+        let best = shadow.add_replayed_votes(&[(voter, 2, h2), (voter, 3, Hash::new_unique())]);
         assert_eq!(best.0, 3);
     }
 }

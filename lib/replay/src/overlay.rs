@@ -185,14 +185,11 @@ impl OverlayInner {
         &self,
         pubkey: &Pubkey,
     ) -> StoreResult<(Option<OverlayAccount>, OverlayAccountLocation)> {
-        if let Some(entry) = self
-            .writes
-            .read()
-            .unwrap()
-            .entries
-            .get(pubkey)
-            .cloned()
-        {
+        // Hold the hot read guard through cache lookup/refill. Otherwise an old
+        // base read can refill the cache after promotion and flush have installed
+        // a newer value (or deleted the account), resurrecting stale state.
+        let hot = self.writes.read().unwrap();
+        if let Some(entry) = hot.entries.get(pubkey).cloned() {
             self.read_stats.get_hot.fetch_add(1, Ordering::Relaxed);
             return Ok(match entry {
                 HotEntry::Account(account) => (Some(account), OverlayAccountLocation::Hot),
@@ -207,31 +204,34 @@ impl OverlayInner {
                     OverlayAccountLocation::ReadCache,
                 ));
             }
-            return self
-                .base
-                .get_with_location(pubkey)
-                .map(|(view, location)| {
-                    let overlay = view.map(|view| {
-                        let overlay = account_from_view(view);
-                        cache.store(*pubkey, overlay.account.clone(), overlay.slot);
-                        overlay
+            return self.base.get_with_location(pubkey).map(|(view, location)| {
+                let overlay = view.map(|view| {
+                    let overlay = account_from_view(view);
+                    #[cfg(test)]
+                    tests::BEFORE_CACHE_FILL.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook();
+                        }
                     });
-                    (overlay, overlay_location(location))
+                    cache.store(*pubkey, overlay.account.clone(), overlay.slot);
+                    overlay
                 });
-        }
-        self.base
-            .get_with_location(pubkey)
-            .map(|(view, location)| {
-                let overlay =
-                    view.map(|view| account_from_view(view));
                 (overlay, overlay_location(location))
-            })
+            });
+        }
+        drop(hot);
+        self.base.get_with_location(pubkey).map(|(view, location)| {
+            let overlay = view.map(account_from_view);
+            (overlay, overlay_location(location))
+        })
     }
 }
 
 impl OverlayReader {
     pub fn get(&self, pubkey: &Pubkey) -> StoreResult<Option<OverlayAccount>> {
-        self.inner.get_with_location_impl(pubkey).map(|(account, _)| account)
+        self.inner
+            .get_with_location_impl(pubkey)
+            .map(|(account, _)| account)
     }
 }
 
@@ -252,10 +252,8 @@ fn account_trace_set() -> &'static HashSet<Pubkey> {
     })
 }
 
-/// Runtime trace additions — the recent-birth ring (blocker-3: every
-/// observed loss is a BIRTH-write vanishing between the fold and the
-/// view, so the most recent births stay traced until proven durable).
-/// Bounded; births are tens per slot at mainnet rates.
+/// Runtime trace additions: a bounded recent-birth ring, not proof of retention
+/// until durability. Missing later trace lines can reflect ring eviction.
 fn runtime_trace_set() -> &'static RwLock<HashSet<Pubkey>> {
     static SET: OnceLock<RwLock<HashSet<Pubkey>>> = OnceLock::new();
     SET.get_or_init(|| RwLock::new(HashSet::new()))
@@ -266,10 +264,11 @@ pub fn trace_birth(pubkey: Pubkey) {
     const BIRTH_RING: usize = 256;
     static RING: Mutex<VecDeque<Pubkey>> = Mutex::new(VecDeque::new());
     let mut ring = RING.lock().unwrap();
-    if ring.len() == BIRTH_RING {
-        if let Some(evicted) = ring.pop_front() {
-            runtime_trace_set().write().unwrap().remove(&evicted);
-        }
+    if ring.len() == BIRTH_RING
+        && let Some(evicted) = ring.pop_front()
+    {
+        runtime_trace_set().write().unwrap().remove(&evicted);
+        tracing::debug!(%evicted, "birth trace evicted from bounded ring");
     }
     ring.push_back(pubkey);
     runtime_trace_set().write().unwrap().insert(pubkey);
@@ -277,8 +276,7 @@ pub fn trace_birth(pubkey: Pubkey) {
 
 /// Whether `pubkey` is traced (env set or recent-birth ring).
 pub fn account_traced(pubkey: &Pubkey) -> bool {
-    account_trace_set().contains(pubkey)
-        || runtime_trace_set().read().unwrap().contains(pubkey)
+    account_trace_set().contains(pubkey) || runtime_trace_set().read().unwrap().contains(pubkey)
 }
 
 impl OverlayStore {
@@ -526,9 +524,7 @@ impl OverlayStore {
             (writes, deletes)
         });
         drop(pending);
-        self.inner
-            .sealed_floor
-            .fetch_max(slot, Ordering::AcqRel);
+        self.inner.sealed_floor.fetch_max(slot, Ordering::AcqRel);
         let (writes, deletes) = actions.unwrap_or_default();
 
         self.flush_tx
@@ -822,6 +818,93 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    thread_local! {
+        pub(super) static BEFORE_CACHE_FILL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn cache_fill_cannot_race_promotion_and_flush() {
+        for delete in [false, true] {
+            let dir = temp_store_dir();
+            let base = Arc::new(AccountsStore::open(&dir).unwrap());
+            let owner = Pubkey::new_unique();
+            let pubkey = Pubkey::new_unique();
+            base.commit_slot(
+                1,
+                &[AccountWrite {
+                    pubkey,
+                    lamports: 10,
+                    rent_epoch: 0,
+                    owner,
+                    executable: false,
+                    data: b"old",
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+            let (mut overlay, rx) = overlay_without_worker(base.clone());
+            Arc::get_mut(&mut overlay.inner).unwrap().read_cache = Some(ReadCache::new(1 << 20));
+
+            let update = || {
+                let mut value = AccountSharedData::new(if delete { 0 } else { 20 }, 0, &owner);
+                value.set_data_from_slice(b"new");
+                overlay.stage_commit(2, vec![(pubkey, value)]).unwrap();
+                overlay.seal_slot(2).unwrap();
+                flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+            };
+            let writer_blocked = std::thread::scope(|scope| {
+                let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+                let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+                let reader = &overlay;
+                let handle = scope.spawn(move || {
+                    BEFORE_CACHE_FILL.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move || {
+                            ready_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                        }));
+                    });
+                    reader.get(&pubkey).unwrap().unwrap()
+                });
+                ready_rx.recv().unwrap();
+                // The reader has copied the old durable value but not cached it.
+                let blocked = overlay.inner.writes.try_write().is_err();
+                if !blocked {
+                    update();
+                }
+                release_tx.send(()).unwrap();
+                assert_eq!(handle.join().unwrap().account.lamports(), 10);
+                if blocked {
+                    update();
+                }
+                blocked
+            });
+            let current = overlay.get(&pubkey).unwrap();
+            if delete {
+                assert!(
+                    current.is_none(),
+                    "late cache fill resurrected a deleted account"
+                );
+            } else {
+                let current = current.unwrap();
+                assert_eq!(
+                    current.slot, 2,
+                    "late cache fill replaced newer durable state"
+                );
+                assert_eq!(current.account.data(), b"new");
+            }
+            assert!(
+                writer_blocked,
+                "promotion must wait for an in-flight cache fill"
+            );
+            drop(overlay);
+            drop(rx);
+            drop(base);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn delete_tombstone_hides_base_until_flush_is_durable() {

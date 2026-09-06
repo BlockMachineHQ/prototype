@@ -30,6 +30,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use ::metrics::counter;
 use bm_shred::{
     EpochStakeCatalog,
     vote_tally::{SlotConfirm, threshold_stake},
@@ -118,7 +119,7 @@ pub fn vote_bank_hash_versioned(tx: &VersionedTransaction) -> Option<(Pubkey, Sl
     Some((vote_account, slot, hash))
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OracleStats {
     /// Distinct computed hashes accepted (one per executed slot while bank-hash
     /// tracking is active).
@@ -479,10 +480,21 @@ impl Oracle {
         slot: Slot,
         hash: Hash,
     ) -> Option<Reconcile> {
-        if slot < self.floor || self.reconciled.contains(&slot) {
+        if slot < self.floor {
+            counter!(crate::metrics::BANKHASH_ORACLE_INTAKE, "outcome" => "below_floor")
+                .increment(1);
             return None;
         }
-        let context = self.stake_catalog.for_slot(slot)?;
+        if self.reconciled.contains(&slot) {
+            counter!(crate::metrics::BANKHASH_ORACLE_INTAKE, "outcome" => "already_reconciled")
+                .increment(1);
+            return None;
+        }
+        let Some(context) = self.stake_catalog.for_slot(slot) else {
+            counter!(crate::metrics::BANKHASH_ORACLE_INTAKE, "outcome" => "unknown_epoch")
+                .increment(1);
+            return None;
+        };
         let stake = context.stakes().get(&voter).copied().unwrap_or(0);
         let threshold = threshold_stake(context.total_stake().get());
         let supermajority = bm_shred::vote_tally::supermajority_stake(context.total_stake().get());
@@ -498,6 +510,19 @@ impl Oracle {
                 .entry(slot)
                 .or_default()
                 .add(voter, hash, stake, threshold, supermajority);
+
+        // Zero-stake votes still enter the tally and its voter/hash dedup set.
+        // Classify only after add; these counters never change intake behavior.
+        let intake_outcome = if outcome.newly_confirmed {
+            "duplicate_threshold_crossing"
+        } else if !outcome.counted {
+            "duplicate_voter_hash"
+        } else if stake == 0 {
+            "zero_stake"
+        } else {
+            "weighted_addition"
+        };
+        counter!(crate::metrics::BANKHASH_ORACLE_INTAKE, "outcome" => intake_outcome).increment(1);
 
         if outcome.new_candidate_hash {
             self.stats.cluster_disagreements += 1;
@@ -563,17 +588,29 @@ impl Oracle {
     /// confirmed-but-not-yet-computed (a slot with both present is reconciled
     /// immediately, so the two sets are disjoint), for the periodic summary.
     pub fn pending(&self) -> usize {
-        let computed_pending = self
-            .computed
+        self.computed_pending() + self.confirmed_cluster_pending()
+    }
+
+    /// Computed hashes still awaiting a duplicate-confirmed cluster counterpart.
+    pub fn computed_pending(&self) -> usize {
+        self.computed
             .keys()
             .filter(|slot| !self.reconciled.contains(slot))
-            .count();
-        let cluster_pending = self
-            .cluster
+            .count()
+    }
+
+    /// Duplicate-confirmed cluster hashes still awaiting a computed counterpart.
+    /// Partial cluster tallies do not contribute to this count or to `pending()`.
+    pub fn confirmed_cluster_pending(&self) -> usize {
+        self.cluster
             .iter()
             .filter(|(slot, votes)| votes.confirmed().is_some() && !self.reconciled.contains(slot))
-            .count();
-        computed_pending + cluster_pending
+            .count()
+    }
+
+    /// Lowest slot still eligible for oracle intake and exact reconciliation.
+    pub fn floor(&self) -> Slot {
+        self.floor
     }
 
     pub fn oldest_unreconciled(&self) -> Option<Slot> {
@@ -588,6 +625,8 @@ impl Oracle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bincode::Options;
+    use std::collections::BTreeSet;
 
     const TEST_SLOTS_PER_EPOCH: Slot = 32;
 
@@ -636,6 +675,265 @@ mod tests {
         );
         publish_context(&catalog, 1, &[(20, 20), (21, 20), (22, 20)]);
         catalog
+    }
+
+    // Decode the unchanged v3 wire shape into ordered containers. Comparing
+    // serialized HashMaps directly would compare randomized iteration order.
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct NormalizedSlotConfirm {
+        tallies: BTreeMap<Hash, (BTreeSet<Pubkey>, u64)>,
+        confirmed: Option<Hash>,
+        optimistically_confirmed: Option<Hash>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct NormalizedCheckpoint {
+        version: u32,
+        cluster: BTreeMap<Slot, NormalizedSlotConfirm>,
+        computed: BTreeMap<Slot, Hash>,
+        reconciled: BTreeSet<Slot>,
+        stats: OracleStats,
+        floor: Slot,
+        reconciled_frontier: Slot,
+        epoch_fingerprints: BTreeMap<Epoch, [u8; 32]>,
+    }
+
+    fn normalized(oracle: &Oracle) -> NormalizedCheckpoint {
+        let state: NormalizedCheckpoint = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(&oracle.checkpoint_blob())
+            .unwrap();
+        assert_eq!(state.version, 3, "the v3 checkpoint layout must not change");
+        assert_eq!(
+            state.stats.computed,
+            state.stats.matched
+                + state.stats.mismatched
+                + state.stats.computed_unreconciled
+                + state.computed.len() as u64,
+            "exact accounting after every event and restore"
+        );
+        assert!(
+            state
+                .computed
+                .keys()
+                .all(|slot| { *slot >= state.floor && !state.reconciled.contains(slot) })
+        );
+        assert!(
+            state
+                .cluster
+                .keys()
+                .all(|slot| { *slot >= state.floor && !state.reconciled.contains(slot) })
+        );
+        let cluster_pending = state
+            .cluster
+            .iter()
+            .filter(|(slot, tally)| {
+                if tally.confirmed.is_some() {
+                    assert!(!state.computed.contains_key(slot));
+                    true
+                } else {
+                    false
+                }
+            })
+            .count();
+        assert_eq!(oracle.pending(), state.computed.len() + cluster_pending);
+        assert_eq!(oracle.computed_pending(), state.computed.len());
+        assert_eq!(oracle.confirmed_cluster_pending(), cluster_pending);
+        assert_eq!(oracle.floor(), state.floor);
+        assert_eq!(
+            oracle.oldest_unreconciled(),
+            state.computed.keys().next().copied()
+        );
+        state
+    }
+
+    #[derive(Clone, Copy)]
+    enum Event {
+        Computed(Slot, Hash),
+        Vote(Pubkey, Slot, Hash),
+    }
+
+    fn apply_event(oracle: &mut Oracle, event: Event) -> Option<Reconcile> {
+        match event {
+            Event::Computed(slot, hash) => oracle.observe_computed(slot, hash),
+            Event::Vote(voter, slot, hash) => oracle.observe_cluster_vote(voter, slot, hash),
+        }
+    }
+
+    #[test]
+    fn oracle_intake_outcomes_are_exclusive_and_preserve_zero_stake_tallies() {
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            let mut oracle = Oracle::new_with_catalog(28, two_epoch_catalog());
+            assert_eq!(oracle.observe_cluster_vote(pk(250), 27, h(1)), None);
+            assert_eq!(oracle.observe_cluster_vote(pk(0), 64, h(1)), None);
+            assert!(oracle.cluster.is_empty());
+
+            oracle.observe_computed(28, h(1));
+            for voter in 0..5 {
+                assert_eq!(oracle.observe_cluster_vote(pk(voter), 28, h(1)), None);
+            }
+            assert_eq!(
+                oracle.observe_cluster_vote(pk(5), 28, h(1)),
+                Some(Reconcile::Match(28))
+            );
+            // Already-reconciled rejection precedes the zero-stake classification.
+            assert_eq!(oracle.observe_cluster_vote(pk(250), 28, h(1)), None);
+            assert_eq!(oracle.observe_cluster_vote(pk(250), 29, h(1)), None);
+            let before_duplicate = normalized(&oracle);
+            assert_eq!(oracle.observe_cluster_vote(pk(250), 29, h(1)), None);
+            assert_eq!(normalized(&oracle), before_duplicate);
+            assert_eq!(oracle.observe_cluster_vote(pk(0), 29, h(1)), None);
+            assert_eq!(oracle.observe_cluster_vote(pk(0), 29, h(1)), None);
+            // Dedup is per voter AND hash; another hash adds weight as before.
+            assert_eq!(oracle.observe_cluster_vote(pk(0), 29, h(2)), None);
+            let state = normalized(&oracle);
+            assert_eq!(
+                state.cluster[&29].tallies[&h(1)],
+                (BTreeSet::from([pk(0), pk(250)]), 10)
+            );
+            assert_eq!(state.stats.cluster_disagreements, 1);
+            assert_eq!(
+                oracle.pending(),
+                0,
+                "partial tallies are not pending counterparts"
+            );
+        });
+        let out = collector.render();
+        let samples: BTreeSet<_> = out
+            .lines()
+            .filter(|line| line.starts_with("bm_bankhash_oracle_intake_total{"))
+            .collect();
+        let expected: BTreeSet<_> = [
+            ("below_floor", 1),
+            ("already_reconciled", 1),
+            ("unknown_epoch", 1),
+            ("zero_stake", 1),
+            ("duplicate_voter_hash", 2),
+            ("weighted_addition", 7),
+            ("duplicate_threshold_crossing", 1),
+        ]
+        .into_iter()
+        .map(|(outcome, count)| {
+            format!("bm_bankhash_oracle_intake_total{{outcome=\"{outcome}\"}} {count}")
+        })
+        .collect();
+        assert_eq!(samples, expected.iter().map(String::as_str).collect());
+    }
+
+    #[test]
+    fn oracle_multigeneration_equivalence() {
+        let mut fresh = Oracle::new_with_catalog(28, two_epoch_catalog());
+        let mut resumed = Oracle::new_with_catalog(28, two_epoch_catalog());
+        let mut current = 28;
+        let mut generations = 0;
+        for slot in 28..60 {
+            let voters: Vec<_> = if slot < 32 {
+                (0..10).collect()
+            } else {
+                vec![20, 21, 22]
+            };
+            let hash = h(slot as u8);
+            let mut events = vec![Event::Vote(pk(250), slot, hash)]; // zero stake
+            // Alternate votes-before-compute and computed-before-votes; every
+            // event round-trips, including partial and already-latched tallies.
+            if slot % 2 == 0 {
+                events.push(Event::Computed(slot, hash));
+            }
+            for voter in voters {
+                events.push(Event::Vote(pk(voter), slot, hash));
+                events.push(Event::Vote(pk(voter), slot, hash));
+            }
+            if slot % 2 != 0 {
+                events.push(Event::Computed(slot, hash));
+            }
+            events.push(Event::Vote(pk(0), 1, hash)); // below floor
+            events.push(Event::Vote(pk(20), 64, hash)); // unknown epoch
+            for event in events {
+                current = current.max(slot);
+                assert_eq!(
+                    apply_event(&mut fresh, event),
+                    apply_event(&mut resumed, event)
+                );
+                let expected = normalized(&fresh);
+                assert_eq!(expected, normalized(&resumed));
+                resumed = Oracle::restore_with_catalog(
+                    &resumed.checkpoint_blob(),
+                    current,
+                    two_epoch_catalog(),
+                    None,
+                )
+                .unwrap();
+                generations += 1;
+                assert_eq!(expected, normalized(&resumed));
+            }
+        }
+        assert!(generations >= 3);
+        assert_eq!(fresh.stats().matched, 32);
+        assert_eq!(resumed.stats().matched, 32);
+        assert_eq!(resumed.pending(), 0);
+        assert_eq!(resumed.reconciled_frontier(), 59);
+    }
+
+    #[test]
+    fn retention_accounting_survives_repeated_resume() {
+        let (stakes, total) = stakes_10();
+        let mut fresh = Oracle::new(0, stakes.clone(), total);
+        let mut resumed = Oracle::new(0, stakes.clone(), total);
+        let mut events = vec![
+            Event::Computed(1, h(1)),
+            Event::Computed(3, h(3)),
+            Event::Computed(4, h(4)),
+        ];
+        for voter in 0..6 {
+            // An unfinished computed slot, a cluster-only slot, a match, and
+            // a mismatch. Both hash candidates at slot 1 survive restarts.
+            if voter < 5 {
+                events.push(Event::Vote(pk(voter), 1, h(1)));
+            }
+            events.push(Event::Vote(pk(voter), 2, h(2)));
+            events.push(Event::Vote(pk(voter), 3, h(3)));
+            events.push(Event::Vote(pk(voter), 4, h(9)));
+        }
+        events.extend([
+            Event::Vote(pk(9), 1, h(8)),
+            Event::Computed(RETENTION_SLOTS, h(5)),
+            Event::Computed(RETENTION_SLOTS + 1, h(6)),
+            Event::Vote(pk(5), 1, h(1)), // late completing vote is now ineligible
+            Event::Computed(2 * RETENTION_SLOTS + 3, h(7)),
+        ]);
+        let mut current = 0;
+        for event in events {
+            let slot = match event {
+                Event::Computed(slot, _) | Event::Vote(_, slot, _) => slot,
+            };
+            current = current.max(slot);
+            assert_eq!(
+                apply_event(&mut fresh, event),
+                apply_event(&mut resumed, event)
+            );
+            if matches!(event, Event::Computed(RETENTION_SLOTS, _)) {
+                assert_eq!(fresh.oldest_unreconciled(), Some(1));
+                assert_eq!(fresh.stats().computed_unreconciled, 0);
+            }
+            if matches!(event, Event::Computed(slot, _) if slot == RETENTION_SLOTS + 1) {
+                assert_eq!(fresh.oldest_unreconciled(), Some(RETENTION_SLOTS));
+                assert_eq!(fresh.stats().computed_unreconciled, 1);
+            }
+            let expected = normalized(&fresh);
+            assert_eq!(expected, normalized(&resumed));
+            resumed = Oracle::restore(&resumed.checkpoint_blob(), current, stakes.clone(), total)
+                .unwrap();
+            assert_eq!(expected, normalized(&resumed));
+        }
+        assert_eq!(resumed.stats().computed, 6);
+        assert_eq!(resumed.stats().matched, 1);
+        assert_eq!(resumed.stats().mismatched, 1);
+        assert_eq!(resumed.stats().computed_unreconciled, 3);
+        assert_eq!(resumed.stats().cluster_only, 1);
+        assert_eq!(resumed.pending(), 1);
+        assert_eq!(resumed.oldest_unreconciled(), Some(2 * RETENTION_SLOTS + 3));
     }
 
     #[test]

@@ -205,6 +205,10 @@ impl ConfirmedChain {
         self.entries.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn get(&self, slot: Slot) -> Option<&ConfirmedEntry> {
         self.entries.get(&slot)
     }
@@ -284,16 +288,14 @@ mod tests {
         fork.freeze(3, 0);
         fork.freeze(5, 0);
         let mut chain = ConfirmedChain::new();
-        chain
-            .sync(
-                [(3, Hash::new_unique()), (5, Hash::new_unique())].into_iter(),
-                |slot, attested| fork.resolve(slot, attested),
-                Fork::ancestry,
-                |slot| (slot == 3 || slot == 5).then_some(Fork::key(slot, 0).1),
-                epoch_of,
-                0,
-            )
-            ;
+        chain.sync(
+            [(3, Hash::new_unique()), (5, Hash::new_unique())].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            Fork::ancestry,
+            |slot| (slot == 3 || slot == 5).then_some(Fork::key(slot, 0).1),
+            epoch_of,
+            0,
+        );
         assert_eq!(chain.tip(), Some(5));
         assert_eq!(chain.len(), 2);
         assert_eq!(chain.get(3).map(|e| e.served), Some(Fork::key(3, 0)));
@@ -311,16 +313,14 @@ mod tests {
         fork.freeze(4, 0);
         let attested = Hash::new_unique();
         let mut chain = ConfirmedChain::new();
-        chain
-            .sync(
-                [(4, attested)].into_iter(),
-                |slot, attested| fork.resolve(slot, attested),
-                Fork::ancestry,
-                |_| None,
-                epoch_of,
-                0,
-            )
-            ;
+        chain.sync(
+            [(4, attested)].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            Fork::ancestry,
+            |_| None,
+            epoch_of,
+            0,
+        );
         let entry = chain.get(4).unwrap();
         assert_eq!(entry.served, Fork::key(4, 0));
         assert_eq!(entry.attested, attested);
@@ -363,34 +363,34 @@ mod tests {
         let mut fork = Fork::default();
         fork.freeze(4, 0); // slot 3 has not frozen yet
         let mut chain = ConfirmedChain::new();
-        chain
-            .sync(
-                [(3, Hash::new_unique()), (4, Hash::new_unique())].into_iter(),
-                |slot, attested| fork.resolve(slot, attested),
-                Fork::ancestry,
-                |_| None,
-                epoch_of,
-                0,
-            )
-            ;
+        chain.sync(
+            [(3, Hash::new_unique()), (4, Hash::new_unique())].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            Fork::ancestry,
+            |_| None,
+            epoch_of,
+            0,
+        );
         assert_eq!(chain.tip(), Some(4));
         assert_eq!(chain.len(), 1, "slot 3's crossing stays pending");
         // Slot 3's bank freezes late (a sibling version on the same
         // version-0 line is impossible this way, so freeze it as version
         // 0): the late lower entry must be an ANCESTOR of the tip.
         fork.freeze(3, 0);
-        chain
-            .sync(
-                [(3, Hash::new_unique())].into_iter(),
-                |slot, attested| fork.resolve(slot, attested),
-                Fork::ancestry,
-                |_| None,
-                epoch_of,
-                0,
-            )
-            ;
+        chain.sync(
+            [(3, Hash::new_unique())].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            Fork::ancestry,
+            |_| None,
+            epoch_of,
+            0,
+        );
         assert_eq!(chain.len(), 2);
-        assert_eq!(chain.tip(), Some(4), "the tip is unchanged by the late lower entry");
+        assert_eq!(
+            chain.tip(),
+            Some(4),
+            "the tip is unchanged by the late lower entry"
+        );
     }
 
     #[test]
@@ -401,17 +401,28 @@ mod tests {
         let mut fork = Fork::default();
         fork.freeze(4, 0);
         let mut chain = ConfirmedChain::new();
-        chain
-            .sync([(4, Hash::new_unique())].into_iter(), |slot, attested| {
-                fork.resolve(slot, attested)
-            }, Fork::ancestry, |_| None, epoch_of, 0)
-            ;
+        chain.sync(
+            [(4, Hash::new_unique())].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            Fork::ancestry,
+            |_| None,
+            epoch_of,
+            0,
+        );
         fork.freeze(3, 1);
-        chain.sync([(3, Hash::new_unique())].into_iter(), |slot, attested| {
-            fork.resolve(slot, attested)
-        }, Fork::ancestry, |_| None, epoch_of, 0);
+        chain.sync(
+            [(3, Hash::new_unique())].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            Fork::ancestry,
+            |_| None,
+            epoch_of,
+            0,
+        );
         assert_eq!(chain.stats().ambiguous, 1);
-        assert!(chain.get(3).unwrap().ambiguous, "late divergent lower entry flags evidence");
+        assert!(
+            chain.get(3).unwrap().ambiguous,
+            "late divergent lower entry flags evidence"
+        );
     }
 
     #[test]
@@ -424,16 +435,14 @@ mod tests {
         let crossings: Vec<(Slot, Hash)> = (0..CHAIN_RETENTION as Slot + 8)
             .map(|s| (s, Hash::new_unique()))
             .collect();
-        chain
-            .sync(
-                crossings.into_iter(),
-                |slot, attested| fork.resolve(slot, attested),
-                Fork::ancestry,
-                |_| None,
-                epoch_of,
-                0,
-            )
-            ;
+        chain.sync(
+            crossings.into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            Fork::ancestry,
+            |_| None,
+            epoch_of,
+            0,
+        );
         assert_eq!(chain.len(), CHAIN_RETENTION);
         assert_eq!(chain.stats().evicted, 8);
         assert_eq!(chain.tip(), Some(CHAIN_RETENTION as Slot + 7));
@@ -457,26 +466,22 @@ mod tests {
         // The "purged" ancestry: nothing resolves.
         let purged = |_: SlotHashKey, _: SlotHashKey| false;
         let mut chain = ConfirmedChain::new();
-        chain
-            .sync(
-                [(101, Hash::new_unique())].into_iter(),
-                |slot, attested| fork.resolve(slot, attested),
-                purged,
-                canonical_of,
-                epoch_of,
-                0,
-            )
-            ;
-        chain
-            .sync(
-                [(102, Hash::new_unique())].into_iter(),
-                |slot, attested| fork.resolve(slot, attested),
-                purged,
-                canonical_of,
-                epoch_of,
-                0,
-            )
-            ;
+        chain.sync(
+            [(101, Hash::new_unique())].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            purged,
+            canonical_of,
+            epoch_of,
+            0,
+        );
+        chain.sync(
+            [(102, Hash::new_unique())].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            purged,
+            canonical_of,
+            epoch_of,
+            0,
+        );
         assert_eq!(chain.tip(), Some(102));
 
         // A divergent sibling at 103 (no canonical freeze): the fast path
@@ -502,16 +507,14 @@ mod tests {
         fork.freeze(105, 0);
         let mut chain = ConfirmedChain::new();
         let epochs = |slot: Slot| if slot >= 100 { 1u64 } else { 0u64 };
-        chain
-            .sync(
-                [(90, Hash::new_unique()), (105, Hash::new_unique())].into_iter(),
-                |slot, attested| fork.resolve(slot, attested),
-                Fork::ancestry,
-                |_| None,
-                epochs,
-                0,
-            )
-            ;
+        chain.sync(
+            [(90, Hash::new_unique()), (105, Hash::new_unique())].into_iter(),
+            |slot, attested| fork.resolve(slot, attested),
+            Fork::ancestry,
+            |_| None,
+            epochs,
+            0,
+        );
         assert_eq!(chain.stats().cross_epoch, 1);
         assert_eq!(chain.len_above(100), 1, "the unrooted entry above the base");
     }

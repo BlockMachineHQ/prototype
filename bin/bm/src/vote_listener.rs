@@ -79,6 +79,7 @@ use crate::tip::sleep_interruptible;
 /// agave `GOSSIP_SLEEP_MILLIS` (`gossip/src/cluster_info.rs:99`).
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     cluster_info: Arc<ClusterInfo>,
     epoch_stake_catalog: EpochStakeCatalog,
@@ -106,7 +107,6 @@ pub fn spawn(
         .expect("spawn gossip vote listener")
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn run(
     cluster_info: Arc<ClusterInfo>,

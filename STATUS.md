@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-05 (session 11).
+**Last updated:** 2026-09-06 (local urgent-blocker hardening and validation).
 
 ## Current state
 
@@ -119,15 +119,17 @@ wedge (attributed, self-heals — expected at every boundary). The five
 ALT crashes are `STRAND` (blocker 1). Hosts: A1 down (fatal, dirty
 store, artifact preserved); P1 down; branch head pushed.
 
-**Next agent:** read blockers 1-2 above (the urgent pair), the
-[session-10 evidence](docs/reports/), and
-[the view-hole findings](docs/reports/2026-09-04-alt-view-hole-findings.md)
-first. The birth-ring tracing + ALT-audit probes + scratch fencing are
-live in the code — relaunch A1 fresh and let the instruments name the
-stranding line. Phases 4-5 (publication semantics) are code-complete;
-the remaining parity steps (S6 divergence window → S7 one-shot latch
-removal → S8 acceptance soak) are blocked on STRAND/RESUME-STARVE for a
-48-hour clean soak.
+**Next agent:** read blockers 1-2 below, the
+[local hardening report](docs/reports/2026-09-06-strand-oracle-local-hardening.md),
+the session-10 entries in `CHANGELOG.md`, and
+[the view-hole findings](docs/reports/2026-09-04-alt-view-hole-findings.md).
+The local candidate adds scratch lifecycle fencing, account-view fixes, and
+real-execution oracle/restart coverage; it is not deployed or live-accepted.
+The recorded host/store state above was not re-inspected during this local work.
+Next runtime work is P1 canary then A1 fresh/resume diagnostics under the
+clean-only host procedure; terminal stores remain closed. Phases 4-5
+(publication semantics) are code-complete; S6 divergence evidence, explicit S7
+latch-removal approval, and S8 acceptance remain blocked on the urgent pair.
 
 ## Targets to meet
 
@@ -151,9 +153,10 @@ bar before `main` can be called fully gated.
 
 ## Blockers (urgent)
 
-1. [ ] **`STRAND` — the scratch-stranding family (blocker 3's root cause;
-    NEXT URGENT, ahead of all remaining parity steps).** Five live crashes,
-    three variants, one bug: a staged write never reaches `stage_commit`.
+1. [ ] **`STRAND` — the account-view-loss / scratch-stranding family;
+    NEXT URGENT, ahead of all remaining parity steps.** Five live crashes,
+    three variants. The exact losing boundary and a common causal fix remain
+    unproven; scratch handoff is a leading investigation, not the only path.
     - Variant A, table CREATE lost ("loads an address table account that
       doesn't exist"): 444008486, 444225584, 444290923, 444383707.
     - Variant B, wallet birth-write lost (payer absent downstream):
@@ -162,31 +165,43 @@ bar before `main` can be called fully gated.
       invalid index": 444595964 (bm's copy 20 addresses vs the chain's 27;
       the failing tx SUCCEEDED on-chain; artifact preserved on A1 at
       `extracted/fatal-evidence-slot-444595963.txt`).
-    - Captured facts (session 10): **1,629 orphaned writes per leg**
-      (staged into a scratch, never committed, never re-touched; bursts =
-      whole scratch objects); the 444428522 write staged ON TIME into the
-      correct scratch yet the promoted scratch missed it (59 sibling keys
-      committed); **the birth-slot fence (`85ca7de`) has not fired** — the
-      loss bypasses foreign-scratch staging. Remaining window:
-      `take_writes → promote → stage_commit → pending → seal`, or the
-      victim tx never executed (recursion: its own fee payer an earlier
-      orphan).
+    - Session 10 reported **1,629 writes without traced commits per leg**,
+      in bursts, and an on-time stage at 444428522 absent from the traced
+      promotion while 59 sibling keys committed. The birth-slot fence
+      (`85ca7de`) did not fire on that leg. These raw host logs were not
+      revalidated during the 2026-09-06 local work. Missing trace lines can
+      reflect bounded-ring eviction or intentional speculative discard;
+      absence without a tombstone also permits a later committed deletion
+      of a delta-only account. Do not infer pre-commit loss from either alone.
+    - Local hardening is gate-green but not live-validated: raw hash-input
+      keys/values are checked against an immutable scratch before freeze;
+      late/missing/double promotion is fenced; zero-lamport scratch reads
+      and ALT fallback cannot resurrect accounts; speculative publication
+      deltas are isolated; a reproduced stale-cache refill race is fixed.
+      None is yet attributed to a preserved live incident.
     - Next-agent plan: (1) recover the 444595964 extend tx (table
       `y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N` history → the extend
       in 444595924-964 → bm log: executed-and-stranded vs
-      never-executed); (2) audit the remaining write path for a per-key
-      loss the fence missed; (3) land count-consistency fencing (the
-      freeze fold's changed-count vs the scratch len vs promote's taken
-      count — a mismatch names the stranding moment loudly); (4) relaunch
-      A1 fresh with fences + the birth ring (archives consumed → fresh
-      fetch).
-2. [ ] **`RESUME-STARVE` — the resume-oracle starvation (the cover; NEXT
-    URGENT, investigate with STRAND).** `oldest_unreconciled` freezes at
-    resume+3 for entire resumed legs (deterministic per the session-7
-    regression; fresh legs reconcile ~100%). It hides STRAND's hash
-    divergences from the mismatch fatal — the two bugs are one
-    investigation. Start from the resume path's oracle restoration (the
-    restored-tally tail; `vote_scan_ms` collapses ~6x).
+      never-executed), using an approved historical evidence source;
+      (2) canary the candidate and measure cache/freeze overhead;
+      (3) continue through pending/seal/flush, later overwrites/deletes,
+      or the funding ancestry if the new scratch fence stays quiet;
+      (4) validate fresh and explicitly selected clean-resume legs on A1.
+2. [ ] **`RESUME-STARVE` — oracle starvation (the cover; NEXT URGENT,
+    investigate with STRAND).** Initially observed after resume, but also
+    reproduced on fresh legs in the September 4 evidence. A bad restored
+    tally is not established. The local real-vote/multi-generation fixture
+    preserves partial tallies, matches, account bytes, and hash continuity.
+    A separate actual-SVM test demonstrates a detection blind spot:
+    `SlotHashMismatch` rejects an otherwise funded/authorized vote, so its
+    attestation never reaches the success-only oracle. Missing payers are
+    a distinct tested failure. New execution and oracle-intake diagnostics
+    distinguish these paths without changing the evidence source or threshold.
+    Revalidate the session-10 fixed-`oldest_unreconciled` claim from timestamped
+    logs: current code ages computed hashes out after an 8,192-slot-number
+    retention span. `vote_scan_ms` measures successful-vote parsing, not
+    restoration/tally scanning. Both live attribution and reliable coverage
+    remain open; zero mismatch with starving matches is not acceptance.
 3. [x] **Fix operator stop and checkpoint publication.** `make d1-stop` now
    identifies the exact run binary, signals bm directly, waits without forced
    escalation, verifies exit zero, and checks the reusable checkpoint. The
@@ -261,8 +276,8 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | P0-8 | Fixed | Destructive shred cleanup is confined to an owned, protected window child. |
 | P0-9 | Partial | Major fatal/feed/flush paths are supervised, but not every mandatory receiver, prefilter, sigverify, decode, feed, tip, vote-listener, repair, and flush worker reports typed termination. |
 | P0-10 | Partial | Slot-only identity cannot represent conflicting block/FEC versions. Per-version identity (per-FEC-set merkle roots), bounded sibling retention, sibling FEC recovery, and repair exclusion off the latch onto duplicate-confirmed popularity landed on `v0.1-spec-replay` (`c97debd` + 2026-09-02/03 slices, unsoaked); repair-selection identity and HSF-coupled duplicate handling remain. The invalid-entry fatal is still unclassified. |
-| ALT | Open | A transaction can fail fatally because an address lookup table is absent or inactive. Evidence capture is landed; root cause and causal fix are open. |
-| ORACLE-STARVATION | Open | The bank-hash oracle starves after sustained time at tip: matched freezes, pending grows unbounded, zero mismatch/cluster-only, latch healthy, and `vote_scan_ms` collapses ~6x. First seen on checkpoint-RESUMED legs (session 7, accelerating per generation); the 2026-09-03 overnight FRESH A1 leg then starved too (~3h onset, 29.7k matched of 36.5k, pending 6,903 — identical pending on both hosts at the same frontier, deterministic per vote stream). Working hypothesis: the same account-view hole as blocker 3 hitting vote-tx payers (findings [report](docs/reports/2026-09-04-alt-view-hole-findings.md)); investigate together. Resumes remain evidence-degraded until fixed. |
+| ALT | Open | Missing-table/invalid-index resolution is contained per transaction; the spurious account-view hole remains blocker 1. Local scratch/read-cache fixes and stronger evidence are not yet live-attributed or accepted. |
+| ORACLE-STARVATION | Open | Matched freezes while pending/age-outs accumulate, with a healthy latch and reduced successful-vote parsing. Fresh and resumed reproductions are recorded in the [view-hole report](docs/reports/2026-09-04-alt-view-hole-findings.md). Computed pending is retention-bounded, not unbounded. Blocker 2 owns current hypotheses, local equivalence/negative tests, and remaining coverage requirements. |
 | SLOT-TIME | Validated | Historical 350/300/250/200 ms behavior exact-matched current mainnet across a sustained fresh run and same-store restart. |
 | STOP | Fixed | The supported D1 stop wrapper signals bm directly and verified exit-zero checkpoint publication on the 2026-08-23 resumed leg. |
 | SIMD-0392 | Fixed | The partitioned-reward delegation adjustment is ported end to end (`21f4570`): calculation-time `delegation_may_need_adjustment` emission (incl. missing-vote adjustment-only items), distribution-time cap against current lamports with immediate deactivation, restore-path parity, and integrated boundary/restart coverage. Epoch 1027 (`443664000`) crossed in the fixture and live on P1 — checkpoint resume through the boundary with 1,151,634 reward items over 375 partitions, zero mismatch/drop through the full distribution; the run continues past the boundary. |

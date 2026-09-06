@@ -1,5 +1,42 @@
 # bm — changelog
 
+## 2026-09-06 (local STRAND/oracle hardening; runtime acceptance still open)
+
+- **Candidate based on `5678e5f`, validated before deployment:** scratch writes
+  now freeze against the independent raw hash-input map before filtering
+  unchanged writes. Open/frozen/taken lifecycle checks reject late writes,
+  missing/double/unfrozen promotion, and bootstrap-fallback writes after replay
+  starts. Scratch identity/mode appears in tracing; fatal evidence still
+  publishes when a scratch consistency panic poisons its lock.
+- **Account-view fixes:** zero-lamport scratch writes read absent, ALT lookup
+  cannot fall through a scratch deletion, and speculative freeze cannot leave
+  a canonical publication delta. A deterministic paused-reader test reproduced
+  an old durable value overwriting a newer cache entry after promotion/flush;
+  holding the hot read guard through cache refill fixes writes and deletions.
+- **Real restart coverage:** the harness retains/reconciles/checkpoints its
+  live oracle. The boundary fixture now has the required native program
+  accounts and attests bank hashes rather than PoH blockhashes. One-handler
+  uninterrupted execution and two-handler execution with three clean restarts
+  consume identical signed entries, preserve partial tallies, and compare
+  account bytes. A self-closing source funds a newborn wallet that spends
+  within the birth slot and next slot, then survives all three restarts.
+- **Starvation discriminator:** actual SVM controls distinguish successful
+  votes, paid `SlotHashMismatch` failures, and missing-payer failures. Failed
+  votes contribute no oracle evidence; zero mismatch alone is insufficient.
+  Fixed-label execution/intake counters and pending-component/floor gauges
+  expose the funnel. Successful-vote selection now includes pinned Agave's
+  simple-vote guard. Oracle v3 fields, thresholds, and vote source are unchanged.
+- **Validation:** `make gate` passed locally on macOS: formatting, all-target
+  check, Clippy with `-D warnings`, **488 tests**, and release workspace build.
+  Initial fixture and stale-cache regression failures were reproduced before
+  their fixes. Existing formatting/Clippy defects exposed by the gate were
+  corrected without changing their runtime behavior. Cargo still reports the
+  dependency future-compatibility warning for `proc-macro-error2 2.0.1`.
+- Historical account-loss and fresh/resume starvation attribution remain open;
+  no host/store operations or acceptance soak occurred. The
+  [local report](docs/reports/2026-09-06-strand-oracle-local-hardening.md)
+  records the candidate diff identity, evidence corrections, tests, and limits.
+
 ## 2026-09-05 (session 11 — crash inventory recorded; ALT per-tx-failure)
 
 - **STATUS records the urgent pair**: `STRAND` (the scratch-stranding

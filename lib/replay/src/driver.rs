@@ -53,7 +53,7 @@ use solana_stake_interface::stake_history::{SIZE as STAKE_HISTORY_SIZE, StakeHis
 use solana_stake_interface::state::StakeStateV2;
 use solana_svm::{
     account_loader::{CheckedTransactionDetails, TransactionCheckResult},
-    transaction_processing_result::ProcessedTransaction,
+    transaction_processing_result::{ProcessedTransaction, TransactionProcessingResult},
     transaction_processor::{
         ExecutionRecordingConfig, TransactionBatchProcessor, TransactionProcessingConfig,
         TransactionProcessingEnvironment,
@@ -651,9 +651,12 @@ pub struct ReplayDriver {
     /// writes), read scratch-first by the load callback and ALT loader, and
     /// consumed by `promote_scratch` AFTER the bank-hash oracle reconciles —
     /// only then does anything reach the overlay's pending buffer/flush
-    /// worker. `None` outside canonical replay (construction/restore paths
-    /// stage to the overlay directly, exactly the pre-scratch behavior).
+    /// worker. `None` during construction/restore and between replay slots;
+    /// only construction/restore may stage directly to the overlay.
     active_scratch: Mutex<Option<Arc<crate::observer::SpeculativeScratch>>>,
+    /// Set permanently by the first prepare, including speculative replay.
+    /// Discard/promotion must never restore the bootstrap direct-write allowance.
+    replay_started: AtomicBool,
     /// True while a SPECULATIVE observer bank executes (feed Wait-state,
     /// one at a time, never concurrent with canonical replay): the stakes
     /// cache skips its writes (a losing branch must not move delegated
@@ -1188,6 +1191,7 @@ impl ReplayDriver {
             processor: RwLock::new(processor),
             fork_graph,
             active_scratch: Mutex::new(None),
+            replay_started: AtomicBool::new(false),
             speculative: AtomicBool::new(false),
             applied_root: AtomicU64::new(slot),
             epoch: RwLock::new(Arc::new(epoch_ctx)),
@@ -1373,28 +1377,39 @@ impl ReplayDriver {
                     // writes live in the active scratch, NOT the overlay — the
                     // sidecar reports both so the P0-1 evidence keeps the
                     // mid-slot state.
-                    if let Some(scratch) = self.active_scratch() {
-                        match scratch.get(table, self.current_slot()) {
-                            Ok(Some(account)) => writeln!(
-                                out,
-                                "fatal_referenced_table_scratch={table} slot={} lamports={} owner={} len={}",
-                                account.slot,
-                                account.account.lamports(),
-                                account.account.owner(),
-                                account.account.data().len(),
-                            )
-                            .map_err(|e| e.to_string())?,
-                            Ok(None) => writeln!(
-                                out,
-                                "fatal_referenced_table_scratch={table} absent_or_shadow_deleted=true"
-                            )
-                            .map_err(|e| e.to_string())?,
-                            Err(error) => writeln!(
-                                out,
-                                "fatal_referenced_table_scratch={table} read_error={error}"
-                            )
-                            .map_err(|e| e.to_string())?,
-                        }
+                    // A scratch invariant panic can poison its mutex. Keep this
+                    // diagnostic failure local; execution must still fail closed.
+                    let scratch_probe =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.active_scratch()
+                                .map(|scratch| scratch.get(table, scratch.birth_slot()))
+                        }));
+                    match scratch_probe {
+                        Ok(Some(Ok(Some(account)))) => writeln!(
+                            out,
+                            "fatal_referenced_table_scratch={table} slot={} lamports={} owner={} len={}",
+                            account.slot,
+                            account.account.lamports(),
+                            account.account.owner(),
+                            account.account.data().len(),
+                        )
+                        .map_err(|e| e.to_string())?,
+                        Ok(Some(Ok(None))) => writeln!(
+                            out,
+                            "fatal_referenced_table_scratch={table} absent_or_shadow_deleted=true"
+                        )
+                        .map_err(|e| e.to_string())?,
+                        Ok(Some(Err(error))) => writeln!(
+                            out,
+                            "fatal_referenced_table_scratch={table} read_error={error}"
+                        )
+                        .map_err(|e| e.to_string())?,
+                        Ok(None) => {},
+                        Err(_) => writeln!(
+                            out,
+                            "fatal_referenced_table_scratch={table} unavailable=poisoned_or_panicked"
+                        )
+                        .map_err(|e| e.to_string())?,
                     }
                 }
             }
@@ -2255,31 +2270,27 @@ impl ReplayDriver {
         // Fresh private write view for the slot BEFORE anything can write:
         // every subsequent write this slot (sysvars, rewards, SVM groups)
         // stages here and reaches the overlay only via `promote_scratch`
-        // after oracle reconciliation. A speculative window pre-installs its
-        // own (empty) scratch; a NON-empty leftover would silently drop its
-        // delta — a programming error, not a replay condition.
+        // after oracle reconciliation. Speculative windows use this same
+        // allocation point; no leftover scratch may be silently replaced.
         {
             let mut scratch = self.active_scratch.lock().unwrap();
-            if let Some(live) = scratch.as_ref() {
-                assert!(
-                    live.is_empty(),
-                    "prepare_slot({slot}) with a non-empty unpromoted scratch"
-                );
-                // Reuse is legal only for the SAME slot's re-prepare; a
-                // foreign empty scratch (e.g. a dropped speculative window)
-                // is replaced with a correctly-tagged one.
-                if live.birth_slot() != slot {
-                    *scratch = Some(Arc::new(crate::observer::SpeculativeScratch::for_slot(
-                        self.store.clone(),
-                        slot,
-                    )));
-                }
-            } else {
-                *scratch = Some(Arc::new(crate::observer::SpeculativeScratch::for_slot(
-                    self.store.clone(),
-                    slot,
-                )));
-            }
+            assert!(
+                scratch.is_none(),
+                "prepare_slot({slot}) with an unpromoted scratch"
+            );
+            let live = Arc::new(crate::observer::SpeculativeScratch::for_bank(
+                self.store.clone(),
+                slot,
+                self.is_speculative(),
+            ));
+            tracing::debug!(
+                slot,
+                scratch_id = live.id(),
+                speculative = live.is_speculative(),
+                "scratch prepared"
+            );
+            *scratch = Some(live);
+            self.replay_started.store(true, Ordering::Release);
         }
         self.begin_slot();
         // Fresh block-cost trackers per slot — agave banks own one per bank
@@ -3978,8 +3989,15 @@ impl ReplayDriver {
         let mut writes: HashMap<Pubkey, solana_account::AccountSharedData> = HashMap::new();
         let mut successful_tx_indices = Vec::new();
         let mut stake_cache_updates = Vec::new();
+        let mut vote_funnel = [[0u64; VOTE_FUNNEL_ERRORS.len()]; VOTE_FUNNEL_VERDICTS.len()];
         for (tx_index, (tx, result)) in txs.iter().zip(output.processing_results.iter()).enumerate()
         {
+            // Cached Agave shape flag, not a bank-hash payload parse. Count before
+            // the unprocessed early exit; the successful-vote collector is unchanged.
+            if tx.is_simple_vote_transaction() {
+                let (verdict, error) = vote_funnel_verdict(result);
+                vote_funnel[verdict][error] += 1;
+            }
             // P0-1 ALT diagnostic: every transaction invoking the ALT builtin
             // (create/extend/deactivate/freeze/close) is recorded with its
             // outcome and resulting table writes, so a later missing/inactive
@@ -4118,6 +4136,22 @@ impl ReplayDriver {
                     for (pubkey, account) in fees_only.rollback_accounts.iter() {
                         writes.insert(*pubkey, account.clone());
                     }
+                }
+            }
+        }
+        let mode = if self.is_speculative() {
+            "speculative"
+        } else {
+            "canonical"
+        };
+        for (verdict, counts) in VOTE_FUNNEL_VERDICTS.into_iter().zip(vote_funnel) {
+            for (error, count) in VOTE_FUNNEL_ERRORS.into_iter().zip(counts) {
+                if count != 0 {
+                    counter!(
+                        crate::metrics::REPLAY_VOTE_CANDIDATES,
+                        "mode" => mode, "verdict" => verdict, "error" => error
+                    )
+                    .increment(count);
                 }
             }
         }
@@ -4478,13 +4512,24 @@ impl ReplayDriver {
 
         // Freeze: fold this slot's net account delta into the lattice ONCE (agave
         // update_accounts_lt_hash), then assemble the bank hash from it. The
-        // fold's net changed write-set is stashed for the feed's commit-time
-        // bridge publish (a move; taken at `publish_commit` — see
-        // `take_slot_write_delta`). The stash write deliberately happens with
+        // canonical changed write-set is stashed for root-time bridge
+        // publication (see `take_slot_write_delta`). Speculative changes
+        // must not leak into this slot-keyed stash. The stash write happens with
         // the bank-hash lock released — never nest the two.
         let changed = {
             let mut guard = lock_recover(&self.branch.bankhash);
             let bh = &mut *guard;
+            if let Some(scratch) = self.active_scratch() {
+                assert_eq!(scratch.birth_slot(), slot, "foreign-scratch freeze");
+                assert_eq!(
+                    scratch.is_speculative(),
+                    self.is_speculative(),
+                    "scratch freeze mode mismatch"
+                );
+                // Compare raw keys AND values before the fold removes
+                // unchanged rewrites. Scratch freezes under its write lock.
+                scratch.freeze(&bh.slot_final);
+            }
             let changed = Self::mix_slot_delta(bh, pool);
             let bank_hash = bankhash::bank_hash(
                 &parent_hash,
@@ -4500,11 +4545,13 @@ impl ReplayDriver {
                 .retain(|chained, _| *chained + CHAIN_RETAIN >= slot);
             changed
         };
-        self.branch
-            .slot_write_delta
-            .lock()
-            .unwrap()
-            .insert(slot, changed);
+        if !self.is_speculative() {
+            self.branch
+                .slot_write_delta
+                .lock()
+                .unwrap()
+                .insert(slot, changed);
+        }
         // The hash was chained above; re-read it for the return without
         // re-deriving (the insert is authoritative).
         let bank_hash = lock_recover(&self.branch.bankhash)
@@ -4613,23 +4660,21 @@ impl ReplayDriver {
         self.speculative.load(Ordering::Relaxed)
     }
 
-    /// Begin a speculative execution window (feed Wait-state only): install
-    /// a fresh scratch for the candidate bank and snapshot the branch state
-    /// `end_speculative` restores. Refuses an unpromoted canonical scratch
+    /// Begin a speculative execution window (feed Wait-state only): snapshot
+    /// branch state for `end_speculative` to restore. `prepare_slot` allocates
+    /// the candidate's scratch. Refuses an unpromoted canonical scratch
     /// (a programming error — speculation runs only between slots) and an
     /// active reward distribution (its `ActiveRewards` progress is not
     /// cheaply snapshottable; the ~375-slot window per epoch simply skips
     /// speculation).
     pub(crate) fn begin_speculative(&self) -> Option<SpeculativeSnapshot> {
         {
-            let mut scratch = self.active_scratch.lock().unwrap();
+            let scratch = self.active_scratch.lock().unwrap();
             assert!(
                 scratch.is_none(),
                 "speculative execution with an unpromoted canonical scratch"
             );
-            *scratch = Some(Arc::new(crate::observer::SpeculativeScratch::new(
-                self.store.clone(),
-            )));
+            assert!(!self.is_speculative(), "nested speculative execution");
         }
         self.speculative.store(true, Ordering::Relaxed);
         let reward_active = !matches!(
@@ -4637,8 +4682,7 @@ impl ReplayDriver {
             crate::rewards::RewardStatus::Inactive
         );
         if reward_active {
-            // Roll back the window before refusing: drop the scratch and the
-            // flag so the canonical path proceeds untouched.
+            // Clear the window before refusing so canonical replay is untouched.
             self.end_speculative_noop();
             return None;
         }
@@ -4668,7 +4712,13 @@ impl ReplayDriver {
     }
 
     fn end_speculative_noop(&self) {
-        *self.active_scratch.lock().unwrap() = None;
+        if let Some(scratch) = self.active_scratch.lock().unwrap().take() {
+            assert!(
+                scratch.is_speculative(),
+                "discarding canonical scratch as speculative"
+            );
+            scratch.discard();
+        }
         self.speculative.store(false, Ordering::Relaxed);
     }
 
@@ -4732,8 +4782,8 @@ impl ReplayDriver {
         &self,
         slot: Slot,
         writes: Vec<(Pubkey, AccountSharedData)>,
+        scratch: Option<Arc<crate::observer::SpeculativeScratch>>,
     ) -> Result<(), OverlayError> {
-        let scratch = self.active_scratch();
         match scratch {
             Some(scratch) => {
                 // Blocker-3 fence: a write staged into a scratch born for a
@@ -4747,28 +4797,49 @@ impl ReplayDriver {
                     "foreign-scratch write: staging slot {slot} into a scratch born for {}",
                     scratch.birth_slot(),
                 );
+                assert_eq!(
+                    scratch.is_speculative(),
+                    self.is_speculative(),
+                    "scratch staging mode mismatch"
+                );
                 for (pubkey, account) in writes {
                     scratch.stage_write(pubkey, account);
                 }
                 Ok(())
             }
-            None => self.store.stage_commit(slot, writes),
+            None => {
+                assert!(
+                    !self.replay_started.load(Ordering::Acquire),
+                    "missing replay scratch for write to slot {slot}"
+                );
+                self.store.stage_commit(slot, writes)
+            }
         }
     }
 
     /// Promote the active slot's scratch delta into the overlay's pending
     /// buffer — the ONLY path a scratch write reaches durable state, called
     /// by the feed AFTER `reconcile_oracle` (a computed bank-hash mismatch
-    /// is fatal before any promote) and immediately before `seal_slot`, so
-    /// the slot still lands as one atomic `commit_slot`. Deletes map to a
-    /// zero-lamport account: the overlay's own delete encoding (a canonical
-    /// slot's SVM closes already arrive as zero-lamport writes, so the
+    /// is fatal before any promote). Root application seals it later.
+    /// Deletes map to a zero-lamport account: the overlay's delete encoding
+    /// (a canonical slot's SVM closes already arrive as zero-lamport writes, so the
     /// explicit-delete arm is the promote path's completeness guarantee).
     pub fn promote_scratch(&self, slot: Slot) -> Result<(), OverlayError> {
-        let scratch = self.active_scratch.lock().unwrap().take();
-        let Some(scratch) = scratch else {
-            return Ok(());
-        };
+        assert!(
+            !self.is_speculative(),
+            "cannot promote a speculative execution"
+        );
+        let scratch = self
+            .active_scratch
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| panic!("missing canonical scratch for promotion of slot {slot}"));
+        assert!(
+            !scratch.is_speculative(),
+            "cannot promote speculative scratch {}",
+            scratch.id()
+        );
         // Blocker-3 fence: promoting anything but this slot's scratch
         // strands every write the other scratch still holds.
         assert_eq!(
@@ -4785,7 +4856,14 @@ impl ReplayDriver {
                 crate::observer::ScratchDelta::Delete => (pubkey, AccountSharedData::default()),
             })
             .collect();
-        self.store.stage_commit(slot, writes)
+        self.store.stage_commit(slot, writes)?;
+        tracing::debug!(
+            slot,
+            scratch_id = scratch.id(),
+            speculative = scratch.is_speculative(),
+            "scratch promoted to pending"
+        );
+        Ok(())
     }
 
     pub fn checkpoint_on_shutdown(
@@ -4829,6 +4907,13 @@ impl ReplayDriver {
         if writes.is_empty() {
             return Ok(ApplyWritesProfile::default());
         }
+        // Validate and retain the destination BEFORE touching hash inputs.
+        // A missing scratch after promotion/discard is not bootstrap.
+        let scratch = self.active_scratch();
+        assert!(
+            scratch.is_some() || !self.replay_started.load(Ordering::Acquire),
+            "missing replay scratch for write to slot {slot}"
+        );
         let start = Instant::now();
         let staged_writes = writes.len() as u64;
         // SVM writes are reflected through EntryExec's successful-transaction
@@ -4867,11 +4952,8 @@ impl ReplayDriver {
                         )
                     })
                     .clone();
-                // Blocker-3 birth tracing: every observed view loss is a
-                // birth-write vanishing between the fold and the view —
-                // recent births stay traced until proven durable. This is
-                // the EXEC path's commit (where real account creation
-                // flows); the absent capture (Dead) marks the birth.
+                // An absent capture marks a birth. The bounded trace ring
+                // follows recent births, but can evict them before durability.
                 if prev.is_none() && new.lamports() > 0 {
                     crate::overlay::trace_birth(*pubkey);
                 }
@@ -4920,7 +5002,7 @@ impl ReplayDriver {
                 }
             }
         }
-        self.stage_active(slot, writes)?;
+        self.stage_active(slot, writes, scratch)?;
         if let (Some(cache), Some(updates)) = (direct_stakes_cache, direct_stake_updates) {
             for (pubkey, account) in updates {
                 cache.check_and_store(
@@ -5037,10 +5119,7 @@ impl ReplayDriver {
     /// `None` means no freeze stashed a delta since the last take — a commit
     /// always follows its slot's freeze, so a `None` at publish time is a
     /// sequencing bug the caller fails loud on.
-    pub fn take_slot_write_delta(
-        &self,
-        slot: Slot,
-    ) -> Option<Vec<(Pubkey, AccountSharedData)>> {
+    pub fn take_slot_write_delta(&self, slot: Slot) -> Option<Vec<(Pubkey, AccountSharedData)>> {
         self.branch.slot_write_delta.lock().unwrap().remove(&slot)
     }
 }
@@ -5325,6 +5404,211 @@ fn is_builtin_enabled(enable_feature_id: Option<Pubkey>, feature_set: &FeatureSe
     enable_feature_id.is_none_or(|feature_id| feature_set.is_active(&feature_id))
 }
 
+// Indices returned by vote_funnel_verdict address these fixed entry-local buckets.
+const VOTE_FUNNEL_VERDICTS: [&str; 4] =
+    ["successful", "unprocessed", "fees_only", "executed_failed"];
+const VOTE_FUNNEL_ERRORS: [&str; 5] = [
+    "none",
+    "AccountNotFound",
+    "BlockhashNotFound",
+    "SlotHashMismatch",
+    "other",
+];
+
+fn vote_funnel_verdict(result: &TransactionProcessingResult) -> (usize, usize) {
+    let (verdict, error) = match result {
+        Err(error) => (1, error),
+        Ok(ProcessedTransaction::FeesOnly(fees_only)) => (2, &fees_only.load_error),
+        Ok(ProcessedTransaction::Executed(executed)) => match &executed.execution_details.status {
+            Ok(()) => return (0, 0),
+            Err(error) => (3, error),
+        },
+    };
+    let error = match error {
+        TransactionError::AccountNotFound => 1,
+        TransactionError::BlockhashNotFound => 2,
+        // The caller only supplies single-instruction vote-program candidates.
+        // Use the pinned typed discriminant, never a formatted custom error.
+        TransactionError::InstructionError(0, InstructionError::Custom(code))
+            if *code == solana_vote_program::vote_error::VoteError::SlotHashMismatch as u32 =>
+        {
+            3
+        }
+        _ => 4,
+    };
+    (verdict, error)
+}
+
+#[cfg(test)]
+mod vote_funnel_diagnostic_tests {
+    use super::*;
+    use solana_instruction::{AccountMeta, Instruction};
+    use solana_message::{Message, SimpleAddressLoader, VersionedMessage, v0};
+    use solana_svm::{account_loader::FeesOnlyTransaction, rollback_accounts::RollbackAccounts};
+    use solana_transaction::{sanitized::MessageHash, versioned::VersionedTransaction};
+    use solana_vote_program::{
+        vote_error::VoteError,
+        vote_state::{Vote, VoteStateVersions, handler::VoteStateHandler, process_vote},
+    };
+
+    #[test]
+    fn vote_funnel_diagnostic_unprocessed_and_fees_only_verdicts() {
+        for (error, label) in [
+            (TransactionError::AccountNotFound, "AccountNotFound"),
+            (TransactionError::BlockhashNotFound, "BlockhashNotFound"),
+            (TransactionError::InsufficientFundsForFee, "other"),
+            (
+                TransactionError::InstructionError(
+                    0,
+                    InstructionError::Custom(VoteError::SlotsMismatch as u32),
+                ),
+                "other",
+            ),
+            (
+                TransactionError::InstructionError(
+                    1,
+                    InstructionError::Custom(VoteError::SlotHashMismatch as u32),
+                ),
+                "other",
+            ),
+        ] {
+            let fees_only = Ok(ProcessedTransaction::FeesOnly(Box::new(
+                FeesOnlyTransaction {
+                    load_error: error.clone(),
+                    rollback_accounts: RollbackAccounts::FeePayerOnly {
+                        fee_payer: (Pubkey::new_unique(), AccountSharedData::default()),
+                    },
+                    fee_details: FeeDetails::default(),
+                    loaded_accounts_data_size: 0,
+                },
+            )));
+            for (result, expected) in [(Err(error), "unprocessed"), (fees_only, "fees_only")] {
+                let (verdict, error) = vote_funnel_verdict(&result);
+                assert_eq!(VOTE_FUNNEL_VERDICTS[verdict], expected);
+                assert_eq!(VOTE_FUNNEL_ERRORS[error], label);
+            }
+        }
+    }
+
+    #[test]
+    fn vote_funnel_diagnostic_simple_vote_is_shape_not_payload() {
+        let payer = Pubkey::new_unique();
+        let vote_account = Pubkey::new_unique();
+        let make_tx = |message: VersionedMessage| {
+            ReplayTransaction::try_create(
+                VersionedTransaction {
+                    signatures: vec![
+                        solana_signature::Signature::default();
+                        usize::from(message.header().num_required_signatures)
+                    ],
+                    message,
+                },
+                MessageHash::Compute,
+                None,
+                SimpleAddressLoader::Enabled(v0::LoadedAddresses::default()),
+                &HashSet::new(),
+                false,
+            )
+            .unwrap()
+        };
+        let vote_ix = solana_vote_program::vote_instruction::vote(
+            &vote_account,
+            &payer,
+            Vote::new(vec![1], Hash::new_unique()),
+        );
+        let legacy = Message::new(std::slice::from_ref(&vote_ix), Some(&payer));
+        let tx = make_tx(VersionedMessage::Legacy(legacy.clone()));
+        assert!(tx.is_simple_vote_transaction());
+        assert!(crate::oracle::vote_bank_hash(&tx).is_some());
+
+        let versioned = make_tx(VersionedMessage::V0(v0::Message {
+            header: legacy.header,
+            account_keys: legacy.account_keys,
+            recent_blockhash: legacy.recent_blockhash,
+            instructions: legacy.instructions,
+            address_table_lookups: Vec::new(),
+        }));
+        assert!(!versioned.is_simple_vote_transaction());
+
+        for (instructions, simple_vote, hash_payload) in [
+            (vec![], false, false),
+            (vec![vote_ix.clone(), vote_ix], false, true),
+            (
+                vec![solana_vote_program::vote_instruction::update_commission(
+                    &vote_account,
+                    &payer,
+                    1,
+                )],
+                true,
+                false,
+            ),
+            (
+                vec![Instruction {
+                    program_id: solana_sdk_ids::system_program::id(),
+                    accounts: Vec::new(),
+                    data: Vec::new(),
+                }],
+                false,
+                false,
+            ),
+        ] {
+            let tx = make_tx(VersionedMessage::Legacy(Message::new(
+                &instructions,
+                Some(&payer),
+            )));
+            assert_eq!(tx.is_simple_vote_transaction(), simple_vote);
+            assert_eq!(crate::oracle::vote_bank_hash(&tx).is_some(), hash_payload);
+        }
+        for signers in 1..=3 {
+            let accounts = std::iter::once(AccountMeta::new_readonly(payer, true))
+                .chain((1..signers).map(|_| AccountMeta::new_readonly(Pubkey::new_unique(), true)))
+                .collect();
+            let tx = make_tx(VersionedMessage::Legacy(Message::new(
+                &[Instruction {
+                    program_id: solana_sdk_ids::vote::id(),
+                    accounts,
+                    data: Vec::new(), // Invalid payload still has the cached simple-vote shape.
+                }],
+                Some(&payer),
+            )));
+            assert_eq!(tx.is_simple_vote_transaction(), signers < 3);
+            assert!(crate::oracle::vote_bank_hash(&tx).is_none());
+        }
+    }
+
+    #[test]
+    fn vote_funnel_diagnostic_pinned_bank_hash_mismatch_error() {
+        let mut state = VoteStateHandler::try_new_from_vote_state_versions(VoteStateVersions::V4(
+            Box::default(),
+        ))
+        .unwrap();
+        let bank_hash = Hash::new_unique();
+        let slot_hashes = [(7, bank_hash)];
+        let vote = Vote::new(vec![7], Hash::new_unique());
+        let error = process_vote(&mut state, &vote, &slot_hashes, 0, 8).unwrap_err();
+        assert_eq!(error, VoteError::SlotHashMismatch);
+        let code = error as u32;
+        assert_eq!(code, 2, "pinned solana-vote-interface 6.0.3 discriminant");
+        // Synthetic outer result checks the error bucket only. An actual SVM
+        // vote failure must also establish the executed_failed verdict.
+        let (_, error) = vote_funnel_verdict(&Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(code),
+        )));
+        assert_eq!(VOTE_FUNNEL_ERRORS[error], "SlotHashMismatch");
+        assert!(
+            process_vote(
+                &mut state,
+                &Vote::new(vec![7], bank_hash),
+                &slot_hashes,
+                0,
+                8,
+            )
+            .is_ok()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5594,6 +5878,13 @@ mod tests {
             driver.store.get(&key).unwrap().is_none(),
             "scratch writes must not reach the overlay before promote"
         );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
         // Promote + seal: the value is now the committed view (hot tier).
         driver.promote_scratch(2).unwrap();
         // Root application advances the applied root before sealing (the
@@ -5617,6 +5908,200 @@ mod tests {
     }
 
     use crate::stakes::ReplayStakesSeed;
+
+    #[test]
+    fn scratch_promotion_requires_canonical_frozen_matching_slot_once() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for case in 0..5 {
+            let (driver, cache, worker, dir) = stake_cache_test_driver();
+            if case == 3 {
+                driver.begin_speculative().unwrap();
+            }
+            if case != 0 {
+                driver.prepare_slot(2, 1).unwrap();
+                if case != 1 {
+                    driver
+                        .finalize_slot(2, 1, Hash::new_unique(), &pool)
+                        .unwrap();
+                }
+            }
+            if case == 4 {
+                driver.promote_scratch(2).unwrap();
+            }
+            let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                driver
+                    .promote_scratch(if case == 2 { 3 } else { 2 })
+                    .unwrap();
+            }));
+            assert!(rejected.is_err(), "accepted invalid promotion case {case}");
+            if case != 4 {
+                assert_eq!(driver.store.unsealed_slots(), 0);
+            }
+            drop(driver);
+            drop(cache);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn scratch_freeze_rejects_wrong_value_before_hash_is_chained() {
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        driver.prepare_slot(2, 1).unwrap();
+        let key = Pubkey::new_unique();
+        let value = AccountSharedData::new(42, 0, &Pubkey::new_unique());
+        driver
+            .apply_writes(2, vec![(key, value.clone())], None)
+            .unwrap();
+        // Corrupt only scratch, leaving the independent raw hash input intact.
+        let mut wrong = value;
+        wrong.set_lamports(43);
+        driver.active_scratch().unwrap().stage_write(key, wrong);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                driver
+                    .finalize_slot(2, 1, Hash::new_unique(), &pool)
+                    .unwrap();
+            }))
+            .is_err()
+        );
+        assert!(driver.bank_hash_at(2).is_none());
+        assert!(driver.store.get(&key).unwrap().is_none());
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scratch_prepare_rejects_even_empty_leftovers() {
+        for frozen in [false, true] {
+            let (driver, cache, worker, dir) = stake_cache_test_driver();
+            let leftover = Arc::new(crate::observer::SpeculativeScratch::for_slot(
+                driver.store.clone(),
+                2,
+            ));
+            if frozen {
+                leftover.freeze(&HashMap::new());
+            }
+            *driver.active_scratch.lock().unwrap() = Some(leftover);
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    driver.prepare_slot(3, 1).unwrap();
+                }))
+                .is_err()
+            );
+            drop(driver);
+            drop(cache);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn scratch_lifecycle_preserves_bootstrap_direct_writes() {
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let key = Pubkey::new_unique();
+        let value = AccountSharedData::new(42, 8, &Pubkey::new_unique());
+        assert!(driver.active_scratch().is_none());
+        driver
+            .apply_writes(1, vec![(key, value.clone())], None)
+            .unwrap();
+        assert_eq!(driver.store.get(&key).unwrap().unwrap().account, value);
+        assert!(driver.active_scratch().is_none());
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scratch_missing_after_promotion_or_speculation_rejects_writes_before_mutation() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for speculate in [false, true] {
+            let (driver, cache, worker, dir) = stake_cache_test_driver();
+            let key = Pubkey::new_unique();
+            let absent = Pubkey::new_unique();
+            let value = AccountSharedData::new(42, 8, &Pubkey::new_unique());
+            driver.prepare_slot(2, 1).unwrap();
+            driver
+                .apply_writes(2, vec![(key, value.clone())], None)
+                .unwrap();
+            driver
+                .finalize_slot(2, 1, Hash::new_unique(), &pool)
+                .unwrap();
+            driver.promote_scratch(2).unwrap();
+            driver.set_slot(2);
+            if speculate {
+                let snapshot = driver.begin_speculative().unwrap();
+                driver.prepare_slot(3, 2).unwrap();
+                driver
+                    .finalize_slot(3, 2, Hash::new_unique(), &pool)
+                    .unwrap();
+                driver.end_speculative(snapshot);
+            }
+            assert!(driver.active_scratch().is_none());
+            assert!(driver.replay_started.load(Ordering::Acquire));
+            let before = {
+                let bh = lock_recover(&driver.branch.bankhash);
+                (
+                    bh.slot_initial.clone(),
+                    bh.slot_final.clone(),
+                    bh.touched.clone(),
+                    bh.bank_hashes.clone(),
+                    bh.accumulator.to_bytes(),
+                )
+            };
+            let pending = driver.store.probe(&key);
+            let pending_slots = driver.store.unsealed_slots();
+            // Both direct writes and SVM-captured writes must fail before any
+            // hash capture or pending overwrite, while slot 2 is still unsealed.
+            for svm_capture in [false, true] {
+                let initials = HashMap::from([(key, Some(value.clone())), (absent, None)]);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    driver
+                        .apply_writes(
+                            if speculate { 4 } else { 2 },
+                            vec![(key, AccountSharedData::default()), (absent, value.clone())],
+                            svm_capture.then_some(&initials),
+                        )
+                        .unwrap();
+                }));
+                let panic = result.expect_err("late write must be rejected");
+                assert!(
+                    panic
+                        .downcast_ref::<String>()
+                        .unwrap()
+                        .contains("missing replay scratch")
+                );
+                let bh = lock_recover(&driver.branch.bankhash);
+                assert_eq!(bh.slot_initial, before.0);
+                assert_eq!(bh.slot_final, before.1);
+                assert_eq!(bh.touched, before.2);
+                assert_eq!(bh.bank_hashes, before.3);
+                assert_eq!(bh.accumulator.to_bytes(), before.4);
+                drop(bh);
+                assert_eq!(driver.store.probe(&key), pending);
+                assert_eq!(driver.store.unsealed_slots(), pending_slots);
+                assert_eq!(driver.store.get(&key).unwrap().unwrap().account, value);
+                assert!(driver.store.get(&absent).unwrap().is_none());
+            }
+            drop(driver);
+            drop(cache);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     const TEST_RESUME_SLOT: Slot = 42;
 
@@ -5916,7 +6401,21 @@ mod tests {
             .finalize_slot(3, 2, Hash::new_unique(), &pool)
             .unwrap();
         assert_ne!(speculative_hash, Hash::default());
+        let discarded = driver.active_scratch().unwrap();
+        assert!(discarded.is_speculative());
         driver.end_speculative(snapshot);
+        assert!(
+            driver.take_slot_write_delta(3).is_none(),
+            "speculative freeze must not publish canonical account updates"
+        );
+        assert_eq!(discarded.len(), 0);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                discarded.stage_write(a, AccountSharedData::new(99, 4, &owner));
+            }))
+            .is_err(),
+            "retained speculative scratch must reject late writes"
+        );
 
         // Restored: scalars, blockhash window, sysvars clock, accumulator,
         // chain — and the speculative write never reached the overlay.
@@ -5957,6 +6456,14 @@ mod tests {
         // sysvar writes stage into it immediately).
         driver.prepare_slot(4, 2).unwrap();
         assert!(driver.active_scratch().is_some());
+        driver
+            .finalize_slot(4, 2, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(4).unwrap();
+        assert!(
+            driver.take_slot_write_delta(3).is_none(),
+            "skipped speculative slot must have no root-publication stash"
+        );
     }
 
     #[test]
@@ -5974,6 +6481,7 @@ mod tests {
         let closed = AccountSharedData::default();
 
         // Slot 2: create `a`, close `b` (zero-lamport write is a change).
+        driver.prepare_slot(2, 1).unwrap();
         driver
             .apply_writes(2, vec![(a, created.clone()), (b, closed)], None)
             .unwrap();
@@ -5998,12 +6506,14 @@ mod tests {
         // Seal between slots, exactly as the feed's commit sequence does.
         // Root application advances the applied root before sealing (the
         // store write ceiling invariant).
+        driver.promote_scratch(2).unwrap();
         driver.set_applied_root(2);
         driver.seal_slot(2).unwrap();
 
         // Slot 3: rewrite `a` byte-identical (unchanged -> EXCLUDED, the same
         // skip rule the lattice fold applies) and change `b` (included).
         let changed_b = AccountSharedData::new(5, 4, &owner);
+        driver.prepare_slot(3, 2).unwrap();
         driver
             .apply_writes(3, vec![(a, created), (b, changed_b.clone())], None)
             .unwrap();
@@ -6011,6 +6521,10 @@ mod tests {
             .finalize_slot(3, 2, Hash::new_unique(), &pool)
             .unwrap();
         let delta = driver.take_slot_write_delta(3).expect("freeze stashed");
+        assert!(
+            driver.active_scratch().unwrap().len() > delta.len(),
+            "raw scratch includes unchanged rewrites excluded from publication"
+        );
         let keys: Vec<Pubkey> = delta.iter().map(|(pubkey, _)| *pubkey).collect();
         assert!(
             !keys.contains(&a),
@@ -6024,6 +6538,11 @@ mod tests {
 
         // The stash is a take: a second read without a new freeze is None.
         assert!(driver.take_slot_write_delta(3).is_none());
+        driver.promote_scratch(3).unwrap();
+        assert_eq!(
+            driver.store.get(&a).unwrap().unwrap().account.lamports(),
+            42
+        );
     }
 
     #[test]
@@ -6090,6 +6609,12 @@ mod tests {
         // The resume/restore path reads COMMITTED state (no scratch at
         // boot); promoting the boundary slot's writes first models the
         // real restart ordering the pre-scratch hot tier gave this test.
+        // This construction-only fixture has no execution/finalize step;
+        // validate and freeze its raw writes before the strict promotion.
+        driver
+            .active_scratch()
+            .unwrap()
+            .freeze(&lock_recover(&driver.branch.bankhash).slot_final);
         driver.promote_scratch(boundary_slot).unwrap();
         driver.restore_partitioned_rewards_if_active().unwrap();
         assert!(matches!(
@@ -6505,6 +7030,107 @@ mod tests {
             vec![(10, 1), (20, 2)]
         );
         assert_eq!(hard_forks.get_hash_data(20, 9), Some(3u64.to_le_bytes()));
+    }
+
+    #[test]
+    fn scratch_freeze_poison_does_not_abort_fatal_evidence_with_prior_alt_capture() {
+        use solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta};
+        use solana_message::{MessageHeader, VersionedMessage, v0};
+        use solana_transaction::versioned::VersionedTransaction;
+        use std::borrow::Cow;
+
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let table = Pubkey::new_unique();
+        let payer = Pubkey::new_unique();
+        let table_account = AccountSharedData::from(solana_account::Account {
+            lamports: 42,
+            data: AddressLookupTable {
+                meta: LookupTableMeta::default(),
+                addresses: Cow::Owned(vec![Pubkey::new_unique()]),
+            }
+            .serialize_for_tests()
+            .unwrap(),
+            owner: solana_sdk_ids::address_lookup_table::id(),
+            executable: false,
+            rent_epoch: 0,
+        });
+        driver
+            .apply_writes(1, vec![(table, table_account.clone())], None)
+            .unwrap();
+        driver.store.seal_slot(1).unwrap();
+        driver.prepare_slot(2, 1).unwrap();
+        // Model a retained ALT-resolution failure preceding a freeze fence.
+        let tx = VersionedTransaction {
+            signatures: vec![solana_signature::Signature::from([7; 64])],
+            message: VersionedMessage::V0(v0::Message {
+                header: MessageHeader {
+                    num_required_signatures: 1,
+                    ..MessageHeader::default()
+                },
+                account_keys: vec![payer],
+                recent_blockhash: Hash::new_unique(),
+                instructions: Vec::new(),
+                address_table_lookups: vec![v0::MessageAddressTableLookup {
+                    account_key: table,
+                    writable_indexes: vec![1],
+                    readonly_indexes: Vec::new(),
+                }],
+            }),
+        };
+        let tx_bytes = wincode::serialize(&tx).unwrap();
+        driver.record_fatal_tx(FatalTxCapture {
+            slot: 2,
+            entry_index: 3,
+            signature: tx.signatures.first().copied(),
+            error: "prior ALT invalid lookup index".into(),
+            tx_bytes: tx_bytes.clone(),
+            referenced_tables: vec![table],
+        });
+        driver
+            .apply_writes(2, vec![(table, table_account.clone())], None)
+            .unwrap();
+        let scratch = driver.active_scratch().unwrap();
+        let mut wrong = table_account;
+        wrong.set_lamports(43);
+        scratch.stage_write(table, wrong);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                driver
+                    .finalize_slot(2, 1, Hash::new_unique(), &pool)
+                    .unwrap();
+            }))
+            .is_err()
+        );
+        assert!(driver.bank_hash_at(2).is_none());
+        driver.set_fatal_evidence_dir(dir.clone());
+        driver.capture_fatal_evidence();
+
+        let artifact = std::fs::read_to_string(dir.join("fatal-evidence-slot-1.txt")).unwrap();
+        assert!(artifact.starts_with("bm-fatal-evidence v1\n"));
+        assert!(artifact.contains("fatal_error=prior ALT invalid lookup index"));
+        assert!(artifact.contains(&format!("fatal_tx_wincode_hex={}", hex(&tx_bytes))));
+        assert!(artifact.contains(&format!(
+            "fatal_referenced_table_scratch={table} unavailable=poisoned_or_panicked"
+        )));
+        assert!(artifact.contains(&format!("DELTA {table} slot=1 lamports=42")));
+        assert!(artifact.contains("hot_index_end"));
+        assert!(artifact.contains("delta_index_end"));
+        // Diagnostics must not clear poison or make execution tolerate it.
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scratch.get(&table, 2).unwrap();
+            }))
+            .is_err()
+        );
+        drop(scratch);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// P0-1 fatal-evidence quarantine: a captured failing transaction plus the

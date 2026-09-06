@@ -64,8 +64,8 @@ mod sysvars;
 mod timestamp;
 
 pub use driver::{
-    BankHashSeed, DriverSeed, EPOCH_SOURCE_CHECKPOINT_SECTION, EpochSource, EpochStakes,
-    APPLIED_ROOT_CHECKPOINT_SECTION, INFLATION_CHECKPOINT_SECTION, ReplayDriver, ResumeSeed,
+    APPLIED_ROOT_CHECKPOINT_SECTION, BankHashSeed, DriverSeed, EPOCH_SOURCE_CHECKPOINT_SECTION,
+    EpochSource, EpochStakes, INFLATION_CHECKPOINT_SECTION, ReplayDriver, ResumeSeed,
 };
 pub use feed::{
     FeedExit, ReplayHarness, forward_prefilter_max, publish_cluster_confirmed,

@@ -23,6 +23,7 @@ use solana_message::VersionedMessage;
 use solana_packet::PACKET_DATA_SIZE;
 use solana_pubkey::Pubkey;
 use solana_runtime_transaction::runtime_transaction::RuntimeTransaction;
+use solana_runtime_transaction::transaction_meta::TransactionMeta;
 use solana_transaction::sanitized::MessageHash;
 use solana_transaction::versioned::TransactionVersion;
 use solana_transaction::versioned::sanitized::SanitizedVersionedTransaction;
@@ -34,39 +35,38 @@ use crate::commitment::CommitmentTracker;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
 use crate::locks::{EntryLocks, LockError, critical_path_dag_ns};
 use crate::metrics::{
-    BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED, BANKHASH_COMPUTED_UNRECONCILED,
+    ALT_TX_NOT_PROCESSED, BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED, BANKHASH_COMPUTED_UNRECONCILED,
     BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED, BANKHASH_OLDEST_UNRECONCILED,
     BANKHASH_PENDING, BANKHASH_RECONCILED, BM_FATAL, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO,
     CATCHUP_SECONDS, CLUSTER_CONFIRMED_LAG_SLOTS, CLUSTER_CONFIRMED_PENDING, CLUSTER_CONFIRMED_TIP,
     CLUSTER_CONFIRMED_TOTAL, CLUSTER_FINALIZED_LAG_SLOTS, CLUSTER_FINALIZED_TIP,
-    FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE, FORKCHOICE_HEAVIEST_TIP,
-    FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS, FORKCHOICE_UNKNOWN_EPOCH_VOTES,
-    OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT, OVERLAY_BASE_CACHE_MISS,
-    OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES, OVERLAY_DELTA_ALLOCATIONS,
-    OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
+    CONFIRMED_CHAIN_LEN, CONFIRMED_CHAIN_TIP, CONFIRMED_CROSS_EPOCH, CONFIRMED_PENDING_ROOT,
+    CONFIRMED_VIOLATION, FORKCHOICE_CONFIRMED_TIP, FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE,
+    FORKCHOICE_HEAVIEST_TIP, FORKCHOICE_THRESHOLD_STAKE, FORKCHOICE_TRACKED_SLOTS,
+    FORKCHOICE_UNKNOWN_EPOCH_VOTES, OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT,
+    OVERLAY_BASE_CACHE_MISS, OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES,
+    OVERLAY_DELTA_ALLOCATIONS, OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
     OVERLAY_DELTA_REUSED_ALLOCATIONS, OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG,
     OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR, OVERLAY_GET_BASE, OVERLAY_GET_HOT,
-    OVERLAY_HOT_ACCOUNTS, REPLAY_APPLY_WRITES_CALLS, REPLAY_APPLY_WRITES_NS,
-    REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS, REPLAY_COMMIT_COLLECT_NS,
-    REPLAY_COMPLETED_SEEN, REPLAY_COST_ACTUAL_REJECTED, REPLAY_COST_ADMISSION_REJECTED,
-    REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_DAG_CALC_NS, REPLAY_ENTRIES, REPLAY_ENTRY_LOCKS_NS,
-    REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS,
-    REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS, REPLAY_EXECUTED_FRONTIER,
-    REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS, REPLAY_FIRST_GAP_ABOVE_FRONTIER,
-    REPLAY_FRONTIER_STALL_SECONDS, REPLAY_GATE_WAITING, REPLAY_HARVEST_VOTES_NS,
-    REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT, REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS,
-    REPLAY_ORACLE_RECONCILE_NS, REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL,
-    REPLAY_PREPARE_SLOT_NS, REPLAY_PROMOTE_SCRATCH_NS, REPLAY_SANITIZE_VERIFY_NS,
-    REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
-    REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
-    ALT_TX_NOT_PROCESSED, CONFIRMED_CHAIN_LEN, CONFIRMED_CHAIN_TIP,
-    CONFIRMED_CROSS_EPOCH, CONFIRMED_PENDING_ROOT, CONFIRMED_VIOLATION,
-    OVERLAY_UNSEALED_SLOTS, REPLAY_TRANSACTIONS,
-    REPLAY_VOTE_SCAN_NS, REPLAY_VOTE_TIMESTAMP_NS, SHADOW_HSF_AGREE,
-    SHADOW_HSF_BEST_SLOT, SHADOW_HSF_DIVERGE, SHADOW_HSF_TRANSITIONS, SHADOW_PROCESSED_SELECTED,
-    SHADOW_PROCESSED_SLOT, SHADOW_SWITCH_PROOFS, SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT,
-    SHADOW_VETO_RECENT, SHADOW_VETO_THRESHOLD, SHADOW_VETO_VOTED, SPECULATIVE_HASH_AGREE,
-    SPECULATIVE_HASH_DISAGREE, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
+    OVERLAY_HOT_ACCOUNTS, OVERLAY_UNSEALED_SLOTS, REPLAY_APPLY_WRITES_CALLS,
+    REPLAY_APPLY_WRITES_NS, REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS,
+    REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN, REPLAY_COST_ACTUAL_REJECTED,
+    REPLAY_COST_ADMISSION_REJECTED, REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_DAG_CALC_NS,
+    REPLAY_ENTRIES, REPLAY_ENTRY_LOCKS_NS, REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS,
+    REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS,
+    REPLAY_EXECUTE_SVM_NS, REPLAY_EXECUTED_FRONTIER, REPLAY_FEED_DISPATCH_NS,
+    REPLAY_FINALIZE_SLOT_NS, REPLAY_FIRST_GAP_ABOVE_FRONTIER, REPLAY_FRONTIER_STALL_SECONDS,
+    REPLAY_GATE_WAITING, REPLAY_HARVEST_VOTES_NS, REPLAY_HARVEST_WINDOW_BUFFERED, REPLAY_HEARTBEAT,
+    REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS, REPLAY_ORACLE_RECONCILE_NS,
+    REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS,
+    REPLAY_PROMOTE_SCRATCH_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS,
+    REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT,
+    REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
+    REPLAY_VOTE_TIMESTAMP_NS, SHADOW_HSF_AGREE, SHADOW_HSF_BEST_SLOT, SHADOW_HSF_DIVERGE,
+    SHADOW_HSF_TRANSITIONS, SHADOW_PROCESSED_SELECTED, SHADOW_PROCESSED_SLOT, SHADOW_SWITCH_PROOFS,
+    SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT, SHADOW_VETO_RECENT, SHADOW_VETO_THRESHOLD,
+    SHADOW_VETO_VOTED, SPECULATIVE_HASH_AGREE, SPECULATIVE_HASH_DISAGREE,
+    STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -614,7 +614,9 @@ enum ReplayFeedError {
     /// the design's same-slot-different-hash / root-outside-ancestry
     /// violation). Fatal, extraction poisoned, durable delta untouched
     /// above the last applied root.
-    #[error("root violation at slot {slot}: root {root}, cluster-attested {attested:?}, canonical {canonical:?}")]
+    #[error(
+        "root violation at slot {slot}: root {root}, cluster-attested {attested:?}, canonical {canonical:?}"
+    )]
     RootViolation {
         root: Slot,
         slot: Slot,
@@ -1023,49 +1025,12 @@ fn run(
     // first vote seen. The floor is the snapshot slot — votes for earlier slots
     // are irrelevant. Seed it with the snapshot slot's manifest hash so the first
     // cluster votes (which lag, referencing recent slots) cross-check it too.
-    let epoch_stake_catalog = driver.epoch_stake_catalog();
-    let oracle_blob = driver.store.checkpoint_section(oracle::CHECKPOINT_SECTION);
-    let mut oracle = match (driver.store.checkpoint_slot(), oracle_blob) {
-        (Some(_), Some(blob)) => {
-            match Oracle::restore_with_catalog(
-                &blob,
-                driver.current_slot(),
-                epoch_stake_catalog.clone(),
-                legacy_stake_weights.as_ref(),
-            ) {
-                Ok(oracle) => {
-                    tracing::info!(
-                        pending = oracle.pending(),
-                        reconciled_frontier = oracle.reconciled_frontier(),
-                        "restored pending bank-hash oracle state"
-                    );
-                    oracle
-                }
-                Err(error) => {
-                    tracing::error!(%error, "replay feed halted — invalid oracle checkpoint");
-                    fatal_halt(&exit, &fatal, "oracle_checkpoint");
-                    return FeedExit::Fatal;
-                }
-            }
-        }
-        // Forward checkpoints MUST carry pending oracle state. There
-        // is no shipped compatibility case: accepting absence would silently
-        // forget unreconciled computed hashes after restart (audit P0-1).
-        (Some(checkpoint_slot), None) => {
-            tracing::error!(checkpoint_slot, "forward checkpoint has no oracle section");
+    let mut oracle = match initialize_oracle(driver, legacy_stake_weights.as_ref()) {
+        Ok(oracle) => oracle,
+        Err(error) => {
+            tracing::error!(%error, "replay feed halted — invalid oracle checkpoint");
             fatal_halt(&exit, &fatal, "oracle_checkpoint");
             return FeedExit::Fatal;
-        }
-        (None, Some(_)) => {
-            tracing::error!("oracle section present without a store checkpoint");
-            fatal_halt(&exit, &fatal, "oracle_checkpoint");
-            return FeedExit::Fatal;
-        }
-        (None, None) => {
-            let mut oracle = Oracle::new_with_catalog(driver.current_slot(), epoch_stake_catalog);
-            let (head_slot, head_hash) = driver.chain_head();
-            oracle.observe_computed(head_slot, head_hash);
-            oracle
         }
     };
 
@@ -1323,17 +1288,17 @@ fn run(
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(driver, slot, epoch, &exit);
                         let feed_exit = finish_clean_feed(
-                driver,
-                &oracle,
-                &exit,
-                &fatal,
-                &bridge,
-                &commitment,
-                &mut confirmed_chain,
-                &mut shadow,
-                &mut shadow_tower,
-                &draining,
-            );
+                            driver,
+                            &oracle,
+                            &exit,
+                            &fatal,
+                            &bridge,
+                            &commitment,
+                            &mut confirmed_chain,
+                            &mut shadow,
+                            &mut shadow_tower,
+                            &draining,
+                        );
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1408,17 +1373,17 @@ fn run(
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(driver, slot, epoch, &exit);
                         let feed_exit = finish_clean_feed(
-                driver,
-                &oracle,
-                &exit,
-                &fatal,
-                &bridge,
-                &commitment,
-                &mut confirmed_chain,
-                &mut shadow,
-                &mut shadow_tower,
-                &draining,
-            );
+                            driver,
+                            &oracle,
+                            &exit,
+                            &fatal,
+                            &bridge,
+                            &commitment,
+                            &mut confirmed_chain,
+                            &mut shadow,
+                            &mut shadow_tower,
+                            &draining,
+                        );
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1476,17 +1441,17 @@ fn run(
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(driver, slot, epoch, &exit);
                         let feed_exit = finish_clean_feed(
-                driver,
-                &oracle,
-                &exit,
-                &fatal,
-                &bridge,
-                &commitment,
-                &mut confirmed_chain,
-                &mut shadow,
-                &mut shadow_tower,
-                &draining,
-            );
+                            driver,
+                            &oracle,
+                            &exit,
+                            &fatal,
+                            &bridge,
+                            &commitment,
+                            &mut confirmed_chain,
+                            &mut shadow,
+                            &mut shadow_tower,
+                            &draining,
+                        );
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1546,17 +1511,17 @@ fn run(
                     Ok(FeedControl::EpochBoundary { slot, epoch }) => {
                         halt_at_epoch_boundary(driver, slot, epoch, &exit);
                         let feed_exit = finish_clean_feed(
-                driver,
-                &oracle,
-                &exit,
-                &fatal,
-                &bridge,
-                &commitment,
-                &mut confirmed_chain,
-                &mut shadow,
-                &mut shadow_tower,
-                &draining,
-            );
+                            driver,
+                            &oracle,
+                            &exit,
+                            &fatal,
+                            &bridge,
+                            &commitment,
+                            &mut confirmed_chain,
+                            &mut shadow,
+                            &mut shadow_tower,
+                            &draining,
+                        );
                         flush_metrics(
                             &mut stats,
                             &slots,
@@ -1828,6 +1793,7 @@ fn queue_shutdown_checkpoint(driver: &ReplayDriver, oracle: &Oracle) -> Result<(
 /// or a root violation surfaces. A timeout or violation publishes no
 /// checkpoint: the store stays dirty and the next start needs a fresh
 /// snapshot (the fail-stop price of the no-optimistic-commit contract).
+#[allow(clippy::too_many_arguments)]
 fn drain_roots(
     driver: &ReplayDriver,
     bridge: &Bridge,
@@ -1943,7 +1909,15 @@ fn finish_feed(
         FeedExit::Fatal
     } else {
         finish_clean_feed(
-            driver, oracle, exit, fatal, bridge, commitment, confirmed_chain, shadow, shadow_tower,
+            driver,
+            oracle,
+            exit,
+            fatal,
+            bridge,
+            commitment,
+            confirmed_chain,
+            shadow,
+            shadow_tower,
             draining,
         )
     }
@@ -2085,12 +2059,19 @@ fn apply_cluster_roots(
             .entries_between(from, target)
             .filter_map(|(&slot, entry)| {
                 let canonical = driver.bank_hash_at(slot);
-                (canonical != Some(entry.attested)).then_some((slot, Some(entry.attested), canonical))
+                (canonical != Some(entry.attested)).then_some((
+                    slot,
+                    Some(entry.attested),
+                    canonical,
+                ))
             })
             .collect();
         if canonical_root.is_none() || !violations.is_empty() {
             let (slot, attested, canonical) =
-                violations.first().copied().unwrap_or((target, None, canonical_root));
+                violations
+                    .first()
+                    .copied()
+                    .unwrap_or((target, None, canonical_root));
             counter!(CONFIRMED_VIOLATION).increment(1);
             tracing::error!(
                 root = target,
@@ -2127,10 +2108,9 @@ fn apply_cluster_roots(
         target = {
             let tracker = commitment.lock().unwrap();
             let frontier = driver.current_slot();
-            if tracker
-                .confirmed_slot()
-                .is_some_and(|confirmed| confirmed > frontier.saturating_add(CATCHUP_CONFIRMED_LEAD))
-            {
+            if tracker.confirmed_slot().is_some_and(|confirmed| {
+                confirmed > frontier.saturating_add(CATCHUP_CONFIRMED_LEAD)
+            }) {
                 frontier
             } else {
                 tracker.supermajority_root().min(frontier)
@@ -2409,9 +2389,11 @@ fn replay_ready_slots(
             &outcome.votes,
         );
         let shadow_total = shadow.total_stake_for(shadow.best().0);
-        if let Some(processed) =
-            shadow_tower.select(shadow.hsf(), shadow.vote_views(shadow.best().0).as_ref(), shadow_total)
-        {
+        if let Some(processed) = shadow_tower.select(
+            shadow.hsf(),
+            shadow.vote_views(shadow.best().0).as_ref(),
+            shadow_total,
+        ) {
             // Phase 5 publication: the Tower-votable bank IS `processed`
             // (agave `handle_votable_bank` → the commitment cache). The
             // tower votes canonical banks on the latch chain during
@@ -2580,7 +2562,7 @@ fn replay_ready_slots(
         counter!(REPLAY_HEARTBEAT).increment(1);
         maybe_log(stats, slots, driver, oracle, fork_choice, tip);
         observer_forks.emit_metrics();
-        emit_confirmed_chain_metrics(&confirmed_chain, driver);
+        emit_confirmed_chain_metrics(confirmed_chain, driver);
     }
 }
 
@@ -2661,7 +2643,9 @@ fn note_frozen_and_sync(
     // Served-bank resolution (slot-keyed visibility): the attested-exact
     // frozen bank, else bm's canonical chain bank, else the first frozen
     // sibling version. Unresolved slots stay pending (fail-closed).
-    let resolve = |slot: Slot, attested: Hash| -> Option<bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey> {
+    let resolve = |slot: Slot,
+                   attested: Hash|
+     -> Option<bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey> {
         if shadow.contains((slot, attested)) {
             return Some((slot, attested));
         }
@@ -2697,10 +2681,7 @@ fn note_frozen_and_sync(
 /// Emit the RAM confirmed-chain metrics; the pending-root base is bm's
 /// committed frontier (re-keyed to the applied root when Phase 5's
 /// application retires entries), plus the unsealed RAM-layer window.
-fn emit_confirmed_chain_metrics(
-    chain: &crate::confirmed::ConfirmedChain,
-    driver: &ReplayDriver,
-) {
+fn emit_confirmed_chain_metrics(chain: &crate::confirmed::ConfirmedChain, driver: &ReplayDriver) {
     if let Some(tip) = chain.tip() {
         gauge!(CONFIRMED_CHAIN_TIP).set(tip as f64);
     }
@@ -2729,7 +2710,6 @@ fn emit_shadow_metrics(shadow: &crate::shadow::ShadowSelector, tower: &crate::sh
     counter!(SHADOW_SWITCH_PROOFS).absolute(tower.switch_proofs);
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn run_speculative_step(
     window: &ShredWindow,
@@ -3062,6 +3042,46 @@ fn record_store_mismatch(driver: &ReplayDriver, slot: Slot, computed: Hash, clus
     }
 }
 
+fn initialize_oracle(
+    driver: &ReplayDriver,
+    legacy_stake_weights: Option<&(HashMap<Pubkey, u64>, u64)>,
+) -> Result<Oracle, String> {
+    let catalog = driver.epoch_stake_catalog();
+    match (
+        driver.store.checkpoint_slot(),
+        driver.store.checkpoint_section(oracle::CHECKPOINT_SECTION),
+    ) {
+        (Some(_), Some(blob)) => {
+            let oracle = Oracle::restore_with_catalog(
+                &blob,
+                driver.current_slot(),
+                catalog,
+                legacy_stake_weights,
+            )?;
+            tracing::info!(
+                checkpoint_slot = driver.current_slot(),
+                floor = oracle.floor(),
+                pending = oracle.pending(),
+                computed_pending = oracle.computed_pending(),
+                confirmed_cluster_pending = oracle.confirmed_cluster_pending(),
+                oldest_unreconciled = oracle.oldest_unreconciled(),
+                reconciled_frontier = oracle.reconciled_frontier(),
+                "restored pending bank-hash oracle state"
+            );
+            Ok(oracle)
+        }
+        // A forward checkpoint must never silently forget pending evidence.
+        (Some(_), None) => Err("forward checkpoint has no oracle section".into()),
+        (None, Some(_)) => Err("oracle section present without a store checkpoint".into()),
+        (None, None) => {
+            let mut oracle = Oracle::new_with_catalog(driver.current_slot(), catalog);
+            let (slot, hash) = driver.chain_head();
+            oracle.observe_computed(slot, hash);
+            Ok(oracle)
+        }
+    }
+}
+
 /// Deterministic replay harness: drives the exact `replay_slot` path (PoH
 /// entry-hash chain + tick structure + tx sig-verify overlapping the dataflow
 /// scheduler execute, then finalize) outside a live feed. Exists so the
@@ -3072,11 +3092,21 @@ pub struct ReplayHarness {
     pool: ThreadPool,
     exec_pool: ThreadPool,
     exec_threads: usize,
+    oracle: Oracle,
+    commitment: Mutex<CommitmentTracker>,
+    bridge: Arc<Bridge>,
+}
+
+/// Frozen hash and successfully executed attestations from one harness slot.
+pub struct HarnessSlotOutcome {
+    pub computed_hash: Hash,
+    pub votes: Vec<(Pubkey, Slot, Hash)>,
 }
 
 impl ReplayHarness {
-    pub fn new(exec_threads: usize) -> Self {
+    pub fn new(driver: &ReplayDriver, exec_threads: usize) -> Result<Self, String> {
         assert!(exec_threads > 0, "replay harness needs an execution thread");
+        let oracle = initialize_oracle(driver, None)?;
         let pool = ThreadPoolBuilder::new()
             .num_threads(REPLAY_VERIFY_THREADS)
             .thread_name(|i| format!("bmHarnessVerify{i:02}"))
@@ -3087,55 +3117,44 @@ impl ReplayHarness {
             .thread_name(|i| format!("bmHarnessExec{i:02}"))
             .build()
             .expect("build harness execution thread pool");
-        Self {
+        Ok(Self {
             pool,
             exec_pool,
             exec_threads,
-        }
+            oracle,
+            commitment: Mutex::new(CommitmentTracker::new(
+                driver.current_slot(),
+                driver.epoch_stake_catalog(),
+            )),
+            bridge: Bridge::new(),
+        })
     }
 
     /// Build the same section-complete final checkpoint shape as the live feed.
-    /// The harness has no vote stream, so its oracle contains only the current
-    /// computed chain head.
     pub fn shutdown_checkpoint(&self, driver: &ReplayDriver) -> bm_store::Checkpoint {
         let slot = driver.current_slot();
-        let mut oracle = Oracle::new_with_catalog(slot, driver.epoch_stake_catalog());
-        let (head_slot, head_hash) = driver.chain_head();
-        oracle.observe_computed(head_slot, head_hash);
         let mut checkpoint = driver.shutdown_checkpoint(slot);
         checkpoint.sections.push((
             oracle::CHECKPOINT_SECTION.to_string(),
-            oracle.checkpoint_blob(),
+            self.oracle.checkpoint_blob(),
         ));
         checkpoint
     }
 
-    /// Exercise the live feed's v2 oracle restore requirements on a harness
-    /// checkpoint before replay continues.
-    pub fn validate_restored_oracle(&self, driver: &ReplayDriver) -> Result<(), String> {
-        match (
-            driver.store.checkpoint_slot(),
-            driver.store.checkpoint_section(oracle::CHECKPOINT_SECTION),
-        ) {
-            (Some(slot), Some(blob)) => {
-                Oracle::restore_with_catalog(&blob, slot, driver.epoch_stake_catalog(), None)
-                    .map(|_| ())
-            }
-            (Some(_), None) => Err("forward checkpoint has no oracle section".into()),
-            (None, Some(_)) => Err("oracle section exists without a checkpoint".into()),
-            (None, None) => Ok(()),
-        }
+    pub fn oracle(&self) -> &Oracle {
+        &self.oracle
     }
 
-    /// Replay one completed slot's entries. The checkpoint return is retained
-    /// for restart integration tests; production builds it only at shutdown.
+    /// Execute, freeze, and reconcile. The caller still promotes and roots the
+    /// slot; returned votes are exactly the successful attestations reconciled.
     pub fn replay(
-        &self,
+        &mut self,
         slot: Slot,
         parent_slot: Slot,
         entries: Vec<Entry>,
         driver: &ReplayDriver,
-    ) -> Result<(Hash, bm_store::Checkpoint), String> {
+    ) -> Result<HarnessSlotOutcome, String> {
+        self.commitment.lock().unwrap().note_committed(parent_slot);
         let outcome = replay_slot(
             slot,
             parent_slot,
@@ -3147,7 +3166,19 @@ impl ReplayHarness {
             0,
         )
         .map_err(|error| error.to_string())?;
-        Ok((outcome.computed_hash, driver.shutdown_checkpoint(slot)))
+        reconcile_oracle(
+            slot,
+            &outcome,
+            &mut self.oracle,
+            driver,
+            &self.commitment,
+            &self.bridge,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(HarnessSlotOutcome {
+            computed_hash: outcome.computed_hash,
+            votes: outcome.votes,
+        })
     }
 }
 
@@ -3567,7 +3598,9 @@ fn collect_successful_votes(
         let tx = txs
             .get(index)
             .expect("successful transaction index must reference its entry");
-        if let Some(vote) = oracle::vote_bank_hash(tx) {
+        if tx.is_simple_vote_transaction()
+            && let Some(vote) = oracle::vote_bank_hash(tx)
+        {
             out.push(vote);
         }
     }
@@ -4196,6 +4229,10 @@ fn emit_log(
     counter!(BANKHASH_RECONCILED).absolute(ostats.matched.saturating_add(ostats.mismatched));
     counter!(BANKHASH_COMPUTED_UNRECONCILED).absolute(ostats.computed_unreconciled);
     gauge!(BANKHASH_PENDING).set(oracle.pending() as f64);
+    gauge!(crate::metrics::BANKHASH_COMPUTED_PENDING).set(oracle.computed_pending() as f64);
+    gauge!(crate::metrics::BANKHASH_CONFIRMED_CLUSTER_PENDING)
+        .set(oracle.confirmed_cluster_pending() as f64);
+    gauge!(crate::metrics::BANKHASH_ORACLE_FLOOR).set(oracle.floor() as f64);
     gauge!(BANKHASH_OLDEST_UNRECONCILED).set(oracle.oldest_unreconciled().unwrap_or(0) as f64);
     gauge!(OVERLAY_HOT_ACCOUNTS).set(driver.store.hot_len() as f64);
     gauge!(OVERLAY_FLUSH_BACKLOG).set(driver.store.flush_backlog() as f64);
@@ -4267,6 +4304,9 @@ fn emit_log(
         bankhash_mismatched = ostats.mismatched,
         bankhash_cluster_only = ostats.cluster_only,
         bankhash_pending = oracle.pending(),
+        bankhash_computed_pending = oracle.computed_pending(),
+        bankhash_confirmed_cluster_pending = oracle.confirmed_cluster_pending(),
+        oracle_floor = oracle.floor(),
         bankhash_computed = ostats.computed,
         bankhash_reconciled = ostats.matched.saturating_add(ostats.mismatched),
         bankhash_computed_unreconciled = ostats.computed_unreconciled,
@@ -4315,6 +4355,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use bm_store::{AccountWrite, AccountsStore};
+    use solana_account::{AccountSharedData, ReadableAccount};
     use solana_clock::Clock;
     use solana_epoch_schedule::EpochSchedule;
     use solana_instruction::Instruction;
@@ -4346,6 +4387,13 @@ mod tests {
     }
 
     fn replay_test_driver() -> (ReplayDriver, OverlayFlushWorker, std::path::PathBuf, Hash) {
+        replay_test_driver_with_accounts(&[], 1)
+    }
+
+    fn replay_test_driver_with_accounts(
+        accounts: &[(Pubkey, AccountSharedData)],
+        hashes_per_tick: u64,
+    ) -> (ReplayDriver, OverlayFlushWorker, std::path::PathBuf, Hash) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
 
         let nanos = SystemTime::now()
@@ -4387,6 +4435,24 @@ mod tests {
             None,
         )
         .unwrap();
+        let writes: Vec<_> = accounts
+            .iter()
+            .map(|(pubkey, account)| AccountWrite {
+                pubkey: *pubkey,
+                lamports: account.lamports(),
+                rent_epoch: account.rent_epoch(),
+                owner: *account.owner(),
+                executable: account.executable(),
+                data: account.data(),
+            })
+            .collect();
+        base.commit_slot(1, &writes, &[], None).unwrap();
+        let capitalization = accounts
+            .iter()
+            .map(|(_, account)| account.lamports())
+            .sum::<u64>()
+            + rent.minimum_balance(rent_data.len()).max(1)
+            + rent.minimum_balance(recent_blockhashes_data.len()).max(1);
         let (overlay, worker) = OverlayStore::spawn(base, 0);
 
         let accounts_lt_hash = [0u16; 1024];
@@ -4417,7 +4483,7 @@ mod tests {
                     vec![bm_shred::EpochStakeRecord {
                         vote_pubkey: bank_vote_pubkey,
                         stake: 11,
-                        authorized_voter: Pubkey::new_from_array([8; 32]),
+                        authorized_voter: Keypair::new_from_array([8; 32]).pubkey(),
                     }],
                 )
                 .unwrap(),
@@ -4454,10 +4520,10 @@ mod tests {
                 last_blockhash,
                 ns_per_slot: 400_000_000,
                 ticks_per_slot: 1,
-                hashes_per_tick: Some(1),
+                hashes_per_tick: Some(hashes_per_tick),
                 epoch_stakes: HashMap::from([(bank_vote_pubkey, (11, ()))]),
                 leaders: Arc::new(HashMap::new()),
-                capitalization: 0,
+                capitalization,
                 block_height: 0,
                 inflation: solana_inflation::Inflation::default(),
                 slots_per_year: 1.0,
@@ -4631,6 +4697,266 @@ mod tests {
         drop(driver);
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn executed_vote_funnel_matches_pinned_selection() {
+        let (driver, worker, dir, blockhash) = replay_test_driver();
+        let node = Keypair::new();
+        let vote = Keypair::new();
+        let authorized = Keypair::new();
+        let bank_hash = driver.chain_head().1;
+        let simple = solana_vote::vote_transaction::new_tower_sync_transaction(
+            solana_vote_program::vote_state::TowerSync::new_from_slot(1, bank_hash),
+            blockhash,
+            &node,
+            &vote,
+            &authorized,
+            None,
+        );
+        let mut multiple_instructions = simple.clone();
+        multiple_instructions
+            .message
+            .instructions
+            .push(simple.message.instructions[0].clone());
+        multiple_instructions.sign(&[&node, &authorized], blockhash);
+        let versioned = VersionedTransaction::try_new(
+            VersionedMessage::V0(v0::Message {
+                header: simple.message.header,
+                account_keys: simple.message.account_keys.clone(),
+                recent_blockhash: blockhash,
+                instructions: simple.message.instructions.clone(),
+                address_table_lookups: Vec::new(),
+            }),
+            &[&node, &authorized],
+        )
+        .unwrap();
+        let txs: Vec<_> = [
+            VersionedTransaction::from(simple),
+            multiple_instructions.into(),
+            versioned,
+        ]
+        .into_iter()
+        .map(|tx| {
+            ReplayTransaction::try_from(
+                static_transaction(tx, false).unwrap(),
+                driver.address_loader(1),
+                &HashSet::new(),
+            )
+            .unwrap()
+        })
+        .collect();
+        assert!(txs.iter().all(|tx| oracle::vote_bank_hash(tx).is_some()));
+        assert_eq!(
+            txs.iter()
+                .map(|tx| tx.is_simple_vote_transaction())
+                .collect::<Vec<_>>(),
+            [true, false, false]
+        );
+
+        // Model the successful-index summary from execute_entry. Pinned Agave
+        // bank_utils::find_and_send_votes also requires the simple-vote flag;
+        // parseable non-simple votes must not leak through the summary filter.
+        let mut exec = driver
+            .execute_entry(&driver.slot_exec_env(), 1, &[])
+            .unwrap();
+        exec.successful_tx_indices = vec![0, 1, 2];
+        let mut harvested = Vec::new();
+        collect_successful_votes(&txs, &exec, &mut harvested);
+        assert_eq!(harvested, [(vote.pubkey(), 1, bank_hash)]);
+        exec.successful_tx_indices = vec![1, 2];
+        harvested.clear();
+        collect_successful_votes(&txs, &exec, &mut harvested);
+        assert!(
+            harvested.is_empty(),
+            "unsuccessful simple vote must not count"
+        );
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn real_vote_execution_distinguishes_hash_mismatch_and_missing_payer() {
+        use solana_vote_program::vote_state::{
+            BLS_PUBLIC_KEY_COMPRESSED_SIZE, TowerSync, VoteStateV4,
+            create_v4_account_with_authorized,
+        };
+
+        for (valid_hash, funded, verdict, error) in [
+            (true, true, "successful", "none"),
+            (false, true, "executed_failed", "SlotHashMismatch"),
+            (true, false, "unprocessed", "AccountNotFound"),
+        ] {
+            let payer = Keypair::new_from_array([6; 32]);
+            let authorized = Keypair::new_from_array([8; 32]);
+            let vote_pubkey = Pubkey::new_from_array([7; 32]);
+            let vote_account = create_v4_account_with_authorized(
+                &payer.pubkey(),
+                &authorized.pubkey(),
+                [7; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+                &payer.pubkey(),
+                0,
+                &vote_pubkey,
+                0,
+                &payer.pubkey(),
+                Rent::default().minimum_balance(VoteStateV4::size_of()) + 1_000_000_000,
+            );
+            let mut accounts = vec![
+                (vote_pubkey, vote_account.clone()),
+                (
+                    solana_sdk_ids::vote::id(),
+                    solana_account::Account {
+                        lamports: 1,
+                        data: b"solana_vote_program".to_vec(),
+                        owner: solana_sdk_ids::native_loader::id(),
+                        executable: true,
+                        rent_epoch: 0,
+                    }
+                    .into(),
+                ),
+            ];
+            if funded {
+                accounts.push((
+                    payer.pubkey(),
+                    AccountSharedData::new(1_000_000_000, 0, &solana_sdk_ids::system_program::id()),
+                ));
+            }
+            let (driver, worker, dir, blockhash) = replay_test_driver_with_accounts(&accounts, 2);
+            let bank_hash = driver.chain_head().1;
+            let attested = if valid_hash {
+                bank_hash
+            } else {
+                Hash::new_from_array([99; 32])
+            };
+            assert!(valid_hash || attested != bank_hash);
+            let tx = Transaction::new_signed_with_payer(
+                &[solana_vote_program::vote_instruction::tower_sync(
+                    &vote_pubkey,
+                    &authorized.pubkey(),
+                    TowerSync::new_from_slot(1, attested),
+                )],
+                Some(&payer.pubkey()),
+                &[&payer, &authorized],
+                blockhash,
+            );
+            let entry = Entry::new(&blockhash, 1, vec![tx]);
+            let tick = Entry::new(&entry.hash, 1, vec![]);
+            let last_blockhash = tick.hash;
+            let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let mut oracle = initialize_oracle(&driver, None).unwrap();
+            driver.prepare_slot(2, 1).unwrap();
+            let (txs, signatures) = sanitize_entry(
+                &entry,
+                &driver.address_loader(2),
+                &driver.sanitize_params(),
+                &pool,
+                &driver,
+            )
+            .unwrap();
+            let (ticks_per_slot, hashes_per_tick) = driver.tick_params(2);
+            verify_block(
+                2,
+                1,
+                &[entry, tick],
+                &blockhash,
+                ticks_per_slot,
+                hashes_per_tick,
+                &[signatures],
+                &pool,
+            )
+            .unwrap();
+
+            // Execute the actual dataflow handler with a recorder scoped to that
+            // thread. No global recorder and no injected successful indices.
+            let collector = bm_metrics::Collector::default();
+            let env = driver.slot_exec_env();
+            let done = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        ::metrics::with_local_recorder(&collector, || {
+                            execute_and_commit_entry(&driver, &env, 2, &txs)
+                        })
+                    })
+                    .join()
+                    .unwrap()
+                    .unwrap()
+            });
+            let metrics = collector.render();
+            assert!(metrics.contains(&format!(
+                "bm_replay_vote_candidates_total{{mode=\"canonical\",verdict=\"{verdict}\",error=\"{error}\"}} 1"
+            )), "{metrics}");
+            assert_eq!(
+                metrics.matches("bm_replay_vote_candidates_total{").count(),
+                1
+            );
+            let computed_hash = driver.finalize_slot(2, 1, last_blockhash, &pool).unwrap();
+            let outcome = SlotOutcome {
+                entry_count: 2,
+                tx_count: 1,
+                profile: SlotProfile::default(),
+                computed_hash,
+                blockhash: last_blockhash,
+                votes: done.votes,
+                dag_job: None,
+            };
+            let successful = valid_hash && funded;
+            assert_eq!(
+                outcome.votes,
+                if successful {
+                    vec![(vote_pubkey, 1, bank_hash)]
+                } else {
+                    vec![]
+                }
+            );
+            let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+            reconcile_oracle(
+                2,
+                &outcome,
+                &mut oracle,
+                &driver,
+                &commitment,
+                &Bridge::new(),
+            )
+            .unwrap();
+            assert_eq!(oracle.stats().computed, 2);
+            assert_eq!(oracle.stats().matched, u64::from(successful));
+            assert_eq!(
+                oracle.stats().mismatched,
+                0,
+                "failed execution must not fabricate an oracle mismatch"
+            );
+            assert_eq!(oracle.pending(), if successful { 1 } else { 2 });
+
+            driver.promote_scratch(2).unwrap();
+            driver.set_applied_root(2);
+            driver.seal_slot(2).unwrap();
+            driver.set_slot(2);
+            let base = driver.store.base().clone();
+            drop(driver);
+            worker.join().unwrap();
+            let payer_after = base.get(&payer.pubkey()).unwrap();
+            assert_eq!(
+                payer_after.as_ref().map(|account| account.lamports),
+                funded.then_some(1_000_000_000 - 10_000)
+            );
+            let vote_after = base.get(&vote_pubkey).unwrap().unwrap();
+            if successful {
+                assert_ne!(
+                    vote_after.data,
+                    vote_account.data(),
+                    "successful vote updates its state"
+                );
+            } else {
+                assert_eq!(
+                    vote_after.data,
+                    vote_account.data(),
+                    "failed vote keeps its old state"
+                );
+            }
+            drop(base);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -4902,11 +5228,8 @@ mod tests {
         let commitment = Mutex::new(CommitmentTracker::new(driver.current_slot(), catalog));
         let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
         let (head_slot, head_hash) = driver.chain_head();
-        let mut shadow = crate::shadow::ShadowSelector::new(
-            head_slot,
-            head_hash,
-            driver.epoch_schedule(),
-        );
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
         let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
         let draining = Arc::new(AtomicBool::new(false));
         assert_eq!(
@@ -4952,11 +5275,8 @@ mod tests {
         let commitment = Mutex::new(CommitmentTracker::new(driver.current_slot(), catalog));
         let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
         let (head_slot, head_hash) = driver.chain_head();
-        let mut shadow = crate::shadow::ShadowSelector::new(
-            head_slot,
-            head_hash,
-            driver.epoch_schedule(),
-        );
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
         let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
         let draining = Arc::new(AtomicBool::new(false));
         assert_eq!(
@@ -5244,16 +5564,14 @@ mod tests {
         ));
         let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
         let (head_slot, head_hash) = driver.chain_head();
-        let mut shadow = crate::shadow::ShadowSelector::new(
-            head_slot,
-            head_hash,
-            driver.epoch_schedule(),
-        );
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
         let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
 
         // Commit slots 2 and 3 (execute → promote; NO seal at commit).
         let owner = Pubkey::new_from_array([9; 32]);
         let account = || solana_account::AccountSharedData::new(7, 5, &owner);
+        driver.prepare_slot(2, 1).unwrap();
         driver
             .apply_writes(2, vec![(Pubkey::new_from_array([2; 32]), account())], None)
             .unwrap();
@@ -5262,6 +5580,7 @@ mod tests {
             .unwrap();
         driver.promote_scratch(2).unwrap();
         driver.set_slot(2);
+        driver.prepare_slot(3, 2).unwrap();
         driver
             .apply_writes(3, vec![(Pubkey::new_from_array([3; 32]), account())], None)
             .unwrap();
@@ -5278,10 +5597,7 @@ mod tests {
 
         // A supermajority root at 2: applied in order, Rooted + account
         // batch published, the chain retires the entry-less range.
-        commitment
-            .lock()
-            .unwrap()
-            .observe_root(voter, Some(2), 3);
+        commitment.lock().unwrap().observe_root(voter, Some(2), 3);
         apply_cluster_roots(
             &driver,
             &bridge,
@@ -5302,10 +5618,7 @@ mod tests {
         );
 
         // The root advances to 3: the remaining unsealed slot applies.
-        commitment
-            .lock()
-            .unwrap()
-            .observe_root(voter, Some(3), 3);
+        commitment.lock().unwrap().observe_root(voter, Some(3), 3);
         apply_cluster_roots(
             &driver,
             &bridge,
@@ -5337,11 +5650,8 @@ mod tests {
         // A single-epoch catalog (the driver fixture's default schedule has
         // warmup epochs, so a far slot would land in an unpublished epoch).
         let voter = Pubkey::new_from_array([7; 32]);
-        let catalog = bm_shred::EpochStakeCatalog::new(EpochSchedule::custom(
-            Slot::MAX,
-            Slot::MAX,
-            false,
-        ));
+        let catalog =
+            bm_shred::EpochStakeCatalog::new(EpochSchedule::custom(Slot::MAX, Slot::MAX, false));
         catalog
             .publish(
                 bm_shred::EpochStakeContext::new(
@@ -5358,11 +5668,8 @@ mod tests {
         let commitment = Mutex::new(CommitmentTracker::new(driver.current_slot(), catalog));
         let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
         let (head_slot, head_hash) = driver.chain_head();
-        let mut shadow = crate::shadow::ShadowSelector::new(
-            head_slot,
-            head_hash,
-            driver.epoch_schedule(),
-        );
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
         let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
         let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
 
@@ -5370,8 +5677,13 @@ mod tests {
         let owner = Pubkey::new_from_array([9; 32]);
         let account = || solana_account::AccountSharedData::new(7, 5, &owner);
         for slot in [2u64, 3u64] {
+            driver.prepare_slot(slot, slot - 1).unwrap();
             driver
-                .apply_writes(slot, vec![(Pubkey::new_from_array([slot as u8; 32]), account())], None)
+                .apply_writes(
+                    slot,
+                    vec![(Pubkey::new_from_array([slot as u8; 32]), account())],
+                    None,
+                )
                 .unwrap();
             driver
                 .finalize_slot(slot, slot - 1, Hash::new_unique(), &pool)
@@ -5423,15 +5735,13 @@ mod tests {
         ));
         let mut confirmed_chain = crate::confirmed::ConfirmedChain::new();
         let (head_slot, head_hash) = driver.chain_head();
-        let mut shadow = crate::shadow::ShadowSelector::new(
-            head_slot,
-            head_hash,
-            driver.epoch_schedule(),
-        );
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(head_slot, head_hash, driver.epoch_schedule());
         let mut shadow_tower = crate::shadow::ShadowTower::new(head_slot);
 
         let owner = Pubkey::new_from_array([9; 32]);
         let account = solana_account::AccountSharedData::new(7, 5, &owner);
+        driver.prepare_slot(2, 1).unwrap();
         driver
             .apply_writes(2, vec![(Pubkey::new_from_array([2; 32]), account)], None)
             .unwrap();
@@ -5463,7 +5773,10 @@ mod tests {
             &mut shadow_tower,
         )
         .unwrap_err();
-        assert!(matches!(error, ReplayFeedError::RootViolation { slot: 2, .. }));
+        assert!(matches!(
+            error,
+            ReplayFeedError::RootViolation { slot: 2, .. }
+        ));
         assert_eq!(driver.applied_root(), 1, "durability held");
         assert_eq!(driver.store.flush_backlog(), 0, "nothing sealed");
         drop(driver);
@@ -5472,7 +5785,8 @@ mod tests {
     }
 
     #[test]
-    fn publish_commit_updates_view_then_emits_committed_and_rooted() {        let (driver, _worker, _dir, _last) = replay_test_driver();
+    fn publish_commit_updates_view_then_emits_committed_and_rooted() {
+        let (driver, _worker, _dir, _last) = replay_test_driver();
         let bridge = bridge_for_tests();
         let outcome = SlotOutcome {
             entry_count: 1,
@@ -5556,9 +5870,11 @@ mod tests {
         // Phase 5: account updates ride ROOT application (the durable
         // path), not the commit — a commit alone must publish nothing to
         // the accounts hub.
-        assert!(accounts_sub
-            .recv_timeout(Duration::from_millis(50))
-            .is_err());
+        assert!(
+            accounts_sub
+                .recv_timeout(Duration::from_millis(50))
+                .is_err()
+        );
         publish_rooted(&bridge, 2, &driver);
 
         // The account batch is observable alongside the slot events; the

@@ -70,20 +70,18 @@ impl StoreAddressLoader {
     ) -> Result<(), AddressLoaderError> {
         // Scratch-first: a table written earlier this slot (created, extended,
         // deactivated) shadows the committed view for later transactions'
-        // address loads. Fall through to the overlay (with location for the
-        // diagnostics) on a miss.
+        // address loads. Scratch owns fallback: a private delete must not
+        // trigger a second lookup that resurrects the shared account.
         let (account, location): (Option<OverlayAccount>, OverlayAccountLocation) =
-            if let Some(scratch) = &self.scratch
-                && let Some(account) = scratch
-                    .get(&lookup.account_key, self.current_slot)
+            if let Some(scratch) = &self.scratch {
+                scratch
+                    .get_with_location(&lookup.account_key, self.current_slot)
                     .unwrap_or_else(|e| {
                         panic!(
                             "fatal store error loading ALT {} from scratch: {e}",
                             lookup.account_key
                         )
                     })
-            {
-                (Some(account), OverlayAccountLocation::Scratch)
             } else {
                 // A StoreError is FATAL — masking it as `LookupTableAccountNotFound`
                 // would drop real ALT addresses and diverge; a genuinely absent table
@@ -430,6 +428,56 @@ mod tests {
             writable_indexes: writable,
             readonly_indexes: readonly,
         }
+    }
+
+    #[test]
+    fn scratch_deletes_do_not_resurrect_shared_tables() {
+        use solana_account::WritableAccount;
+        let key = Pubkey::new_unique();
+        let address = Pubkey::new_unique();
+        let (loader, dir, overlay) = loader_with(
+            key,
+            address_lookup_table::id(),
+            table_bytes(LookupTableMeta::default(), vec![address]),
+        );
+        let original = overlay.get(&key).unwrap().unwrap().account;
+        for explicit_delete in [false, true] {
+            let scratch = Arc::new(crate::observer::SpeculativeScratch::for_slot(
+                overlay.clone(),
+                CURRENT_SLOT,
+            ));
+            // A miss is read-through with its real provenance, not Scratch.
+            assert_eq!(
+                scratch.get_with_location(&key, CURRENT_SLOT).unwrap().1,
+                OverlayAccountLocation::Delta
+            );
+            let private_loader = loader.clone().with_scratch(scratch.clone());
+            if explicit_delete {
+                scratch.stage_delete(key);
+            } else {
+                let mut closed = original.clone();
+                closed.set_lamports(0); // leave decodable stale ALT bytes
+                scratch.stage_write(key, closed);
+            }
+            assert_eq!(
+                private_loader
+                    .clone()
+                    .load_addresses(&[lookup_for(key, vec![0], vec![])]),
+                Err(AddressLoaderError::LookupTableAccountNotFound)
+            );
+            assert!(overlay.get(&key).unwrap().is_some());
+            scratch.stage_write(key, original.clone());
+            assert_eq!(
+                private_loader
+                    .load_addresses(&[lookup_for(key, vec![0], vec![])])
+                    .unwrap()
+                    .writable,
+                vec![address]
+            );
+        }
+        drop(loader);
+        drop(overlay);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

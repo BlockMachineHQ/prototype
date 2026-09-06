@@ -146,11 +146,16 @@ pub const ALT_TX_NOT_PROCESSED: &str = "bm_replay_alt_tx_notprocessed_total";
 pub const CORE_BPF_MIGRATION_FAILED: &str = "bm_replay_core_bpf_migration_failed_total";
 
 // ---- vote oracle (bank-hash reconciliation) ----
+pub const REPLAY_VOTE_CANDIDATES: &str = "bm_replay_vote_candidates_total";
+pub const BANKHASH_ORACLE_INTAKE: &str = "bm_bankhash_oracle_intake_total";
 pub const BANKHASH_MATCHED: &str = "bm_bankhash_matched_total";
 pub const BANKHASH_MISMATCHED: &str = "bm_bankhash_mismatched_total";
 pub const BANKHASH_CLUSTER_ONLY: &str = "bm_bankhash_cluster_only_total";
 pub const BANKHASH_DISAGREEMENTS: &str = "bm_bankhash_cluster_disagreements_total";
 pub const BANKHASH_PENDING: &str = "bm_bankhash_pending";
+pub const BANKHASH_COMPUTED_PENDING: &str = "bm_bankhash_computed_pending";
+pub const BANKHASH_CONFIRMED_CLUSTER_PENDING: &str = "bm_bankhash_confirmed_cluster_pending";
+pub const BANKHASH_ORACLE_FLOOR: &str = "bm_bankhash_oracle_floor_slot";
 pub const BANKHASH_COMPUTED: &str = "bm_bankhash_computed_total";
 pub const BANKHASH_RECONCILED: &str = "bm_bankhash_reconciled_total";
 pub const BANKHASH_COMPUTED_UNRECONCILED: &str = "bm_bankhash_computed_unreconciled_total";
@@ -558,6 +563,20 @@ pub fn describe() {
         "1 when the replay feed declared a fatal halt, labeled by reason (bank_hash_mismatch, svm_panic, ambiguous_parent, ...); absent otherwise"
     );
     describe_counter!(
+        REPLAY_VOTE_CANDIDATES,
+        "Simple-vote-shaped transactions reaching SVM results (not parsed oracle votes); \
+         mode=canonical/speculative, verdict=successful/unprocessed/fees_only/executed_failed, \
+         error=none/AccountNotFound/BlockhashNotFound/SlotHashMismatch/other. Sum verdicts for \
+         candidates; speculative outcomes do not establish canonical oracle starvation"
+    );
+    describe_counter!(
+        BANKHASH_ORACLE_INTAKE,
+        "Oracle vote intake calls, exactly one outcome each: below_floor, already_reconciled, \
+         unknown_epoch, zero_stake (first-seen voter/hash, still tallied), duplicate_voter_hash, \
+         weighted_addition (non-crossing), or duplicate_threshold_crossing (bm-local 52%, not \
+         Solana confirmed). Process-local counters, not restored from checkpoints"
+    );
+    describe_counter!(
         BANKHASH_MATCHED,
         "Bank hashes reconciled against cluster votes"
     );
@@ -576,6 +595,18 @@ pub fn describe() {
     describe_gauge!(
         BANKHASH_PENDING,
         "Slots awaiting their computed/cluster counterpart. ~1 in steady state is HEALTHY: the freshest computed slot whose >=52% confirming votes (carried in later blocks) have not been replayed yet; it reconciles a beat later. Concerning only if it grows unbounded (votes never arriving) or sits at 0 during replay (oracle inert)"
+    );
+    describe_gauge!(
+        BANKHASH_COMPUTED_PENDING,
+        "Computed bank hashes awaiting a duplicate-confirmed cluster counterpart; computed side of bm_bankhash_pending"
+    );
+    describe_gauge!(
+        BANKHASH_CONFIRMED_CLUSTER_PENDING,
+        "Duplicate-confirmed cluster hashes awaiting a computed counterpart; cluster side of bm_bankhash_pending, excludes partial tallies"
+    );
+    describe_gauge!(
+        BANKHASH_ORACLE_FLOOR,
+        "Lowest slot still eligible for oracle intake and exact reconciliation"
     );
     describe_counter!(
         BANKHASH_COMPUTED,

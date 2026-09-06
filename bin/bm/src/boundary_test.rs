@@ -10,13 +10,21 @@
 //!
 //! - Run A replays slots 41..=97 straight through both boundaries
 //!   (64: epoch 1→2, 96: epoch 2→3) with no restart.
-//! - Run B clean-restarts twice: immediately after sealing boundary slot 64
+//! - Run B clean-restarts three times: immediately after sealing boundary slot 64
 //!   (partitioned rewards ACTIVE and undistributed — exercising
-//!   `restore_partitioned_rewards_if_active`) and mid-epoch at slot 80
+//!   `restore_partitioned_rewards_if_active`) and mid-epoch at slots 80 and 90
 //!   (rewards inactive — the plain resume). Each restart drops every handle,
 //!   joins the overlay flush worker, publishes the final shutdown checkpoint,
 //!   reopens the store, and re-runs `init_replay` +
 //!   `attach_epoch_source` — the exact code `main` runs on a warm resume.
+//!
+//! Run A records the signed transaction stream using its completed BANK hashes;
+//! run B consumes those exact entries, never signs votes off its own hashes.
+//! Staggered votes leave partial oracle tallies at every restart. The harness
+//! retains and restores the live oracle and compares reconciliation per slot.
+//! A self-closing source funds a newborn wallet at slot 60; the wallet spends
+//! in a later entry of that slot and again in slot 61. All three account states
+//! are checked through promotion, flush, and each of the three restarts.
 //!
 //! The core assertion is byte-identical per-slot bank hashes across A and B
 //! (the accounts lattice hash covers every account write, so this covers SVM
@@ -103,10 +111,13 @@ const HARD_FORK_SLOT: Slot = 70;
 const LAST_SLOT: Slot = 97; // one slot past the second boundary
 /// Restart points for run B: right after the boundary slot seals (rewards
 /// Active, distribution pending) and mid-epoch (rewards Inactive).
-const RESTARTS: [Slot; 2] = [BOUNDARY_1, 80];
+const RESTARTS: [Slot; 3] = [BOUNDARY_1, 80, 90];
 const TICKS_PER_SLOT: u64 = 1;
 const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 const SOL: u64 = 1_000_000_000;
+const BIRTH_SLOT: Slot = 60;
+const BIRTH_BALANCE: u64 = 2 * SOL;
+const BIRTH_SPEND: u64 = 10_000_000;
 
 struct Validator {
     node: Keypair,
@@ -128,8 +139,6 @@ struct Fixture {
     orphan_pubkey: Pubkey,
     orphan_stake_account: AccountSharedData,
     manifest: ManifestSeed,
-    /// slot → entries (prebuilt PoH chain from the manifest last_blockhash).
-    entries: BTreeMap<Slot, Vec<Entry>>,
 }
 
 fn account(lamports: u64, data: Vec<u8>, owner: Pubkey, executable: bool) -> AccountSharedData {
@@ -148,6 +157,14 @@ fn invalid_block_revenue_collector() -> Pubkey {
 
 fn transfer_sink() -> Pubkey {
     Pubkey::new_from_array([98; 32])
+}
+
+fn birth_keys() -> (Keypair, Keypair, Pubkey) {
+    (
+        Keypair::new_from_array([210; 32]),
+        Keypair::new_from_array([211; 32]),
+        Pubkey::new_from_array([212; 32]),
+    )
 }
 
 fn make_validator(delegated: u64, commission: u8) -> Validator {
@@ -594,6 +611,31 @@ fn base_accounts(
         ),
         (transfer_sink(), account(SOL, Vec::new(), system, false)),
     ];
+    let (source, _newborn, recipient) = birth_keys();
+    accounts.extend([
+        (
+            source.pubkey(),
+            account(BIRTH_BALANCE, Vec::new(), system, false),
+        ),
+        (recipient, account(SOL, Vec::new(), system, false)),
+    ]);
+    // Bank::add_builtin_account creates these alongside the cached builtins.
+    // The SVM still loads each invoked program account before execution.
+    for (program_id, name) in [
+        (system, "solana_system_program"),
+        (solana_sdk_ids::vote::id(), "solana_vote_program"),
+    ] {
+        accounts.push((
+            program_id,
+            AccountSharedData::from(Account {
+                lamports: 1,
+                data: name.as_bytes().to_vec(),
+                owner: solana_sdk_ids::native_loader::id(),
+                executable: true,
+                rent_epoch: 0,
+            }),
+        ));
+    }
     // Real FEATURE_NAMES gate accounts, pending (`activated_at: None`) at the
     // snapshot — the boundary must stamp each and apply its class transition.
     // On-chain layout: `Feature::size_of()` = 9 bytes, a bincode `None` tag
@@ -737,69 +779,100 @@ fn build_store_dir(extract_dir: &Path, accounts: &[(Pubkey, AccountSharedData)])
     capture.finalize().unwrap();
 }
 
-/// Prebuild the whole PoH entry chain for slots 41..=LAST_SLOT, interleaving
-/// real transactions. Blockhashes (final entry hash per slot) are computed as
-/// the chain is built, so vote txs can attest the true (slot, blockhash) of
-/// their parent — exactly what a real leader does.
-fn build_entries(fixture_validators: &[Validator], payer: &Keypair) -> BTreeMap<Slot, Vec<Entry>> {
-    let mut blockhashes: BTreeMap<Slot, Hash> = BTreeMap::new();
-    blockhashes.insert(SNAPSHOT_SLOT, Hash::new_from_array([40u8; 32]));
-    let mut entries: BTreeMap<Slot, Vec<Entry>> = BTreeMap::new();
-
-    for slot in (SNAPSHOT_SLOT + 1)..=LAST_SLOT {
-        let parent_hash = blockhashes[&(slot - 1)];
-        let mut slot_entries = Vec::new();
-        let mut prev = parent_hash;
-
-        // Pre-SIMD-83, txs sharing a writable account may not share one entry
-        // (a dead block): the votes' fee payers include node0, which is also
-        // the transfer recipient — so votes and transfers land in SEPARATE
-        // entries, exactly as a real leader packs conflicting txs.
-        if slot % 5 == 0 {
-            // Each validator votes for the parent slot with its REAL blockhash.
-            let votes: Vec<Transaction> = fixture_validators
-                .iter()
-                .map(|validator| {
-                    solana_vote::vote_transaction::new_tower_sync_transaction(
-                        TowerSync::new_from_slot(slot - 1, parent_hash),
-                        parent_hash,
-                        &validator.node,
-                        &validator.vote,
-                        &validator.voter,
-                        None,
-                    )
-                })
-                .collect();
-            let entry = Entry::new(&prev, 1, votes);
-            prev = entry.hash;
-            slot_entries.push(entry);
-        }
-        if slot == 45 || slot == 70 || slot == LAST_SLOT {
-            let recipient = if slot == LAST_SLOT {
-                transfer_sink()
-            } else {
-                fixture_validators[0].node.pubkey()
+/// Only the uninterrupted reference signs entries. The first validator's 6k
+/// stake is below 52%; the second's delayed 2.5k crosses it in the next block.
+fn build_entries(slot: Slot, fixture: &Fixture, driver: &bm_replay::ReplayDriver) -> Vec<Entry> {
+    let parent_blockhash = driver.last_blockhash().expect("parent PoH blockhash");
+    let mut entries = Vec::new();
+    let votes: Vec<Transaction> = fixture
+        .validators
+        .iter()
+        .enumerate()
+        .filter_map(|(index, validator)| {
+            let delay = match index {
+                0 => 1,
+                1 => 2,
+                _ => 3,
             };
-            let ix =
-                solana_system_interface::instruction::transfer(&payer.pubkey(), &recipient, 1_000);
-            let tx = Transaction::new_signed_with_payer(
-                &[ix],
-                Some(&payer.pubkey()),
-                &[payer],
-                parent_hash,
-            );
-            let entry = Entry::new(&prev, 1, vec![tx]);
-            prev = entry.hash;
-            slot_entries.push(entry);
-        }
-        // TICKS_PER_SLOT=1 and contiguous parents: exactly one trailing tick.
-        let tick = Entry::new(&prev, 1, vec![]);
-        prev = tick.hash;
-        slot_entries.push(tick);
+            let voted_slot = slot - delay;
+            if voted_slot < SNAPSHOT_SLOT {
+                return None;
+            }
+            let bank_hash = driver
+                .bank_hash_at(voted_slot)
+                .expect("reference bank already frozen");
+            Some(solana_vote::vote_transaction::new_tower_sync_transaction(
+                TowerSync::new_from_slot(voted_slot, bank_hash),
+                parent_blockhash,
+                &validator.node,
+                &validator.vote,
+                &validator.voter,
+                None,
+            ))
+        })
+        .collect();
+    let entry = Entry::new(&parent_blockhash, 1, votes);
+    let mut prev = entry.hash;
+    entries.push(entry);
 
-        blockhashes.insert(slot, prev);
-        entries.insert(slot, slot_entries);
+    // The transfer touches a vote payer, so it belongs in a separate entry.
+    if slot == 45 || slot == 70 || slot == LAST_SLOT {
+        let recipient = if slot == LAST_SLOT {
+            transfer_sink()
+        } else {
+            fixture.validators[0].node.pubkey()
+        };
+        let ix = solana_system_interface::instruction::transfer(
+            &fixture.payer.pubkey(),
+            &recipient,
+            1_000,
+        );
+        let tx = Transaction::new_signed_with_payer(
+            &[ix],
+            Some(&fixture.payer.pubkey()),
+            &[&fixture.payer],
+            parent_blockhash,
+        );
+        let entry = Entry::new(&prev, 1, vec![tx]);
+        prev = entry.hash;
+        entries.push(entry);
     }
+    let (source, newborn, recipient) = birth_keys();
+    if slot == BIRTH_SLOT {
+        // The source pays its own fee, then drains every remaining lamport.
+        let tx = Transaction::new_signed_with_payer(
+            &[solana_system_interface::instruction::transfer(
+                &source.pubkey(),
+                &newborn.pubkey(),
+                BIRTH_BALANCE - LAMPORTS_PER_SIGNATURE,
+            )],
+            Some(&source.pubkey()),
+            &[&source],
+            parent_blockhash,
+        );
+        let entry = Entry::new(&prev, 1, vec![tx]);
+        prev = entry.hash;
+        entries.push(entry);
+    }
+    if (BIRTH_SLOT..=BIRTH_SLOT + 1).contains(&slot) {
+        // A separate entry forces the scheduler's read-after-write dependency;
+        // the next block then exercises the promoted view of the same birth.
+        let tx = Transaction::new_signed_with_payer(
+            &[solana_system_interface::instruction::transfer(
+                &newborn.pubkey(),
+                &recipient,
+                BIRTH_SPEND,
+            )],
+            Some(&newborn.pubkey()),
+            &[&newborn],
+            parent_blockhash,
+        );
+        let entry = Entry::new(&prev, 1, vec![tx]);
+        prev = entry.hash;
+        entries.push(entry);
+    }
+    // TICKS_PER_SLOT=1 and contiguous parents: exactly one trailing tick.
+    entries.push(Entry::new(&prev, 1, vec![]));
     entries
 }
 
@@ -832,26 +905,68 @@ fn build_fixture() -> Fixture {
         &payer,
     );
     manifest.capitalization = accounts.iter().map(|(_, a)| a.lamports()).sum();
-    let entries = build_entries(&validators, &payer);
     Fixture {
         validators,
         payer,
         orphan_pubkey,
         orphan_stake_account,
         manifest,
-        entries,
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OracleReport {
+    computed: u64,
+    matched: u64,
+    mismatched: u64,
+    computed_unreconciled: u64,
+    cluster_only: u64,
+    cluster_disagreements: u64,
+    pending: usize,
+    oldest: Option<Slot>,
+    frontier: Slot,
+}
+
+fn oracle_report(harness: &bm_replay::ReplayHarness) -> OracleReport {
+    let oracle = harness.oracle();
+    let stats = oracle.stats();
+    OracleReport {
+        computed: stats.computed,
+        matched: stats.matched,
+        mismatched: stats.mismatched,
+        computed_unreconciled: stats.computed_unreconciled,
+        cluster_only: stats.cluster_only,
+        cluster_disagreements: stats.cluster_disagreements,
+        pending: oracle.pending(),
+        oldest: oracle.oldest_unreconciled(),
+        frontier: oracle.reconciled_frontier(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SlotReport {
+    hash: Hash,
+    votes: Vec<(Pubkey, Slot, Hash)>,
+    oracle: OracleReport,
+    accounts: BTreeMap<Pubkey, Option<AccountSharedData>>,
+}
+
 struct LegReport {
-    hashes: Vec<(Slot, Hash)>,
+    slots: BTreeMap<Slot, SlotReport>,
+    entries: BTreeMap<Slot, Vec<Entry>>,
     restored_generated_epochs: Vec<Epoch>,
 }
 
 /// One process lifetime: open the store, run the PRODUCTION init + epoch-source
 /// wiring, replay `(resume, upto]` through the real feed path, then publish the
 /// one clean-shutdown checkpoint.
-fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
+fn run_leg(
+    extract_dir: &Path,
+    fixture: &Fixture,
+    upto: Slot,
+    reference: Option<&LegReport>,
+    exec_threads: usize,
+) -> LegReport {
     let store = Arc::new(
         bm_snapshot::open_store(extract_dir)
             .unwrap()
@@ -901,9 +1016,48 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
     )
     .unwrap();
 
-    let harness = bm_replay::ReplayHarness::new(2);
-    harness.validate_restored_oracle(&driver).unwrap();
-    let mut hashes = Vec::new();
+    let mut harness = bm_replay::ReplayHarness::new(&driver, exec_threads).unwrap();
+    if bank_slot > SNAPSHOT_SLOT {
+        assert_eq!(
+            oracle_report(&harness),
+            reference.unwrap().slots[&bank_slot].oracle,
+            "restore must retain cumulative accounting and the partial tail"
+        );
+        assert_eq!(harness.oracle().oldest_unreconciled(), Some(bank_slot - 1));
+    } else {
+        assert_eq!(
+            harness.oracle().stats().computed,
+            1,
+            "one trusted head seed"
+        );
+    }
+    let initial_matches = harness.oracle().stats().matched;
+    let (source, newborn, recipient) = birth_keys();
+    if bank_slot > SNAPSHOT_SLOT {
+        for key in [source.pubkey(), newborn.pubkey(), recipient] {
+            assert_eq!(
+                overlay_store.get(&key).unwrap().map(|entry| entry.account),
+                reference.unwrap().slots[&bank_slot].accounts[&key],
+                "birth state must restore before any transaction executes: {key}"
+            );
+        }
+    }
+    let mut slots = BTreeMap::new();
+    let mut recorded_entries = BTreeMap::new();
+    let account_keys: Vec<_> = base_accounts(
+        &fixture.validators,
+        &(fixture.orphan_pubkey, fixture.orphan_stake_account.clone()),
+        &fixture.payer,
+    )
+    .into_iter()
+    .map(|(key, _)| key)
+    .chain([
+        sysvar::slot_hashes::id(),
+        sysvar::slot_history::id(),
+        sysvar::epoch_rewards::id(),
+        newborn.pubkey(),
+    ])
+    .collect();
     let mut boundary_distributed: Option<u64> = None;
     let mut pre_invalid_collector_leader_lamports: Option<u64> = None;
     for slot in (bank_slot + 1)..=upto {
@@ -947,9 +1101,41 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
             );
         }
         let parent = driver.current_slot();
-        let (hash, _) = harness
-            .replay(slot, parent, fixture.entries[&slot].clone(), &driver)
+        let entries = match reference {
+            Some(reference) => reference.entries[&slot].clone(),
+            None => build_entries(slot, fixture, &driver),
+        };
+        let expected_votes: Vec<_> = fixture
+            .validators
+            .iter()
+            .enumerate()
+            .filter_map(|(index, validator)| {
+                let voted_slot = slot
+                    - match index {
+                        0 => 1,
+                        1 => 2,
+                        _ => 3,
+                    };
+                (voted_slot >= SNAPSHOT_SLOT).then(|| {
+                    (
+                        validator.vote.pubkey(),
+                        voted_slot,
+                        driver.bank_hash_at(voted_slot).unwrap(),
+                    )
+                })
+            })
+            .collect();
+        assert!(!expected_votes.is_empty());
+        recorded_entries.insert(slot, entries.clone());
+        let outcome = harness
+            .replay(slot, parent, entries, &driver)
             .unwrap_or_else(|error| panic!("slot {slot} failed to replay: {error}"));
+        let hash = outcome.computed_hash;
+        let votes = outcome.votes;
+        assert_eq!(
+            votes, expected_votes,
+            "every signed vote must execute successfully at {slot}"
+        );
         // The feed's scratch-execution order: promote the private delta
         // after replay; Phase 5 root application then advances the applied
         // root before the seal (this harness has no cluster-root feed, so
@@ -958,7 +1144,69 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
         driver.set_applied_root(slot);
         driver.seal_slot(slot).unwrap();
         driver.set_slot(slot);
-        hashes.push((slot, hash));
+        let oracle = oracle_report(&harness);
+        assert_eq!(oracle.computed, slot - SNAPSHOT_SLOT + 1);
+        assert_eq!(oracle.matched, slot.saturating_sub(SNAPSHOT_SLOT + 1));
+        assert_eq!(oracle.mismatched, 0);
+        assert_eq!(oracle.computed_unreconciled, 0);
+        assert_eq!(oracle.cluster_only, 0);
+        assert_eq!(
+            oracle.pending, 2,
+            "current head and partially attested parent"
+        );
+        assert_eq!(oracle.oldest, Some(slot - 1));
+        assert_eq!(oracle.computed, oracle.matched + oracle.pending as u64);
+        let report = SlotReport {
+            hash,
+            votes,
+            oracle,
+            accounts: account_keys
+                .iter()
+                .map(|key| {
+                    (
+                        *key,
+                        overlay_store.get(key).unwrap().map(|entry| entry.account),
+                    )
+                })
+                .collect(),
+        };
+        if slot >= BIRTH_SLOT {
+            let spends = if slot == BIRTH_SLOT { 1 } else { 2 };
+            assert_eq!(
+                report.accounts[&source.pubkey()],
+                None,
+                "drained source must close"
+            );
+            assert_eq!(
+                report.accounts[&newborn.pubkey()],
+                Some(account(
+                    BIRTH_BALANCE - (1 + spends) * LAMPORTS_PER_SIGNATURE - spends * BIRTH_SPEND,
+                    Vec::new(),
+                    solana_sdk_ids::system_program::id(),
+                    false,
+                )),
+                "newborn must fund its own dependent spends and fees"
+            );
+            assert_eq!(
+                report.accounts[&recipient],
+                Some(account(
+                    SOL + spends * BIRTH_SPEND,
+                    Vec::new(),
+                    solana_sdk_ids::system_program::id(),
+                    false
+                )),
+                "both dependent spends must actually execute"
+            );
+        } else {
+            assert_eq!(report.accounts[&newborn.pubkey()], None);
+        }
+        if let Some(reference) = reference {
+            assert_eq!(
+                report, reference.slots[&slot],
+                "fresh/resume divergence at {slot}"
+            );
+        }
+        slots.insert(slot, report);
 
         if slot == BOUNDARY_1 {
             // The generic feature-activation write (agave bank.rs:5592-5603):
@@ -1275,13 +1523,19 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
                 .sum();
             assert_eq!(
                 Some(leader_lamports),
-                pre_invalid_collector_leader_lamports.map(|pre| pre + LAMPORTS_PER_SIGNATURE / 2),
-                "legacy fee split: {} fee, 50% burned, half credited to the slot-97 leader",
-                LAMPORTS_PER_SIGNATURE
+                pre_invalid_collector_leader_lamports.map(|pre| {
+                    let vote_fees = fixture.validators.len() as u64 * 2 * LAMPORTS_PER_SIGNATURE;
+                    pre - vote_fees + (vote_fees + LAMPORTS_PER_SIGNATURE) / 2
+                }),
+                "vote payers pay two signatures each; half of all base fees reaches the leader"
             );
         }
     }
 
+    assert!(
+        harness.oracle().stats().matched > initial_matches,
+        "every generation adds matches"
+    );
     driver
         .checkpoint_on_shutdown(upto, harness.shutdown_checkpoint(&driver))
         .unwrap();
@@ -1292,10 +1546,15 @@ fn run_leg(extract_dir: &Path, fixture: &Fixture, upto: Slot) -> LegReport {
     drop(overlay_store);
     overlay_flush.join().unwrap();
     store.persist_on_shutdown().unwrap();
+    for (key, expected) in &slots[&upto].accounts {
+        let durable = store.get(key).unwrap().map(crate::account_from_view);
+        assert_eq!(&durable, expected, "folded account must be durable: {key}");
+    }
     drop(store);
 
     LegReport {
-        hashes,
+        slots,
+        entries: recorded_entries,
         restored_generated_epochs,
     }
 }
@@ -1314,8 +1573,8 @@ fn integrated_boundary_replay_restart_is_deterministic() {
             &fixture.payer,
         ),
     );
-    let run_a = run_leg(dir_a.path(), &fixture, LAST_SLOT);
-    assert_eq!(run_a.hashes.len() as u64, LAST_SLOT - SNAPSHOT_SLOT);
+    let run_a = run_leg(dir_a.path(), &fixture, LAST_SLOT, None, 1);
+    assert_eq!(run_a.slots.len() as u64, LAST_SLOT - SNAPSHOT_SLOT);
     assert!(run_a.restored_generated_epochs.is_empty());
 
     // Run B: identical fixture, restarted after the boundary slot (rewards
@@ -1329,40 +1588,28 @@ fn integrated_boundary_replay_restart_is_deterministic() {
             &fixture.payer,
         ),
     );
-    let mut run_b: Vec<(Slot, Hash)> = Vec::new();
-    let mut resume_reports: Vec<LegReport> = Vec::new();
+    let mut run_b = BTreeMap::new();
     let mut from = SNAPSHOT_SLOT;
     for stop in RESTARTS.iter().copied().chain([LAST_SLOT]) {
-        let report = run_leg(dir_b.path(), &fixture, stop);
-        assert_eq!(report.hashes.first().map(|(s, _)| *s), Some(from + 1));
-        run_b.extend(report.hashes.iter().copied());
-        resume_reports.push(report);
+        let report = run_leg(dir_b.path(), &fixture, stop, Some(&run_a), 2);
+        assert_eq!(report.slots.keys().next().copied(), Some(from + 1));
+        if from > SNAPSHOT_SLOT {
+            assert_eq!(report.restored_generated_epochs, vec![3]);
+        }
+        for (slot, entries) in &report.entries {
+            assert_eq!(
+                entries, &run_a.entries[slot],
+                "identical signed input stream"
+            );
+        }
+        run_b.extend(report.slots);
         from = stop;
     }
 
-    // Both resume legs restored the generated epoch-3 artifact from the
-    // checkpoint refs + content-addressed files (the production
-    // `load_epoch_artifacts` path) — the epoch the first boundary generated.
-    for report in &resume_reports[1..] {
-        assert_eq!(
-            report.restored_generated_epochs,
-            vec![3],
-            "resume must restore the generated epoch artifact"
-        );
-    }
-
-    // THE core assertion: byte-identical bank hashes, slot by slot. The bank
-    // hash is the accounts lattice hash (+ fees, + signature count, + parent
-    // hash), so any divergence anywhere in execution, rewards, StakeHistory,
-    // or restart restoration shows up here.
-    assert_eq!(run_a.hashes.len(), run_b.len());
-    for ((slot_a, hash_a), (slot_b, hash_b)) in run_a.hashes.iter().zip(&run_b) {
-        assert_eq!(slot_a, slot_b);
-        assert_eq!(
-            hash_a, hash_b,
-            "bank hash diverged at slot {slot_a}: straight-through {hash_a} vs restarted {hash_b}"
-        );
-    }
+    assert_eq!(
+        run_a.slots, run_b,
+        "hashes, successful votes, oracle state, and account bytes"
+    );
 
     // The durable end state carries the epoch machinery a further restart
     // needs: the resume checkpoint at the last slot with the stake-cache and
