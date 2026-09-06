@@ -32,6 +32,9 @@ prost = "=0.14.4"
 # pin resolves to that existing entry and must add no lockfile nodes.
 prost-types = "=0.14.4"
 tokio-stream = "=0.1.19"
+# Metrics facade only (subscription/delivery/eviction counters + gauges).
+# Already a workspace dep (bm-metrics's facade) — must add no lockfile nodes.
+metrics = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

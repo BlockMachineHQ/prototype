@@ -234,7 +234,20 @@ fn account_value(account: &BridgeAccount, encoding: Encoding) -> Value {
     })
 }
 
+/// Dispatch one JSON-RPC request. The single choke point for the plugin's
+/// per-request metrics (labeled by the closed [`crate::metrics::method_label`]
+/// set); the method table itself lives in [`dispatch_inner`].
 pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
+    let label = crate::metrics::method_label(&request.method);
+    ::metrics::counter!(crate::metrics::REQUESTS, "method" => label).increment(1);
+    let response = dispatch_inner(request, bridge);
+    if response.error.is_some() {
+        ::metrics::counter!(crate::metrics::ERRORS, "method" => label).increment(1);
+    }
+    response
+}
+
+fn dispatch_inner(request: Request, bridge: &Bridge) -> Response {
     let id = request.id;
     let method = request.method.as_str();
     let params = &request.params;

@@ -34,6 +34,7 @@ pub mod account_batch;
 pub mod accounts;
 pub mod event;
 pub mod hub;
+pub mod metrics;
 pub mod view;
 
 pub use crate::account_batch::{AccountBatch, AccountUpdate};
@@ -97,8 +98,8 @@ impl std::fmt::Debug for Bridge {
 impl Bridge {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            hub: BridgeHub::new(),
-            accounts_hub: BridgeHub::new(),
+            hub: BridgeHub::labeled(metrics::hub::SLOTS),
+            accounts_hub: BridgeHub::labeled(metrics::hub::ACCOUNTS),
             view: BridgeView::new(),
             write_version: AtomicU64::new(0),
             accounts: OnceLock::new(),

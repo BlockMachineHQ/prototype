@@ -40,6 +40,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use crate::account_filters::AccountFilter;
+use crate::metrics;
 use crate::proto::geyser::geyser_server::Geyser;
 use crate::proto::geyser::subscribe_update::UpdateOneof;
 use crate::proto::geyser::{
@@ -238,8 +239,10 @@ fn now_timestamp() -> prost_types::Timestamp {
 /// `recv_timeout`, hops each update through a bounded tokio mpsc, and exits
 /// when the client goes away, the bridge evicts the subscription, or either
 /// shutdown flag is set (checked on every poll timeout, bounding shutdown
-/// latency).
+/// latency). `m` hoists this forwarder's metric handles; its `Drop`
+/// decrements the live-subscription gauge on every exit path.
 fn forward_slot_events(
+    m: metrics::SlotForwarderMetrics,
     subscription: Subscription<BridgeEvent>,
     exit: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
@@ -264,8 +267,10 @@ fn forward_slot_events(
                     })),
                 };
                 if tx.blocking_send(Ok(update)).is_err() {
+                    m.client_gone();
                     return;
                 }
+                m.delivered();
             }
             Err(RecvTimeoutError::Timeout) => {
                 if exit.load(Ordering::Relaxed) || shutdown.load(Ordering::Relaxed) {
@@ -278,6 +283,7 @@ fn forward_slot_events(
                 let _ = tx.blocking_send(Err(Status::resource_exhausted(
                     "subscription evicted: bridge event backlog exceeded",
                 )));
+                m.evicted();
                 return;
             }
         }
@@ -291,6 +297,7 @@ fn forward_slot_events(
 /// delivered update — the protobuf message owns its bytes; the bridge's
 /// shared `Arc` copy is never cloned wholesale.
 fn forward_account_events(
+    m: metrics::AccountForwarderMetrics,
     subscription: bm_bridge::Subscription<bm_bridge::AccountBatch>,
     exit: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
@@ -300,6 +307,7 @@ fn forward_account_events(
     loop {
         match subscription.recv_timeout(FORWARD_POLL) {
             Ok(batch) => {
+                m.batch();
                 for update in batch.updates.iter() {
                     let matched: Vec<String> = filters
                         .iter()
@@ -328,8 +336,10 @@ fn forward_account_events(
                         })),
                     };
                     if tx.blocking_send(Ok(message)).is_err() {
+                        m.client_gone();
                         return;
                     }
+                    m.delivered();
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -341,6 +351,7 @@ fn forward_account_events(
                 let _ = tx.blocking_send(Err(Status::resource_exhausted(
                     "subscription evicted: account batch backlog exceeded",
                 )));
+                m.evicted();
                 return;
             }
         }
@@ -364,7 +375,8 @@ impl Geyser for GeyserService {
                 "subscription closed before a SubscribeRequest arrived",
             ));
         };
-        let plan = validate(&first)?;
+        let plan = validate(&first).inspect_err(|_| metrics::subscribe_outcome("refused"))?;
+        metrics::subscribe_outcome("accepted");
         // Later request messages (filter updates, in-stream pings) are
         // ignored: the plan is fixed at subscription start.
         drop(inbound);
@@ -378,7 +390,8 @@ impl Geyser for GeyserService {
             let interslot = plan.interslot;
             let tx = tx.clone();
             tokio::task::spawn_blocking(move || {
-                forward_slot_events(subscription, exit, shutdown, names, interslot, tx)
+                let m = metrics::SlotForwarderMetrics::enter();
+                forward_slot_events(m, subscription, exit, shutdown, names, interslot, tx)
             });
         }
         if plan.serves_accounts() {
@@ -392,7 +405,8 @@ impl Geyser for GeyserService {
             let shutdown = Arc::clone(&self.shutdown);
             let filters = plan.accounts;
             tokio::task::spawn_blocking(move || {
-                forward_account_events(subscription, exit, shutdown, filters, tx)
+                let m = metrics::AccountForwarderMetrics::enter();
+                forward_account_events(m, subscription, exit, shutdown, filters, tx)
             });
         }
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -416,6 +430,7 @@ impl Geyser for GeyserService {
         &self,
         request: Request<crate::proto::geyser::PingRequest>,
     ) -> Result<Response<PongResponse>, Status> {
+        metrics::unary(metrics::method::PING);
         Ok(Response::new(PongResponse {
             count: request.into_inner().count,
         }))
@@ -425,6 +440,7 @@ impl Geyser for GeyserService {
         &self,
         _request: Request<crate::proto::geyser::GetLatestBlockhashRequest>,
     ) -> Result<Response<GetLatestBlockhashResponse>, Status> {
+        metrics::unary(metrics::method::GET_LATEST_BLOCKHASH);
         let entry = self
             .bridge
             .view
@@ -441,6 +457,7 @@ impl Geyser for GeyserService {
         &self,
         _request: Request<crate::proto::geyser::GetBlockHeightRequest>,
     ) -> Result<Response<GetBlockHeightResponse>, Status> {
+        metrics::unary(metrics::method::GET_BLOCK_HEIGHT);
         Ok(Response::new(GetBlockHeightResponse {
             block_height: self.bridge.view.block_height(),
         }))
@@ -450,6 +467,7 @@ impl Geyser for GeyserService {
         &self,
         request: Request<crate::proto::geyser::GetSlotRequest>,
     ) -> Result<Response<GetSlotResponse>, Status> {
+        metrics::unary(metrics::method::GET_SLOT);
         let slot = self.slot_for(request.into_inner().commitment)?;
         Ok(Response::new(GetSlotResponse { slot }))
     }
@@ -458,6 +476,7 @@ impl Geyser for GeyserService {
         &self,
         request: Request<crate::proto::geyser::IsBlockhashValidRequest>,
     ) -> Result<Response<IsBlockhashValidResponse>, Status> {
+        metrics::unary(metrics::method::IS_BLOCKHASH_VALID);
         let request = request.into_inner();
         let decoded = bs58::decode(&request.blockhash)
             .into_vec()
@@ -484,6 +503,7 @@ impl Geyser for GeyserService {
         &self,
         _request: Request<crate::proto::geyser::GetVersionRequest>,
     ) -> Result<Response<GetVersionResponse>, Status> {
+        metrics::unary(metrics::method::GET_VERSION);
         Ok(Response::new(GetVersionResponse {
             version: concat!("bm-stream ", env!("CARGO_PKG_VERSION")).to_string(),
         }))

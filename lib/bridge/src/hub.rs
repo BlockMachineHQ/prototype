@@ -19,7 +19,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 
 /// Re-exported so plugin crates can match on [`Subscription::recv_timeout`]'s
 /// error without a direct crossbeam-channel dependency.
@@ -39,6 +39,8 @@ pub const DEFAULT_CAPACITY: usize = 8192;
 #[derive(Debug)]
 pub struct BridgeHub<T> {
     subscribers: Mutex<Vec<SubscriberEntry<T>>>,
+    /// Metric `hub` label; production hubs are labeled by [`crate::Bridge::new`].
+    label: &'static str,
     _event: std::marker::PhantomData<T>,
 }
 
@@ -46,10 +48,7 @@ pub struct BridgeHub<T> {
 /// it with unset optional wiring).
 impl<T> Default for BridgeHub<T> {
     fn default() -> Self {
-        Self {
-            subscribers: Mutex::new(Vec::new()),
-            _event: std::marker::PhantomData,
-        }
+        Self::labeled(crate::metrics::hub::UNLABELED)
     }
 }
 
@@ -58,12 +57,22 @@ struct SubscriberEntry<T> {
     sender: Sender<T>,
 }
 
-impl<T: Send + Clone> BridgeHub<T> {
-    pub fn new() -> Self {
+impl<T> BridgeHub<T> {
+    /// Construct a hub whose metric emissions carry `label` as the `hub`
+    /// label (`slots` / `accounts` from [`crate::metrics::hub`]). Unbounded
+    /// over `T`: construction never moves an event.
+    pub fn labeled(label: &'static str) -> Self {
         Self {
             subscribers: Mutex::new(Vec::new()),
+            label,
             _event: std::marker::PhantomData,
         }
+    }
+}
+
+impl<T: Send + Clone> BridgeHub<T> {
+    pub fn new() -> Self {
+        Self::labeled(crate::metrics::hub::UNLABELED)
     }
 
     /// Register a subscriber with a private bounded channel of `capacity`
@@ -72,10 +81,12 @@ impl<T: Send + Clone> BridgeHub<T> {
     pub fn subscribe(&self, capacity: usize) -> Subscription<T> {
         assert!(capacity > 0, "bridge subscription capacity must be > 0");
         let (sender, receiver) = crossbeam_channel::bounded(capacity);
-        self.subscribers
-            .lock()
-            .unwrap()
-            .push(SubscriberEntry { sender });
+        let count = {
+            let mut subscribers = self.subscribers.lock().unwrap();
+            subscribers.push(SubscriberEntry { sender });
+            subscribers.len()
+        };
+        ::metrics::gauge!(crate::metrics::HUB_SUBSCRIBERS, "hub" => self.label).set(count as f64);
         Subscription { receiver }
     }
 
@@ -88,12 +99,47 @@ impl<T: Send + Clone> BridgeHub<T> {
     ///
     /// Non-blocking by construction: a full or disconnected subscriber is
     /// evicted (its receiver observes `Disconnected`) instead of delaying the
-    /// publisher.
+    /// publisher. Emits at publish cadence (slot cadence), never per
+    /// subscriber — the registry-Mutex invariant holds.
     pub fn publish(&self, event: T) {
-        self.subscribers
-            .lock()
-            .unwrap()
-            .retain(|entry| entry.sender.try_send(event.clone()).is_ok());
+        ::metrics::counter!(crate::metrics::HUB_PUBLISHES, "hub" => self.label).increment(1);
+        let mut retained = 0usize;
+        let mut evicted_backlog = 0u64;
+        let mut evicted_gone = 0u64;
+        self.subscribers.lock().unwrap().retain(|entry| {
+            match entry.sender.try_send(event.clone()) {
+                Ok(()) => {
+                    retained += 1;
+                    true
+                }
+                Err(TrySendError::Full(_)) => {
+                    evicted_backlog += 1;
+                    false
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    evicted_gone += 1;
+                    false
+                }
+            }
+        });
+        ::metrics::gauge!(crate::metrics::HUB_SUBSCRIBERS, "hub" => self.label)
+            .set(retained as f64);
+        if evicted_backlog > 0 {
+            ::metrics::counter!(
+                crate::metrics::HUB_EVICTIONS,
+                "hub" => self.label,
+                "reason" => "backlog",
+            )
+            .increment(evicted_backlog);
+        }
+        if evicted_gone > 0 {
+            ::metrics::counter!(
+                crate::metrics::HUB_EVICTIONS,
+                "hub" => self.label,
+                "reason" => "gone",
+            )
+            .increment(evicted_gone);
+        }
     }
 
     /// Current live subscriber count (diagnostics/tests; also the replay

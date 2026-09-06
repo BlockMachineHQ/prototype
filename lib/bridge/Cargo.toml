@@ -8,3 +8,6 @@ edition.workspace = true
 # overflow, never block the replay hot path). Already resolved in Cargo.lock
 # by the shred/replay stack; this workspace pin must add no lockfile nodes.
 crossbeam-channel = { workspace = true }
+# Metrics facade only (hub subscriber/eviction gauges + counters). Already a
+# workspace dep (bm-metrics's facade) — must add no lockfile nodes.
+metrics = { workspace = true }

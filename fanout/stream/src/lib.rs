@@ -40,6 +40,10 @@ mod service;
 /// future `bin/bm` wiring can use the client and update types.
 pub mod proto;
 
+/// Metric names + `describe()` for the `/metrics` surface (registered by
+/// `bin/bm` after the recorder is installed).
+pub mod metrics;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

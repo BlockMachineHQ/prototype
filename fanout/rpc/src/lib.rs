@@ -35,6 +35,10 @@ mod methods;
 mod runtime;
 mod server;
 
+/// Metric names + `describe()` for the `/metrics` surface (registered by
+/// `bin/bm` after the recorder is installed).
+pub mod metrics;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

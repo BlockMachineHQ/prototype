@@ -1154,6 +1154,7 @@ name = "bm-bridge"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "metrics",
 ]
 
 [[package]]
@@ -1223,6 +1224,7 @@ dependencies = [
  "base64 0.22.1",
  "bm-bridge",
  "bs58",
+ "metrics",
  "serde",
  "serde_json",
  "tokio",
@@ -1403,6 +1405,7 @@ dependencies = [
  "base64 0.22.1",
  "bm-bridge",
  "bs58",
+ "metrics",
  "prost 0.14.4",
  "prost-types",
  "tokio",

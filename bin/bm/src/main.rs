@@ -171,6 +171,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     bm_snapshot::metrics::describe();
     bm_shred::metrics::describe();
     bm_replay::metrics::describe();
+    bm_bridge::metrics::describe();
+    bm_plugin_rpc::metrics::describe();
+    bm_stream::metrics::describe();
     metrics::set_phase(metrics::Phase::Idle);
     // Zero every stage lane so the parallel-stage timeline shows all lanes from
     // t0 (spool/gossip overlap extract/base-index/store-open during bootstrap).
