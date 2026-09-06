@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-06 (local urgent-blocker hardening and validation).
+**Last updated:** 2026-09-06 (operator-selected A1 canary rotation).
 
 ## Current state
 
@@ -119,17 +119,49 @@ wedge (attributed, self-heals — expected at every boundary). The five
 ALT crashes are `STRAND` (blocker 1). Hosts: A1 down (fatal, dirty
 store, artifact preserved); P1 down; branch head pushed.
 
+### 2026-09-06 A1 canary rotation
+
+Candidate `30c8027` is committed and pushed. The operator selected A1 directly
+instead of P1, approving an isolated fresh canary under
+`/home/bm/.blockmachine/canary-30c8027/{ledger,snapshots,logs}`, default F1
+ingress and gossip snapshot discovery, and a target of 30 minutes at tip before
+the supported clean stop. Existing stores/logs remain untouched by the new run;
+no retry of a fatal/interrupted store or signal escalation is authorized.
+
+Inspection corrected the old host-state note: A1 was running `5678e5f` from a
+clean detached checkout, at tip but oracle-starved (4,908 matches held constant;
+8,192 pending and increasing computed age-outs). The exact running executable
+matched the checkout. `make stop` clean-stopped that leg and published a
+checkpoint at `444682478` at 02:46:32Z. Its default ledger is preserved,
+evidence-degraded, and not selected for reuse. P1 was idle at clean `a0bc17a`;
+its default ledger holds an interrupted extraction whose last run exited 137,
+with no reusable checkpoint. P1 remains unchanged.
+
+A1's full gate passed on `30c8027`. The fresh candidate launched at 02:55:35Z
+in tmux `bm-canary-30c8027`, pid `3106072`, with log
+`/home/bm/.blockmachine/canary-30c8027/logs/bm-20260906T025535Z.log`.
+The snapshot self-check passed at seed slot `444686609`; by the 03:29Z sample
+it was at tip through repair, with exact computed/matched/pending accounting,
+no reconciled mismatch, age-out, prefetch fault, or flush error observed.
+Direct shred decode was initially zero, but resumed by 03:35Z and continued
+climbing at 03:36Z without an agent network/configuration change. The forwarding
+gap's cause was not attributed. The operator explicitly selected **Keep Running**;
+the leg remains active, with no automatic stop/restart installed. Canary
+acceptance and the original at-tip observation target remain open, not passed.
+See the [A1 handoff report](docs/reports/2026-09-06-a1-canary-30c8027-handoff.md)
+for exact commands, metrics samples, executable identity, and the initial
+Cargo-PATH gate retry. Do not pull/build/replace this checkout while bm runs.
+
 **Next agent:** read blockers 1-2 below, the
 [local hardening report](docs/reports/2026-09-06-strand-oracle-local-hardening.md),
 the session-10 entries in `CHANGELOG.md`, and
 [the view-hole findings](docs/reports/2026-09-04-alt-view-hole-findings.md).
-The local candidate adds scratch lifecycle fencing, account-view fixes, and
-real-execution oracle/restart coverage; it is not deployed or live-accepted.
-The recorded host/store state above was not re-inspected during this local work.
-Next runtime work is P1 canary then A1 fresh/resume diagnostics under the
-clean-only host procedure; terminal stores remain closed. Phases 4-5
-(publication semantics) are code-complete; S6 divergence evidence, explicit S7
-latch-removal approval, and S8 acceptance remain blocked on the urgent pair.
+The candidate adds scratch lifecycle fencing, account-view fixes, and
+real-execution oracle/restart coverage; it is not live-accepted. The rotation
+entry above owns the current host state and the operator's P1 bypass. Continue
+the A1 canary under the clean-only host procedure; terminal stores remain closed.
+Phases 4-5 (publication semantics) are code-complete; S6 divergence evidence,
+explicit S7 latch-removal approval, and S8 acceptance remain blocked on the urgent pair.
 
 ## Targets to meet
 
@@ -173,9 +205,9 @@ bar before `main` can be called fully gated.
       reflect bounded-ring eviction or intentional speculative discard;
       absence without a tombstone also permits a later committed deletion
       of a delta-only account. Do not infer pre-commit loss from either alone.
-    - Local hardening is gate-green but not live-validated: raw hash-input
-      keys/values are checked against an immutable scratch before freeze;
-      late/missing/double promotion is fenced; zero-lamport scratch reads
+    - Hardening is gate-green and in its initial A1 canary, not live-accepted.
+      Raw hash-input keys/values are checked against an immutable scratch
+      before freeze; late/missing/double promotion is fenced; zero-lamport scratch reads
       and ALT fallback cannot resurrect accounts; speculative publication
       deltas are isolated; a reproduced stale-cache refill race is fixed.
       None is yet attributed to a preserved live incident.
@@ -236,10 +268,15 @@ bar before `main` can be called fully gated.
 8. [ ] **Close block/FEC identity for the observed invalid-entry fatal.** Carry
    canonical block/Merkle/FEC identity through receive, recovery, completion,
    repair, fork choice, and take, and reject conflicts deterministically.
-9. [x] **Secure an ingress path for later runs.** Operator decision
-    2026-09-05-eve (session 9): F1 is confirmed to remain available after
-    the Jito ShredStream shutdown; long soaks and fixture capture name F1
-    as their ingress source. Revisit only if F1 availability changes.
+9. [x] **Observe usable direct ingress for later runs.** F1 remains the
+    operator-selected post-shutdown source. The A1 `30c8027` canary initially
+    received no directly decoded shreds and reached tip through repair; direct
+    decode then rose from 199,452 to 331,813 between 03:35:19Z and 03:36:58Z.
+    The initial delivery gap and restoration cause are unclassified; no F1
+    administration, endpoint change, or firewall application was performed.
+    The operator selected Keep Running. The handoff report records both the
+    gap and recovery; these samples prove renewed direct flow, not sustained
+    ingress/canary acceptance or independent attribution of the sender.
 
 ## Known problems
 
@@ -285,7 +322,7 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
 | MEMORY | Open | Target support is the 64-GB machine class — A1 and the sahil-class hosts running Agave (operator decision 2026-09-02). 32-GB P1 page-thrashes on long soaks and eventually lags ([sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)); P1 remains the test/diagnostic host. Stall and shorter-slot acceptance on the 64-GB class remain open (blocker 5). |
 | D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
-| INGRESS | Resolved (F1) | Jito ShredStream shutdown 2026-09-05: the operator confirmed F1 remains available after the deadline (session 9, 2026-09-04); F1 is the named ingress for post-09-05 runs. The 2026-09-01 misdirection fix stays live-verified (`bm_decode_inserted_total` climbing; jito `0.0.0.0:8001` bound). |
+| INGRESS | Flowing (F1 selected) | Direct decode resumed during the 2026-09-06 A1 canary after an initial repair-only interval. Blocker 9 and the A1 handoff report own the bounded evidence and remaining attribution/continuity limits. |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the
 [implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md).

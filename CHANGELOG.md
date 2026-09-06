@@ -1,5 +1,34 @@
 # bm — changelog
 
+## 2026-09-06 (candidate pushed; A1 rotation selected)
+
+- Committed and pushed the validated blocker candidate as `30c8027` on
+  `v0.1-spec-replay`. The operator selected A1 rather than P1 for the fresh
+  canary, with isolated paths and existing data preserved.
+- Read-only inspection found P1 idle with a partial extraction left by an
+  exit-137 run; P1 was not changed. A1 was still running `5678e5f`, at tip but
+  oracle-starved: two samples held 4,908 matches and 8,192 pending while
+  computed/age-out counts rose from 57,327/44,227 to 57,585/44,485, with zero
+  reported mismatches. These are pre-stop samples, not final accounting.
+- The supported `make stop` on A1's unchanged checkout returned success and
+  verified a clean checkpoint at `444682478` (02:46:32Z). That store remains
+  closed and evidence-degraded; no reopen was selected. The idle checkout was
+  switched to the task branch and fast-forwarded to `30c8027` for its gate.
+- A1's complete `make gate` passed, including **488 tests** and the release
+  build. An initial shell-PATH failure was retried using the already installed
+  Cargo; no package or host configuration changed. The fresh candidate started
+  in tmux `bm-canary-30c8027` at 02:55:35Z and passed snapshot self-check at
+  `444686609`. A 03:29Z sample showed **4,044 computed = 4,039 matched + 5
+  pending**, zero mismatch/age-out/prefetch/flush error, and lag 3.
+- Direct decode was initially zero while repair supplied the run. The operator
+  selected **Keep Running**; direct decode subsequently rose from 199,452 at
+  03:35:19Z to 331,813 at 03:36:58Z without an agent network/configuration change.
+  The latter sample had **5,442 computed = 5,436 matched + 6 pending**, zero
+  mismatch/age-out/prefetch/flush error, and lag 5. The gap/recovery cause was
+  not attributed and canary acceptance remains open. The
+  [A1 handoff report](docs/reports/2026-09-06-a1-canary-30c8027-handoff.md)
+  records the live paths, executable identity, samples, and remaining limits.
+
 ## 2026-09-06 (local STRAND/oracle hardening; runtime acceptance still open)
 
 - **Candidate based on `5678e5f`, validated before deployment:** scratch writes
