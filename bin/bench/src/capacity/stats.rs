@@ -23,9 +23,10 @@ pub struct VuSlot {
     /// True only for slot-subscription VUs: only they carry a meaningful
     /// `latest` for the gap distribution.
     pub slot_based: bool,
-    /// Last `(slot, status)` this VU counted, for duplicate re-delivery
-    /// detection (bm's transition-era dual confirmed publication).
-    pub last_key: Mutex<(u64, u8)>,
+    /// Latest slot this VU counted, per status index: duplicate
+    /// re-delivery detection that does not assume cross-status ordering
+    /// (interslot delivers `completed` before `processed`).
+    pub last_slot_by_status: Mutex<[u64; 8]>,
 }
 
 /// Nearest-rank percentile over an already-sorted slice. `p` is in `[0,100]`.
@@ -111,7 +112,7 @@ impl Samples {
                     latest: AtomicU64::new(0),
                     live: AtomicBool::new(false),
                     slot_based: *slot_based,
-                    last_key: Mutex::new((0, 0)),
+                    last_slot_by_status: Mutex::new([0; 8]),
                 })
                 .collect(),
             account_updates: AtomicU64::new(0),
@@ -144,14 +145,13 @@ impl Samples {
         if let Some(vu_slot) = self.vu_slots.get(vu) {
             vu_slot.latest.fetch_max(slot, Ordering::Relaxed);
             vu_slot.live.store(true, Ordering::Relaxed);
-            let mut last_key = vu_slot.last_key.lock().unwrap();
-            let this_key = (slot, key as u8);
-            if this_key <= *last_key {
-                drop(last_key);
+            let mut last_slots = vu_slot.last_slot_by_status.lock().unwrap();
+            if slot <= last_slots[key.idx()] {
+                drop(last_slots);
                 self.slot_duplicates.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            *last_key = this_key;
+            last_slots[key.idx()] = slot;
         }
         self.slot_updates[key.idx()].fetch_add(1, Ordering::Relaxed);
         let first = {
@@ -361,6 +361,11 @@ mod tests {
         );
         // A later slot's confirmed counts again.
         samples.note_slot(0, 101, StatusKey::Confirmed, t0 + Duration::from_secs(1));
+        // Interslot ordering: completed (status 2) before processed (status
+        // 0) for the same slot must BOTH count — no cross-status ordering
+        // assumption.
+        samples.note_slot(0, 102, StatusKey::Completed, t0 + Duration::from_secs(2));
+        samples.note_slot(0, 102, StatusKey::Processed, t0 + Duration::from_secs(2));
         let snap = samples.snapshot();
         assert_eq!(
             snap.slot_updates[StatusKey::Confirmed.idx()],
@@ -368,6 +373,8 @@ mod tests {
             "unique confirmed only"
         );
         assert_eq!(snap.slot_updates[StatusKey::Finalized.idx()], 1);
+        assert_eq!(snap.slot_updates[StatusKey::Completed.idx()], 1);
+        assert_eq!(snap.slot_updates[StatusKey::Processed.idx()], 1);
         assert_eq!(snap.slot_duplicates, 1);
         assert!(
             snap.slot_lag_sorted.is_empty(),

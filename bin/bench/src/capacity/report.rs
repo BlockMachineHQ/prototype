@@ -324,7 +324,7 @@ mod tests {
                 latest: AtomicU64::new(100),
                 live: AtomicBool::new(index < live),
                 slot_based: true,
-                last_key: std::sync::Mutex::new((0, 0)),
+                last_slot_by_status: std::sync::Mutex::new([0; 8]),
             });
         }
         SamplesSnapshot {
