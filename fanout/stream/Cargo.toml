@@ -8,6 +8,9 @@ edition.workspace = true
 # (bounded crossbeam receiver) + lock-free query view. Sync-only, threads-only;
 # this crate's async runtime never crosses back into the substrate.
 bm-bridge = { workspace = true }
+# Mux shard threads multiplex subscriptions via crossbeam_channel::Select
+# (same =0.5.16 pin the bridge resolves; must add no lockfile nodes).
+crossbeam-channel = { workspace = true }
 # Base58 encoding of blockhash bytes for GetLatestBlockhash /
 # IsBlockhashValid. Already pinned in the workspace (snapshot discovery uses
 # it); resolves to the existing lockfile node.

@@ -31,6 +31,7 @@
 //! latches.
 
 mod account_filters;
+mod mux;
 mod runtime;
 mod server;
 mod service;

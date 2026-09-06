@@ -168,6 +168,14 @@ impl<T> Subscription<T> {
     pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
         self.receiver.recv_timeout(timeout)
     }
+
+    /// Unwrap into the raw crossbeam receiver, for multiplexer
+    /// `crossbeam_channel::Select` loops on the plugin side. The bridge
+    /// contract is unchanged: the bounded channel, evict-on-overflow, and
+    /// disconnect semantics are the receiver's.
+    pub fn into_receiver(self) -> Receiver<T> {
+        self.receiver
+    }
 }
 
 #[cfg(test)]

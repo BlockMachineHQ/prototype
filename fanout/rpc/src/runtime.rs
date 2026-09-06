@@ -76,8 +76,15 @@ where
     let thread = std::thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || {
+            // Workers: was 1, which serialized every gRPC/HTTP connection's
+            // I/O and wire pumping. Fan-out wire work now scales with the
+            // host; clamped at 8 so very large hosts don't spawn excess
+            // plugin threads.
+            let workers = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .clamp(1, 8);
             let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+                .worker_threads(workers)
                 .enable_all()
                 .build()
             {

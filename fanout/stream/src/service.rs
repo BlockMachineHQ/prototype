@@ -31,34 +31,27 @@
 //! reward writes (they are part of the committed net write-set).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::AtomicBool;
 
-use bm_bridge::{Bridge, BridgeEvent, RecvTimeoutError, SlotPhase, Subscription};
+use bm_bridge::{AccountBatch, Bridge, BridgeEvent};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use crate::account_filters::AccountFilter;
 use crate::metrics;
+use crate::mux::{AccountsDeliver, MuxPool, SlotsDeliver, SubShared};
 use crate::proto::geyser::geyser_server::Geyser;
-use crate::proto::geyser::subscribe_update::UpdateOneof;
 use crate::proto::geyser::{
     CommitmentLevel, GetBlockHeightResponse, GetLatestBlockhashResponse, GetSlotResponse,
-    GetVersionResponse, IsBlockhashValidResponse, PongResponse, SlotStatus, SubscribeRequest,
-    SubscribeUpdate, SubscribeUpdateAccount, SubscribeUpdateAccountInfo, SubscribeUpdateDeshred,
-    SubscribeUpdateSlot,
+    GetVersionResponse, IsBlockhashValidResponse, PongResponse, SubscribeRequest, SubscribeUpdate,
+    SubscribeUpdateDeshred,
 };
 
-/// Events buffered on the async side of the forwarder hop. The bridge
-/// subscription itself evicts at `bm_bridge::hub::DEFAULT_CAPACITY`, so this
-/// only smooths the crossbeam-to-tokio handoff.
+/// Events buffered on the async side of the mux hand-off. The mux's pending
+/// deque enforces the documented backlog depths (bridge channel depths);
+/// this only smooths the crossbeam-to-tokio wire hop.
 const FORWARD_CHANNEL_CAPACITY: usize = 256;
-
-/// Forwarder poll cadence; also the shutdown-flag check interval (mirrors the
-/// server's accept-poll cadence). Bounds how long a parked forwarder can
-/// outlive a shutdown signal.
-const FORWARD_POLL: Duration = Duration::from_millis(200);
 
 const DESHRED_NOT_WIRED: &str =
     "deshred pre-execution stream has no source in bm; lands with shred-decode bridge hooks";
@@ -67,23 +60,29 @@ const REPLAY_INFO_NOT_WIRED: &str =
 
 pub(crate) struct GeyserService {
     bridge: Arc<Bridge>,
-    /// Caller's global exit flag — the forwarder must observe this too, not
-    /// just the handle-private shutdown flag, or a parked forwarder would
-    /// outlive the runtime drop on the exit path.
-    exit: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
+    /// Slot-event fan-out (replaces one parked blocking thread per
+    /// subscription; see `mux`).
+    slots_mux: Arc<MuxPool<BridgeEvent>>,
+    /// Account-batch fan-out.
+    accounts_mux: Arc<MuxPool<AccountBatch>>,
 }
 
 impl GeyserService {
     pub(crate) fn new(
         bridge: Arc<Bridge>,
         exit: Arc<AtomicBool>,
-        shutdown: Arc<AtomicBool>,
+        // The handle-private shutdown flag tears the server future down;
+        // the mux pools watch the shared `exit` flag and their own Drop.
+        _shutdown: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            slots_mux: MuxPool::spawn(Arc::new(SlotsDeliver), Arc::clone(&exit), "bm-stream-slots"),
+            accounts_mux: MuxPool::spawn(
+                Arc::new(AccountsDeliver),
+                Arc::clone(&exit),
+                "bm-stream-accounts",
+            ),
             bridge,
-            exit,
-            shutdown,
         }
     }
 
@@ -204,160 +203,6 @@ fn validate(request: &SubscribeRequest) -> Result<FilterPlan, Status> {
     Ok(plan)
 }
 
-fn phase_status(phase: SlotPhase) -> SlotStatus {
-    match phase {
-        SlotPhase::WindowComplete => SlotStatus::SlotCompleted,
-        SlotPhase::Committed => SlotStatus::SlotProcessed,
-        // Both the transitional 52% gate phase and the exact-hash >2/3
-        // cluster confirmation map to `SlotConfirmed`; the gate phase is
-        // removed when the observer-bank runtime replaces the latch.
-        SlotPhase::ConfirmedGate | SlotPhase::Confirmed => SlotStatus::SlotConfirmed,
-        SlotPhase::Rooted => SlotStatus::SlotFinalized,
-    }
-}
-
-fn phase_forwarded(phase: SlotPhase, interslot: bool) -> bool {
-    interslot
-        || matches!(
-            phase,
-            SlotPhase::ConfirmedGate | SlotPhase::Confirmed | SlotPhase::Rooted
-        )
-}
-
-fn now_timestamp() -> prost_types::Timestamp {
-    let since_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    prost_types::Timestamp {
-        seconds: since_epoch.as_secs() as i64,
-        nanos: since_epoch.subsec_nanos() as i32,
-    }
-}
-
-/// Sync forwarder bridging the crossbeam slot subscription to the async
-/// response stream. Runs on a `spawn_blocking` thread: parks on
-/// `recv_timeout`, hops each update through a bounded tokio mpsc, and exits
-/// when the client goes away, the bridge evicts the subscription, or either
-/// shutdown flag is set (checked on every poll timeout, bounding shutdown
-/// latency). `m` hoists this forwarder's metric handles; its `Drop`
-/// decrements the live-subscription gauge on every exit path.
-fn forward_slot_events(
-    m: metrics::SlotForwarderMetrics,
-    subscription: Subscription<BridgeEvent>,
-    exit: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
-    names: Vec<String>,
-    interslot: bool,
-    tx: mpsc::Sender<Result<SubscribeUpdate, Status>>,
-) {
-    loop {
-        match subscription.recv_timeout(FORWARD_POLL) {
-            Ok(BridgeEvent::Slot(event)) => {
-                if !phase_forwarded(event.phase, interslot) {
-                    continue;
-                }
-                let update = SubscribeUpdate {
-                    filters: names.clone(),
-                    created_at: Some(now_timestamp()),
-                    update_oneof: Some(UpdateOneof::Slot(SubscribeUpdateSlot {
-                        slot: event.slot,
-                        parent: event.parent,
-                        status: phase_status(event.phase) as i32,
-                        dead_error: None,
-                    })),
-                };
-                if tx.blocking_send(Ok(update)).is_err() {
-                    m.client_gone();
-                    return;
-                }
-                m.delivered();
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if exit.load(Ordering::Relaxed) || shutdown.load(Ordering::Relaxed) {
-                    return;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                // Evicted for backlog or the bridge is gone: the client
-                // deserves to know why the stream ended.
-                let _ = tx.blocking_send(Err(Status::resource_exhausted(
-                    "subscription evicted: bridge event backlog exceeded",
-                )));
-                m.evicted();
-                return;
-            }
-        }
-    }
-}
-
-/// Accounts-side forwarder: one blocking thread per subscription parking on
-/// the accounts-hub receiver. Each net update in a batch is evaluated against
-/// every compiled filter and delivered once, tagged with the names of every
-/// matching filter (Yellowstone delivery semantics). `data` is copied per
-/// delivered update — the protobuf message owns its bytes; the bridge's
-/// shared `Arc` copy is never cloned wholesale.
-fn forward_account_events(
-    m: metrics::AccountForwarderMetrics,
-    subscription: bm_bridge::Subscription<bm_bridge::AccountBatch>,
-    exit: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
-    filters: Vec<AccountFilter>,
-    tx: mpsc::Sender<Result<SubscribeUpdate, Status>>,
-) {
-    loop {
-        match subscription.recv_timeout(FORWARD_POLL) {
-            Ok(batch) => {
-                m.batch();
-                for update in batch.updates.iter() {
-                    let matched: Vec<String> = filters
-                        .iter()
-                        .filter(|filter| filter.matches(update))
-                        .map(|filter| filter.name().to_owned())
-                        .collect();
-                    if matched.is_empty() {
-                        continue;
-                    }
-                    let message = SubscribeUpdate {
-                        filters: matched,
-                        created_at: Some(now_timestamp()),
-                        update_oneof: Some(UpdateOneof::Account(SubscribeUpdateAccount {
-                            account: Some(SubscribeUpdateAccountInfo {
-                                pubkey: update.pubkey.to_vec(),
-                                lamports: update.lamports,
-                                owner: update.owner.to_vec(),
-                                executable: update.executable,
-                                rent_epoch: update.rent_epoch,
-                                data: update.data.to_vec(),
-                                write_version: update.write_version,
-                                txn_signature: None,
-                            }),
-                            slot: batch.slot,
-                            is_startup: false,
-                        })),
-                    };
-                    if tx.blocking_send(Ok(message)).is_err() {
-                        m.client_gone();
-                        return;
-                    }
-                    m.delivered();
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if exit.load(Ordering::Relaxed) || shutdown.load(Ordering::Relaxed) {
-                    return;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                let _ = tx.blocking_send(Err(Status::resource_exhausted(
-                    "subscription evicted: account batch backlog exceeded",
-                )));
-                m.evicted();
-                return;
-            }
-        }
-    }
-}
-
 #[tonic::async_trait]
 impl Geyser for GeyserService {
     type SubscribeStream = ReceiverStream<Result<SubscribeUpdate, Status>>;
@@ -383,31 +228,36 @@ impl Geyser for GeyserService {
 
         let (tx, rx) = mpsc::channel(FORWARD_CHANNEL_CAPACITY);
         if plan.serves_slots() {
-            let subscription = self.bridge.hub.subscribe_default();
-            let exit = Arc::clone(&self.exit);
-            let shutdown = Arc::clone(&self.shutdown);
-            let names = plan.slot_names.clone();
-            let interslot = plan.interslot;
-            let tx = tx.clone();
-            tokio::task::spawn_blocking(move || {
-                let m = metrics::SlotForwarderMetrics::enter();
-                forward_slot_events(m, subscription, exit, shutdown, names, interslot, tx)
-            });
+            let receiver = self.bridge.hub.subscribe_default().into_receiver();
+            self.slots_mux.register(
+                receiver,
+                SubShared {
+                    tx: tx.clone(),
+                    slot_names: plan.slot_names.clone(),
+                    interslot: plan.interslot,
+                    filters: Vec::new(),
+                    account_offset: 0,
+                },
+            );
         }
         if plan.serves_accounts() {
             // Bounded multi-batch backlog with its own eviction — an account
             // consumer must not be able to squeeze slot-event delivery.
-            let subscription = self
+            let receiver = self
                 .bridge
                 .accounts_hub
-                .subscribe(bm_bridge::ACCOUNTS_HUB_CAPACITY);
-            let exit = Arc::clone(&self.exit);
-            let shutdown = Arc::clone(&self.shutdown);
-            let filters = plan.accounts;
-            tokio::task::spawn_blocking(move || {
-                let m = metrics::AccountForwarderMetrics::enter();
-                forward_account_events(m, subscription, exit, shutdown, filters, tx)
-            });
+                .subscribe(bm_bridge::ACCOUNTS_HUB_CAPACITY)
+                .into_receiver();
+            self.accounts_mux.register(
+                receiver,
+                SubShared {
+                    tx,
+                    slot_names: Vec::new(),
+                    interslot: false,
+                    filters: plan.accounts,
+                    account_offset: 0,
+                },
+            );
         }
         Ok(Response::new(ReceiverStream::new(rx)))
     }
@@ -588,31 +438,5 @@ mod tests {
         }))
         .expect("nonempty_txn_signature accepted (matches nothing)");
         assert!(!status.serves_slots());
-    }
-
-    #[test]
-    fn phase_mapping_covers_the_observed_lifecycle() {
-        assert_eq!(
-            phase_status(SlotPhase::WindowComplete),
-            SlotStatus::SlotCompleted
-        );
-        assert_eq!(
-            phase_status(SlotPhase::Committed),
-            SlotStatus::SlotProcessed
-        );
-        assert_eq!(
-            phase_status(SlotPhase::ConfirmedGate),
-            SlotStatus::SlotConfirmed
-        );
-        assert_eq!(phase_status(SlotPhase::Rooted), SlotStatus::SlotFinalized);
-    }
-
-    #[test]
-    fn default_subscription_forwards_only_gate_and_root() {
-        assert!(!phase_forwarded(SlotPhase::WindowComplete, false));
-        assert!(!phase_forwarded(SlotPhase::Committed, false));
-        assert!(phase_forwarded(SlotPhase::ConfirmedGate, false));
-        assert!(phase_forwarded(SlotPhase::Rooted, false));
-        assert!(phase_forwarded(SlotPhase::WindowComplete, true));
     }
 }
