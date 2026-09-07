@@ -5,11 +5,9 @@
 //! | method | source |
 //! |---|---|
 //! | `getHealth` / `getVersion` | plugin liveness |
-//! | `getSlot` | view slot for the requested commitment level |
-//! | `getBlockHeight` | view block height (level-agnostic) |
-//! | `getLatestBlockhash` | view blockhash ring |
-//! | `isBlockhashValid` | view blockhash ring + height |
-//! | `getAccountInfo` / `getBalance` | installed committed-account reader |
+//! | `getSlot` / `getBlockHeight` | pinned commitment bank |
+//! | `getLatestBlockhash` / `isBlockhashValid` | pinned bank's recency window |
+//! | `getAccountInfo` / `getBalance` | same pin for account AND context |
 //!
 //! Every other method is method-not-found: bm serves only what it has a
 //! source for. `params` accepts the positional array form (`[ {...} ]`) or
@@ -27,7 +25,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use bm_bridge::{Bridge, BridgeAccount};
+use bm_bridge::{BankSnapshot, Bridge, BridgeAccount, Commitment};
+use std::sync::Arc;
 
 use crate::error::RpcError;
 
@@ -70,62 +69,38 @@ impl Response {
     }
 }
 
-/// Commitment level resolved from a request's `commitment` field. Unspecified
-/// means `processed`. `processed` resolves to the Tower-votable frozen bank
-/// (agave `handle_votable_bank` semantics — the session tower's last vote,
-/// leading the latch commit frontier by the unconfirmed window; falls back to
-/// the committed frontier until its first selection); `confirmed` resolves to
-/// the cluster optimistically confirmed tip (exact-`(slot, hash)` >2/3 votes,
-/// published when a bm bank freezes at the slot — not bm's local 52% gate);
-/// `finalized` resolves to bm's applied root (the verified supermajority root
-/// whose writes reached the durable store).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Level {
-    Processed,
-    Confirmed,
-    Finalized,
-}
-
-impl Level {
-    fn parse(value: &Value) -> Result<Self, RpcError> {
-        match value.as_str() {
-            Some("processed") => Ok(Level::Processed),
-            Some("confirmed") => Ok(Level::Confirmed),
-            Some("finalized") => Ok(Level::Finalized),
-            other => Err(RpcError::invalid_params(format!(
-                "unsupported commitment {other:?}: expected processed/confirmed/finalized"
-            ))),
-        }
-    }
-
-    fn slot(self, bridge: &Bridge) -> u64 {
-        match self {
-            // agave `processed` semantics: the Tower-votable bank (0 until
-            // the tower's first selection — the committed frontier).
-            Level::Processed => {
-                let processed = bridge.view.processed_slot();
-                if processed > 0 {
-                    processed
-                } else {
-                    bridge.view.committed_slot()
-                }
+/// Preserve the shipped processed default. Unlike Agave's finalized default,
+/// it is a wire compatibility choice, not a guessed bank fallback.
+fn pin_bank(bridge: &Bridge, config: &Value) -> Result<Arc<BankSnapshot>, RpcError> {
+    let level = match config.get("commitment") {
+        None | Some(Value::Null) => Commitment::Processed,
+        Some(value) => match value.as_str() {
+            Some("processed") => Commitment::Processed,
+            Some("confirmed") => Commitment::Confirmed,
+            Some("finalized") => Commitment::Finalized,
+            other => {
+                return Err(RpcError::invalid_params(format!(
+                    "unsupported commitment {other:?}: expected processed/confirmed/finalized"
+                )));
             }
-            // agave `confirmed` semantics: the cluster optimistically
-            // confirmed tip (exact-(slot, hash) >2/3 votes), not bm's local
-            // 52% gate.
-            Level::Confirmed => bridge.view.cluster_confirmed_slot(),
-            // agave `finalized` semantics: the applied supermajority root
-            // (durable).
-            Level::Finalized => {
-                let root = bridge.view.root_slot();
-                if root > 0 {
-                    root
-                } else {
-                    bridge.view.cluster_finalized_slot()
-                }
-            }
-        }
+        },
+    };
+    let minimum = match config.get("minContextSlot") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or_else(|| {
+            RpcError::invalid_params("minContextSlot must be a nonnegative integer")
+        })?),
+    };
+    let bank = bridge
+        .pin_bank(level)
+        .map_err(|error| RpcError::internal(error.to_string()))?
+        .bank;
+    if minimum.is_some_and(|minimum| bank.slot() < minimum) {
+        let mut error = RpcError::new(-32016, "Minimum context slot has not been reached");
+        error.data = Some(json!({ "contextSlot": bank.slot() }));
+        return Err(error);
     }
+    Ok(bank)
 }
 
 /// Positional-or-named params: pull the params object whether the client sent
@@ -157,14 +132,6 @@ fn value_and_config<'a>(params: &'a Option<Value>, field: &str) -> (Option<&'a s
             ),
         },
         Some(other) => (other.get(field).and_then(Value::as_str), other),
-    }
-}
-
-fn commitment_of(params: &Option<Value>) -> Result<Level, RpcError> {
-    let object = params_object(params);
-    match object.get("commitment") {
-        None | Some(Value::Null) => Ok(Level::Processed),
-        Some(value) => Level::parse(value),
     }
 }
 
@@ -241,30 +208,33 @@ pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
     match method {
         "getHealth" => Response::ok(id, json!("ok")),
         "getVersion" => Response::ok(id, json!({ "bm-plugin-rpc": env!("CARGO_PKG_VERSION") })),
-        "getSlot" => match commitment_of(params) {
-            Ok(level) => Response::ok(id, json!(level.slot(bridge))),
+        "getSlot" => match pin_bank(bridge, params_object(params)) {
+            Ok(bank) => Response::ok(id, json!(bank.slot())),
             Err(error) => Response::error(id, error),
         },
-        "getBlockHeight" => Response::ok(id, json!(bridge.view.block_height())),
-        "getLatestBlockhash" => {
-            let context = json!({ "slot": bridge.view.committed_slot() });
-            match bridge.view.latest_blockhash() {
-                Some(entry) => Response::ok(
+        "getBlockHeight" => match pin_bank(bridge, params_object(params)) {
+            Ok(bank) => Response::ok(id, json!(bank.block_height())),
+            Err(error) => Response::error(id, error),
+        },
+        "getLatestBlockhash" => match pin_bank(bridge, params_object(params)) {
+            Ok(bank) => {
+                let entry = bank.latest_blockhash();
+                Response::ok(
                     id,
                     json!({
-                        "context": context,
+                        "context": { "slot": bank.slot() },
                         "value": {
-                            "slot": entry.slot,
+                            "slot": bank.slot(),
                             "blockhash": bs58::encode(entry.hash).into_string(),
                             "lastValidBlockHeight": entry.last_valid_block_height,
                         }
                     }),
-                ),
-                None => Response::ok(id, json!({ "context": context, "value": null })),
+                )
             }
-        }
+            Err(error) => Response::error(id, error),
+        },
         "isBlockhashValid" => {
-            let (text, _) = value_and_config(params, "blockhash");
+            let (text, config) = value_and_config(params, "blockhash");
             let text = match text {
                 Some(text) => text,
                 None => {
@@ -292,15 +262,15 @@ pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
                     );
                 }
             };
-            let height = bridge.view.block_height();
-            let valid = bridge
-                .view
-                .find_blockhash(&hash)
-                .is_some_and(|entry| height <= entry.last_valid_block_height);
+            let bank = match pin_bank(bridge, config) {
+                Ok(bank) => bank,
+                Err(error) => return Response::error(id, error),
+            };
+            let valid = bank.is_blockhash_valid(&hash);
             Response::ok(
                 id,
                 json!({
-                    "context": { "slot": bridge.view.committed_slot() },
+                    "context": { "slot": bank.slot() },
                     "value": valid,
                 }),
             )
@@ -311,12 +281,16 @@ pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
                 Ok(encoding) => encoding,
                 Err(error) => return Response::error(id, error),
             };
+            let bank = match pin_bank(bridge, config) {
+                Ok(bank) => bank,
+                Err(error) => return Response::error(id, error),
+            };
             match pubkey_field(params, "pubkey") {
-                Ok(pubkey) => match bridge.account(&pubkey) {
+                Ok(pubkey) => match bank.account(&pubkey) {
                     Ok(account) => Response::ok(
                         id,
                         json!({
-                            "context": { "slot": bridge.view.committed_slot() },
+                            "context": { "slot": bank.slot() },
                             "value": account.as_ref().map(|account| account_value(account, encoding)),
                         }),
                     ),
@@ -331,22 +305,32 @@ pub(crate) fn dispatch(request: Request, bridge: &Bridge) -> Response {
                 Err(error) => Response::error(id, error),
             }
         }
-        "getBalance" => match pubkey_field(params, "pubkey") {
-            Ok(pubkey) => match bridge.account(&pubkey) {
-                Ok(account) => Response::ok(
-                    id,
-                    json!({
-                        "context": { "slot": bridge.view.committed_slot() },
-                        "value": account.map(|account| account.lamports).unwrap_or(0),
-                    }),
-                ),
-                Err(error) => Response::error(
-                    id,
-                    RpcError::internal(format!("account store read failed: {}", error.reason())),
-                ),
-            },
-            Err(error) => Response::error(id, error),
-        },
+        "getBalance" => {
+            let (_, config) = value_and_config(params, "pubkey");
+            let bank = match pin_bank(bridge, config) {
+                Ok(bank) => bank,
+                Err(error) => return Response::error(id, error),
+            };
+            match pubkey_field(params, "pubkey") {
+                Ok(pubkey) => match bank.account(&pubkey) {
+                    Ok(account) => Response::ok(
+                        id,
+                        json!({
+                            "context": { "slot": bank.slot() },
+                            "value": account.map(|account| account.lamports).unwrap_or(0),
+                        }),
+                    ),
+                    Err(error) => Response::error(
+                        id,
+                        RpcError::internal(format!(
+                            "account store read failed: {}",
+                            error.reason()
+                        )),
+                    ),
+                },
+                Err(error) => Response::error(id, error),
+            }
+        }
         _ => Response::error(id, RpcError::method_not_found()),
     }
 }
@@ -356,13 +340,13 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use bm_bridge::{AccountReadError, AccountReader, BlockhashEntry};
+    use bm_bridge::{AccountReadError, BankAccountReader, BankBlockhash, BankIdentity};
 
     struct Fixed {
         account: Option<BridgeAccount>,
     }
 
-    impl AccountReader for Fixed {
+    impl BankAccountReader for Fixed {
         fn get(&self, _pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
             Ok(self.account.clone())
         }
@@ -370,7 +354,7 @@ mod tests {
 
     struct Failing;
 
-    impl AccountReader for Failing {
+    impl BankAccountReader for Failing {
         fn get(&self, _pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
             Err(AccountReadError::Store("corrupt slab".to_owned()))
         }
@@ -409,38 +393,63 @@ mod tests {
         }
     }
 
+    fn publish(bridge: &Bridge, level: Commitment, slot: u64, reader: Arc<dyn BankAccountReader>) {
+        bridge
+            .publish_bank(
+                level,
+                Arc::new(
+                    BankSnapshot::new(
+                        BankIdentity {
+                            slot,
+                            bank_hash: [slot as u8; 32],
+                        },
+                        Some(slot - 1),
+                        1000 + slot - 42,
+                        1_000_000,
+                        vec![BankBlockhash {
+                            hash: if slot == 42 {
+                                [0xAB; 32]
+                            } else {
+                                [slot as u8; 32]
+                            },
+                            last_valid_block_height: 1150 + slot - 42,
+                        }],
+                        reader,
+                    )
+                    .unwrap(),
+                ),
+                None,
+            )
+            .unwrap();
+    }
+
     fn populated_bridge() -> Arc<Bridge> {
         let bridge = Bridge::new();
-        bridge.view.set_committed_slot(42);
-        bridge.view.set_confirmed_slot(41);
-        bridge.view.advance_cluster_confirmed_slot(41);
-        bridge.view.advance_cluster_finalized_slot(40);
-        bridge.view.set_root_slot(40);
-        bridge.view.set_block_height(1000);
-        bridge.view.set_capitalization(1_000_000);
-        bridge.view.push_blockhash(BlockhashEntry {
-            hash: [0xAB; 32],
-            slot: 42,
-            last_valid_block_height: 1150,
-        });
-        assert!(
-            bridge
-                .install_accounts(Arc::new(Fixed {
+        for (level, slot) in [
+            (Commitment::Processed, 42),
+            (Commitment::Confirmed, 41),
+            (Commitment::Finalized, 40),
+        ] {
+            publish(
+                &bridge,
+                level,
+                slot,
+                Arc::new(Fixed {
                     account: Some(BridgeAccount {
-                        lamports: 7,
+                        lamports: slot - 35,
                         rent_epoch: 3,
                         owner: [9; 32],
                         executable: false,
                         data: vec![1, 2, 3, 4],
-                    })
-                }))
-                .is_ok()
-        );
+                    }),
+                }),
+            );
+        }
         bridge
     }
 
     #[test]
-    fn get_slot_maps_commitment_levels_to_view_slots() {
+    fn get_slot_maps_commitment_levels_to_published_banks() {
         let bridge = populated_bridge();
         assert_eq!(result(request("getSlot", None), &bridge), json!(42));
         assert_eq!(
@@ -492,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn account_methods_serve_committed_reads() {
+    fn account_methods_serve_pinned_reads() {
         let bridge = populated_bridge();
         let pubkey = bs58::encode([1; 32]).into_string();
         let info = result(
@@ -515,18 +524,18 @@ mod tests {
         );
         assert_eq!(balance["value"], json!(7));
 
-        // A fresh bridge with no reader fails closed: null info, zero balance.
+        // A missing bank is unavailable, NOT account absence or a zero balance.
         let bare = Bridge::new();
-        let info = result(
+        let info = error_code(
             request("getAccountInfo", Some(json!([{ "pubkey": pubkey }]))),
             &bare,
         );
-        assert_eq!(info["value"], Value::Null);
-        let balance = result(
+        assert_eq!(info, -32603);
+        let balance = error_code(
             request("getBalance", Some(json!([{ "pubkey": pubkey }]))),
             &bare,
         );
-        assert_eq!(balance["value"], json!(0));
+        assert_eq!(balance, -32603);
     }
 
     #[test]
@@ -534,7 +543,7 @@ mod tests {
         // A failing reader must surface as an error for both account
         // methods — never conflated with a nonexistent account.
         let bridge = Bridge::new();
-        assert!(bridge.install_accounts(Arc::new(Failing)).is_ok());
+        publish(&bridge, Commitment::Processed, 42, Arc::new(Failing));
         let pubkey = bs58::encode([1; 32]).into_string();
         assert_eq!(
             error_code(
@@ -553,10 +562,11 @@ mod tests {
 
         // Absence stays a plain result: null info, zero balance.
         let absent = Bridge::new();
-        assert!(
-            absent
-                .install_accounts(Arc::new(Fixed { account: None }))
-                .is_ok()
+        publish(
+            &absent,
+            Commitment::Processed,
+            42,
+            Arc::new(Fixed { account: None }),
         );
         let info = result(
             request("getAccountInfo", Some(json!([{ "pubkey": pubkey }]))),
@@ -673,6 +683,170 @@ mod tests {
                 ),
                 -32602
             );
+        }
+    }
+
+    #[test]
+    fn every_state_query_uses_commitment_and_checks_minimum_context() {
+        let bridge = populated_bridge();
+        // Mutating legacy watermarks must not influence any query.
+        bridge.view.set_committed_slot(999);
+        bridge.view.advance_processed_slot(999);
+        bridge.view.set_block_height(999);
+        let pubkey = bs58::encode([1; 32]).into_string();
+        for (commitment, slot) in [("processed", 42), ("confirmed", 41), ("finalized", 40)] {
+            let config = json!({ "commitment": commitment, "minContextSlot": slot });
+            assert_eq!(
+                result(request("getSlot", Some(json!([config]))), &bridge),
+                slot
+            );
+            assert_eq!(
+                result(request("getBlockHeight", Some(json!([config]))), &bridge),
+                1000 + slot - 42
+            );
+            let latest = result(request("getLatestBlockhash", Some(config.clone())), &bridge);
+            assert_eq!(latest["context"]["slot"], slot);
+            assert_eq!(latest["value"]["lastValidBlockHeight"], 1150 + slot - 42);
+            let hash = latest["value"]["blockhash"].clone();
+            let valid = result(
+                request("isBlockhashValid", Some(json!([hash, config]))),
+                &bridge,
+            );
+            assert_eq!(valid["context"]["slot"], slot);
+            assert_eq!(valid["value"], true);
+            let other = bs58::encode([0xAB; 32]).into_string();
+            let valid = result(
+                request("isBlockhashValid", Some(json!([other, config]))),
+                &bridge,
+            );
+            assert_eq!(valid["value"], commitment == "processed");
+            for method in ["getAccountInfo", "getBalance"] {
+                let value = result(request(method, Some(json!([pubkey, config]))), &bridge);
+                assert_eq!(value["context"]["slot"], slot);
+                let balance = if method == "getBalance" {
+                    &value["value"]
+                } else {
+                    &value["value"]["lamports"]
+                };
+                assert_eq!(*balance, slot - 35);
+                let named = result(
+                    request(
+                        method,
+                        Some(json!({ "pubkey": pubkey, "commitment": commitment })),
+                    ),
+                    &bridge,
+                );
+                assert_eq!(named, value);
+            }
+        }
+
+        for method in [
+            "getSlot",
+            "getBlockHeight",
+            "getLatestBlockhash",
+            "isBlockhashValid",
+            "getAccountInfo",
+            "getBalance",
+        ] {
+            let argument = bs58::encode([1; 32]).into_string();
+            for (config, expected) in [
+                (json!({ "commitment": "invalid" }), -32602),
+                (
+                    json!({ "commitment": "confirmed", "minContextSlot": 42 }),
+                    -32016,
+                ),
+                (json!({ "minContextSlot": -1 }), -32602),
+            ] {
+                let params =
+                    if matches!(method, "getSlot" | "getBlockHeight" | "getLatestBlockhash") {
+                        json!([config])
+                    } else {
+                        json!([argument, config])
+                    };
+                assert_eq!(
+                    error_code(request(method, Some(params)), &bridge),
+                    expected,
+                    "{method}"
+                );
+            }
+        }
+        let error = dispatch(
+            request("getSlot", Some(json!({ "minContextSlot": 43 }))),
+            &bridge,
+        )
+        .error
+        .unwrap();
+        assert_eq!(error.data, Some(json!({ "contextSlot": 42 })));
+    }
+
+    #[test]
+    fn account_and_context_keep_one_pin_while_selection_changes() {
+        use std::sync::Barrier;
+        struct Blocking {
+            entered: Arc<Barrier>,
+            resume: Arc<Barrier>,
+        }
+        impl BankAccountReader for Blocking {
+            fn get(&self, _: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
+                self.entered.wait();
+                self.resume.wait();
+                Ok(Some(BridgeAccount {
+                    lamports: 7,
+                    rent_epoch: 0,
+                    owner: [1; 32],
+                    executable: false,
+                    data: vec![7],
+                }))
+            }
+        }
+        for method in ["getAccountInfo", "getBalance"] {
+            for level in [
+                Commitment::Processed,
+                Commitment::Confirmed,
+                Commitment::Finalized,
+            ] {
+                let bridge = Bridge::new();
+                let entered = Arc::new(Barrier::new(2));
+                let resume = Arc::new(Barrier::new(2));
+                publish(
+                    &bridge,
+                    level,
+                    42,
+                    Arc::new(Blocking {
+                        entered: entered.clone(),
+                        resume: resume.clone(),
+                    }),
+                );
+                let query = std::thread::spawn({
+                    let bridge = bridge.clone();
+                    move || {
+                        result(
+                            request(
+                                method,
+                                Some(
+                                    json!([bs58::encode([1; 32]).into_string(), { "commitment": level.key() }]),
+                                ),
+                            ),
+                            &bridge,
+                        )
+                    }
+                });
+                entered.wait();
+                publish(&bridge, level, 50, Arc::new(Fixed { account: None }));
+                bridge.view.set_committed_slot(100);
+                resume.wait();
+                let response = query.join().unwrap();
+                assert_eq!(response["context"]["slot"], 42);
+                assert_eq!(
+                    if method == "getBalance" {
+                        &response["value"]
+                    } else {
+                        &response["value"]["lamports"]
+                    },
+                    &json!(7)
+                );
+                assert_eq!(bridge.pin_bank(level).unwrap().bank.slot(), 50);
+            }
         }
     }
 

@@ -43,7 +43,7 @@ pub enum OverlayError {
 type Result<T> = std::result::Result<T, OverlayError>;
 
 #[derive(Debug)]
-struct RetainedBudget {
+pub(crate) struct RetainedBudget {
     used: AtomicU64,
     limit: u64,
 }
@@ -58,7 +58,7 @@ impl Default for RetainedBudget {
 }
 
 impl RetainedBudget {
-    fn reserve(self: &Arc<Self>, bytes: u64) -> Result<RetainedCharge> {
+    pub(crate) fn reserve(self: &Arc<Self>, bytes: u64) -> Result<RetainedCharge> {
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|&next| next <= self.limit)
@@ -221,6 +221,7 @@ pub struct ReadStatsSnapshot {
 #[derive(Default)]
 struct PendingSlot {
     actions: HashMap<Pubkey, PendingAction>,
+    charges: HashMap<Pubkey, RetainedCharge>,
 }
 
 enum PendingAction {
@@ -232,6 +233,7 @@ struct FlushRequest {
     slot: Slot,
     writes: Vec<(Pubkey, AccountSharedData)>,
     deletes: Vec<Pubkey>,
+    _charges: Vec<RetainedCharge>,
     /// Present only in the final queue item of a controlled shutdown.
     checkpoint: Option<Checkpoint>,
     /// Fatal-evidence FIFO barrier. A barrier carries no store mutation and is
@@ -282,6 +284,25 @@ struct SavedPreimage {
 pub struct PinnedOverlayReader {
     inner: Arc<OverlayInner>,
     anchor: Arc<SnapshotAnchor>,
+}
+
+impl bm_bridge::BankAccountReader for PinnedOverlayReader {
+    fn get(
+        &self,
+        pubkey: &[u8; 32],
+    ) -> std::result::Result<Option<bm_bridge::BridgeAccount>, bm_bridge::AccountReadError> {
+        self.get(&Pubkey::new_from_array(*pubkey))
+            .map(|account| {
+                account.map(|entry| bm_bridge::BridgeAccount {
+                    lamports: entry.account.lamports(),
+                    owner: entry.account.owner().to_bytes(),
+                    executable: entry.account.executable(),
+                    rent_epoch: entry.account.rent_epoch(),
+                    data: entry.account.data().to_vec(),
+                })
+            })
+            .map_err(|error| bm_bridge::AccountReadError::Store(error.to_string()))
+    }
 }
 
 /// Sender-free overlay reader (see [`OverlayStore::read_handle`]).
@@ -544,8 +565,13 @@ impl OverlayStore {
         self.inner.retained.reserve(bytes)
     }
 
+    pub(crate) fn retention_budget(&self) -> Arc<RetainedBudget> {
+        self.inner.retained.clone()
+    }
+
     /// Charged retained bytes, including dead weak registrations until reaped.
-    /// Excludes ordinary hot/pending/W2 state and transient read/flush buffers.
+    /// Includes protected hot/pending writes and their flush-queue ownership.
+    /// Excludes W2 and transient SVM/read buffers.
     pub fn retained_bytes(&self) -> u64 {
         self.inner.retained.used.load(Ordering::Acquire)
     }
@@ -689,6 +715,17 @@ impl OverlayStore {
         }
         let mut pending = self.inner.pending.lock().unwrap();
         let mut hot = self.inner.writes.write().unwrap();
+        // Reserve the complete unsealed batch before changing pins, hot state,
+        // or pending writes. Charges follow the single writer through flush.
+        let mut charges = HashMap::new();
+        for (pubkey, account) in &writes {
+            charges.insert(
+                *pubkey,
+                self.reserve_retained_bytes(retained_account_bytes(
+                    (account.lamports() != 0).then_some(account),
+                ))?,
+            );
+        }
         let next_generation = hot
             .generation
             .checked_add(1)
@@ -757,6 +794,7 @@ impl OverlayStore {
             }
         }
         let pending_slot = pending.entry(slot).or_default();
+        pending_slot.charges.extend(charges);
         for (pubkey, account) in writes {
             // W2: invalidate the base read cache the instant an account is
             // written. While its hot entry lives, reads are served from `hot`
@@ -821,17 +859,22 @@ impl OverlayStore {
                     PendingAction::Delete => deletes.push(pubkey),
                 }
             }
-            (writes, deletes)
+            (
+                writes,
+                deletes,
+                slot_pending.charges.into_values().collect(),
+            )
         });
         drop(pending);
         self.inner.sealed_floor.fetch_max(slot, Ordering::AcqRel);
-        let (writes, deletes) = actions.unwrap_or_default();
+        let (writes, deletes, charges) = actions.unwrap_or_default();
 
         self.flush_tx
             .send(FlushRequest {
                 slot,
                 writes,
                 deletes,
+                _charges: charges,
                 checkpoint: None,
                 barrier: None,
             })
@@ -847,6 +890,7 @@ impl OverlayStore {
                 slot,
                 writes: Vec::new(),
                 deletes: Vec::new(),
+                _charges: Vec::new(),
                 checkpoint: Some(checkpoint),
                 barrier: None,
             })
@@ -863,6 +907,7 @@ impl OverlayStore {
                 slot: 0,
                 writes: Vec::new(),
                 deletes: Vec::new(),
+                _charges: Vec::new(),
                 checkpoint: None,
                 barrier: Some(done_tx),
             })
@@ -1533,14 +1578,15 @@ mod tests {
         assert!(child.get(&key).unwrap().is_none());
         drop(child);
         assert!(weak.upgrade().is_none());
-        assert_eq!(overlay.retained_bytes(), registration_bytes);
+        let pending_bytes = retained_account_bytes(Some(&test_account(1, b"")));
+        assert_eq!(overlay.retained_bytes(), registration_bytes + pending_bytes);
         assert_eq!(overlay.inner.writes.read().unwrap().anchors.len(), 1);
         let next = overlay.pin_current().unwrap();
-        assert_eq!(overlay.retained_bytes(), registration_bytes);
+        assert_eq!(overlay.retained_bytes(), registration_bytes + pending_bytes);
         assert_eq!(overlay.inner.writes.read().unwrap().anchors.len(), 1);
         drop(next);
         overlay.stage_commit(2, Vec::new()).unwrap();
-        assert_eq!(overlay.retained_bytes(), 0);
+        assert_eq!(overlay.retained_bytes(), pending_bytes);
         assert!(overlay.inner.writes.read().unwrap().anchors.is_empty());
         drop(overlay);
         drop(rx);
@@ -1655,7 +1701,7 @@ mod tests {
     }
 
     #[test]
-    fn no_live_anchor_staging_needs_neither_budget_nor_preimage_reads() {
+    fn unsealed_writes_need_budget_even_without_live_pins() {
         let key = Pubkey::new_unique();
         let account = test_account(1, b"new");
         let (base, dir) = landed_base(&[(key, account.clone())], Some(key));
@@ -1670,12 +1716,17 @@ mod tests {
             Err(OverlayError::RetentionExceeded { .. })
         ));
         assert!(overlay.inner.writes.read().unwrap().anchors.is_empty());
+        assert!(matches!(
+            overlay.stage_commit(102, vec![(key, account.clone())]),
+            Err(OverlayError::RetentionExceeded { .. })
+        ));
+        drop(charge);
+        assert_eq!(overlay.retained_bytes(), 0);
         overlay
             .stage_commit(102, vec![(key, account.clone())])
             .unwrap();
         assert_account(overlay.get(&key).unwrap(), Some((&account, 102)));
-        drop(charge);
-        assert_eq!(overlay.retained_bytes(), 0);
+        assert!(overlay.retained_bytes() > 0);
         drop(overlay);
         drop(rx);
         drop(base);
@@ -1719,6 +1770,55 @@ mod tests {
         assert_eq!(charge_clone.0.budget.used.load(Ordering::Acquire), 123);
         drop(charge_clone);
         drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn protected_root_stall_is_bounded_and_recovers_past_512() {
+        let dir = temp_store_dir();
+        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let (mut overlay, rx) = overlay_without_worker(base.clone());
+        let account = test_account(10, b"root-stall");
+        let per_slot = retained_account_bytes(Some(&account));
+        Arc::get_mut(&mut overlay.inner).unwrap().retained = Arc::new(RetainedBudget {
+            used: AtomicU64::new(0),
+            limit: per_slot * 512,
+        });
+        let key = Pubkey::new_unique();
+        for slot in 1..=512 {
+            overlay
+                .stage_commit(slot, vec![(key, account.clone())])
+                .unwrap();
+        }
+        assert_eq!(overlay.unsealed_slots(), 512);
+        assert_eq!(overlay.retained_bytes(), per_slot * 512);
+        assert!(matches!(
+            overlay.stage_commit(513, vec![(key, account.clone())]),
+            Err(OverlayError::RetentionExceeded { .. })
+        ));
+        assert_eq!(overlay.unsealed_slots(), 512);
+        assert!(
+            rx.try_recv().is_err(),
+            "no optimistic durability under pressure"
+        );
+        for slot in 1..=4 {
+            overlay.seal_slot(slot).unwrap();
+            let request = rx.recv().unwrap();
+            assert!(
+                overlay.retained_bytes() >= per_slot * 509,
+                "queue retains charges"
+            );
+            flush_request(&overlay.inner, request).unwrap();
+        }
+        for slot in 513..=516 {
+            overlay
+                .stage_commit(slot, vec![(key, account.clone())])
+                .unwrap();
+        }
+        assert_eq!(overlay.retained_bytes(), per_slot * 512);
+        assert_eq!(base.bank_slot(), 4);
+        assert_eq!(overlay.get(&key).unwrap().unwrap().slot, 516);
+        drop((overlay, rx, base));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

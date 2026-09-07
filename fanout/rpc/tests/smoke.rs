@@ -5,7 +5,10 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bm_bridge::{AccountReadError, AccountReader, Bridge, BridgeAccount};
+use bm_bridge::{
+    AccountReadError, BankAccountReader, BankBlockhash, BankIdentity, BankSnapshot, Bridge,
+    BridgeAccount, Commitment,
+};
 use serde_json::Value;
 
 fn post(addr: SocketAddr, body: &str) -> String {
@@ -21,7 +24,7 @@ fn post(addr: SocketAddr, body: &str) -> String {
 /// read failure.
 struct Fixed;
 
-impl AccountReader for Fixed {
+impl BankAccountReader for Fixed {
     fn get(&self, pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
         if pubkey[0] == 2 {
             return Err(AccountReadError::Store("corrupt slab".to_owned()));
@@ -40,10 +43,29 @@ impl AccountReader for Fixed {
 fn health_version_and_bridge_queries_round_trip() {
     let exit = Arc::new(AtomicBool::new(false));
     let bridge = Bridge::new();
-    bridge.view.set_committed_slot(77);
-    bridge.view.set_root_slot(77);
-    bridge.view.set_block_height(300);
-    assert!(bridge.install_accounts(Arc::new(Fixed)).is_ok());
+    bridge
+        .publish_bank(
+            Commitment::Processed,
+            Arc::new(
+                BankSnapshot::new(
+                    BankIdentity {
+                        slot: 77,
+                        bank_hash: [7; 32],
+                    },
+                    Some(75),
+                    300,
+                    1_000,
+                    vec![BankBlockhash {
+                        hash: [9; 32],
+                        last_valid_block_height: 450,
+                    }],
+                    Arc::new(Fixed),
+                )
+                .unwrap(),
+            ),
+            None,
+        )
+        .unwrap();
     let handle = bm_plugin_rpc::spawn(
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         Arc::clone(&exit),

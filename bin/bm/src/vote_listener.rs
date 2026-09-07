@@ -225,9 +225,8 @@ fn verify_vote(
     let (vote_pubkey, vote, _switch_proof, _signature) =
         vote_parser::parse_vote_transaction(tx).ok_or(VoteReject::ParseFailed)?;
     let (slot, hash) = vote.last_voted_slot_hash().ok_or(VoteReject::ParseFailed)?;
-    // The Tower root the vote carries (TowerSync/VoteStateUpdate `root`;
-    // pre-Tower `Vote` instructions have none) feeds the finalized
-    // commitment's root aggregation.
+    // Preserve the parsed root for diagnostics/tests. It is NOT the root in a
+    // selected bank's landed vote account and never authorizes finalization.
     let root = match &vote {
         solana_vote::vote_transaction::VoteTransaction::TowerSync(tower_sync) => tower_sync.root,
         solana_vote::vote_transaction::VoteTransaction::VoteStateUpdate(update)
@@ -287,22 +286,15 @@ fn apply_votes(
     }
     bm_replay::publish_confirmed(bridge, &newly_confirmed);
     let mut cluster_visible = Vec::new();
-    let mut newly_finalized = None;
     {
         let mut tracker = commitment.lock().unwrap();
-        for &(voter, slot, hash, root) in verified {
+        for &(voter, slot, hash, _gossip_root) in verified {
             if let Some(visible) = tracker.observe_vote(voter, slot, hash) {
                 cluster_visible.push(visible);
-            }
-            if let Some(finalized) = tracker.observe_root(voter, root, slot) {
-                newly_finalized = Some(finalized);
             }
         }
     }
     bm_replay::publish_cluster_confirmed(bridge, &cluster_visible, commitment);
-    if let Some(slot) = newly_finalized {
-        bm_replay::publish_cluster_finalized(bridge, slot, commitment);
-    }
 }
 
 #[derive(Default)]
@@ -470,7 +462,13 @@ mod tests {
                 batch.unwrap(),
                 vec![(vote_account.pubkey(), slot, slot_hash(slot))]
             );
-            assert_eq!(commitment.lock().unwrap().supermajority_root(), slot - 31);
+            let tracker = commitment.lock().unwrap();
+            assert_eq!(
+                tracker.supermajority_root(),
+                slot - 40,
+                "gossip's parsed root must not authorize bank-state finalization"
+            );
+            assert_eq!(tracker.root_source_bank(), None);
         }
     }
 

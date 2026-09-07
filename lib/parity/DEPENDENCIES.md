@@ -1,133 +1,120 @@
-# bm-parity vendoring dependency findings (Phase 0 minimal cut)
+# bm-parity source cut and dependency findings
 
-Compile-level findings from vendoring the pinned-Agave consensus modules into
-`lib/parity`, recorded for open review gate 6 (the operator decision on the
-final vendored source cut). Reference: BlockMachineHQ/agave
-`3e516432e5d4029c16ee88c59a9bda02e997cb5a` (= upstream `v4.2.1 @ c4b48df`).
+Current implementation cut, audited 2026-09-07 against the matching Cargo git
+checkout. This records source identity and allowable adaptations, not runtime
+parity acceptance or a gate-6/S6/S7 approval. Source: BlockMachineHQ/agave
+`3e516432e5d4029c16ee88c59a9bda02e997cb5a` (upstream `v4.2.1 @ c4b48df`
+plus the Bank-free shred recovery export).
 
-## Vendored in this cut
+[`SOURCE_MANIFEST.txt`](SOURCE_MANIFEST.txt) owns exact source paths and Git
+blob SHA-1 identities at that revision, including nonvendored wrapper sources.
+`tests/source_provenance.rs` verifies these against actual Cargo checkout
+contents, five complete modules against explicit adaptations, every retained
+HSF function body, and threshold/topology source bodies. It fails rather than
+silently skipping a missing/mismatched checkout. The source root is discovered
+under `CARGO_HOME/git/checkouts` (or `HOME/.cargo/git/checkouts`) by full revision.
 
-| Module | Upstream path | Verbatim? | Upstream tests kept |
-|---|---|---|---|
-| `tree_diff` | `core/src/consensus/tree_diff.rs` | yes, fully | n/a (no test module upstream) |
-| `vote_stake_tracker` | `core/src/consensus/vote_stake_tracker.rs` | yes, fully | yes (1 test, passes unmodified) |
-| `latest_validator_votes_for_frozen_banks` | `core/src/consensus/latest_validator_votes_for_frozen_banks.rs` | yes except one import path (`SlotHashKey` now resolved to the vendored HSF module) | yes (4 tests, pass unmodified) |
-| `heaviest_subtree_fork_choice` | `core/src/consensus/heaviest_subtree_fork_choice.rs` | production core only; 4 documented cut sites + import rewrite (header of the vendored file lists every deviation) | no — upstream `mod test` requires `core/src/vote_simulator.rs` and `Bank`/`BankForks` fixtures |
-| `tower_vote_state` | `core/src/consensus/tower_vote_state.rs` | yes, fully | yes (7 tests, pass unmodified; moved `solana-vote-program` from dev to regular dep — already in the lockfile) |
-| `tower_selection` | `core/src/consensus.rs` (Tower methods :804-855, :928-952, :1316-1409, switch kernel :1212) | bodies verbatim; re-homed as free functions over `TowerVoteState` with explicit threshold/stray params (header lists every deviation) | no upstream test module (Bank-coupled); 5 bm tests mirror the upstream semantics (recency/lockout, stake thresholds, switch kernel, switching-proof topology, GCA/descendant helpers) |
-| `unfrozen_gossip_verified_vote_hashes` | `core/src/unfrozen_gossip_verified_vote_hashes.rs` | yes, fully (one import rewrite to the vendored latest-votes module) | yes (1 test, passes unmodified) |
-| switch assembly (2026-09-04) | `core/src/consensus.rs:959-1276` (`Tower::make_check_switch_threshold_decision` + `SwitchForkDecision`) | re-homed into `tower_selection` as free functions over the vendored HSF + latest-votes maps; the bank-coupled progress-map lockout-interval loop is approximated by the replayed latest-frozen-vote map with the gossip-loop's validity predicate (every deviation in the function header) | no upstream test module (VoteSimulator/Bank-coupled); bm mirror tests in `lib/replay/src/shadow.rs` (proof assembled, insufficient proof refused, duplicate-slot collision refusal, gossip parking) |
+## Included Source
 
-## External dependency surface of the vendored code
+All paths in this table are relative to the manifest's Agave revision.
 
-All resolved through the workspace's existing `[patch.crates-io]` git pins or
-already-locked crates.io versions; adding `bm-parity` changed `Cargo.lock`
-only by its own package entry (no dependency identity changes):
+| Local module | Exact source path and cut | Allowed adaptations |
+|---|---|---|
+| `tree_diff` | `core/src/consensus/tree_diff.rs`, complete | Provenance header only; no upstream test module exists |
+| `vote_stake_tracker` | `core/src/consensus/vote_stake_tracker.rs`, complete including test | Provenance header only |
+| `tower_vote_state` | `core/src/consensus/tower_vote_state.rs`, complete including tests | Provenance header only |
+| `latest_validator_votes_for_frozen_banks` | `core/src/consensus/latest_validator_votes_for_frozen_banks.rs`, complete including tests | Provenance header and `SlotHashKey` import relocation; former local replay-map accessor removed |
+| `unfrozen_gossip_verified_vote_hashes` | `core/src/unfrozen_gossip_verified_vote_hashes.rs`, complete including test | Provenance header, latest-votes import relocation, `add_vote` visibility widened from `pub(crate)` to `pub` |
+| `heaviest_subtree_fork_choice` | `core/src/consensus/heaviest_subtree_fork_choice.rs`, production region 1-1417 with cuts below | Imports, local epoch-stake projection, logging import, inherent public duplicate-validity methods, `ancestors` ungated for runtime, test-only dead-code allowances, comments/formatting; retained function bodies source-checked |
+| `tower_selection` leaves | `core/src/consensus.rs`: recency, voted, lockout, vote-threshold/optimistic bypass, switching-proof vote validity, descendant/GCA helpers, constants and decision enums | Free functions and explicit Tower fields; diagnostics omitted; comment typo fixes; simulated stack renamed to preserve PRE-vote bypass input; not verbatim source |
+| `tower_selection` switch assembly | `core/src/consensus.rs:959-1275`, `Tower::make_check_switch_threshold_decision` | Explicit Tower inputs, borrowed progress projection, candidate epoch stake projection; diagnostics/first-check logging omitted; algorithm order retained |
+| `tower_selection` progress projection | `core/src/consensus/progress_map.rs`: interval types, `ForkStats::{computed,bank_hash,lockout_intervals}`, `ProgressMap::get_hash` | Interval shape copied with equality derives; `SwitchBankStats`/`SwitchProgress` are local borrowed projections, NOT the full ProgressMap |
+| `VOTE_THRESHOLD_SIZE` | `runtime/src/commitment.rs` | Constant redeclared without a production runtime import |
+| `stake_table` | Consumed surface of `runtime/src/epoch_stakes.rs` | Local `{vote account -> stake, total_stake}` projection, not the upstream struct |
 
-- `ahash =0.8.12` (AHashMap), `log =0.4.33` (`info!`/`warn!`; upstream
-  reaches them through the `agave` core crate root), `solana-clock`,
-  `solana-epoch-schedule`, `solana-hash`, `solana-pubkey`.
-- dev-only: `serde_json`, `trees =0.4.2` (upstream `new_from_tree` test
-  helper), `solana-runtime =4.2.1` default features (sole use:
-  `commitment::VOTE_THRESHOLD_SIZE` read by the verbatim upstream
-  `vote_stake_tracker` test).
+The old blanket "mechanical-only" and "bodies verbatim" descriptions were
+incorrect for Tower assembly and the local wrapper. The old gossip header also
+omitted the visibility widening. Source checks now pin these distinctions.
+The former `solana-runtime/src/commitment.rs` citation was not a source path;
+the correct path is `runtime/src/commitment.rs`.
 
-## Gossip decoding: the `conformance` feature decision
+## Switch And Capture
 
-Recovering gossip votes with full `(voter, slot, hash, root)` from the
-captures requires decoding wire `Protocol` packets, but the entire surface
-(`Protocol`, `deserialize_protocol`, `CrdsValue::data()`,
-`Vote::transaction()`) is `pub(crate)` in solana-gossip 4.2.1. The public
-`gossip_decode_to_effects` API (returning protosol structs whose
-`GossipVote.transaction` bytes are a wincode `Transaction`) lives behind
-solana-gossip's `conformance` feature. bm-parity enables it; the lockfile
-cost is **protosol 9.0.1 plus prost/prost-derive 0.11.9** (anza-published
-pure data crates; prost 0.14.4 was already in-tree via fanout/stream, so
-both versions now coexist). The alternative — mirroring the `Protocol`
-enum plus `PruneData`/`CrdsData`/`ContactInfo` shapes locally with wincode
-derives — was rejected as unmaintainable. Feature unification means
-workspace-wide test builds compile solana-gossip with `conformance`
-(unreferenced code is link-time dead; runtime behavior unchanged). **Gate-6
-note:** if the final cut vendors the consensus modules without this decode
-path, drop the feature and the protosol/prost 0.11.9 lock entries.
+- Replay proof uses actual **unsimulated** bank-local intervals, not latest
+  replay-frozen votes. Most-recent computed banks on each fork suppress older
+  computed ancestors; an uncomputed descendant does not. End equality is
+  included, interval starts at/below root or on last-vote ancestry are excluded,
+  and stake is deduplicated across all interval banks and the gossip pass.
+- Proof numerator and denominator come from the candidate epoch. Vote-threshold
+  stake/total remain bank-local. Both use the pinned strict floating-point
+  comparisons. The optimistic bypass compares to the pre-vote Tower stack;
+  shallow depth-4/5 failures are log-only in the wrapper, while depth 8 vetoes.
+- Progress frozen hashes and HSF history are distinct. The supplied candidate
+  must match the progress hash (upstream `select_forks` checks this earlier).
+  Duplicate rollback uses progress hash absence/replacement while the invalid
+  old vote remains in HSF. No HSF-containment approximation remains.
+- The bm wrapper captures before speculative rollback, sorts interval records
+  only for deterministic capture equality, and feeds HSF through the replay
+  dirty set. Equal-slot batched votes collapse to the minimum hash, matching
+  sequential pinned HSF updates while satisfying its one-pubkey-per-batch
+  assertion. Missing epoch updates defer instead of being consumed at zero.
+- Multi-version retention has no automatic slot-keyed BankForks equivalent.
+  Unresolved duplicate progress refuses switch assembly. Verified repair must
+  explicitly report actual progress removal while HSF retains invalid history.
+  Exact-hash transaction/gossip freeze lookup is still a wrapper adaptation;
+  captured landed slots use an unambiguous frozen-slot lookup. The pinned gossip
+  proof loop itself ignores hash-vector order and uses progress slot topology.
+- Exposed HSF duplicate-validity methods are transitions, not verification.
+  Their caller must supply actual evidence, bank hashes (not Merkle identities),
+  and actual retained-bank removal. No popularity guess establishes validity.
 
-## The `VersionedEpochStakes` construction blocker
+`tests/switch_proof.rs` includes interval/expiration/root, computed descendants,
+dedup/38% equality/candidate epoch, the pinned common-ancestor case, pruned
+gossip and duplicate-rollback cases. `lib/replay/src/shadow.rs` tests real vote
+account capture, dirty-set/freeze lifecycle, same-slot permutations, validity
+transitions and shallow/deep threshold behavior. These are source/algorithm
+tests, not an independently produced runtime reference. Caller and producer
+contracts are in [`PRE_LATCH_HANDOFF.md`](PRE_LATCH_HANDOFF.md). The strict
+transition comparator remains unchanged; no polling substitute is authorized.
 
-HSF's `add_votes`/`generate_update_operations`/`merge` consume
-`solana_runtime::epoch_stakes::VersionedEpochStakes`, but that type is
-constructible only inside `solana-runtime` (private `parse_epoch_vote_accounts`;
-`new_for_tests` is gated behind `dev-context-only-utils`). Enabling that
-feature — even only as a dev-dependency feature — cascades through
-`agave-votor-messages`, `solana-accounts-db`, `solana-program-binaries` (not
-currently in the lockfile), `solana-svm`, `solana-runtime-transaction`, and
-`solana-vote`, changing `Cargo.lock` and the whole workspace feature
-unification. bm-parity therefore vendors against a parity-local mirror
-(`src/stake_table.rs`) exposing exactly the consumed surface
-(`vote_account_stake`, `total_stake`). **Gate-6 decision required:** accept
-the mirror for the final cut, or vendor/patch a constructor at the fork
-revision.
+## Excluded Source
 
-## Items cut from the HSF production code, and why
+- HSF `new_from_frozen_banks`/`new_from_bank_forks` (232-271), which require
+  Bank/BankForks; `new` and `add_new_leaf_slot` supply the owned local topology.
+- HSF `heaviest_slot_on_same_voted_fork` (1139-1212), which requires Tower.
+- HSF `impl ForkChoice`'s Bank-coupled `compute_bank_stats`/`select_forks`
+  (1247-1328). The two pure validity methods (1329-1380) move unchanged into
+  the inherent impl; TreeDiff's impl moves after it without body changes.
+- HSF upstream test module (1418-4688), which requires VoteSimulator and
+  Bank/BankForks fixtures. Retained production-region test helpers remain.
+- Full Tower storage, timestamp refresh, persisted/stray restoration, Bank
+  construction/vote recording, root reconciliation and switch-log bookkeeping.
+  Pure switch assembly accepts a stray flag for source semantics; the runtime
+  session-local observer passes false and invents no persisted Tower state.
+- Full progress, replay/repair services and `core/src/consensus/fork_choice.rs`.
+  Repair wrapper contracts were checked against
+  `core/src/repair/cluster_slot_state_verifier.rs`; that service is not imported.
+  The zero-stake/no-voting observer profile is still the premise for excluding
+  propagation/super-refresh behavior. This cut does not authorize validator use.
 
-1. `new_from_frozen_banks`, `new_from_bank_forks` — construct from
-   `Arc<Bank>` / `Arc<RwLock<BankForks>>`.
-2. `heaviest_slot_on_same_voted_fork` — consumes `Tower`.
-3. `impl ForkChoice` — `compute_bank_stats` (Bank, `Measure`,
-   `datapoint_info!`, `LatestValidatorVotesForFrozenBanks`) and
-   `select_forks` (Bank, Tower, ProgressMap, BankForks); its two pure
-   methods (`mark_fork_invalid_candidate`, `mark_fork_valid_candidate`) are
-   re-homed verbatim as inherent `pub fn`s.
-4. upstream `#[cfg(test)] mod test` (≈3,270 lines) — `VoteSimulator` +
-   Bank-fixture bound.
+## Dependency Boundary
 
-## Modules known to be required by later phases (not vendored yet)
+`Cargo.toml`/`Cargo.lock` own exact dependencies and features. This update adds
+no dependencies, Bank/validator imports, feature flags, Cargo pins or lock edits.
+The stake projection avoids enabling `solana-runtime/dev-context-only-utils`,
+whose constructor/test infrastructure adds dependencies through multiple crates.
+Accepting this projection for the final runtime cut still requires gate review;
+constructor convenience is not proof that input stakes were captured correctly.
 
-- ~~the Tower switch/lockout/vote-threshold checks themselves~~ — vendored
-  2026-09-03 as `tower_selection.rs` (the scoped pure leaf set:
-  `is_recent`/`has_voted`/`is_locked_out`, `check_vote_stake_thresholds`
-  with the single-threshold helper + optimistic bypass, the switch kernel
-  `switch_threshold_exceeded`, `is_valid_switching_proof_vote`,
-  `is_descendant_slot`, `greatest_common_ancestor`; `VOTE_THRESHOLD_SIZE`
-  re-declared from `solana-runtime/src/commitment.rs:9` without taking the
-  solana-runtime dependency). The switch-proof ASSEMBLY was re-homed
-  2026-09-04 into `tower_selection.rs`
-  (`make_switch_threshold_decision`/`SwitchForkDecision` over the vendored
-  HSF and the vendored `LatestValidatorVotesForFrozenBanks`, with the
-  lockout-interval loop approximated — see the vendored table).
-  `core/src/unfrozen_gossip_verified_vote_hashes.rs` vendored verbatim the
-  same day (gossip-vote parking feeding latest-votes at freeze). Still NOT
-  vendored (bank/storage-coupled Tower): `new_from_bankforks`,
-  `record_bank_vote(&Bank)`, `last_voted_slot_in_bank`,
-  `refresh_last_vote_timestamp`, Tower save/restore (`TowerStorage`),
-  `reconcile_blockstore_roots_with_external_source`, upstream's
-  `check_switch_threshold` wrapper (trace-log volume gating only), and
-  `HeaviestSubtreeForkChoice::heaviest_slot_on_same_voted_fork` — its only
-  selection consumer is the failed-switch super-refresh, which the
-  zero-stake observer profile degenerates away (`last_vote_able_to_land`
-  is unconditionally true: the observer never lands votes), so it stays
-  cut until a consumer exists. The propagation precondition is omitted
-  per the Phase 0 profile finding.
-- `core/src/consensus/progress_map.rs` (confirmation-relevant progress state;
-  Bank-coupled),
-- `core/src/consensus/fork_choice.rs` (the `ForkChoice` trait itself),
-- verified gossip/replay vote multiplexing from
-  `core/src/cluster_info_vote_listener.rs`, and
-- pending/frozen optimistic-confirmation transitions from
-  `rpc/src/optimistically_confirmed_bank_tracker.rs`.
+The existing gossip capture decoder uses `solana-gossip/conformance` because
+Protocol/CRDS decoding is otherwise private. Its historical cost includes
+`protosol 9.0.1` and `prost`/`prost-derive 0.11.9`; this was not a lock change
+limited to the bm-parity package entry. Feature unification applies workspace
+wide. Removing the decode path/features is a separate dependency decision.
+The existing default-feature `solana-runtime` dev dependency supplies the
+upstream vote-stake-tracker test's commitment constant, not Bank services.
 
-## No vendoring needed: `cost_tracker` (resolved 2026-09-02)
-
-`cost-model/src/cost_tracker.rs` was scoped for vendoring and resolved
-differently: `solana-cost-model` is already a workspace dependency patched to
-the same pinned fork revision (`3e51643`), and its crate root exposes
-`cost_tracker`, `cost_model`, `transaction_cost`, and `block_cost_limits`
-publicly behind `agave-unstable-api` (now declared explicitly on the
-workspace entry rather than inherited from feature unification). Dead-bank
-cost parity therefore consumes the pinned crate directly — exact code, no
-copy, upstream tests live in the crate — instead of a lib/parity vendored
-copy. The Phase 2 work is wiring per-bank `CostTracker::try_add` admission
-into observer-bank replay (`lib/replay`), not a port.
-
-Each will repeat this analysis before vendoring; restoring the upstream HSF
-test module verbatim (with `VoteSimulator`) is a gate-6 option that would
-require a test-only `Bank`/`BankForks` surface via `solana-runtime`.
+Cost admission consumes `cost-model/src/cost_tracker.rs` directly from the same
+pinned dependency behind `agave-unstable-api`; no local cost-tracker copy exists.
+Independent transition capture, optimistic-confirmation service semantics and
+the final authority switch remain outside this source-cut acceptance claim.

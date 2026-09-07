@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
+use bincode::Options;
 use serde::Deserialize;
 use solana_account::AccountSharedData;
 use solana_clock::{Epoch, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
@@ -20,6 +21,9 @@ pub struct ManifestSeed {
     pub manifest_slot: Slot,
     pub bank_slot: Slot,
     pub bank_hash: Hash,
+    /// Protocol block identity from trailing ExtraFields, NOT the bank hash,
+    /// snapshot filename hash, or the last transaction blockhash.
+    pub block_id: Hash,
     pub parent_hash: Hash,
     pub parent_slot: Slot,
     /// Sorted `(slot, registration_count)` entries from Agave's serialized
@@ -138,7 +142,11 @@ pub struct BankHashStatsSeed {
 
 pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<ManifestSeed> {
     let (bank, accounts_db, extra): (SnapshotBank, SnapshotAccountsDbFields, SnapshotExtraFields) =
-        bincode::deserialize(bytes)?;
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(bytes.len() as u64)
+            .reject_trailing_bytes()
+            .deserialize(bytes)?;
 
     let SnapshotAccountsDbFields(
         _storage,
@@ -168,11 +176,14 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         lamports_per_signature,
         accounts_lt_hash,
         versioned_epoch_stakes,
+        block_id,
         ..
     } = extra;
 
     let accounts_lt_hash =
         accounts_lt_hash.ok_or_else(|| anyhow!("manifest missing accounts_lt_hash"))?;
+    let block_id = block_id
+        .ok_or_else(|| anyhow!("manifest missing protocol block_id; fresh snapshot required"))?;
     let blockhash_queue: BlockhashQueueSeed = bank.blockhash_queue.into();
     blockhash_queue
         .valid_window(MAX_PROCESSING_AGE)
@@ -247,6 +258,7 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         manifest_slot,
         bank_slot: bank.slot,
         bank_hash: bank.hash,
+        block_id,
         parent_hash: bank.parent_hash,
         parent_slot: bank.parent_slot,
         hard_forks: bank.hard_forks.hard_forks,
@@ -672,6 +684,9 @@ struct SnapshotExtraFields {
     _unused_epoch_accounts_hash: Option<Hash>,
     versioned_epoch_stakes: Vec<(u64, SnapshotVersionedEpochStakes)>,
     accounts_lt_hash: Option<AccountsLtHashSeed>,
+    // Agave 3e516432 runtime/src/serde_snapshot.rs ExtraFields, after lt-hash.
+    // Deliberately no default_on_eof: replay cannot invent a legacy identity.
+    block_id: Option<Hash>,
 }
 
 #[derive(Deserialize)]
@@ -700,9 +715,109 @@ struct SnapshotNodeVoteAccounts {
     _total_stake: u64,
 }
 
+/// Small independent positional fixture, following pinned serde_snapshot.rs.
+#[cfg(test)]
+pub(crate) fn test_manifest_bytes(slot: Slot, block_id: Option<Hash>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    macro_rules! fields {
+        ($value:expr) => {
+            bytes.extend(bincode::serialize(&$value).unwrap());
+        };
+    }
+    let hash = Hash::new_from_array([8; 32]);
+    // BlockhashQueue, unused ancestors, bank/parent hashes and slot, HardForks.
+    fields!((
+        0u64,
+        Some(hash),
+        HashMap::from([(hash, (5000u64, 0u64, 0u64))]),
+        300usize
+    ));
+    fields!((
+        0u64,
+        hash,
+        Hash::new_from_array([7; 32]),
+        slot.saturating_sub(1),
+        0u64
+    ));
+    // transaction_count, tick_height, signature_count, capitalization,
+    // max_tick_height, hashes_per_tick, ticks_per_slot, ns_per_slot.
+    fields!((
+        0u64,
+        0u64,
+        0u64,
+        1u64,
+        64u64,
+        Some(1u64),
+        64u64,
+        400_000_000u128
+    ));
+    fields!((
+        0i64,
+        1f64,
+        0u64,
+        slot,
+        0u64,
+        slot,
+        Pubkey::new_from_array([6; 32]),
+        0u64,
+        0u64
+    ));
+    // FeeRateGovernor, collected rent, RentCollector, EpochSchedule, Inflation.
+    fields!((5000u64, 0u64, 0u64, 0u64, 50u8));
+    let schedule = (432000u64, 432000u64, false, 0u64, 0u64);
+    fields!((0u64, 0u64, schedule, 1f64, 3480u64, 2f64, 50u8));
+    fields!(schedule);
+    fields!((0f64, 0f64, 0f64, 0f64, 0f64, 0f64));
+    // Stakes: empty vote/delegation maps, unused, epoch, empty StakeHistory.
+    fields!((0u64, 0u64, 0u64, 0u64, 0u64));
+    // Three obsolete account maps, unused epoch stakes, is_delta.
+    fields!((0u64, 0u64, 0u64, 0u64, true));
+    // AccountsDb: storages, write_version, slot, two obsolete account hashes,
+    // BankHashStats, historical roots and roots-with-hash.
+    fields!((0u64, 0u64, slot, [0u8; 32], [0u8; 32]));
+    fields!((0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64));
+    // ExtraFields: fee, two absent obsolete options, epoch stakes, lt-hash, ID.
+    fields!((5000u64, None::<u64>, None::<Hash>, 0u64));
+    bytes.push(1);
+    bytes.extend(vec![0u8; LT_HASH_ELEMENTS * 2]);
+    fields!(block_id);
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_extra_fields_capture_real_block_id_and_refuse_legacy() {
+        let id = Hash::new_from_array([9; 32]);
+        let bytes = test_manifest_bytes(10, Some(id));
+        let seed = parse_manifest_bytes(10, &bytes).unwrap();
+        assert_eq!(seed.block_id, id);
+        assert_ne!(seed.block_id, seed.bank_hash);
+        assert_ne!(Some(seed.block_id), seed.blockhash_queue.last_hash);
+        // Some(default) is a real serialized value (including pinned Agave
+        // test/minimized snapshots), not the missing-field sentinel None.
+        assert_eq!(
+            parse_manifest_bytes(10, &test_manifest_bytes(10, Some(Hash::default())))
+                .unwrap()
+                .block_id,
+            Hash::default()
+        );
+        assert!(parse_manifest_bytes(10, &test_manifest_bytes(10, None)).is_err());
+        assert!(parse_manifest_bytes(10, &bytes[..bytes.len() - 33]).is_err());
+        assert!(parse_manifest_bytes(11, &bytes).is_err());
+        for end in bytes.len() - 34..bytes.len() {
+            assert!(parse_manifest_bytes(10, &bytes[..end]).is_err());
+        }
+        let mut bad = bytes.clone();
+        bad.push(0);
+        assert!(parse_manifest_bytes(10, &bad).is_err());
+        let mut bad = bytes;
+        let option_tag = bad.len() - 33;
+        bad[option_tag] = 2;
+        assert!(parse_manifest_bytes(10, &bad).is_err());
+    }
 
     fn blockhash_entry(hash: Hash, hash_index: u64) -> BlockhashEntrySeed {
         BlockhashEntrySeed {

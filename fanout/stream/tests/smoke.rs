@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use bm_bridge::{AccountUpdate, BlockhashEntry, Bridge, BridgeEvent, SlotEvent, SlotPhase};
+use bm_bridge::{
+    AccountReadError, AccountUpdate, BankAccountReader, BankBlockhash, BankIdentity, BankSnapshot,
+    Bridge, BridgeAccount, BridgeEvent, Commitment, SlotEvent, SlotPhase,
+};
 use bm_stream::proto::geyser::geyser_client::GeyserClient;
 use bm_stream::proto::geyser::subscribe_update::UpdateOneof;
 use bm_stream::proto::geyser::{
@@ -25,19 +28,45 @@ use tonic::{Code, Request};
 const TEST_HASH: [u8; 32] = [0xAB; 32];
 const DEADLINE: Duration = Duration::from_secs(5);
 
+struct Empty;
+impl BankAccountReader for Empty {
+    fn get(&self, _: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
+        Ok(None)
+    }
+}
+
+fn bank(slot: u64) -> Arc<BankSnapshot> {
+    Arc::new(
+        BankSnapshot::new(
+            BankIdentity {
+                slot,
+                bank_hash: [slot as u8; 32],
+            },
+            Some(slot - 1),
+            slot + 31,
+            1_000,
+            vec![BankBlockhash {
+                hash: if slot == 11 {
+                    TEST_HASH
+                } else {
+                    [slot as u8; 32]
+                },
+                last_valid_block_height: slot + 150,
+            }],
+            Arc::new(Empty),
+        )
+        .unwrap(),
+    )
+}
+
 fn seed(bridge: &Bridge) {
-    bridge.view.set_committed_slot(11);
-    bridge.view.set_confirmed_slot(10);
-    bridge.view.advance_cluster_confirmed_slot(10);
-    bridge.view.advance_cluster_finalized_slot(9);
-    bridge.view.set_root_slot(9);
-    bridge.view.set_block_height(42);
-    bridge.view.set_capitalization(1_000);
-    bridge.view.push_blockhash(BlockhashEntry {
-        hash: TEST_HASH,
-        slot: 11,
-        last_valid_block_height: 161,
-    });
+    for (level, slot) in [
+        (Commitment::Processed, 11),
+        (Commitment::Confirmed, 10),
+        (Commitment::Finalized, 9),
+    ] {
+        bridge.publish_bank(level, bank(slot), None).unwrap();
+    }
 }
 
 /// Block until the plugin's server side has registered a hub subscriber, so
@@ -150,6 +179,86 @@ fn slot_stream_and_unary_queries_serve_the_bridge() {
             assert_eq!(valid.slot, 11);
             assert!(valid.valid, "42 <= 161");
 
+            for (level, slot) in [
+                (CommitmentLevel::Confirmed, 10),
+                (CommitmentLevel::Finalized, 9),
+            ] {
+                let commitment = Some(level as i32);
+                let height = client
+                    .get_block_height(GetBlockHeightRequest { commitment })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(height.block_height, slot + 31);
+                let latest = client
+                    .get_latest_blockhash(GetLatestBlockhashRequest { commitment })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(latest.slot, slot);
+                assert_eq!(
+                    latest.blockhash,
+                    bs58::encode([slot as u8; 32]).into_string()
+                );
+                assert_eq!(latest.last_valid_block_height, slot + 150);
+                let valid = client
+                    .is_blockhash_valid(IsBlockhashValidRequest {
+                        commitment,
+                        blockhash: latest.blockhash,
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(valid.slot, slot);
+                assert!(valid.valid);
+                let wrong_branch = client
+                    .is_blockhash_valid(IsBlockhashValidRequest {
+                        commitment,
+                        blockhash: bs58::encode(TEST_HASH).into_string(),
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(wrong_branch.slot, slot);
+                assert!(!wrong_branch.valid);
+            }
+            let commitment = Some(99);
+            assert_eq!(
+                client
+                    .get_slot(GetSlotRequest { commitment })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::InvalidArgument
+            );
+            assert_eq!(
+                client
+                    .get_block_height(GetBlockHeightRequest { commitment })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::InvalidArgument
+            );
+            assert_eq!(
+                client
+                    .get_latest_blockhash(GetLatestBlockhashRequest { commitment })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::InvalidArgument
+            );
+            assert_eq!(
+                client
+                    .is_blockhash_valid(IsBlockhashValidRequest {
+                        commitment,
+                        blockhash: bs58::encode(TEST_HASH).into_string()
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::InvalidArgument
+            );
+
             let version = client
                 .get_version(Request::new(GetVersionRequest::default()))
                 .await
@@ -195,6 +304,40 @@ fn slot_stream_and_unary_queries_serve_the_bridge() {
                         SlotPhase::ConfirmedGate,
                     )));
                     bridge
+                        .publish_bank(Commitment::Processed, bank(12), None)
+                        .unwrap();
+                    let sibling = Arc::new(
+                        BankSnapshot::new(
+                            BankIdentity {
+                                slot: 12,
+                                bank_hash: [99; 32],
+                            },
+                            Some(11),
+                            43,
+                            1_000,
+                            vec![BankBlockhash {
+                                hash: [99; 32],
+                                last_valid_block_height: 193,
+                            }],
+                            Arc::new(Empty),
+                        )
+                        .unwrap(),
+                    );
+                    bridge
+                        .publish_bank(Commitment::Processed, sibling, None)
+                        .unwrap();
+                    bridge
+                        .publish_bank(Commitment::Processed, bank(11), None)
+                        .unwrap();
+                    assert!(
+                        !bridge
+                            .publish_bank(Commitment::Processed, bank(11), None)
+                            .unwrap()
+                    );
+                    bridge
+                        .hub
+                        .publish(BridgeEvent::Slot(SlotEvent::new(12, SlotPhase::Confirmed)));
+                    bridge
                         .hub
                         .publish(BridgeEvent::Slot(SlotEvent::new(11, SlotPhase::Rooted)));
                 }
@@ -203,6 +346,8 @@ fn slot_stream_and_unary_queries_serve_the_bridge() {
             let expected = [
                 (11, None, SlotStatus::SlotCompleted),
                 (12, Some(11), SlotStatus::SlotProcessed),
+                (12, Some(11), SlotStatus::SlotProcessed),
+                (11, Some(10), SlotStatus::SlotProcessed),
                 (12, None, SlotStatus::SlotConfirmed),
                 (11, None, SlotStatus::SlotFinalized),
             ];
@@ -353,7 +498,10 @@ fn unsupported_surfaces_fail_closed() {
                 .await
                 .expect_err("no blockhash observed yet")
                 .code();
-            assert_eq!(missing, Code::NotFound);
+            assert_eq!(missing, Code::Unavailable);
+            assert_eq!(client.get_slot(GetSlotRequest::default()).await.unwrap_err().code(), Code::Unavailable);
+            assert_eq!(client.get_block_height(GetBlockHeightRequest::default()).await.unwrap_err().code(), Code::Unavailable);
+            assert_eq!(client.is_blockhash_valid(IsBlockhashValidRequest { blockhash: bs58::encode(TEST_HASH).into_string(), commitment: None }).await.unwrap_err().code(), Code::Unavailable);
         });
     }
 

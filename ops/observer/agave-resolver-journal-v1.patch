@@ -1,0 +1,389 @@
+diff --git a/core/src/commitment_service.rs b/core/src/commitment_service.rs
+index 2c0170c84a..89956ad5f6 100644
+--- a/core/src/commitment_service.rs
++++ b/core/src/commitment_service.rs
+@@ -201,6 +201,7 @@ impl AggregateCommitmentService {
+                 w_block_commitment_cache.set_highest_super_majority_root(slot);
+             }
+         }
++        Self::journal_cache(&w_block_commitment_cache);
+         w_block_commitment_cache.commitment_slots()
+     }
+ 
+@@ -240,9 +241,17 @@ impl AggregateCommitmentService {
+         new_block_commitment.set_highest_super_majority_root(highest_super_majority_root);
+ 
+         *w_block_commitment_cache = new_block_commitment;
++        Self::journal_cache(&w_block_commitment_cache);
+         w_block_commitment_cache.commitment_slots()
+     }
+ 
++    fn journal_cache(cache: &BlockCommitmentCache) {
++        if solana_runtime::observer_journal::enabled() {
++            solana_runtime::observer_journal::record("cache_slot", &format!(
++                "{{\"slot\":{},\"root\":{}}}", cache.slot(), cache.root()));
++        }
++    }
++
+     pub fn aggregate_commitment(
+         ancestors: &[Slot],
+         bank: &Bank,
+diff --git a/core/src/validator.rs b/core/src/validator.rs
+index 400ad25d9c..d167ac44ce 100644
+--- a/core/src/validator.rs
++++ b/core/src/validator.rs
+@@ -1165,6 +1165,32 @@ impl Validator {
+         let optimistically_confirmed_bank =
+             OptimisticallyConfirmedBank::locked_from_bank_forks_root(&bank_forks);
+ 
++        if std::env::var_os("BM_OBSERVER_JOURNAL").is_some() {
++            let forks = bank_forks.read().unwrap();
++            let cache = block_commitment_cache.read().unwrap();
++            let confirmed = optimistically_confirmed_bank.read().unwrap();
++            let root = forks.root_bank();
++            let processed = forks.get(cache.slot()).unwrap_or_else(|| root.clone());
++            let identity = |bank: &Bank| format!(
++                "{{\"slot\":{},\"bank_id\":{},\"bank_hash\":\"{}\"}}",
++                bank.slot(), bank.bank_id(), bank.hash());
++            let schedule = leader_schedule_cache.get_epoch_leader_schedule(root.epoch())
++                .expect("observer requires actual epoch leader schedule");
++            let leader_slots = schedule.get_slot_leaders().filter(|leader| leader.id == id).count();
++            let node_stake = root.epoch_node_id_to_stake(root.epoch(), &id).unwrap_or(0);
++            let vote_stake = root.epoch_vote_account_stake(vote_account);
++            let vote_account_present = root.get_account(vote_account).is_some();
++            let banks = forks.banks().values().map(|bank| identity(bank))
++                .collect::<Vec<_>>().join(",");
++            let initial = format!(
++                "{{\"processed\":{},\"confirmed\":{},\"root\":{},\"cache_slot\":{},\"banks\":[{banks}],\"profile\":{{\"epoch\":{},\"identity\":\"{id}\",\"vote_account\":\"{vote_account}\",\"node_stake\":{node_stake},\"vote_stake\":{vote_stake},\"vote_account_present\":{vote_account_present},\"leader_slots\":{leader_slots},\"voting_disabled\":{}}}}}",
++                identity(&processed), identity(&confirmed.bank), identity(&root), cache.slot(),
++                root.epoch(), config.voting_disabled);
++            solana_runtime::observer_journal::start(&initial);
++            assert!(config.voting_disabled && node_stake == 0 && vote_stake == 0
++                && !vote_account_present && leader_slots == 0, "observer zero-stake profile failed");
++        }
++
+         let max_slots = Arc::new(MaxSlots::default());
+ 
+         let staked_nodes = Arc::new(RwLock::new(StakedNodes::default()));
+@@ -2020,6 +2046,7 @@ impl Validator {
+         if let Some(geyser_plugin_service) = self.geyser_plugin_service {
+             geyser_plugin_service.join().expect("geyser_plugin_service");
+         }
++        solana_runtime::observer_journal::sync_shutdown();
+     }
+ }
+ 
+diff --git a/rpc/src/optimistically_confirmed_bank_tracker.rs b/rpc/src/optimistically_confirmed_bank_tracker.rs
+index c553b62370..b2ece6c4fe 100644
+--- a/rpc/src/optimistically_confirmed_bank_tracker.rs
++++ b/rpc/src/optimistically_confirmed_bank_tracker.rs
+@@ -34,6 +34,15 @@ pub struct OptimisticallyConfirmedBank {
+ }
+ 
+ impl OptimisticallyConfirmedBank {
++    fn journal_pointer(&self, source: &'static str) {
++        if solana_runtime::observer_journal::enabled() {
++            solana_runtime::observer_journal::record(source, &serde_json::json!({
++                "slot": self.bank.slot(), "bank_id": self.bank.bank_id(),
++                "bank_hash": self.bank.hash().to_string(),
++            }).to_string());
++        }
++    }
++
+     pub fn locked_from_bank_forks_root(bank_forks: &RwLock<BankForks>) -> Arc<RwLock<Self>> {
+         Arc::new(RwLock::new(Self {
+             bank: bank_forks.read().unwrap().root_bank(),
+@@ -303,6 +312,7 @@ impl OptimisticallyConfirmedBankTracker {
+                     if bank.slot() > w_optimistically_confirmed_bank.bank.slot() && bank.is_frozen()
+                     {
+                         w_optimistically_confirmed_bank.bank = bank.clone();
++                        w_optimistically_confirmed_bank.journal_pointer("confirmed_notification");
+                     }
+ 
+                     if slot > *highest_confirmed_slot {
+@@ -379,6 +389,7 @@ impl OptimisticallyConfirmedBankTracker {
+                         optimistically_confirmed_bank.write().unwrap();
+                     if frozen_slot > w_optimistically_confirmed_bank.bank.slot() {
+                         w_optimistically_confirmed_bank.bank = bank;
++                        w_optimistically_confirmed_bank.journal_pointer("confirmed_frozen");
+                     }
+                     drop(w_optimistically_confirmed_bank);
+                 }
+@@ -389,6 +400,7 @@ impl OptimisticallyConfirmedBankTracker {
+                     optimistically_confirmed_bank.write().unwrap();
+                 if root_slot > w_optimistically_confirmed_bank.bank.slot() {
+                     w_optimistically_confirmed_bank.bank = bank;
++                    w_optimistically_confirmed_bank.journal_pointer("confirmed_root");
+                 }
+                 drop(w_optimistically_confirmed_bank);
+ 
+diff --git a/runtime/src/bank.rs b/runtime/src/bank.rs
+index c8399cbecd..5b5c5668db 100644
+--- a/runtime/src/bank.rs
++++ b/runtime/src/bank.rs
+@@ -3022,6 +3022,7 @@ impl Bank {
+         if new != *hash {
+             warn!("Updating bank hash to {new}");
+             *hash = new;
++            self.journal_hash("bank_rehash", *hash);
+         }
+     }
+ 
+@@ -3051,6 +3052,15 @@ impl Bank {
+             self.finish_accounts_lt_hash_updates();
+             *hash = self.hash_internal_state();
+             self.rc.accounts.accounts_db.mark_slot_frozen(self.slot());
++            self.journal_hash("bank_hash_frozen", *hash);
++        }
++    }
++
++    fn journal_hash(&self, source: &'static str, hash: Hash) {
++        if crate::observer_journal::enabled() {
++            crate::observer_journal::record(source, &serde_json::json!({
++                "slot": self.slot(), "bank_id": self.bank_id(), "bank_hash": hash.to_string(),
++            }).to_string());
+         }
+     }
+ 
+diff --git a/runtime/src/bank_forks.rs b/runtime/src/bank_forks.rs
+index c4ae16421e..5d2f53ca36 100644
+--- a/runtime/src/bank_forks.rs
++++ b/runtime/src/bank_forks.rs
+@@ -313,6 +313,7 @@ impl BankForks {
+         self.working_slot = self.find_highest_slot();
+         self.sharable_banks.working_bank.store(self.working_bank());
+ 
++        self.journal_bank("fork_insert", &bank);
+         bank
+     }
+ 
+@@ -364,6 +365,7 @@ impl BankForks {
+         self.working_slot = self.find_highest_slot();
+         self.sharable_banks.working_bank.store(self.working_bank());
+ 
++        self.journal_bank("fork_remove", &bank);
+         Some(bank)
+     }
+ 
+@@ -458,6 +460,7 @@ impl BankForks {
+ 
+         self.root = root;
+         self.sharable_banks.root_bank.store(Arc::clone(root_bank));
++        self.journal_bank("fork_root", root_bank);
+ 
+         let new_epoch = root_bank.epoch();
+         if old_epoch != new_epoch {
+@@ -637,6 +640,15 @@ impl BankForks {
+         self.root
+     }
+ 
++    fn journal_bank(&self, source: &'static str, bank: &Bank) {
++        if crate::observer_journal::enabled() {
++            crate::observer_journal::record(source, &serde_json::json!({
++                "slot": bank.slot(), "bank_id": bank.bank_id(),
++                "bank_hash": bank.hash().to_string(), "root": self.root,
++            }).to_string());
++        }
++    }
++
+     /// After setting a new root, prune the banks that are no longer on rooted paths
+     ///
+     /// Given the following banks and slots...
+diff --git a/runtime/src/lib.rs b/runtime/src/lib.rs
+index d1d02ed625..adef025bf9 100644
+--- a/runtime/src/lib.rs
++++ b/runtime/src/lib.rs
+@@ -23,6 +23,7 @@ pub mod installed_scheduler_pool;
+ pub mod leader_schedule_utils;
+ pub mod loader_utils;
+ pub mod non_circulating_supply;
++pub mod observer_journal;
+ pub mod prioritization_fee;
+ pub mod prioritization_fee_cache;
+ mod read_optimized_dashmap;
+diff --git a/runtime/src/observer_journal.rs b/runtime/src/observer_journal.rs
+new file mode 100644
+index 0000000000..24829d3645
+--- /dev/null
++++ b/runtime/src/observer_journal.rs
+@@ -0,0 +1,180 @@
++//! Capture-only resolver inputs, NOT a strict commitment transition trace.
++//!
++//! Existing source locks order each mutation family. The journal mutex assigns
++//! lossless global source sequence numbers, but is NOT an RPC linearization
++//! fence: RPC reads cache and forks separately, and forks writes can be batched.
++//! Never emit the strict trace contract's `begin`/`transition`/`end` tags here.
++use std::{
++    fs::{File, OpenOptions},
++    io::{self, Write},
++    sync::{Mutex, OnceLock},
++    time::{SystemTime, UNIX_EPOCH},
++};
++
++static JOURNAL: OnceLock<Mutex<Journal<File>>> = OnceLock::new();
++
++struct Journal<W> {
++    output: W,
++    next_seq: u64,
++    run_id: String,
++}
++
++impl<W: Write> Journal<W> {
++    fn record(&mut self, source: &str, body: &str) -> io::Result<()> {
++        let seq = self.next_seq;
++        self.next_seq = seq.checked_add(1).expect("observer sequence overflow");
++        let ts = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap()
++            .as_nanos();
++        writeln!(
++            self.output,
++            "{{\"type\":\"source_mutation\",\"run_id\":\"{}\",\"seq\":{seq},\"ts\":\"{ts}\",\"source\":\"{source}\",\"body\":{body}}}",
++            self.run_id,
++        )?;
++        self.output.flush()
++    }
++}
++
++pub fn enabled() -> bool {
++    JOURNAL.get().is_some()
++}
++
++/// Call before commitment/optimistic consumers start, while holding BankForks.
++/// `initial` is JSON produced from the actual cache, forks, and optimistic bank.
++pub fn start(initial: &str) {
++    let Some(path) = std::env::var_os("BM_OBSERVER_JOURNAL") else {
++        return;
++    };
++    let output = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(path)
++        .expect("observer journal must be a fresh writable file");
++    let run_id = format!(
++        "sahil-{}-{}",
++        std::process::id(),
++        SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap()
++            .as_nanos()
++    );
++    let mut journal = Journal {
++        output,
++        next_seq: 1,
++        run_id,
++    };
++    writeln!(journal.output,
++        "{{\"type\":\"journal_begin\",\"schema\":1,\"node\":\"agave\",\"base_revision\":\"3e516432e5d4029c16ee88c59a9bda02e997cb5a\",\"instrumentation\":\"observer-resolver-journal-v1\",\"run_id\":\"{}\",\"semantics\":\"resolver_source_mutations_incomplete\",\"matched_window\":false,\"initial\":{initial}}}",
++        journal.run_id).expect("observer journal initial write");
++    journal
++        .output
++        .sync_data()
++        .expect("observer journal initial sync");
++    assert!(
++        JOURNAL.set(Mutex::new(journal)).is_ok(),
++        "observer cannot restart capture"
++    );
++}
++
++/// Synchronous write at the mutation source, no channel, queue, or drop policy.
++/// An I/O failure aborts the instrumented process instead of silently losing data.
++/// Callers serialize bodies before taking this mutex, so it takes no Bank locks.
++pub fn record(source: &'static str, body: &str) {
++    if let Some(journal) = JOURNAL.get() {
++        let mut journal = journal.lock().expect("observer journal poisoned");
++        if let Err(err) = journal.record(source, body) {
++            eprintln!("FATAL observer journal write failed: {err}");
++            std::process::abort();
++        }
++    }
++}
++
++pub fn sync_shutdown() {
++    if let Some(journal) = JOURNAL.get() {
++        let mut journal = journal.lock().expect("observer journal poisoned");
++        journal
++            .record("validator_joined", "{\"strict_complete\":false}")
++            .expect("observer journal shutdown write");
++        journal
++            .output
++            .sync_all()
++            .expect("observer journal shutdown sync");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn source_order_is_not_deduplicated_or_called_strict() {
++        let mut journal = Journal {
++            output: Vec::new(),
++            next_seq: 1,
++            run_id: "test".into(),
++        };
++        for body in [
++            "{\"slot\":8}",
++            "{\"slot\":9}",
++            "{\"slot\":8}",
++            "{\"slot\":8}",
++        ] {
++            journal.record("cache_slot", body).unwrap();
++        }
++        let text = String::from_utf8(journal.output).unwrap();
++        assert!(text.ends_with('\n'));
++        assert_eq!(text.lines().count(), 4);
++        for (i, line) in text.lines().enumerate() {
++            assert!(line.contains(&format!("\"seq\":{},", i + 1)));
++            assert!(line.contains("\"type\":\"source_mutation\""));
++        }
++        assert!(!text.contains("\"type\":\"end\""));
++        assert!(!text.contains("\"type\":\"transition\""));
++    }
++
++    #[test]
++    fn writer_failure_is_not_swallowed() {
++        struct Broken;
++        impl Write for Broken {
++            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
++                Err(io::ErrorKind::StorageFull.into())
++            }
++            fn flush(&mut self) -> io::Result<()> {
++                Ok(())
++            }
++        }
++        let mut journal = Journal {
++            output: Broken,
++            next_seq: 1,
++            run_id: "test".into(),
++        };
++        assert_eq!(
++            journal.record("cache_slot", "{}").unwrap_err().kind(),
++            io::ErrorKind::StorageFull
++        );
++    }
++
++    #[test]
++    fn concurrent_sources_share_one_sequence() {
++        let journal = Mutex::new(Journal {
++            output: Vec::new(),
++            next_seq: 1,
++            run_id: "test".into(),
++        });
++        std::thread::scope(|scope| {
++            for _ in 0..4 {
++                scope.spawn(|| {
++                    for _ in 0..100 {
++                        journal.lock().unwrap().record("source", "{}").unwrap();
++                    }
++                });
++            }
++        });
++        let text = String::from_utf8(journal.into_inner().unwrap().output).unwrap();
++        assert_eq!(text.lines().count(), 400);
++        for (i, line) in text.lines().enumerate() {
++            assert!(line.contains(&format!("\"seq\":{},", i + 1)));
++        }
++    }
++}

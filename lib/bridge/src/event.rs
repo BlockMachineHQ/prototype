@@ -19,25 +19,26 @@ use std::fmt;
 /// | bm phase | Yellowstone `SlotStatus` |
 /// |---|---|
 /// | [`WindowComplete`] | `SLOT_COMPLETED` |
-/// | [`Committed`] | `SLOT_PROCESSED` |
-/// | [`ConfirmedGate`] | `SLOT_CONFIRMED` |
+/// | [`Processed`] | `SLOT_PROCESSED` |
+/// | [`Committed`] / [`ConfirmedGate`] | not forwarded |
 /// | [`Confirmed`] | `SLOT_CONFIRMED` |
 /// | [`Rooted`] | `SLOT_FINALIZED` |
 ///
 /// [`ConfirmedGate`] is bm's local 52% duplicate-confirmation gate, which is
 /// explicitly **not** Solana's `confirmed` commitment (see `CLAUDE.md`).
-/// [`Confirmed`] IS Solana's `confirmed` semantics on bm's single committed
-/// chain: the slot's exact `(slot, bank hash)` received direct last-vote
-/// attestations from strictly more than 2/3 of epoch stake (verified gossip
-/// and successfully replayed votes), published slot-keyed once bm holds the
-/// committed slot. The gate phase is transitional: it is removed once the
-/// observer-bank runtime fully replaces the latch.
+/// [`Confirmed`] is a cluster-confirmation notification, separate from the
+/// actual served-bank pointer. It does not assert that the slot-keyed frozen
+/// bank's hash equals the attested hash. Bank-transition capture observes
+/// `Bridge::publish_bank`, never lifecycle notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SlotPhase {
     /// The shred window completed the slot's FEC sets (decode-complete).
     WindowComplete,
     /// bm replayed the slot and advanced its committed frontier.
     Committed,
+    /// The actual selected processed bank changed. Emitted by `publish_bank`,
+    /// including same-slot hash replacements and returns to an earlier bank.
+    Processed,
     /// The slot cleared bm's 52% duplicate-confirmation gate.
     ConfirmedGate,
     /// The slot optimistically confirmed by exact bank hash: >2/3 of epoch
@@ -86,6 +87,7 @@ impl fmt::Display for SlotPhase {
         f.write_str(match self {
             SlotPhase::WindowComplete => "window-complete",
             SlotPhase::Committed => "committed",
+            SlotPhase::Processed => "processed",
             SlotPhase::ConfirmedGate => "confirmed-gate",
             SlotPhase::Confirmed => "confirmed",
             SlotPhase::Rooted => "rooted",

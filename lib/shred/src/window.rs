@@ -1,9 +1,12 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use solana_clock::Slot;
@@ -36,6 +39,22 @@ const DATA_SHRED_PARENT_OFFSET_END: usize = 85;
 const CODING_NUM_DATA_OFFSET_START: usize = 83;
 const CODING_NUM_DATA_OFFSET_END: usize = 85;
 
+fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("shred generation exhausted")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RecoveryTicket {
+    slot: Slot,
+    fec_set_index: u32,
+    set_root: Hash,
+    sibling: Option<Hash>,
+    generation: u64,
+    version_generation: u64,
+}
+
 /// Storage sizing for the frontier-anchored resident shred ring. See
 /// `docs/design/frontier-anchored-shred-ring.md`.
 #[derive(Debug, Clone, Copy)]
@@ -66,10 +85,9 @@ pub struct ShredWindow {
 pub struct SlotComplete {
     pub slot: Slot,
     pub parent_slot: Slot,
-    /// Merkle root of the slot's first FEC set — the version identity of
-    /// the completed payload set. Two completions of one slot with equal
-    /// slots/parents but different roots are sibling block versions
-    /// (P0-10); equal everything is corruption.
+    /// Window version tag: primary set-0 root or sibling divergence-set root.
+    /// This is NOT a bank hash or necessarily the terminal protocol block ID.
+    /// Consumers revalidate queued hints with `peek_slot_version` after pruning.
     pub merkle_root: Hash,
 }
 
@@ -90,8 +108,42 @@ pub struct CompletedSlotVersion {
 #[derive(Debug, Clone)]
 pub struct RepairTarget {
     pub slot: Slot,
+    pub version: Option<RepairVersion>,
     pub highest_request_index: Option<u64>,
     pub missing: Vec<u32>,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct RepairVersion {
+    pub version_tag: Hash,
+    pub generation: u64,
+}
+
+enum RepairAdmission {
+    Linked,
+    Disconnected(RepairVersion),
+}
+
+#[derive(Debug)]
+struct RepairFragment {
+    version: RepairVersion,
+    payload: Vec<u8>,
+}
+
+/// Replacement for legacy slot ForkChoice repair hints. The publisher maps
+/// HSF/duplicate-valid bank identities to WINDOW tags, and supplies only an
+/// ancestry-verified duplicate-confirmed chain rooted at `root`. Bank hashes
+/// are not shred roots. Invalid candidates must never appear in `versions`.
+/// Resolve tags through `repair_version` before publication: generations prevent
+/// a stale HSF selection from silently rebinding after a primary promotion.
+#[derive(Debug, Clone, Default)]
+pub struct RepairSelection {
+    pub root: Slot,
+    pub confirmed_chain: Vec<Slot>,
+    pub versions: BTreeMap<Slot, RepairVersion>,
+    pub invalid_versions: BTreeSet<(Slot, RepairVersion)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +167,7 @@ pub struct SiblingStats {
     pub completions: u64,
     /// Siblings promoted into the primary accumulation (P0-7 rescues).
     pub promotions: u64,
-    /// Bytes currently held for retained siblings.
+    /// Bytes held for retained siblings and quarantined repair data.
     pub bytes: u64,
 }
 
@@ -188,6 +240,8 @@ type Result<T> = std::result::Result<T, WindowError>;
 
 struct WindowInner {
     root: Slot,
+    filter: Option<crate::prefilter::ShredFilterState>,
+    repair_selection: Option<RepairSelection>,
     segments_dir: PathBuf,
     /// Zone H width `K` (see [`WindowConfig::ram_slots`]).
     ram_slots: Slot,
@@ -237,13 +291,9 @@ struct WindowInner {
     sibling_completions: u64,
     sibling_promotions: u64,
     sibling_bytes: u64,
-    /// One-shot outbox: a sibling that completed WITHOUT promotion (the
-    /// primary already complete) queues its own completion here for
-    /// `insert_payload` to surface as `InsertResult::Completed` — the feed's
-    /// per-version classification then sees the second version. Drained on
-    /// every insert tail; a promotion publishes through `finish_insert`
-    /// instead and never touches this.
-    pending_sibling_completion: Option<SlotComplete>,
+    /// Generation-qualified outbox for coincident sibling completions. One is
+    /// returned by insertion; decode drains the rest without dropping signals.
+    pending_sibling_completion: VecDeque<(SlotComplete, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -289,6 +339,15 @@ impl SlotStore {
 
 #[derive(Debug)]
 struct SlotMeta {
+    generation: u64,
+    taken: bool,
+    /// Authenticated repair data without a chain to its requested version yet.
+    /// Its index is a discovery bound, never the selected version's LAST index.
+    repair_fragments: Vec<RepairFragment>,
+    /// Exact bytes admitted through Agave's pre-SIMD-0337 recovery bypass.
+    /// Root-qualified so shared heads/promotion preserve provenance without
+    /// accidentally exempting a different version at the same data index.
+    unfiltered_recovered: BTreeSet<(Hash, u32)>,
     /// `None` until the first data shred (received or FEC-recovered) is recorded —
     /// coding shreds carry no parent pointer, so a slot seeded only by coding
     /// shreds has no parent until recovery reconstructs a data shred.
@@ -314,6 +373,7 @@ struct SlotMeta {
     /// entry belongs to a different block version and routes to `siblings`
     /// instead of polluting the primary accumulation or its recovery sets.
     set_roots: BTreeMap<u32, Hash>,
+    chained_roots: BTreeMap<u32, Hash>,
     /// Conflicting block versions retained as sibling candidates (Phase 1 /
     /// P0-10): bounded, RAM-only, never mixed into the primary version's
     /// store, batches, or completion state.
@@ -339,6 +399,8 @@ struct SlotMeta {
 /// FEC sets (`check_forward_chained_merkle_root_consistency`).
 #[derive(Debug)]
 struct SiblingVersion {
+    generation: u64,
+    taken: bool,
     /// Root of the FEC set where divergence was first observed — the
     /// version tag.
     root: Hash,
@@ -365,6 +427,7 @@ struct SiblingVersion {
     /// sibling — the per-version routing that keeps a multi-set conflicting
     /// version one sibling instead of per-set fragments.
     set_roots: BTreeMap<u32, Hash>,
+    chained_roots: BTreeMap<u32, Hash>,
     completed_data_indexes: BTreeSet<u32>,
     /// Data payloads, arrival order. RAM-only and byte-bounded.
     payloads: Vec<Vec<u8>>,
@@ -401,6 +464,8 @@ enum HeadShare {
 impl SiblingVersion {
     fn new(root: Hash, parent_slot: Option<Slot>, first_index: u32) -> Self {
         Self {
+            generation: next_generation(),
+            taken: false,
             root,
             parent_slot,
             last_index: None,
@@ -414,6 +479,7 @@ impl SiblingVersion {
                 HeadShare::Pending
             },
             set_roots: BTreeMap::from([(first_index, root)]),
+            chained_roots: BTreeMap::new(),
             completed_data_indexes: BTreeSet::new(),
             payloads: Vec::new(),
             bytes: 0,
@@ -466,9 +532,11 @@ impl SiblingVersion {
             self.tail_consumed = self.tail_consumed.saturating_add(1);
         }
         // Identity must be re-verified against the new boundary set.
-        if self.head == HeadShare::Verified {
-            self.head = HeadShare::Pending;
-        }
+        self.head = if first_index == 0 {
+            HeadShare::Full
+        } else {
+            HeadShare::Pending
+        };
     }
 
     /// Whether this sibling, tail-complete, assembles over the primary's
@@ -571,8 +639,9 @@ const MAX_SIBLING_BYTES_PER_SLOT: u64 = 8 * 1024 * 1024;
 /// buffer is freed. Recovered *data* shreds are written to the slot's store via
 /// the normal data path so the rest of the window (completion, `take_slot`)
 /// treats them identically to received ones; coding shreds never persist.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FecBatch {
+    generation: u64,
     /// Number of data shreds in the set — learned from a coding shred's header
     /// or from the `data_complete` data shred, whichever arrives first.
     num_data: Option<u32>,
@@ -584,6 +653,19 @@ struct FecBatch {
     /// Received payloads (data + coding) held for `recover`; cleared on resolve.
     buffered: Vec<Vec<u8>>,
     resolved: bool,
+}
+
+impl Default for FecBatch {
+    fn default() -> Self {
+        Self {
+            generation: next_generation(),
+            num_data: Some(DATA_SHREDS_PER_FEC_BLOCK as u32),
+            data_count: 0,
+            coding_indexes: BTreeSet::new(),
+            buffered: Vec::new(),
+            resolved: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -655,6 +737,8 @@ impl ShredWindow {
         Ok(Self {
             inner: Arc::new(Mutex::new(WindowInner {
                 root,
+                filter: None,
+                repair_selection: None,
                 segments_dir,
                 ram_slots: config.ram_slots,
                 ram_bytes: config.ram_bytes,
@@ -678,7 +762,7 @@ impl ShredWindow {
                 sibling_completions: 0,
                 sibling_promotions: 0,
                 sibling_bytes: 0,
-                pending_sibling_completion: None,
+                pending_sibling_completion: VecDeque::new(),
             })),
             rs_cache: Arc::new(ReedSolomonCache::default()),
         })
@@ -686,6 +770,52 @@ impl ShredWindow {
 
     pub fn root(&self) -> Slot {
         self.inner.lock().unwrap().root
+    }
+
+    /// Bind the SAME root-bank admission state used by prefilter. The stage
+    /// owner must install this before ingress and publish historical rules.
+    pub fn set_filter_state(&self, filter: crate::prefilter::ShredFilterState) {
+        self.inner.lock().unwrap().filter = Some(filter);
+    }
+
+    pub(crate) fn validate_payload(&self, payload: &[u8]) -> Result<Shred> {
+        self.inner.lock().unwrap().validate_payload(payload)
+    }
+
+    /// Once installed, repair no longer consults legacy slot ForkChoice.
+    pub fn set_repair_selection(&self, selection: RepairSelection) {
+        self.inner.lock().unwrap().repair_selection = Some(selection);
+    }
+
+    pub fn has_repair_selection(&self) -> bool {
+        self.inner.lock().unwrap().repair_selection.is_some()
+    }
+
+    pub fn repair_version(&self, slot: Slot, version_tag: Hash) -> Option<RepairVersion> {
+        self.inner.lock().unwrap().repair_version(slot, version_tag)
+    }
+
+    pub(crate) fn repair_response_matches(
+        &self,
+        payload: &[u8],
+        version: Option<RepairVersion>,
+    ) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.repair_response_matches(payload, version)
+    }
+
+    /// Recheck current selection at the single-inserter boundary; a verified
+    /// response may have queued while duplicate validity or the root changed.
+    pub fn insert_repair_payload(&self, payload: &[u8]) -> Result<InsertResult> {
+        self.insert_repair_response(payload, None)
+    }
+
+    pub(crate) fn insert_repair_response(
+        &self,
+        payload: &[u8],
+        version: Option<RepairVersion>,
+    ) -> Result<InsertResult> {
+        self.insert_payload_inner(payload, Some(version))
     }
 
     /// On-disk size of the spilled (Zone C prefetch-overflow) shred window.
@@ -732,7 +862,7 @@ impl ShredWindow {
     pub fn completed_slot_parent(&self, slot: Slot) -> Option<Slot> {
         let inner = self.inner.lock().unwrap();
         let meta = inner.slots.get(&slot)?;
-        if !meta.is_complete() {
+        if !meta.is_complete() || meta.taken {
             return None;
         }
         meta.parent_slot
@@ -775,6 +905,14 @@ impl ShredWindow {
     }
 
     pub fn insert_payload(&self, payload: &[u8]) -> Result<InsertResult> {
+        self.insert_payload_inner(payload, None)
+    }
+
+    fn insert_payload_inner(
+        &self,
+        payload: &[u8],
+        repair: Option<Option<RepairVersion>>,
+    ) -> Result<InsertResult> {
         // Record under the lock; if the shred makes its erasure set recoverable,
         // take the buffered set out (the set is marked resolved first, so a
         // racing inserter can't take it twice), run the Reed-Solomon decode
@@ -782,127 +920,99 @@ impl ShredWindow {
         // decide completion. The common no-recovery path is one lock section,
         // exactly as before. Sibling (conflicting-version) sets follow the same
         // discipline against their OWN version's batch — never the primary's.
-        enum RecoveryWork {
-            None,
-            Primary { buffered: Vec<Vec<u8>> },
-            Sibling { root: Hash, buffered: Vec<Vec<u8>> },
-        }
-        let (slot, fec_set_index, work) = {
+        let (ticket, buffered) = {
             let mut inner = self.inner.lock().unwrap();
+            if let Some(version) = repair {
+                match inner.repair_admission(payload, version) {
+                    None => return Ok(InsertResult::Ignored),
+                    Some(RepairAdmission::Linked) => {}
+                    Some(RepairAdmission::Disconnected(version)) => {
+                        let slot = layout::get_slot(payload).unwrap();
+                        let meta = inner
+                            .slots
+                            .get_mut(&slot)
+                            .expect("qualified repair has a slot");
+                        if meta
+                            .repair_fragments
+                            .iter()
+                            .any(|f| f.version == version && f.payload == payload)
+                        {
+                            return Ok(InsertResult::Duplicate);
+                        }
+                        let freed = if meta.repair_fragments.len()
+                            >= MAX_SIBLINGS_PER_SLOT * DATA_SHREDS_PER_FEC_BLOCK
+                        {
+                            meta.repair_fragments.remove(0).payload.len() as u64
+                        } else {
+                            0
+                        };
+                        meta.repair_fragments.push(RepairFragment {
+                            version,
+                            payload: payload.to_vec(),
+                        });
+                        inner.sibling_bytes =
+                            inner.sibling_bytes.saturating_sub(freed) + payload.len() as u64;
+                        inner.sibling_drops += u64::from(freed > 0);
+                        return Ok(InsertResult::Inserted);
+                    }
+                }
+            }
             let (slot, fec_set_index, status) = inner.record_payload(payload)?;
-            match status {
+            inner.attach_repair_fragments(slot)?;
+            let sibling = match status {
                 RecordStatus::Duplicate => return Ok(InsertResult::Duplicate),
                 RecordStatus::Ignored => return Ok(InsertResult::Ignored),
-                RecordStatus::NewSibling(root) => {
-                    let work = match inner.take_sibling_recoverable(slot, root, fec_set_index) {
-                        Some(buffered) => RecoveryWork::Sibling { root, buffered },
-                        None => RecoveryWork::None,
-                    };
-                    (slot, fec_set_index, work)
-                }
-                RecordStatus::New => {
-                    let work = match inner.take_recoverable(slot, fec_set_index) {
-                        Some(buffered) => RecoveryWork::Primary { buffered },
-                        None => RecoveryWork::None,
-                    };
-                    (slot, fec_set_index, work)
-                }
-            }
+                RecordStatus::NewSibling(root) => Some(root),
+                RecordStatus::New => None,
+            };
+            let ticket = inner.recovery_ticket(slot, sibling, fec_set_index);
+            let buffered = match sibling {
+                Some(root) => inner.take_sibling_recoverable(slot, root, fec_set_index),
+                None => inner.take_recoverable(slot, fec_set_index),
+            };
+            let Some((ticket, mut buffered)) = ticket.zip(buffered) else {
+                return inner.finish_insert(slot);
+            };
+            // Pinned recovery filters its inputs even before SIMD-0337.
+            buffered.retain(|payload| inner.validate_payload(payload).is_ok());
+            (ticket, buffered)
         };
-
-        // Reed-Solomon decode with NO window lock; then re-lock and fold the
-        // reconstructed data shreds back into whichever version's set produced
-        // the recovery.
-        let result = match work {
-            RecoveryWork::None => {
-                let mut inner = self.inner.lock().unwrap();
-                inner.finish_insert(slot)
-            }
-            RecoveryWork::Primary { buffered } => {
-                let recovered =
-                    recover_data_payloads(buffered, &self.rs_cache, slot, fec_set_index);
-                let mut inner = self.inner.lock().unwrap();
-                inner.record_recovered(slot, fec_set_index, recovered)?;
-                inner.finish_insert(slot)
-            }
-            RecoveryWork::Sibling { root, buffered } => {
-                let recovered =
-                    recover_data_payloads(buffered, &self.rs_cache, slot, fec_set_index);
-                let mut inner = self.inner.lock().unwrap();
-                inner.record_sibling_recovered(slot, root, fec_set_index, recovered)?;
-                inner.finish_insert(slot)
-            }
-        };
-        // Surface a non-promoted sibling completion that queued during the
-        // locked sections (a promoted sibling already published through
-        // `finish_insert`). One insert returns one completion: when the
-        // primary completed in the same insert, its completion wins and the
-        // coincident sibling signal is dropped loudly (the sibling
-        // completion counter already recorded it).
+        let recovered =
+            recover_data_payloads(buffered, &self.rs_cache, ticket.slot, ticket.fec_set_index);
         let mut inner = self.inner.lock().unwrap();
-        if let Ok(InsertResult::Inserted) = result
-            && let Some(completion) = inner.pending_sibling_completion.take()
-        {
-            return Ok(InsertResult::Completed(completion));
+        if !inner.recovery_is_current(ticket) {
+            return Ok(InsertResult::Ignored);
         }
-        if let Some(dropped) = inner.pending_sibling_completion.take() {
-            tracing::warn!(
-                slot = dropped.slot,
-                root = %dropped.merkle_root,
-                "sibling completion coincided with the primary's — signal dropped (counted)"
-            );
-        }
-        result
+        inner.record_recovered(ticket, recovered)?;
+        inner.attach_repair_fragments(ticket.slot)?;
+        inner.finish_insert(ticket.slot)
+    }
+
+    /// Extra completions from one insertion (e.g. several shared-head versions).
+    /// Decode drains this losslessly; obsolete generations are never published.
+    pub fn drain_completions(&self) -> Vec<SlotComplete> {
+        let mut inner = self.inner.lock().unwrap();
+        std::iter::from_fn(|| inner.pop_completion()).collect()
     }
 
     pub fn take_slot(&self, slot: Slot) -> Result<Option<(Slot, Vec<Entry>)>> {
-        // Extract the completed slot under the lock. Zone H is RAM-resident so the
-        // common path moves the payloads straight out with no disk touch; only a
-        // not-yet-promoted spilled slot (a rare promotion race) reads disk, and
-        // that read happens AFTER the lock is released.
-        enum Source {
-            Ram(Vec<Vec<u8>>),
-            Disk(Vec<(u32, ShredLocation)>, PathBuf),
-        }
-        let (parent_slot, completed_data_indexes, source) = {
-            let mut inner = self.inner.lock().unwrap();
+        let tag = {
+            let inner = self.inner.lock().unwrap();
             let Some(meta) = inner.slots.get(&slot) else {
                 return Ok(None);
             };
+            if meta.taken {
+                return Ok(None);
+            }
             if !meta.is_complete() {
                 return Err(WindowError::IncompleteSlot { slot });
             }
-            let meta = inner.slots.remove(&slot).expect("slot present above");
-            inner.note_removed(slot, &meta);
-            let parent_slot = meta
-                .parent_slot
-                .expect("complete slot has data shred 0, which carries the parent");
-            let completed_data_indexes = meta.completed_data_indexes;
-            let source = match meta.store {
-                SlotStore::Resident(map) => Source::Ram(map.into_values().collect()),
-                SlotStore::Spilled(map) => {
-                    inner.prefetch_faults = inner.prefetch_faults.saturating_add(1);
-                    inner.writer.flush()?;
-                    let locations = map.iter().map(|(&i, &l)| (i, l)).collect();
-                    Source::Disk(locations, inner.segments_dir.clone())
-                }
-            };
-            (parent_slot, completed_data_indexes, source)
+            *meta
+                .set_roots
+                .get(&0)
+                .ok_or(WindowError::InvalidShred("missing primary identity"))?
         };
-
-        let payloads = match source {
-            Source::Ram(payloads) => payloads,
-            Source::Disk(locations, segments_dir) => {
-                let payloads = read_payloads(&segments_dir, &locations)?;
-                self.inner
-                    .lock()
-                    .unwrap()
-                    .remove_slot_locations(&locations)?;
-                payloads
-            }
-        };
-        let entries = decode_slot_entries(slot, payloads, &completed_data_indexes)?;
-        Ok(Some((parent_slot, entries)))
+        self.take_slot_version(slot, tag)
     }
 
     /// Decode a COMPLETE slot's entries WITHOUT consuming it — the slot stays in
@@ -912,36 +1022,22 @@ impl ShredWindow {
     /// window sits within Zone H, so this is normally a RAM read. Returns `None`
     /// when the slot is absent or not yet complete.
     pub fn peek_entries(&self, slot: Slot) -> Result<Option<Vec<Entry>>> {
-        enum Source {
-            Ram(Vec<Vec<u8>>),
-            Disk(Vec<(u32, ShredLocation)>, PathBuf),
-        }
-        let (completed_data_indexes, source) = {
-            let mut inner = self.inner.lock().unwrap();
+        let tag = {
+            let inner = self.inner.lock().unwrap();
             let Some(meta) = inner.slots.get(&slot) else {
                 return Ok(None);
             };
-            if !meta.is_complete() {
+            if !meta.is_complete() || meta.taken {
                 return Ok(None);
             }
-            let completed_data_indexes = meta.completed_data_indexes.clone();
-            let source = match &meta.store {
-                SlotStore::Resident(map) => Source::Ram(map.values().cloned().collect()),
-                SlotStore::Spilled(map) => {
-                    let locations = map.iter().map(|(&i, &l)| (i, l)).collect();
-                    let dir = inner.segments_dir.clone();
-                    inner.writer.flush()?;
-                    Source::Disk(locations, dir)
-                }
-            };
-            (completed_data_indexes, source)
+            *meta
+                .set_roots
+                .get(&0)
+                .ok_or(WindowError::InvalidShred("missing primary identity"))?
         };
-        let payloads = match source {
-            Source::Ram(payloads) => payloads,
-            Source::Disk(locations, segments_dir) => read_payloads(&segments_dir, &locations)?,
-        };
-        let entries = decode_slot_entries(slot, payloads, &completed_data_indexes)?;
-        Ok(Some(entries))
+        Ok(self
+            .peek_slot_version(slot, tag)?
+            .map(|(_, entries)| entries))
     }
 
     /// Every COMPLETE version of a slot currently held by the window: the
@@ -956,11 +1052,17 @@ impl ShredWindow {
         };
         let mut versions = Vec::new();
         if meta.is_complete()
+            && !meta.taken
             && let Some(&root) = meta.set_roots.get(&0)
         {
             versions.push(root);
         }
-        versions.extend(meta.siblings.iter().filter(|s| s.completed).map(|s| s.root));
+        versions.extend(
+            meta.siblings
+                .iter()
+                .filter(|s| s.completed && !s.taken)
+                .map(|s| s.root),
+        );
         versions
     }
 
@@ -969,7 +1071,7 @@ impl ShredWindow {
     /// candidate, and refuses ambiguous tags or inconsistent assembled payloads.
     /// Unlike `completed_versions`, this checks the entire actual FEC chain.
     /// The parent block ID is a claim from the shreds; the caller must match it
-    /// to an exact executable parent. Canonical take/prune still discard versions.
+    /// to an exact executable parent. Payloads survive take until real-root prune.
     pub fn peek_slot_version(
         &self,
         slot: Slot,
@@ -980,7 +1082,7 @@ impl ShredWindow {
             version_tag,
             reason,
         };
-        let (payloads, expected_parent, expected_last, first_index, primary) = {
+        let (payloads, expected_parent, expected_last, first_index, primary, unfiltered_recovered) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(meta) = inner.slots.get(&slot) else {
                 return Ok(None);
@@ -988,15 +1090,22 @@ impl ShredWindow {
             let primary = meta.set_roots.get(&0) == Some(&version_tag);
             let mut matches = meta.siblings.iter().filter(|s| s.root == version_tag);
             let sibling = matches.next();
+            let unfiltered_recovered = meta.unfiltered_recovered.clone();
             if (primary && sibling.is_some()) || matches.next().is_some() {
                 return Err(WindowError::AmbiguousSlotVersion { slot, version_tag });
             }
             let (expected_parent, expected_last, first_index, mut payloads) = if primary {
+                if meta.taken {
+                    return Ok(None);
+                }
                 if !meta.is_complete() {
                     return Err(WindowError::IncompleteSlot { slot });
                 }
                 (meta.parent_slot, meta.last_index, 0, Vec::new())
             } else if let Some(sibling) = sibling {
+                if sibling.taken {
+                    return Ok(None);
+                }
                 if !sibling.completed {
                     return Err(WindowError::IncompleteSlot { slot });
                 }
@@ -1035,6 +1144,7 @@ impl ShredWindow {
                 expected_last,
                 first_index,
                 primary,
+                unfiltered_recovered,
             )
         };
 
@@ -1043,8 +1153,15 @@ impl ShredWindow {
         let mut shreds = payloads
             .into_iter()
             .map(|payload| {
-                Shred::new_from_serialized_shred(payload)
-                    .map_err(|error| WindowError::Shred(error.to_string()))
+                if layout::get_merkle_root(&payload)
+                    .zip(layout::get_index(&payload))
+                    .is_some_and(|identity| unfiltered_recovered.contains(&identity))
+                {
+                    Shred::new_from_serialized_shred(payload)
+                        .map_err(|e| WindowError::Shred(e.to_string()))
+                } else {
+                    self.validate_payload(&payload)
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         shreds.sort_unstable_by_key(Shred::index);
@@ -1064,13 +1181,23 @@ impl ShredWindow {
         }
         let mut previous_set = None;
         let mut tag_seen = false;
+        let expected_version = shreds
+            .iter()
+            .find(|s| !unfiltered_recovered.contains(&(s.merkle_root().unwrap(), s.index())))
+            .map(Shred::version);
         for (position, shred) in shreds.iter().enumerate() {
+            let unfiltered = unfiltered_recovered.contains(&(
+                shred
+                    .merkle_root()
+                    .map_err(|e| WindowError::Shred(e.to_string()))?,
+                shred.index(),
+            ));
             if !shred.is_data() || shred.slot() != slot || shred.index() as usize != position {
                 return Err(invalid(
                     "data shreds must cover this slot contiguously from index 0",
                 ));
             }
-            if shred.version() != first.version() {
+            if !unfiltered && expected_version.is_some_and(|version| shred.version() != version) {
                 return Err(invalid("inconsistent shred version"));
             }
             let parent = shred
@@ -1091,13 +1218,15 @@ impl ShredWindow {
             // Agave 3e51643 shred/filter.rs:378-390,454-471 applies these
             // unconditionally; typed Shred::sanitize does not enforce them.
             let width = DATA_SHREDS_PER_FEC_BLOCK as u32;
-            if shred.last_in_slot() && !(shred.index() + 1).is_multiple_of(width) {
+            if !unfiltered && shred.last_in_slot() && !(shred.index() + 1).is_multiple_of(width) {
                 return Err(invalid("LAST data index is not fixed-FEC aligned"));
             }
             let fec = shred.fec_set_index();
-            if !fec.checked_add(width).is_some_and(|end| {
-                shred.index() >= fec && shred.index() < end && fec.is_multiple_of(width)
-            }) {
+            if !unfiltered
+                && !fec.checked_add(width).is_some_and(|end| {
+                    shred.index() >= fec && shred.index() < end && fec.is_multiple_of(width)
+                })
+            {
                 return Err(invalid("data shred violates pinned fixed-FEC layout"));
             }
             let root = shred
@@ -1166,158 +1295,74 @@ impl ShredWindow {
     /// merkle root / sibling tag) and decode its entries — the per-version
     /// analogue of [`Self::take_slot`] for multi-version (Phase 2) replay.
     ///
-    /// Taking the PRIMARY version removes the whole slot entry, including
-    /// retained siblings: head-sharing siblings assemble over the primary's
-    /// store, so once it is consumed their head source is gone. A consumer
-    /// that wants multiple versions must take the siblings first.
+    /// Taking the PRIMARY marks it consumed but retains its shared payloads
+    /// until the real root prunes the slot. Sibling take order is unrestricted.
     ///
-    /// Taking a SIBLING version removes only that sibling: a full sibling
+    /// Taking a SIBLING version marks only that sibling consumed: a full sibling
     /// decodes from its own payloads; a head-sharing sibling assembles the
     /// primary's shared head bytes plus its own tail, and the primary stays
     /// intact for its own (later) take. Returns `Ok(None)` when the slot or
     /// version is absent; `IncompleteSlot` when the version exists but has
     /// not completed.
     pub fn take_slot_version(&self, slot: Slot, root: Hash) -> Result<Option<(Slot, Vec<Entry>)>> {
-        enum Version {
-            Primary,
-            Sibling {
-                position: usize,
-                first_index: u32,
-                parent: Option<Slot>,
-                sibling_data_indexes: BTreeSet<u32>,
-                held_bytes: u64,
-            },
-        }
-        enum Source {
-            Ram(Vec<Vec<u8>>),
-            Disk(Vec<(u32, ShredLocation)>, PathBuf),
-        }
-        // Classify + validate under the lock, then extract.
-        let version = {
+        let generation = {
             let inner = self.inner.lock().unwrap();
             let Some(meta) = inner.slots.get(&slot) else {
                 return Ok(None);
             };
             if meta.set_roots.get(&0) == Some(&root) {
-                if !meta.is_complete() {
-                    return Err(WindowError::IncompleteSlot { slot });
+                if meta.taken {
+                    return Ok(None);
                 }
-                Version::Primary
+                meta.generation
             } else {
-                let Some(position) = meta.siblings.iter().position(|s| s.root == root) else {
+                let Some(sibling) = meta.siblings.iter().find(|s| s.root == root) else {
                     return Ok(None);
                 };
-                let sibling = &meta.siblings[position];
-                if !sibling.completed {
-                    return Err(WindowError::IncompleteSlot { slot });
+                if sibling.taken {
+                    return Ok(None);
                 }
-                Version::Sibling {
-                    position,
-                    first_index: sibling.first_index,
-                    parent: sibling.parent_slot,
-                    sibling_data_indexes: sibling.completed_data_indexes.clone(),
-                    held_bytes: sibling.bytes + sibling.coding_bytes,
-                }
+                sibling.generation
             }
         };
-        let (parent_slot, completed_data_indexes, source) = {
-            let mut inner = self.inner.lock().unwrap();
-            match version {
-                Version::Primary => {
-                    let meta = inner.slots.remove(&slot).expect("slot present above");
-                    inner.note_removed(slot, &meta);
-                    let parent_slot = meta
-                        .parent_slot
-                        .expect("complete slot has data shred 0, which carries the parent");
-                    let completed_data_indexes = meta.completed_data_indexes;
-                    let source = match meta.store {
-                        SlotStore::Resident(map) => Source::Ram(map.into_values().collect()),
-                        SlotStore::Spilled(map) => {
-                            inner.prefetch_faults = inner.prefetch_faults.saturating_add(1);
-                            inner.writer.flush()?;
-                            let locations = map.iter().map(|(&i, &l)| (i, l)).collect();
-                            Source::Disk(locations, inner.segments_dir.clone())
-                        }
-                    };
-                    (parent_slot, completed_data_indexes, source)
-                }
-                Version::Sibling {
-                    position,
-                    first_index,
-                    parent,
-                    sibling_data_indexes,
-                    held_bytes,
-                } => {
-                    let Some(meta) = inner.slots.get_mut(&slot) else {
-                        return Ok(None); // taken/pruned during classification
-                    };
-                    let mut payloads = meta.siblings.remove(position).payloads;
-                    let parent_slot = parent
-                        .or(meta.parent_slot)
-                        .expect("complete sibling has a data shred carrying the parent");
-                    let mut completed_data_indexes = sibling_data_indexes;
-                    completed_data_indexes.extend(&meta.completed_data_indexes);
-                    // A head-sharing sibling: assemble the primary's shared
-                    // head bytes (indexes below the divergence floor) ahead
-                    // of the sibling's own tail. The completion check already
-                    // verified the chained-root identity and that the
-                    // primary's contiguous prefix covers `first_index`. The
-                    // rare spilled-head disk read runs under the lock (same
-                    // discipline as `promote_sibling`) so the locations
-                    // cannot be reclaimed mid-read.
-                    let head_locations: Option<Vec<(u32, ShredLocation)>> = if first_index > 0 {
-                        match &meta.store {
-                            SlotStore::Resident(map) => {
-                                let mut head: Vec<Vec<u8>> = map
-                                    .range(..first_index)
-                                    .map(|(_, payload)| payload.clone())
-                                    .collect();
-                                head.append(&mut payloads);
-                                payloads = head;
-                                None
-                            }
-                            SlotStore::Spilled(map) => Some(
-                                map.range(..first_index)
-                                    .map(|(&index, &location)| (index, location))
-                                    .collect(),
-                            ),
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(locations) = head_locations {
-                        inner.prefetch_faults = inner.prefetch_faults.saturating_add(1);
-                        inner.writer.flush()?;
-                        let mut head = read_payloads(&inner.segments_dir, &locations)?;
-                        head.append(&mut payloads);
-                        payloads = head;
-                    }
-                    inner.sibling_bytes = inner.sibling_bytes.saturating_sub(held_bytes);
-                    // Sibling payloads are arrival-ordered; the decoder walks
-                    // FEC-set boundaries in index order.
-                    payloads.sort_by_key(|p| layout::get_index(p).unwrap_or(u32::MAX));
-                    (parent_slot, completed_data_indexes, Source::Ram(payloads))
-                }
-            }
+        let Some((identity, entries)) = self.peek_slot_version(slot, root)? else {
+            return Ok(None);
         };
-        let payloads = match source {
-            Source::Ram(payloads) => payloads,
-            Source::Disk(locations, segments_dir) => {
-                let payloads = read_payloads(&segments_dir, &locations)?;
-                self.inner
-                    .lock()
-                    .unwrap()
-                    .remove_slot_locations(&locations)?;
-                payloads
-            }
+        let mut inner = self.inner.lock().unwrap();
+        let Some(meta) = inner.slots.get_mut(&slot) else {
+            return Ok(None);
         };
-        let entries = decode_slot_entries(slot, payloads, &completed_data_indexes)?;
-        Ok(Some((parent_slot, entries)))
+        if meta.generation == generation && meta.set_roots.get(&0) == Some(&root) {
+            if meta.taken {
+                return Ok(None);
+            }
+            meta.taken = true;
+            let spilled = meta.store.is_spilled();
+            inner.complete_above_root = inner.complete_above_root.saturating_sub(1);
+            if spilled {
+                inner.prefetch_faults = inner.prefetch_faults.saturating_add(1);
+            }
+            inner.pending_promotions.remove(&slot);
+        } else if let Some(position) = meta
+            .siblings
+            .iter()
+            .position(|s| s.generation == generation && s.root == root)
+        {
+            let sibling = &mut meta.siblings[position];
+            if sibling.taken {
+                return Ok(None);
+            }
+            sibling.taken = true;
+        } else {
+            return Ok(None); // prune, promotion or replacement during validation
+        };
+        Ok(Some((identity.parent_slot, entries)))
     }
 
     pub fn prune_below(&self, root: Slot) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         let old_root = inner.root;
+        let root = root.max(old_root);
         inner.root = root;
         let to_remove: Vec<_> = inner.slots.range(..=root).map(|(&slot, _)| slot).collect();
         for slot in to_remove {
@@ -1374,7 +1419,7 @@ impl ShredWindow {
                 }
             };
 
-            let payloads = read_payloads(&segments_dir, &locations)?;
+            let payloads = read_payloads(&segments_dir, &locations);
 
             let mut inner = self.inner.lock().unwrap();
             let Some(meta) = inner.slots.get(&slot) else {
@@ -1392,7 +1437,7 @@ impl ShredWindow {
             }
             let mut map: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
             let mut bytes = 0u64;
-            for payload in payloads {
+            for payload in payloads? {
                 let Some(index) = layout::get_index(&payload) else {
                     continue;
                 };
@@ -1441,6 +1486,22 @@ impl ShredWindow {
         confirmed_chain: &[Slot],
     ) -> Vec<RepairTarget> {
         let inner = self.inner.lock().unwrap();
+        if max_slots == 0 {
+            return Vec::new();
+        }
+        let selection = inner.repair_selection.as_ref();
+        if selection.is_some_and(|s| s.root != inner.root) {
+            return Vec::new();
+        }
+        let confirmed_chain = selection.map_or(confirmed_chain, |s| s.confirmed_chain.as_slice());
+        // Bad caller hints cannot authorize numeric gap exclusion.
+        let confirmed_chain = if confirmed_chain.first() == Some(&inner.root)
+            && confirmed_chain.windows(2).all(|p| p[0] < p[1])
+        {
+            confirmed_chain
+        } else {
+            &[]
+        };
 
         // Provably-skipped interior of the confirmed chain + the confirmed tip
         // (the floor for forward probing). Below the tip the canonical chain is
@@ -1450,21 +1511,28 @@ impl ShredWindow {
             .copied()
             .unwrap_or(inner.root)
             .max(inner.root);
-        let mut skipped: BTreeSet<Slot> = BTreeSet::new();
-        for pair in confirmed_chain.windows(2) {
-            for gap in (pair[0].saturating_add(1))..pair[1] {
-                skipped.insert(gap);
-            }
-        }
+        let skipped = |slot: Slot| {
+            let next = confirmed_chain.partition_point(|s| *s <= slot);
+            next > 0 && next < confirmed_chain.len() && confirmed_chain[next - 1] < slot
+        };
 
         // Known-incomplete slots, frontier-first. Bounded to `max_slots` lowest so
         // this stays O(max_slots), not O(backlog).
         let mut wanted: BTreeSet<Slot> = BTreeSet::new();
+        if let Some(selection) = selection {
+            wanted.extend(
+                selection
+                    .versions
+                    .keys()
+                    .copied()
+                    .filter(|slot| *slot > inner.root),
+            );
+        }
         for &slot in inner
             .incomplete_above_root
             .range(inner.root.saturating_add(1)..)
         {
-            if skipped.contains(&slot) {
+            if skipped(slot) {
                 continue;
             }
             wanted.insert(slot);
@@ -1493,13 +1561,97 @@ impl ShredWindow {
 
         wanted
             .into_iter()
-            .take(max_slots)
-            .map(|slot| {
+            .filter_map(|slot| {
                 if let Some(meta) = inner.slots.get(&slot) {
+                    let selected = selection.and_then(|s| s.versions.get(&slot)).copied();
+                    if selected
+                        .is_some_and(|v| inner.repair_version(slot, v.version_tag) != Some(v))
+                    {
+                        return None;
+                    }
+                    let tag = selected
+                        .map(|v| v.version_tag)
+                        .or_else(|| meta.set_roots.get(&0).copied());
+                    if tag.is_some_and(|tag| {
+                        inner.repair_version(slot, tag).is_some_and(|v| {
+                            selection.is_some_and(|s| s.invalid_versions.contains(&(slot, v)))
+                        })
+                    }) {
+                        return None;
+                    }
+                    if let Some(tag) = tag
+                        && meta.set_roots.get(&0) != Some(&tag)
+                    {
+                        let sibling = meta.siblings.iter().find(|s| s.root == tag)?;
+                        if sibling.completed {
+                            return None;
+                        }
+                        let version = RepairVersion {
+                            version_tag: tag,
+                            generation: sibling.generation,
+                        };
+                        let discovered = meta
+                            .repair_fragments
+                            .iter()
+                            .filter(|f| f.version == version)
+                            .filter_map(|f| layout::get_index(&f.payload))
+                            .max();
+                        let missing = (0..=sibling.last_index.unwrap_or_else(|| {
+                            sibling
+                                .received
+                                .last()
+                                .copied()
+                                .into_iter()
+                                .chain(discovered)
+                                .max()
+                                .unwrap_or(0)
+                        }))
+                            .filter(|i| {
+                                !sibling.received.contains(i)
+                                    && !(sibling.head == HeadShare::Verified
+                                        && *i < sibling.first_index
+                                        && meta.received.contains(i))
+                            })
+                            .take(max_missing_per_slot)
+                            .collect();
+                        return Some(RepairTarget {
+                            slot,
+                            version: Some(RepairVersion {
+                                version_tag: tag,
+                                generation: sibling.generation,
+                            }),
+                            highest_request_index: sibling
+                                .last_index
+                                .is_none()
+                                .then(|| sibling.received.last().map_or(0, |i| *i as u64 + 1)),
+                            missing,
+                        });
+                    }
+                    if meta.is_complete() {
+                        return None;
+                    }
                     let highest_request_index =
                         meta.last_index.is_none().then_some(meta.received_height);
+                    let version = tag.map(|version_tag| RepairVersion {
+                        version_tag,
+                        generation: meta.generation,
+                    });
+                    let discovered = meta
+                        .repair_fragments
+                        .iter()
+                        .filter(|f| Some(f.version) == version)
+                        .filter_map(|f| layout::get_index(&f.payload))
+                        .max();
                     let missing = meta
                         .last_index
+                        .or_else(|| {
+                            meta.received
+                                .last()
+                                .copied()
+                                .into_iter()
+                                .chain(discovered)
+                                .max()
+                        })
                         .map(|last_index| {
                             (0..=last_index)
                                 .filter(|index| !meta.received.contains(index))
@@ -1507,26 +1659,284 @@ impl ShredWindow {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    RepairTarget {
+                    Some(RepairTarget {
                         slot,
+                        version: tag.map(|version_tag| RepairVersion {
+                            version_tag,
+                            generation: meta.generation,
+                        }),
                         highest_request_index,
                         missing,
-                    }
+                    })
                 } else {
                     // Probe target (unknown slot): a HighestWindowIndex(slot, 0)
                     // request discovers whether it exists + its last index.
-                    RepairTarget {
+                    Some(RepairTarget {
                         slot,
+                        version: None,
                         highest_request_index: Some(0),
                         missing: Vec::new(),
-                    }
+                    })
                 }
             })
+            .take(max_slots)
             .collect()
     }
 }
 
 impl WindowInner {
+    fn repair_version(&self, slot: Slot, version_tag: Hash) -> Option<RepairVersion> {
+        let meta = self.slots.get(&slot)?;
+        let mut generations = meta
+            .siblings
+            .iter()
+            .filter(|s| s.root == version_tag)
+            .map(|s| s.generation)
+            .chain((meta.set_roots.get(&0) == Some(&version_tag)).then_some(meta.generation));
+        let generation = generations.next()?;
+        if generations.next().is_some() {
+            return None;
+        }
+        Some(RepairVersion {
+            version_tag,
+            generation,
+        })
+    }
+
+    fn repair_response_matches(&self, payload: &[u8], version: Option<RepairVersion>) -> bool {
+        self.repair_admission(payload, version).is_some()
+    }
+
+    fn repair_admission(
+        &self,
+        payload: &[u8],
+        mut version: Option<RepairVersion>,
+    ) -> Option<RepairAdmission> {
+        let shred = self.validate_payload(payload).ok()?;
+        if !shred.is_data() || shred.slot() <= self.root {
+            return None;
+        }
+        let slot = shred.slot();
+        let root = shred.merkle_root().unwrap();
+        let fec = shred.fec_set_index();
+        let chained = shred.chained_merkle_root().unwrap();
+        if let Some(selection) = &self.repair_selection {
+            if selection.root != self.root {
+                return None;
+            }
+            if let Some(&selected) = selection.versions.get(&slot) {
+                if selection.invalid_versions.contains(&(slot, selected)) {
+                    return None;
+                }
+                if self.repair_version(slot, selected.version_tag) != Some(selected) {
+                    return None;
+                }
+                if version.is_some_and(|v| v != selected) {
+                    return None;
+                }
+                version = Some(selected);
+            }
+        }
+        // The raw-insert convenience path still qualifies known primary slots.
+        // Production repair supplies the original request's handle in its envelope.
+        version = version.or_else(|| {
+            self.slots
+                .get(&slot)
+                .and_then(|meta| meta.set_roots.get(&0))
+                .and_then(|tag| self.repair_version(slot, *tag))
+        });
+        let Some(version) = version else {
+            return Some(RepairAdmission::Linked);
+        };
+        if self
+            .repair_selection
+            .as_ref()
+            .is_some_and(|s| s.invalid_versions.contains(&(slot, version)))
+        {
+            return None;
+        }
+        let meta = self.slots.get(&slot)?;
+        let (roots, chains) = if meta.generation == version.generation
+            && meta.set_roots.get(&0) == Some(&version.version_tag)
+        {
+            (&meta.set_roots, &meta.chained_roots)
+        } else {
+            let sibling = meta
+                .siblings
+                .iter()
+                .find(|s| s.generation == version.generation && s.root == version.version_tag)?;
+            if fec < sibling.first_index && sibling.head == HeadShare::Verified {
+                (&meta.set_roots, &meta.chained_roots)
+            } else {
+                (&sibling.set_roots, &sibling.chained_roots)
+            }
+        };
+        if let Some(expected) = roots.get(&fec) {
+            return (*expected == root).then_some(RepairAdmission::Linked);
+        }
+        let width = DATA_SHREDS_PER_FEC_BLOCK as u32;
+        let prev = fec.checked_sub(width).and_then(|prev| roots.get(&prev));
+        let next = fec.checked_add(width).and_then(|next| chains.get(&next));
+        if prev.is_some_and(|prev| *prev != chained) || next.is_some_and(|next| *next != root) {
+            return None;
+        }
+        if prev.is_some() || next.is_some() {
+            Some(RepairAdmission::Linked)
+        } else {
+            Some(RepairAdmission::Disconnected(version))
+        }
+    }
+
+    fn attach_repair_fragments(&mut self, slot: Slot) -> Result<()> {
+        loop {
+            let ready = self.slots.get(&slot).and_then(|meta| {
+                meta.repair_fragments
+                    .iter()
+                    .enumerate()
+                    .find_map(|(position, fragment)| {
+                        match self.repair_admission(&fragment.payload, Some(fragment.version)) {
+                            Some(RepairAdmission::Disconnected(_)) => None,
+                            admission => {
+                                Some((position, matches!(admission, Some(RepairAdmission::Linked))))
+                            }
+                        }
+                    })
+            });
+            let Some((position, linked)) = ready else {
+                return Ok(());
+            };
+            let fragment = self
+                .slots
+                .get_mut(&slot)
+                .unwrap()
+                .repair_fragments
+                .remove(position);
+            self.sibling_bytes = self
+                .sibling_bytes
+                .saturating_sub(fragment.payload.len() as u64);
+            if linked {
+                match self.record_payload(&fragment.payload) {
+                    Ok(_) => {}
+                    Err(WindowError::Io(error)) => return Err(WindowError::Io(error)),
+                    Err(error) => {
+                        tracing::debug!(slot, %error, "repair fragment rejected after chain attachment")
+                    }
+                }
+            } else {
+                self.sibling_drops += 1;
+            }
+        }
+    }
+
+    fn validate_payload(&self, payload: &[u8]) -> Result<Shred> {
+        if let Some(filter) = &self.filter {
+            filter.validate_at_root(payload, self.root)
+        } else {
+            crate::prefilter::validate_shred(
+                payload,
+                self.root,
+                Slot::MAX,
+                None,
+                Default::default(),
+            )
+        }
+    }
+
+    fn validate_recovered_payload(&self, payload: &[u8]) -> Result<(Shred, bool)> {
+        let slot = layout::get_slot(payload).ok_or(WindowError::InvalidShred("missing slot"))?;
+        // An unbound bootstrap window retains its conservative structural gate;
+        // only actual published feature state can authorize the historical bypass.
+        let (shred, unfiltered) = match &self.filter {
+            None => (self.validate_payload(payload)?, false),
+            Some(filter) if filter.filter_recovered(slot)? => {
+                (self.validate_payload(payload)?, false)
+            }
+            Some(_) => (
+                Shred::new_from_serialized_shred(payload.to_vec())
+                    .map_err(|e| WindowError::Shred(e.to_string()))?,
+                true,
+            ),
+        };
+        // Blockstore::should_insert_data_shred checks parent/root independently
+        // of fetch filtering, including in the pre-activation recovery path.
+        if !shred.is_data()
+            || shred
+                .parent()
+                .map_err(|e| WindowError::Shred(e.to_string()))?
+                < self.root
+        {
+            return Err(WindowError::InvalidShred(
+                "parent outside rooted ancestry window",
+            ));
+        }
+        Ok((shred, unfiltered))
+    }
+
+    fn prune_recovered_provenance(&mut self, slot: Slot) {
+        if let Some(meta) = self.slots.get_mut(&slot) {
+            meta.unfiltered_recovered.retain(|(root, index)| {
+                let fec =
+                    index / DATA_SHREDS_PER_FEC_BLOCK as u32 * DATA_SHREDS_PER_FEC_BLOCK as u32;
+                meta.set_roots.get(&fec) == Some(root)
+                    || meta
+                        .siblings
+                        .iter()
+                        .any(|s| s.set_roots.get(&fec) == Some(root))
+            });
+        }
+    }
+    fn recovery_ticket(
+        &self,
+        slot: Slot,
+        sibling: Option<Hash>,
+        fec_set_index: u32,
+    ) -> Option<RecoveryTicket> {
+        let meta = self.slots.get(&slot)?;
+        let (roots, batches, version_generation) = if let Some(root) = sibling {
+            let version = meta.siblings.iter().find(|s| s.root == root)?;
+            (&version.set_roots, &version.batches, version.generation)
+        } else {
+            (&meta.set_roots, &meta.batches, meta.generation)
+        };
+        Some(RecoveryTicket {
+            slot,
+            fec_set_index,
+            sibling,
+            set_root: *roots.get(&fec_set_index)?,
+            generation: batches.get(&fec_set_index)?.generation,
+            version_generation,
+        })
+    }
+
+    fn recovery_is_current(&self, ticket: RecoveryTicket) -> bool {
+        ticket.slot > self.root
+            && self
+                .recovery_ticket(ticket.slot, ticket.sibling, ticket.fec_set_index)
+                .is_some_and(|current| {
+                    current.generation == ticket.generation
+                        && current.set_root == ticket.set_root
+                        && current.version_generation == ticket.version_generation
+                })
+    }
+
+    fn pop_completion(&mut self) -> Option<SlotComplete> {
+        while let Some((completion, generation)) = self.pending_sibling_completion.pop_front() {
+            if completion.slot > self.root
+                && self.slots.get(&completion.slot).is_some_and(|meta| {
+                    meta.siblings.iter().any(|s| {
+                        s.generation == generation
+                            && s.completed
+                            && !s.taken
+                            && s.root == completion.merkle_root
+                    })
+                })
+            {
+                return Some(completion);
+            }
+        }
+        None
+    }
+
     /// Parse + record one incoming shred (data or coding). Returns the slot,
     /// the erasure-set index, and whether window state actually changed.
     fn record_payload(&mut self, payload: &[u8]) -> Result<(Slot, u32, RecordStatus)> {
@@ -1534,19 +1944,28 @@ impl WindowInner {
         if slot <= self.root {
             return Ok((slot, 0, RecordStatus::Ignored));
         }
+        self.validate_payload(payload)?;
         let index = layout::get_index(payload).ok_or(WindowError::InvalidShred("missing index"))?;
         let fec_set_index = layout::get_fec_set_index(payload)
             .ok_or(WindowError::InvalidShred("missing fec set index"))?;
 
         // `get_flags` yields the data shred's flags, or `InvalidShredType` for a
         // coding shred (which has no flags byte). That's our data-vs-coding split.
-        let status = match layout::get_flags(payload) {
+        let mut status = match layout::get_flags(payload) {
             Ok(flags) => self.record_data(slot, index, fec_set_index, flags, payload)?,
             Err(ShredError::InvalidShredType) => {
                 self.record_coding(slot, index, fec_set_index, payload)?
             }
             Err(error) => return Err(WindowError::Shred(error.to_string())),
         };
+        if self.share_sibling_data(payload)?
+            && matches!(status, RecordStatus::Duplicate | RecordStatus::Ignored)
+        {
+            status = RecordStatus::New;
+        }
+        if let RecordStatus::NewSibling(root) = status {
+            self.merge_sibling_fragments(slot, root)?;
+        }
         Ok((slot, fec_set_index, status))
     }
 
@@ -1559,11 +1978,7 @@ impl WindowInner {
         };
         let completed_now = meta.is_complete() && !meta.completion_sent;
         let parent_slot = meta.parent_slot;
-        // Set-0 root identifies the completed version (a complete slot
-        // received data shred 0, whose set root was recorded on accept).
-        // Zero only for malformed rootless input, which upstream
-        // sigverify rejects; feed-side root comparison fails visible.
-        let merkle_root = meta.set_roots.get(&0).copied().unwrap_or_default();
+        let merkle_root = meta.set_roots.get(&0).copied();
         if completed_now {
             meta.completion_sent = true;
             // incomplete → complete transition (maintains the O(1) gauges).
@@ -1580,10 +1995,12 @@ impl WindowInner {
             Ok(InsertResult::Completed(SlotComplete {
                 slot,
                 parent_slot,
-                merkle_root,
+                merkle_root: merkle_root.expect("complete slot has admitted set-0 identity"),
             }))
         } else {
-            Ok(InsertResult::Inserted)
+            Ok(self
+                .pop_completion()
+                .map_or(InsertResult::Inserted, InsertResult::Completed))
         }
     }
 
@@ -1597,6 +2014,10 @@ impl WindowInner {
             self.resident_slots.insert(slot);
         }
         self.slots.entry(slot).or_insert_with(|| SlotMeta {
+            generation: next_generation(),
+            taken: false,
+            repair_fragments: Vec::new(),
+            unfiltered_recovered: BTreeSet::new(),
             parent_slot: None,
             last_index: None,
             received_height: 0,
@@ -1607,6 +2028,7 @@ impl WindowInner {
             batches: BTreeMap::new(),
             completion_sent: false,
             set_roots: BTreeMap::new(),
+            chained_roots: BTreeMap::new(),
             siblings: Vec::new(),
         })
     }
@@ -1642,12 +2064,19 @@ impl WindowInner {
         if let Some(root) = root
             && let Some(meta) = self.slots.get(&slot)
         {
-            let divergent = match meta.set_roots.get(&fec_set_index) {
-                Some(&existing) => existing != root,
-                None => meta.last_index.is_some_and(|last| index >= last),
-            };
+            let divergent = self.is_sibling_shred(slot, root, fec_set_index, payload)
+                || (!meta.set_roots.contains_key(&fec_set_index)
+                    && meta.last_index.is_some_and(|last| index >= last));
             if divergent {
-                return self.record_sibling_data(slot, root, index, fec_set_index, flags, payload);
+                return self.record_sibling_data(
+                    slot,
+                    root,
+                    index,
+                    fec_set_index,
+                    flags,
+                    payload,
+                    None,
+                );
             }
         }
         let parent_slot = parse_parent_slot(payload, slot)?;
@@ -1713,6 +2142,12 @@ impl WindowInner {
         if let Some(root) = root {
             meta.set_roots.entry(fec_set_index).or_insert(root);
         }
+        meta.chained_roots.entry(fec_set_index).or_insert(
+            Shred::new_from_serialized_shred(payload.to_vec())
+                .unwrap()
+                .chained_merkle_root()
+                .unwrap(),
+        );
         meta.received_height = meta.received_height.max(u64::from(index) + 1);
         meta.received.insert(index);
         // Advance the contiguous received prefix (agave SlotMeta.consumed):
@@ -1738,9 +2173,6 @@ impl WindowInner {
         if !batch.resolved {
             batch.data_count = batch.data_count.saturating_add(1);
             batch.buffered.push(payload.to_vec());
-            if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
-                batch.num_data = Some(index.saturating_sub(fec_set_index).saturating_add(1));
-            }
         }
         // The primary's contiguous head grew: a head-sharing sibling whose
         // tail already completed can assemble now (its earlier check ran
@@ -1774,7 +2206,9 @@ impl WindowInner {
                 }
                 if sibling.assembles_over(primary_consumed, primary_set_roots) {
                     sibling.completed = true;
-                    resolve_all_sibling_batches(sibling);
+                    self.sibling_bytes = self
+                        .sibling_bytes
+                        .saturating_sub(resolve_all_sibling_batches(sibling));
                     completed.push(sibling.root);
                 }
             }
@@ -1809,11 +2243,7 @@ impl WindowInner {
         }
         let root = layout::get_merkle_root(payload);
         if let Some(root) = root
-            && let Some(meta) = self.slots.get(&slot)
-            && meta
-                .set_roots
-                .get(&fec_set_index)
-                .is_some_and(|&existing| existing != root)
+            && self.is_sibling_shred(slot, root, fec_set_index, payload)
         {
             return self.record_sibling_coding(slot, root, index, fec_set_index, payload);
         }
@@ -1825,6 +2255,12 @@ impl WindowInner {
         if let Some(root) = root {
             meta.set_roots.entry(fec_set_index).or_insert(root);
         }
+        meta.chained_roots.entry(fec_set_index).or_insert(
+            Shred::new_from_serialized_shred(payload.to_vec())
+                .unwrap()
+                .chained_merkle_root()
+                .unwrap(),
+        );
         let batch = meta.batches.entry(fec_set_index).or_default();
         if batch.resolved {
             return Ok(RecordStatus::Ignored);
@@ -1851,9 +2287,9 @@ impl WindowInner {
     /// of a LATER set of an already-retained version chains onto that
     /// version (its chained root equals the version's previous set root) and
     /// routes to the existing sibling; only a genuinely new divergent set
-    /// creates one. Out-of-order arrival of a version's earlier sets (before
-    /// any later set chains) still fragments — recorded as a known limitation;
-    /// live duplicate traffic arrives leader-ordered.
+    /// creates one. Reverse edges and subsequently connected disjoint fragments
+    /// are resolved by `resolve_sibling_route` and `merge_sibling_fragments`.
+    #[allow(clippy::too_many_arguments)]
     fn record_sibling_data(
         &mut self,
         slot: Slot,
@@ -1862,18 +2298,22 @@ impl WindowInner {
         fec_set_index: u32,
         flags: ShredFlags,
         payload: &[u8],
+        version_tag: Option<Hash>,
     ) -> Result<RecordStatus> {
-        let root = self
-            .resolve_sibling_route(slot, incoming_root, fec_set_index, payload)
+        if version_tag.is_some_and(|tag| !self.has_sibling(slot, tag)) {
+            return Ok(RecordStatus::Ignored);
+        }
+        let root = version_tag
+            .or_else(|| self.resolve_sibling_route(slot, incoming_root, fec_set_index, payload))
             .unwrap_or(incoming_root);
-        let parent_slot = parse_parent_slot(payload, slot).ok();
+        let parent_slot = parse_parent_slot(payload, slot)?;
         let added = payload.len() as u64;
         let first_for_slot = {
             let meta = self.ensure_slot(slot);
             let first = meta.siblings.is_empty();
             if first {
                 meta.siblings
-                    .push(SiblingVersion::new(root, parent_slot, fec_set_index));
+                    .push(SiblingVersion::new(root, Some(parent_slot), fec_set_index));
             }
             first
         };
@@ -1893,13 +2333,15 @@ impl WindowInner {
                 }
             };
             if let Some(bytes) = evicted_bytes {
+                self.prune_recovered_provenance(slot);
                 self.sibling_bytes = self.sibling_bytes.saturating_sub(bytes);
                 self.sibling_drops = self.sibling_drops.saturating_add(1);
             }
             let meta = self.slots.get_mut(&slot).expect("slot ensured above");
             meta.siblings
-                .push(SiblingVersion::new(root, parent_slot, fec_set_index));
+                .push(SiblingVersion::new(root, Some(parent_slot), fec_set_index));
         }
+        self.seed_sibling_head(slot, root, fec_set_index, payload);
         enum Step {
             Duplicate,
             Dropped,
@@ -1919,7 +2361,35 @@ impl WindowInner {
             } else if sibling.bytes + sibling.coding_bytes + added > cap {
                 Step::Dropped
             } else {
-                sibling.parent_slot = sibling.parent_slot.or(parent_slot);
+                if let Some(first) = sibling.parent_slot
+                    && first != parent_slot
+                {
+                    return Err(WindowError::ConflictingParentSlots {
+                        slot,
+                        first,
+                        second: parent_slot,
+                    });
+                }
+                if let Some(last_index) = sibling.last_index
+                    && index >= last_index
+                {
+                    return Err(WindowError::DataIndexAtOrAfterLast {
+                        slot,
+                        index,
+                        last_index,
+                    });
+                }
+                if flags.contains(ShredFlags::LAST_SHRED_IN_SLOT)
+                    && let Some(&highest) = sibling.received.last()
+                    && highest > index
+                {
+                    return Err(WindowError::LastIndexBelowReceived {
+                        slot,
+                        index,
+                        received_height: highest as u64 + 1,
+                    });
+                }
+                sibling.parent_slot = Some(parent_slot);
                 if fec_set_index < sibling.first_index {
                     // An earlier divergent set than the one that created
                     // this sibling: lower the divergence floor.
@@ -1931,6 +2401,12 @@ impl WindowInner {
                     .set_roots
                     .entry(fec_set_index)
                     .or_insert(incoming_root);
+                sibling.chained_roots.entry(fec_set_index).or_insert(
+                    Shred::new_from_serialized_shred(payload.to_vec())
+                        .unwrap()
+                        .chained_merkle_root()
+                        .unwrap(),
+                );
                 sibling.received.insert(index);
                 sibling.payloads.push(payload.to_vec());
                 sibling.bytes += added;
@@ -1948,15 +2424,13 @@ impl WindowInner {
                 if !batch.resolved {
                     batch.data_count = batch.data_count.saturating_add(1);
                     batch.buffered.push(payload.to_vec());
-                    if flags.contains(ShredFlags::DATA_COMPLETE_SHRED) {
-                        batch.num_data =
-                            Some(index.saturating_sub(fec_set_index).saturating_add(1));
-                    }
                 }
                 if sibling.tail_complete() && sibling.assembles_over(meta.consumed, &meta.set_roots)
                 {
                     sibling.completed = true;
-                    resolve_all_sibling_batches(sibling);
+                    self.sibling_bytes = self
+                        .sibling_bytes
+                        .saturating_sub(resolve_all_sibling_batches(sibling));
                     Step::Completed
                 } else {
                     Step::Recorded
@@ -2003,11 +2477,20 @@ impl WindowInner {
                 .and_then(|s| s.parent_slot)
                 .or(meta.parent_slot)
                 .expect("complete sibling has a data shred carrying the parent");
-            self.pending_sibling_completion = Some(SlotComplete {
-                slot,
-                parent_slot,
-                merkle_root: root,
-            });
+            let generation = meta
+                .siblings
+                .iter()
+                .find(|s| s.root == root)
+                .unwrap()
+                .generation;
+            self.pending_sibling_completion.push_back((
+                SlotComplete {
+                    slot,
+                    parent_slot,
+                    merkle_root: root,
+                },
+                generation,
+            ));
         }
         Ok(())
     }
@@ -2021,7 +2504,7 @@ impl WindowInner {
         &mut self,
         slot: Slot,
         incoming_root: Hash,
-        _index: u32,
+        index: u32,
         fec_set_index: u32,
         payload: &[u8],
     ) -> Result<RecordStatus> {
@@ -2047,10 +2530,12 @@ impl WindowInner {
                 self.sibling_slots = self.sibling_slots.saturating_add(1);
             }
             if let Some(bytes) = evicted_bytes {
+                self.prune_recovered_provenance(slot);
                 self.sibling_bytes = self.sibling_bytes.saturating_sub(bytes);
                 self.sibling_drops = self.sibling_drops.saturating_add(1);
             }
         }
+        self.seed_sibling_head(slot, root, fec_set_index, payload);
         let cap = MAX_SIBLING_BYTES_PER_SLOT;
         let accepted = {
             let Some(meta) = self.slots.get_mut(&slot) else {
@@ -2062,29 +2547,33 @@ impl WindowInner {
                 .find(|s| s.root == root)
                 .expect("sibling present above");
             if sibling.completed {
-                // Evidence-only retention after completion (counted, never
-                // buffered — the version already assembled).
-                if sibling.bytes + sibling.coding_bytes + added > cap {
-                    false
-                } else {
-                    sibling.coding_bytes += added;
-                    true
-                }
+                return Ok(RecordStatus::Ignored);
             } else if sibling.bytes + sibling.coding_bytes + added > cap {
                 false
             } else {
+                if fec_set_index < sibling.first_index {
+                    sibling.lower_first_index(fec_set_index);
+                }
+                sibling.set_roots.insert(fec_set_index, incoming_root);
+                sibling.chained_roots.entry(fec_set_index).or_insert(
+                    Shred::new_from_serialized_shred(payload.to_vec())
+                        .unwrap()
+                        .chained_merkle_root()
+                        .unwrap(),
+                );
                 let num_data = coding_num_data(payload);
                 let batch = sibling.batches.entry(fec_set_index).or_default();
-                if !batch.resolved {
-                    batch.coding_indexes.insert(_index);
-                    if batch.num_data.is_none() {
-                        batch.num_data = num_data;
-                    }
-                    batch.buffered.push(payload.to_vec());
-                    sibling.coding_bytes += added;
+                if batch.resolved {
+                    return Ok(RecordStatus::Ignored);
                 }
-                // A resolved batch keeps the coding shred counted as evidence
-                // without re-growing a buffer.
+                if !batch.coding_indexes.insert(index) {
+                    return Ok(RecordStatus::Duplicate);
+                }
+                if batch.num_data.is_none() {
+                    batch.num_data = num_data;
+                }
+                batch.buffered.push(payload.to_vec());
+                sibling.coding_bytes += added;
                 true
             }
         };
@@ -2104,6 +2593,115 @@ impl WindowInner {
             .is_some_and(|meta| meta.siblings.iter().any(|s| s.root == root))
     }
 
+    /// Versions sharing a set must also share late data, including recovered
+    /// head holes. Routing to just the first matching bucket strands the others.
+    fn share_sibling_data(&mut self, payload: &[u8]) -> Result<bool> {
+        let Ok(flags) = layout::get_flags(payload) else {
+            return Ok(false);
+        };
+        let slot = layout::get_slot(payload).unwrap();
+        let index = layout::get_index(payload).unwrap();
+        let fec = layout::get_fec_set_index(payload).unwrap();
+        let root = layout::get_merkle_root(payload).unwrap();
+        let versions: Vec<_> = self
+            .slots
+            .get(&slot)
+            .map(|meta| {
+                meta.siblings
+                    .iter()
+                    .filter(|s| {
+                        !s.completed
+                            && !s.received.contains(&index)
+                            && s.set_roots.get(&fec) == Some(&root)
+                    })
+                    .map(|s| s.root)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut changed = false;
+        for tag in versions {
+            changed |= matches!(
+                self.record_sibling_data(slot, root, index, fec, flags, payload, Some(tag))?,
+                RecordStatus::NewSibling(_)
+            );
+        }
+        Ok(changed)
+    }
+
+    fn seed_sibling_head(&mut self, slot: Slot, root: Hash, fec: u32, payload: &[u8]) {
+        let Some(prev) = fec.checked_sub(DATA_SHREDS_PER_FEC_BLOCK as u32) else {
+            return;
+        };
+        let Some(meta) = self.slots.get_mut(&slot) else {
+            return;
+        };
+        let Some(dst) = meta.siblings.iter().position(|s| s.root == root) else {
+            return;
+        };
+        if !meta.siblings[dst].payloads.is_empty() || !meta.siblings[dst].batches.is_empty() {
+            return;
+        }
+        let Some(chained) = Shred::new_from_serialized_shred(payload.to_vec())
+            .ok()
+            .and_then(|s| s.chained_merkle_root().ok())
+        else {
+            return;
+        };
+        let Some(source) = meta
+            .siblings
+            .iter()
+            .find(|s| s.root != root && s.set_roots.get(&prev) == Some(&chained))
+        else {
+            return;
+        };
+        let payloads: Vec<_> = source
+            .payloads
+            .iter()
+            .filter(|p| layout::get_index(p).is_some_and(|i| i < fec))
+            .cloned()
+            .collect();
+        let bytes: u64 = payloads.iter().map(|p| p.len() as u64).sum();
+        if bytes + payload.len() as u64 > MAX_SIBLING_BYTES_PER_SLOT {
+            return;
+        }
+        let first = source.first_index;
+        let parent = source.parent_slot;
+        let roots: Vec<_> = source
+            .set_roots
+            .range(..fec)
+            .map(|(&i, &h)| (i, h))
+            .collect();
+        let chained: Vec<_> = source
+            .chained_roots
+            .range(..fec)
+            .map(|(&i, &h)| (i, h))
+            .collect();
+        let dst = &mut meta.siblings[dst];
+        dst.parent_slot = parent;
+        dst.set_roots.extend(roots);
+        dst.chained_roots.extend(chained);
+        for p in payloads {
+            let index = layout::get_index(&p).unwrap();
+            let fec = layout::get_fec_set_index(&p).unwrap();
+            dst.received.insert(index);
+            if layout::get_flags(&p)
+                .unwrap()
+                .contains(ShredFlags::DATA_COMPLETE_SHRED)
+            {
+                dst.completed_data_indexes.insert(index);
+            }
+            let batch = dst.batches.entry(fec).or_default();
+            batch.data_count += 1;
+            batch.buffered.push(p.clone());
+            dst.payloads.push(p);
+        }
+        dst.bytes += bytes;
+        if first < dst.first_index {
+            dst.lower_first_index(first);
+        }
+        self.sibling_bytes += bytes;
+    }
+
     /// Per-version routing for a divergent shred whose own set root is not
     /// itself a retained version tag: if the shred's chained merkle root
     /// equals a retained sibling's root for the previous set, the shred
@@ -2117,18 +2715,132 @@ impl WindowInner {
         fec_set_index: u32,
         payload: &[u8],
     ) -> Option<Hash> {
-        if self.has_sibling(slot, incoming_root) {
-            return Some(incoming_root);
+        let siblings = &self.slots.get(&slot)?.siblings;
+        if let Some(sibling) = siblings
+            .iter()
+            .find(|s| s.set_roots.get(&fec_set_index) == Some(&incoming_root))
+        {
+            return Some(sibling.root);
         }
-        let prev_fec_set = fec_set_index.checked_sub(DATA_SHREDS_PER_FEC_BLOCK as u32)?;
+        let width = DATA_SHREDS_PER_FEC_BLOCK as u32;
         let chained = Shred::new_from_serialized_shred(payload.to_vec())
             .ok()
             .and_then(|shred| shred.chained_merkle_root().ok())?;
-        self.slots.get(&slot)?.siblings.iter().find_map(|sibling| {
-            sibling
-                .chains_onto(prev_fec_set, chained)
-                .then_some(sibling.root)
+        siblings.iter().find_map(|sibling| {
+            // Never extend an already divergent set just because its predecessor
+            // is shared. The successor check handles reverse-order delivery.
+            if sibling.set_roots.contains_key(&fec_set_index) {
+                return None;
+            }
+            if fec_set_index
+                .checked_sub(width)
+                .and_then(|prev| sibling.set_roots.get(&prev))
+                .is_some_and(|prev| *prev != chained)
+                || fec_set_index
+                    .checked_add(width)
+                    .and_then(|next| sibling.chained_roots.get(&next))
+                    .is_some_and(|next| *next != incoming_root)
+            {
+                return None;
+            }
+            (fec_set_index
+                .checked_sub(width)
+                .is_some_and(|prev| sibling.chains_onto(prev, chained))
+                || fec_set_index
+                    .checked_add(width)
+                    .is_some_and(|next| sibling.chained_roots.get(&next) == Some(&incoming_root)))
+            .then_some(sibling.root)
         })
+    }
+
+    fn is_sibling_shred(&self, slot: Slot, root: Hash, fec: u32, payload: &[u8]) -> bool {
+        let Some(meta) = self.slots.get(&slot) else {
+            return false;
+        };
+        if let Some(existing) = meta.set_roots.get(&fec) {
+            return *existing != root;
+        }
+        if self
+            .resolve_sibling_route(slot, root, fec, payload)
+            .is_some()
+        {
+            return true;
+        }
+        let width = DATA_SHREDS_PER_FEC_BLOCK as u32;
+        let chained = Shred::new_from_serialized_shred(payload.to_vec())
+            .ok()
+            .and_then(|s| s.chained_merkle_root().ok());
+        fec.checked_sub(width)
+            .and_then(|prev| meta.set_roots.get(&prev))
+            .is_some_and(|prev| Some(*prev) != chained)
+            || fec
+                .checked_add(width)
+                .and_then(|next| meta.chained_roots.get(&next))
+                .is_some_and(|next| *next != root)
+            || meta.last_index.is_some_and(|last| fec > last)
+    }
+
+    /// Join disjoint fragments once the missing connecting set arrives. Only
+    /// exact adjacent Merkle edges authorize a merge; slot/order is not identity.
+    fn merge_sibling_fragments(&mut self, slot: Slot, root: Hash) -> Result<()> {
+        let width = DATA_SHREDS_PER_FEC_BLOCK as u32;
+        loop {
+            let Some(meta) = self.slots.get_mut(&slot) else {
+                return Ok(());
+            };
+            let Some(dst) = meta.siblings.iter().position(|s| s.root == root) else {
+                return Ok(());
+            };
+            let a = &meta.siblings[dst];
+            let source = meta.siblings.iter().position(|b| {
+                !a.completed
+                    && !b.completed
+                    && a.root != b.root
+                    && a.bytes + a.coding_bytes + b.bytes + b.coding_bytes
+                        <= MAX_SIBLING_BYTES_PER_SLOT
+                    && !a.set_roots.keys().any(|fec| b.set_roots.contains_key(fec))
+                    && (a.parent_slot.is_none()
+                        || b.parent_slot.is_none()
+                        || a.parent_slot == b.parent_slot)
+                    && a.set_roots.iter().all(|(fec, hash)| {
+                        fec.checked_add(width)
+                            .and_then(|next| b.chained_roots.get(&next))
+                            .is_none_or(|next| next == hash)
+                    })
+                    && b.set_roots.iter().all(|(fec, hash)| {
+                        fec.checked_add(width)
+                            .and_then(|next| a.chained_roots.get(&next))
+                            .is_none_or(|next| next == hash)
+                    })
+                    && (a.set_roots.iter().any(|(fec, hash)| {
+                        fec.checked_add(width)
+                            .is_some_and(|next| b.chained_roots.get(&next) == Some(hash))
+                    }) || b.set_roots.iter().any(|(fec, hash)| {
+                        fec.checked_add(width)
+                            .is_some_and(|next| a.chained_roots.get(&next) == Some(hash))
+                    }))
+            });
+            let Some(source) = source else {
+                break;
+            };
+            let b = meta.siblings.remove(source);
+            let a = meta.siblings.iter_mut().find(|s| s.root == root).unwrap();
+            a.generation = next_generation();
+            a.parent_slot = a.parent_slot.or(b.parent_slot);
+            a.last_index = a.last_index.or(b.last_index);
+            a.received.extend(b.received);
+            a.payloads.extend(b.payloads);
+            a.bytes += b.bytes;
+            a.coding_bytes += b.coding_bytes;
+            a.set_roots.extend(b.set_roots);
+            a.chained_roots.extend(b.chained_roots);
+            a.batches.extend(b.batches);
+            a.completed_data_indexes.extend(b.completed_data_indexes);
+            let first = a.first_index.min(b.first_index);
+            a.first_index = first.saturating_add(1);
+            a.lower_first_index(first);
+        }
+        self.check_pending_head_shares(slot)
     }
 
     /// Swap a completed sibling into the primary accumulation: the primary's
@@ -2137,6 +2849,78 @@ impl WindowInner {
     /// sent` stays `false`, so the caller's normal `finish_insert` publishes
     /// the completion exactly once.
     fn promote_sibling(&mut self, slot: Slot, root: Hash) -> Result<()> {
+        // Other siblings may borrow a prefix that this promotion will replace.
+        // Materialize that exact old prefix before changing the primary store.
+        let old_payloads = {
+            let Some(meta) = self.slots.get(&slot) else {
+                return Ok(());
+            };
+            match &meta.store {
+                SlotStore::Resident(map) => map.values().cloned().collect::<Vec<_>>(),
+                SlotStore::Spilled(map) => {
+                    self.writer.flush()?;
+                    read_payloads(
+                        &self.segments_dir,
+                        &map.iter().map(|(&i, &l)| (i, l)).collect::<Vec<_>>(),
+                    )?
+                }
+            }
+        };
+        if let Some(meta) = self.slots.get_mut(&slot) {
+            let mut evicted = Vec::new();
+            for sibling in &mut meta.siblings {
+                if sibling.root == root || sibling.first_index == 0 {
+                    continue;
+                }
+                // A mismatching/pending head cannot borrow these bytes.
+                if sibling.head == HeadShare::Pending {
+                    sibling.verify_head(&meta.set_roots);
+                }
+                if sibling.head != HeadShare::Verified {
+                    continue;
+                }
+                let floor = sibling.first_index;
+                let added: u64 = old_payloads
+                    .iter()
+                    .filter(|p| layout::get_index(p).is_some_and(|i| i < floor))
+                    .map(|p| p.len() as u64)
+                    .sum();
+                if sibling.bytes + sibling.coding_bytes + added > MAX_SIBLING_BYTES_PER_SLOT {
+                    evicted.push(sibling.generation);
+                    continue;
+                }
+                for payload in old_payloads
+                    .iter()
+                    .filter(|p| layout::get_index(p).is_some_and(|i| i < floor))
+                {
+                    let index = layout::get_index(payload).unwrap();
+                    sibling.received.insert(index);
+                    sibling.payloads.push(payload.clone());
+                    sibling.bytes += payload.len() as u64;
+                    self.sibling_bytes += payload.len() as u64;
+                }
+                sibling
+                    .set_roots
+                    .extend(meta.set_roots.range(..floor).map(|(&i, &h)| (i, h)));
+                sibling
+                    .chained_roots
+                    .extend(meta.chained_roots.range(..floor).map(|(&i, &h)| (i, h)));
+                sibling
+                    .completed_data_indexes
+                    .extend(meta.completed_data_indexes.range(..floor));
+                sibling.lower_first_index(0);
+            }
+            meta.siblings.retain(|s| {
+                if evicted.contains(&s.generation) {
+                    self.sibling_bytes =
+                        self.sibling_bytes.saturating_sub(s.bytes + s.coding_bytes);
+                    self.sibling_drops += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         let Some(position) = self
             .slots
             .get(&slot)
@@ -2214,6 +2998,38 @@ impl WindowInner {
             .sibling_bytes
             .saturating_sub(sibling.bytes + sibling.coding_bytes);
         let meta = self.slots.get_mut(&slot).expect("slot present above");
+        // Keep the displaced, still-incomplete version recoverable as a sibling.
+        // A shared set-0 root is not a unique tag, so use an actually divergent set.
+        if let Some((&fec, &tag)) = meta
+            .set_roots
+            .iter()
+            .find(|(fec, hash)| set_roots.get(fec) != Some(hash))
+        {
+            let mut old = SiblingVersion::new(tag, meta.parent_slot, 0);
+            old.last_index = meta.last_index;
+            old.received = meta.received.clone();
+            old.consumed = meta.consumed;
+            old.tail_consumed = meta.consumed;
+            old.set_roots = meta.set_roots.clone();
+            old.chained_roots = meta.chained_roots.clone();
+            old.completed_data_indexes = meta.completed_data_indexes.clone();
+            old.bytes = old_payloads.iter().map(|p| p.len() as u64).sum();
+            old.payloads = old_payloads;
+            old.coding_bytes = meta
+                .batches
+                .values()
+                .map(|b| coding_bytes_in(&b.buffered))
+                .sum();
+            if old.bytes + old.coding_bytes <= MAX_SIBLING_BYTES_PER_SLOT {
+                old.batches = std::mem::take(&mut meta.batches);
+                self.sibling_bytes += old.bytes + old.coding_bytes;
+                meta.siblings.push(old);
+            } else {
+                self.sibling_drops += 1;
+                tracing::debug!(slot, fec, "displaced primary exceeds sibling retention cap");
+            }
+        }
+        meta.generation = next_generation();
         meta.parent_slot = sibling.parent_slot.or(meta.parent_slot);
         meta.last_index = sibling.last_index;
         meta.received_height = received_height;
@@ -2225,15 +3041,26 @@ impl WindowInner {
         // equals `last_index + 1`.
         meta.consumed = sibling.tail_consumed;
         meta.completed_data_indexes
+            .retain(|index| *index < sibling.first_index);
+        meta.completed_data_indexes
             .extend(sibling.completed_data_indexes);
         meta.store = SlotStore::Resident(map);
         meta.batches = BTreeMap::new();
         meta.set_roots = set_roots;
+        meta.chained_roots
+            .retain(|fec, _| *fec < sibling.first_index);
+        meta.chained_roots.extend(sibling.chained_roots);
+        for sibling in &mut meta.siblings {
+            if sibling.head != HeadShare::Full {
+                sibling.head = HeadShare::Pending;
+            }
+        }
         meta.completion_sent = false;
         self.resident_bytes = self.resident_bytes.saturating_add(added);
         self.resident_slots.insert(slot);
         self.sibling_promotions = self.sibling_promotions.saturating_add(1);
-        Ok(())
+        self.prune_recovered_provenance(slot);
+        self.check_pending_head_shares(slot)
     }
 
     /// If the erasure set became recoverable-and-missing-data, mark it resolved
@@ -2269,14 +3096,17 @@ impl WindowInner {
     /// racing insert) or pruned while the decode ran, the reconstruction is
     /// dropped — a taken slot was complete, so recovery adds nothing, and
     /// re-creating it would resurrect a committed slot.
-    fn record_recovered(
-        &mut self,
-        slot: Slot,
-        fec_set_index: u32,
-        recovered: Vec<Vec<u8>>,
-    ) -> Result<()> {
-        if slot <= self.root || !self.slots.contains_key(&slot) {
+    fn record_recovered(&mut self, ticket: RecoveryTicket, recovered: Vec<Vec<u8>>) -> Result<()> {
+        let RecoveryTicket {
+            slot,
+            fec_set_index,
+            ..
+        } = ticket;
+        if !self.recovery_is_current(ticket) {
             return Ok(());
+        }
+        if let Some(root) = ticket.sibling {
+            return self.record_sibling_recovered(ticket, root, recovered);
         }
         // Recovery runs without the window lock. Another insertion can complete
         // the slot while it is in flight; the completed data set is immutable.
@@ -2285,7 +3115,15 @@ impl WindowInner {
         }
         let mut count = 0u64;
         for payload in &recovered {
-            if layout::get_slot(payload) != Some(slot) {
+            if !self.recovery_is_current(ticket) {
+                break;
+            }
+            let Ok((_, unfiltered)) = self.validate_recovered_payload(payload) else {
+                continue;
+            };
+            if layout::get_merkle_root(payload) != Some(ticket.set_root)
+                || layout::get_slot(payload) != Some(slot)
+            {
                 continue;
             }
             let Some(index) = layout::get_index(payload) else {
@@ -2301,7 +3139,17 @@ impl WindowInner {
                 continue; // recovered shred should be data; skip anything else
             };
             match self.record_data(slot, index, fec, flags, payload) {
-                Ok(RecordStatus::New) => count += 1,
+                Ok(RecordStatus::New) => {
+                    if unfiltered {
+                        self.slots
+                            .get_mut(&slot)
+                            .unwrap()
+                            .unfiltered_recovered
+                            .insert((ticket.set_root, index));
+                    }
+                    count += 1;
+                    self.share_sibling_data(payload)?;
+                }
                 Ok(RecordStatus::Duplicate | RecordStatus::Ignored) => {}
                 // A shred reconstructed from the primary's own set cannot be
                 // a conflicting version; treat any such routing as inert.
@@ -2385,6 +3233,7 @@ impl WindowInner {
                 batch.resolved = true;
                 batch.buffered = Vec::new();
                 sibling.coding_bytes = sibling.coding_bytes.saturating_sub(freed);
+                self.sibling_bytes = self.sibling_bytes.saturating_sub(freed);
                 None
             }
             Decision::Take => {
@@ -2398,6 +3247,7 @@ impl WindowInner {
                 let freed = coding_bytes_in(&batch.buffered);
                 batch.resolved = true;
                 sibling.coding_bytes = sibling.coding_bytes.saturating_sub(freed);
+                self.sibling_bytes = self.sibling_bytes.saturating_sub(freed);
                 Some(std::mem::take(&mut batch.buffered))
             }
         }
@@ -2413,14 +3263,26 @@ impl WindowInner {
     /// version's inputs must yield that version only.
     fn record_sibling_recovered(
         &mut self,
-        slot: Slot,
+        ticket: RecoveryTicket,
         root: Hash,
-        fec_set_index: u32,
         recovered: Vec<Vec<u8>>,
     ) -> Result<()> {
-        if slot <= self.root {
+        let RecoveryTicket {
+            slot,
+            fec_set_index,
+            ..
+        } = ticket;
+        if !self.recovery_is_current(ticket) {
             return Ok(());
         }
+        let recovered: Vec<_> = recovered
+            .into_iter()
+            .filter_map(|p| {
+                self.validate_recovered_payload(&p)
+                    .ok()
+                    .map(|(_, unfiltered)| (p, unfiltered))
+            })
+            .collect();
         let mut added = 0u64;
         let mut shreds = 0u64;
         let mut completed_now = false;
@@ -2434,7 +3296,7 @@ impl WindowInner {
             if sibling.completed {
                 return Ok(());
             }
-            for payload in &recovered {
+            for (payload, unfiltered) in &recovered {
                 if layout::get_slot(payload) != Some(slot) {
                     continue;
                 }
@@ -2450,7 +3312,7 @@ impl WindowInner {
                 let Ok(flags) = layout::get_flags(payload) else {
                     continue; // recovered shred should be data; skip anything else
                 };
-                if layout::get_merkle_root(payload) != Some(root) {
+                if layout::get_merkle_root(payload) != Some(ticket.set_root) {
                     tracing::debug!(
                         slot,
                         fec_set_index,
@@ -2459,6 +3321,19 @@ impl WindowInner {
                     continue;
                 }
                 if sibling.received.contains(&index) {
+                    continue;
+                }
+                let parent = parse_parent_slot(payload, slot)?;
+                if sibling.parent_slot.is_some_and(|p| p != parent)
+                    || sibling.last_index.is_some_and(|last| index >= last)
+                    || (flags.contains(ShredFlags::LAST_SHRED_IN_SLOT)
+                        && sibling
+                            .received
+                            .last()
+                            .is_some_and(|&height| height > index))
+                    || sibling.bytes + sibling.coding_bytes + payload.len() as u64
+                        > MAX_SIBLING_BYTES_PER_SLOT
+                {
                     continue;
                 }
                 sibling.parent_slot = sibling
@@ -2470,6 +3345,9 @@ impl WindowInner {
                     sibling.lower_first_index(fec);
                 }
                 sibling.received.insert(index);
+                if *unfiltered {
+                    meta.unfiltered_recovered.insert((ticket.set_root, index));
+                }
                 sibling.payloads.push(payload.clone());
                 sibling.bytes += payload.len() as u64;
                 added += payload.len() as u64;
@@ -2488,7 +3366,9 @@ impl WindowInner {
                 if sibling.assembles_over(primary_consumed, primary_set_roots) {
                     sibling.completed = true;
                     completed_now = true;
-                    resolve_all_sibling_batches(sibling);
+                    self.sibling_bytes = self
+                        .sibling_bytes
+                        .saturating_sub(resolve_all_sibling_batches(sibling));
                 }
             }
         }
@@ -2505,6 +3385,14 @@ impl WindowInner {
         }
         if completed_now {
             self.complete_sibling(slot, root)?;
+        }
+        for (payload, _) in &recovered {
+            if layout::get_slot(payload) == Some(slot)
+                && layout::get_fec_set_index(payload) == Some(fec_set_index)
+                && layout::get_merkle_root(payload) == Some(ticket.set_root)
+            {
+                self.share_sibling_data(payload)?;
+            }
         }
         Ok(())
     }
@@ -2633,7 +3521,14 @@ impl WindowInner {
     /// (consumed by `take_slot`, pruned below root). Disk cleanup (for a spilled
     /// slot) is the caller's responsibility via `remove_slot_locations`.
     fn note_removed(&mut self, slot: Slot, meta: &SlotMeta) {
-        if meta.is_complete() {
+        self.sibling_bytes = self.sibling_bytes.saturating_sub(
+            meta.repair_fragments
+                .iter()
+                .map(|f| f.payload.len() as u64)
+                .sum(),
+        );
+        self.pending_promotions.remove(&slot);
+        if meta.is_complete() && !meta.taken {
             self.complete_above_root = self.complete_above_root.saturating_sub(1);
         } else {
             self.incomplete_above_root.remove(&slot);
@@ -2741,7 +3636,7 @@ fn coding_bytes_in(buffered: &[Vec<u8>]) -> u64 {
 /// Resolve (free) every recovery batch of a completed sibling: the version
 /// assembled, so the buffers are dead weight. Coding payload bytes leave
 /// with their buffers and release from the gauge.
-fn resolve_all_sibling_batches(sibling: &mut SiblingVersion) {
+fn resolve_all_sibling_batches(sibling: &mut SiblingVersion) -> u64 {
     let mut freed = 0u64;
     for batch in sibling.batches.values_mut() {
         if !batch.resolved {
@@ -2751,6 +3646,7 @@ fn resolve_all_sibling_batches(sibling: &mut SiblingVersion) {
         }
     }
     sibling.coding_bytes = sibling.coding_bytes.saturating_sub(freed);
+    freed
 }
 
 fn parse_parent_slot(payload: &[u8], slot: Slot) -> Result<Slot> {
@@ -2786,35 +3682,6 @@ fn read_payloads(segments_dir: &Path, locations: &[(u32, ShredLocation)]) -> Res
         payloads.push(payload);
     }
     Ok(payloads)
-}
-
-fn decode_slot_entries(
-    slot: Slot,
-    payloads: Vec<Vec<u8>>,
-    completed_data_indexes: &BTreeSet<u32>,
-) -> Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    let mut range = Vec::<Vec<u8>>::new();
-
-    for payload in payloads {
-        let index =
-            layout::get_index(&payload).ok_or(WindowError::InvalidShred("missing index"))?;
-        range.push(payload);
-        if completed_data_indexes.contains(&index) {
-            let bytes = Shredder::deshred(range.iter().map(|payload| payload.as_slice()))
-                .map_err(|e| WindowError::Shred(e.to_string()))?;
-            let decoded = <WincodeVec<Entry, MaxDataShredsLen>>::deserialize(&bytes)
-                .map_err(|e| WindowError::EntryDecode(e.to_string()))?;
-            entries.extend(decoded);
-            range.clear();
-        }
-    }
-
-    if !range.is_empty() {
-        return Err(WindowError::IncompleteSlot { slot });
-    }
-
-    Ok(entries)
 }
 
 fn open_segment_writer(segments_dir: &Path, segment_id: u64) -> Result<BufWriter<File>> {
@@ -2987,20 +3854,29 @@ mod tests {
         assert_eq!(stats.shreds, 1);
 
         let tail_fec = layout::get_fec_set_index(tail_data[0].payload()).unwrap();
-        // Coding for a set the completed primary never saw stays ignored
-        // (recovery is over; sibling retention here covers data shreds).
+        // Coding-first and data-first use the same sibling set identity.
         assert_eq!(
             window.insert_payload(tail_coding[0].payload()).unwrap(),
-            InsertResult::Ignored
+            InsertResult::Inserted
         );
-        assert_eq!(window.sibling_stats().shreds, 1);
+        assert_eq!(window.sibling_stats().shreds, 2);
         // Model recovery that started while incomplete and returned after a
         // concurrent insertion completed the slot.
         window
             .inner
             .lock()
             .unwrap()
-            .record_recovered(11, tail_fec, vec![tail_data[0].payload().to_vec()])
+            .record_recovered(
+                RecoveryTicket {
+                    slot: 11,
+                    fec_set_index: tail_fec,
+                    set_root: tail_data[0].merkle_root().unwrap(),
+                    sibling: None,
+                    generation: next_generation(),
+                    version_generation: next_generation(),
+                },
+                vec![tail_data[0].payload().to_vec()],
+            )
             .unwrap();
 
         assert_eq!(window.resident_bytes(), resident_bytes);
@@ -3021,7 +3897,18 @@ mod tests {
         for shred in ending_data.iter().take(ending_data.len() - 1) {
             window.insert_payload(shred.payload()).unwrap();
         }
-        let (_, continuation, _) = build_shreds(21, 20, false, last_index + 1);
+        let (continuation, _) = Shredder::new(21, 20, 0, 0)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                &Keypair::new(),
+                &[Entry::new(&Hash::default(), 1, Vec::new())],
+                false,
+                last.merkle_root().unwrap(),
+                last_index + 1,
+                last_index + 1,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            );
         window.insert_payload(continuation[0].payload()).unwrap();
         let received_height = u64::from(last_index) + 2;
 
@@ -3338,8 +4225,10 @@ mod tests {
             window.take_slot(21).unwrap(),
             Some((20, versions[0].1.clone()))
         );
-        // The prerequisite does not change canonical take's sibling retirement.
-        assert!(window.peek_slot_version(21, tags[1]).unwrap().is_none());
+        assert_eq!(
+            window.take_slot_version(21, tags[1]).unwrap(),
+            Some((20, versions[1].1.clone()))
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3447,8 +4336,25 @@ mod tests {
             assert!(shred.verify(&keypair.pubkey()));
             window.insert_payload(shred.payload()).unwrap();
         }
-        // Legacy completion is unchanged; strict peek independently refuses it.
-        assert_eq!(window.completed_versions(20), vec![tag]);
+        assert!(window.completed_versions(20).is_empty());
+        assert!(matches!(
+            window.take_slot(20),
+            Err(WindowError::IncompleteSlot { .. })
+        ));
+        // Corrupt cached state must not bypass the take-time chain check either.
+        {
+            let mut inner = window.inner.lock().unwrap();
+            let meta = inner.slots.get_mut(&20).unwrap();
+            meta.store = SlotStore::Resident(
+                a[..floor]
+                    .iter()
+                    .chain(&b[floor..])
+                    .map(|s| (s.index(), s.payload().to_vec()))
+                    .collect(),
+            );
+            meta.last_index = Some(b.last().unwrap().index());
+            meta.consumed = b.len() as u32;
+        }
         for _ in 0..2 {
             assert!(matches!(
                 window.peek_slot_version(20, tag),
@@ -3457,13 +4363,17 @@ mod tests {
                     ..
                 })
             ));
+            assert!(matches!(
+                window.take_slot(20),
+                Err(WindowError::InvalidSlotVersion { .. })
+            ));
         }
         assert_eq!(window.completed_versions(20), vec![tag]);
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn peek_slot_version_refuses_signed_non_fixed_fec_layouts() {
+    fn admission_and_take_refuse_signed_non_fixed_fec_layouts() {
         use solana_entry::entry::create_ticks;
         use solana_ledger::shred::{
             SIZE_OF_DATA_SHRED_HEADERS, ShredData,
@@ -3559,19 +4469,36 @@ mod tests {
                 chained = *tree.root();
                 base += count as u32;
             }
-            for shred in &data {
-                window.insert_payload(shred.payload()).unwrap();
-            }
+            assert!(
+                data.iter()
+                    .any(|s| window.insert_payload(s.payload()).is_err()),
+                "{name}"
+            );
+            assert!(window.completed_versions(20).is_empty());
             let tag = data[0].merkle_root().unwrap();
+            // Force the old unsafe completion shape to exercise independent take validation.
+            {
+                let mut inner = window.inner.lock().unwrap();
+                let meta = inner.ensure_slot(20);
+                meta.store = SlotStore::Resident(
+                    data.iter()
+                        .map(|s| (s.index(), s.payload().to_vec()))
+                        .collect(),
+                );
+                meta.set_roots.insert(0, tag);
+                meta.parent_slot = Some(19);
+                meta.last_index = Some(data.last().unwrap().index());
+                meta.consumed = data.len() as u32;
+            }
             assert_eq!(window.completed_versions(20), vec![tag]);
             let bytes = window.resident_bytes();
             let result = window.peek_slot_version(20, tag);
             let expected_reason = if name == "short terminal set" {
                 "LAST data index is not fixed-FEC aligned"
             } else {
-                "data shred violates pinned fixed-FEC layout"
+                "shred violates pinned fixed-FEC layout"
             };
-            if !matches!(result, Err(WindowError::InvalidSlotVersion { reason, .. }) if reason == expected_reason)
+            if !matches!(result, Err(WindowError::InvalidShred(reason)) if reason == expected_reason)
             {
                 accepted.push((
                     name,
@@ -3580,8 +4507,11 @@ mod tests {
             }
             assert_eq!(window.completed_versions(20), vec![tag]);
             assert_eq!(window.resident_bytes(), bytes);
-            // Even refusal must preserve legacy take and the exact entry bytes.
-            assert_eq!(window.take_slot(20).unwrap(), Some((19, entries)));
+            assert!(matches!(
+                window.take_slot(20),
+                Err(WindowError::InvalidShred(_))
+            ));
+            assert_eq!(window.completed_versions(20), vec![tag]);
             fs::remove_dir_all(dir).unwrap();
         }
         assert!(
@@ -3698,6 +4628,7 @@ mod tests {
                     WindowError::InvalidSlotVersion { .. }
                         | WindowError::ConflictingParentSlots { .. }
                         | WindowError::Shred(_)
+                        | WindowError::InvalidShred(_)
                 ),
                 "{name}: {error}"
             );
@@ -3956,6 +4887,8 @@ mod tests {
                 .unwrap()
                 .is_complete()
         );
+        let head_root = a_data[0].merkle_root().unwrap();
+        let old_repair_version = window.repair_version(20, head_root).unwrap();
 
         // The conflicting version arrives in full: shared-head shreds dedupe
         // into the primary (both holes sit in the divergent tail, so they
@@ -3977,6 +4910,22 @@ mod tests {
         let stats = window.sibling_stats();
         assert_eq!(stats.completions, 1);
         assert_eq!(stats.promotions, 1);
+        assert_ne!(
+            window.repair_version(20, head_root),
+            Some(old_repair_version)
+        );
+        // A late HSF publication must not rebind the old set-0 tag to B, even
+        // though B has the same head root. The generation is part of selection.
+        window.set_repair_selection(RepairSelection {
+            root: 19,
+            confirmed_chain: vec![19],
+            versions: BTreeMap::from([(20, old_repair_version)]),
+            invalid_versions: BTreeSet::new(),
+        });
+        assert_eq!(
+            window.insert_repair_payload(b_data[0].payload()).unwrap(),
+            InsertResult::Ignored
+        );
 
         let (parent, decoded) = window.take_slot(20).unwrap().unwrap();
         assert_eq!(parent, 19);
@@ -4084,13 +5033,13 @@ mod tests {
         let completion = completion.expect("sibling completion under a complete primary signals");
         assert_eq!(completion.merkle_root, b_root);
         assert_eq!(completion.parent_slot, 29);
-        // B's coding is retained as evidence too (same divergent set root).
+        // Resolved coding is deduplicated without charging fictitious bytes.
         for shred in &b_coding {
             window.insert_payload(shred.payload()).unwrap();
         }
         let stats = window.sibling_stats();
         assert_eq!(stats.slots, 1);
-        assert_eq!(stats.shreds, (b_data.len() + b_coding.len()) as u64);
+        assert_eq!(stats.shreds, b_data.len() as u64);
         assert_eq!(stats.completions, 1);
         assert_eq!(stats.promotions, 0);
         assert!(stats.bytes > 0);
@@ -4116,6 +5065,672 @@ mod tests {
         let (_, decoded) = window.take_slot(30).unwrap().unwrap();
         assert_eq!(decoded, a_entries);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_filter_requires_published_feature_state_and_gates_all_fetch_checks() {
+        use crate::prefilter::{ShredAdmissionRules, ShredFilterState};
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(128), 19).unwrap();
+        let filter = ShredFilterState::new(0);
+        filter.set_root(19);
+        window.set_filter_state(filter.clone());
+        let (data, _, _) = build_version(20, 19, 1, Hash::new_unique());
+        assert!(matches!(
+            window
+                .inner
+                .lock()
+                .unwrap()
+                .validate_recovered_payload(data[0].payload()),
+            Err(WindowError::InvalidShred(
+                "missing root-bank recovery admission rules"
+            ))
+        ));
+        let rules = |active| ShredAdmissionRules {
+            max_data_shreds: MAX_DATA_SHREDS_PER_SLOT as u32,
+            max_code_shreds: MAX_CODE_SHREDS_PER_SLOT as u32,
+            discard_unexpected_data_complete: active,
+        };
+        // Explicitly published inactive history, then the epoch-delayed effective
+        // boundary. No rule absence is interpreted as a false feature flag.
+        filter.set_admission_rules(0, rules(false));
+        let schedule = solana_epoch_schedule::EpochSchedule::custom(32, 32, false);
+        let feature_slot = 20;
+        let effective = schedule.get_first_slot_in_epoch(schedule.get_epoch(feature_slot) + 1);
+        filter.set_admission_rules(effective, rules(true));
+        assert!(!filter.filter_recovered(20).unwrap());
+        for slot in [feature_slot, effective - 1, effective, effective + 1] {
+            assert_eq!(
+                filter.filter_recovered(slot).unwrap(),
+                solana_ledger::shred::filter::check_feature_activation(
+                    Some(feature_slot),
+                    slot,
+                    &schedule
+                )
+            );
+        }
+        let mut early_last = data[0].payload().to_vec();
+        early_last[85] = ShredFlags::LAST_SHRED_IN_SLOT.bits();
+        let mut other_version = data[0].payload().to_vec();
+        other_version[77..79].copy_from_slice(&1u16.to_le_bytes());
+        // These typed payload mutations exercise post-filter policy only, not
+        // signature/recovery authenticity (exact-ticket tests cover that gate).
+        for payload in [&early_last, &other_version] {
+            assert!(filter.validate(payload).is_err());
+            assert!(
+                window
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .validate_recovered_payload(payload)
+                    .unwrap()
+                    .1
+            );
+        }
+        filter.set_admission_rules(20, rules(true));
+        for payload in [&early_last, &other_version] {
+            assert!(
+                window
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .validate_recovered_payload(payload)
+                    .is_err()
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pre_activation_recovery_provenance_survives_spill_and_is_root_qualified() {
+        use crate::prefilter::{ShredAdmissionRules, ShredFilterState};
+        for spilled in [false, true] {
+            let dir = temp_dir();
+            let window = ShredWindow::open(
+                &dir,
+                WindowConfig {
+                    ram_slots: 0,
+                    ram_bytes: u64::from(spilled),
+                },
+                19,
+            )
+            .unwrap();
+            let filter = ShredFilterState::new(0);
+            filter.set_root(19);
+            filter.set_admission_rules(
+                0,
+                ShredAdmissionRules {
+                    max_data_shreds: MAX_DATA_SHREDS_PER_SLOT as u32,
+                    max_code_shreds: MAX_CODE_SHREDS_PER_SLOT as u32,
+                    discard_unexpected_data_complete: false,
+                },
+            );
+            window.set_filter_state(filter.clone());
+            let (a, coding, entries) = build_version(20, 19, 1, Hash::new_unique());
+            let (b, _, _) = build_version(20, 19, 2, Hash::new_unique());
+            for s in coding {
+                window.insert_payload(s.payload()).unwrap();
+            }
+            assert_eq!(window.recovered_total(), 32);
+            for s in &b {
+                window.insert_payload(s.payload()).unwrap();
+            }
+            {
+                let inner = window.inner.lock().unwrap();
+                let markers = &inner.slots[&20].unfiltered_recovered;
+                assert_eq!(markers.len(), 32);
+                assert!(markers.contains(&(a[0].merkle_root().unwrap(), 0)));
+                assert!(!markers.contains(&(b[0].merkle_root().unwrap(), 0)));
+            }
+            // Do not retroactively fetch-filter already admitted historical
+            // recovery data at take. The other version gets no such exemption.
+            filter.set_max_slot(19);
+            assert_eq!(window.take_slot(20).unwrap().unwrap().1, entries);
+            assert!(
+                window
+                    .peek_slot_version(20, b[0].merkle_root().unwrap())
+                    .is_err()
+            );
+            window.prune_below(20).unwrap();
+            assert_eq!(window.sibling_stats().bytes, 0);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn common_admission_rejects_root_stale_data_through_recovery_repair_and_take() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let filter = crate::prefilter::ShredFilterState::new(0);
+        filter.set_root(19);
+        filter.set_admission_rules(
+            0,
+            crate::prefilter::ShredAdmissionRules {
+                max_data_shreds: MAX_DATA_SHREDS_PER_SLOT as u32,
+                max_code_shreds: MAX_CODE_SHREDS_PER_SLOT as u32,
+                discard_unexpected_data_complete: false,
+            },
+        );
+        window.set_filter_state(filter.clone());
+        let (data, coding, _) = build_version(20, 18, 100, Hash::new_unique());
+        assert!(matches!(
+            window
+                .inner
+                .lock()
+                .unwrap()
+                .validate_recovered_payload(data[0].payload()),
+            Err(WindowError::InvalidShred(
+                "parent outside rooted ancestry window"
+            ))
+        ));
+        assert!(filter.validate(data[0].payload()).is_err());
+        assert!(window.insert_payload(data[0].payload()).is_err());
+        assert_eq!(
+            window.insert_repair_payload(data[0].payload()).unwrap(),
+            InsertResult::Ignored
+        );
+        // Coding has no parent field. It is admitted, but none of its recovered
+        // data may cross the same rooted-parent gate.
+        for s in &coding {
+            window.insert_payload(s.payload()).unwrap();
+        }
+        assert_eq!(window.recovered_total(), 0);
+        assert!(window.completed_versions(20).is_empty());
+        let tag = data[0].merkle_root().unwrap();
+        {
+            let mut inner = window.inner.lock().unwrap();
+            let meta = inner.slots.get_mut(&20).unwrap();
+            meta.store = SlotStore::Resident(
+                data.iter()
+                    .map(|s| (s.index(), s.payload().to_vec()))
+                    .collect(),
+            );
+            meta.parent_slot = Some(18);
+            meta.last_index = Some(data.last().unwrap().index());
+            meta.consumed = data.len() as u32;
+        }
+        assert!(matches!(
+            window.peek_slot_version(20, tag),
+            Err(WindowError::InvalidShred(
+                "parent outside rooted ancestry window"
+            ))
+        ));
+        assert!(matches!(
+            window.take_slot(20),
+            Err(WindowError::InvalidShred(
+                "parent outside rooted ancestry window"
+            ))
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_tickets_refuse_promotion_prune_and_same_root_replacement() {
+        for scenario in ["promotion", "prune", "replacement"] {
+            let dir = temp_dir();
+            let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+            let (a, _, _) = build_version(20, 19, 100, Hash::new_unique());
+            let (b, coding, entries) = build_version(20, 19, 200, Hash::new_unique());
+            let tag = b[0].merkle_root().unwrap();
+            let hole = 5;
+            if scenario == "replacement" {
+                for s in &a {
+                    window.insert_payload(s.payload()).unwrap();
+                }
+            }
+            for s in b.iter().filter(|s| s.index() != hole) {
+                window.insert_payload(s.payload()).unwrap();
+            }
+            let (ticket, buffered) = {
+                let mut inner = window.inner.lock().unwrap();
+                inner.record_payload(coding[0].payload()).unwrap();
+                let sibling = (scenario == "replacement").then_some(tag);
+                let ticket = inner.recovery_ticket(20, sibling, 0).unwrap();
+                let buffered = if sibling.is_some() {
+                    inner.take_sibling_recoverable(20, tag, 0)
+                } else {
+                    inner.take_recoverable(20, 0)
+                }
+                .unwrap();
+                (ticket, buffered)
+            };
+            let recovered = recover_data_payloads(buffered, &window.rs_cache, 20, 0);
+            assert_eq!(recovered.len(), 1);
+            match scenario {
+                "promotion" => {
+                    for s in &a {
+                        window.insert_payload(s.payload()).unwrap();
+                    }
+                }
+                "prune" => window.prune_below(20).unwrap(),
+                "replacement" => {
+                    for seed in 0..MAX_SIBLINGS_PER_SLOT {
+                        let (other, _, _) =
+                            build_version(20, 19, 500 + seed as u64, Hash::new_unique());
+                        window.insert_payload(other[0].payload()).unwrap();
+                    }
+                    window.insert_payload(b[0].payload()).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = window.recovered_total();
+            {
+                let mut inner = window.inner.lock().unwrap();
+                assert!(!inner.recovery_is_current(ticket), "{scenario}");
+                inner.record_recovered(ticket, recovered).unwrap();
+            }
+            assert_eq!(window.recovered_total(), before);
+            if scenario == "prune" {
+                assert!(window.completed_versions(20).is_empty());
+                assert_eq!(window.sibling_stats().bytes, 0);
+            } else {
+                assert!(
+                    !window.inner.lock().unwrap().slots[&20]
+                        .siblings
+                        .iter()
+                        .find(|s| s.root == tag)
+                        .unwrap()
+                        .received
+                        .contains(&hole)
+                );
+                // A fresh, exact response still closes the retained version.
+                for s in &b {
+                    window.insert_payload(s.payload()).unwrap();
+                }
+                assert_eq!(
+                    window.peek_slot_version(20, tag).unwrap().unwrap().1,
+                    entries
+                );
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn sibling_reverse_and_disjoint_set_arrival_reassembles_exact_version() {
+        let keypair = Keypair::new();
+        let entries = solana_entry::entry::create_ticks(2_000, 1, Hash::new_unique());
+        let a = build_from_entries(&keypair, 20, 19, &entries, Hash::new_unique());
+        let b = build_from_entries(&keypair, 20, 19, &entries, Hash::new_unique());
+        let sets: Vec<_> = b
+            .iter()
+            .map(Shred::fec_set_index)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert!(sets.len() >= 3);
+        let reverse: Vec<_> = sets.iter().rev().copied().collect();
+        let disjoint: Vec<_> = sets
+            .iter()
+            .step_by(2)
+            .chain(sets.iter().skip(1).step_by(2))
+            .copied()
+            .collect();
+        for order in [reverse, disjoint] {
+            let dir = temp_dir();
+            let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+            for s in &a {
+                window.insert_payload(s.payload()).unwrap();
+            }
+            for fec in &order {
+                for s in b.iter().rev().filter(|s| s.fec_set_index() == *fec) {
+                    window.insert_payload(s.payload()).unwrap();
+                }
+            }
+            let versions = window.completed_versions(20);
+            assert_eq!(versions.len(), 2, "{order:?}");
+            assert_eq!(
+                window
+                    .peek_slot_version(20, versions[1])
+                    .unwrap()
+                    .unwrap()
+                    .1,
+                entries
+            );
+            assert_eq!(window.inner.lock().unwrap().slots[&20].siblings.len(), 1);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovered_shared_head_hole_completes_all_siblings_without_losing_signals() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let keypair = Keypair::new();
+        let head = solana_entry::entry::create_ticks(1_400, 1, Hash::new_unique());
+        let b_entries = entries_with_shared_head(&head, 2_000, 600);
+        let c_entries = entries_with_shared_head(&head, 3_000, 600);
+        let anchor = Hash::new_unique();
+        let a = build_from_entries(&keypair, 20, 19, &b_entries, Hash::new_unique());
+        let (b, coding) = Shredder::new(20, 19, 0, 0)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                &keypair,
+                &b_entries,
+                true,
+                anchor,
+                0,
+                0,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            );
+        let c = build_from_entries(&keypair, 20, 19, &c_entries, anchor);
+        assert!(first_divergent_set(&b, &c) > 0);
+        for s in &a {
+            window.insert_payload(s.payload()).unwrap();
+        }
+        for s in b.iter().chain(&c).filter(|s| s.index() != 5) {
+            window.insert_payload(s.payload()).unwrap();
+        }
+        assert_eq!(window.completed_versions(20).len(), 1);
+        assert!(matches!(
+            window.insert_payload(coding[0].payload()).unwrap(),
+            InsertResult::Completed(_)
+        ));
+        assert_eq!(window.drain_completions().len(), 1);
+        let versions = window.completed_versions(20);
+        assert_eq!(versions.len(), 3);
+        assert_eq!(window.recovered_total(), 1);
+        assert_eq!(
+            window
+                .peek_slot_version(20, versions[1])
+                .unwrap()
+                .unwrap()
+                .1,
+            b_entries
+        );
+        assert_eq!(
+            window
+                .peek_slot_version(20, versions[2])
+                .unwrap()
+                .unwrap()
+                .1,
+            c_entries
+        );
+        let bytes = window.sibling_stats().bytes;
+        window.insert_payload(coding[0].payload()).unwrap();
+        assert_eq!(window.sibling_stats().bytes, bytes);
+        window.prune_below(20).unwrap();
+        assert_eq!(window.sibling_stats().bytes, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn taken_primary_and_sibling_heads_survive_until_real_root() {
+        let keypair = Keypair::new();
+        let head = solana_entry::entry::create_ticks(1_400, 1, Hash::new_unique());
+        let b_entries = entries_with_shared_head(&head, 2_000, 600);
+        let c_entries = entries_with_shared_head(&head, 3_000, 600);
+        let anchor = Hash::new_unique();
+        let a = build_from_entries(&keypair, 20, 19, &b_entries, Hash::new_unique());
+        let b = build_from_entries(&keypair, 20, 19, &b_entries, anchor);
+        let c = build_from_entries(&keypair, 20, 19, &c_entries, anchor);
+        assert!(first_divergent_set(&b, &c) > 0);
+        for spilled in [false, true] {
+            let dir = temp_dir();
+            let window = ShredWindow::open(
+                &dir,
+                WindowConfig {
+                    ram_slots: 0,
+                    ram_bytes: if spilled { 1 } else { 0 },
+                },
+                19,
+            )
+            .unwrap();
+            for s in &a {
+                window.insert_payload(s.payload()).unwrap();
+            }
+            assert_eq!(window.take_slot(20).unwrap().unwrap().1, b_entries);
+            for s in &b {
+                window.insert_payload(s.payload()).unwrap();
+            }
+            let tag = window.completed_versions(20)[0];
+            assert_eq!(
+                window.take_slot_version(20, tag).unwrap().unwrap().1,
+                b_entries
+            );
+            // C borrows B's head even after B was consumed, not the foreign A head.
+            for s in &c {
+                window.insert_payload(s.payload()).unwrap();
+            }
+            let tag = window.completed_versions(20)[0];
+            assert_eq!(
+                window.take_slot_version(20, tag).unwrap().unwrap().1,
+                c_entries
+            );
+            assert!(window.completed_versions(20).is_empty());
+            assert!(window.sibling_stats().bytes > 0);
+            window.prune_below(20).unwrap();
+            assert_eq!(window.sibling_stats().bytes, 0);
+            assert_eq!(window.resident_bytes(), 0);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn repair_discovery_fragments_are_bounded_and_retire_at_root() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let batches: Vec<_> = (1..=8)
+            .map(|n| vec![Entry::new(&Hash::default(), n, Vec::new())])
+            .collect();
+        let data = build_chained_batches(&Keypair::new(), 20, 19, &batches, Hash::new_unique());
+        for s in &data[..32] {
+            window.insert_payload(s.payload()).unwrap();
+        }
+        let version = window
+            .repair_version(20, data[0].merkle_root().unwrap())
+            .unwrap();
+        let cap = MAX_SIBLINGS_PER_SLOT * DATA_SHREDS_PER_FEC_BLOCK;
+        for s in &data[64..] {
+            window
+                .insert_repair_response(s.payload(), Some(version))
+                .unwrap();
+        }
+        assert_eq!(
+            window.inner.lock().unwrap().slots[&20]
+                .repair_fragments
+                .len(),
+            cap
+        );
+        assert_eq!(window.sibling_stats().drops, (data.len() - 64 - cap) as u64);
+        assert!(window.completed_versions(20).is_empty());
+        window.prune_below(20).unwrap();
+        assert_eq!(window.sibling_stats().bytes, 0);
+        assert_eq!(
+            window
+                .insert_repair_response(data[95].payload(), Some(version))
+                .unwrap(),
+            InsertResult::Ignored
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repair_highest_discovers_disconnected_tail_and_fills_three_sets() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let batches: Vec<_> = (1..=3)
+            .map(|n| vec![Entry::new(&Hash::default(), n, Vec::new())])
+            .collect();
+        let data = build_chained_batches(&Keypair::new(), 20, 19, &batches, Hash::new_unique());
+        assert_eq!(data.len(), 96);
+        for s in &data[..32] {
+            window.insert_payload(s.payload()).unwrap();
+        }
+        let target = window.repair_targets(1, 128, 0, &[]).pop().unwrap();
+        assert_eq!(target.highest_request_index, Some(32));
+        assert!(
+            window.repair_response_matches(data[95].payload(), target.version),
+            "normal HighestShred reply must permit disconnected discovery"
+        );
+        window.insert_repair_payload(data[95].payload()).unwrap();
+        assert_eq!(window.inner.lock().unwrap().slots[&20].last_index, None);
+        for _ in 0..4 {
+            for target in window.repair_targets(1, 128, 0, &[]) {
+                for index in target.missing {
+                    let payload = data[index as usize].payload();
+                    if window.repair_response_matches(payload, target.version) {
+                        window.insert_repair_payload(payload).unwrap();
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            window.take_slot(20).unwrap().unwrap().1,
+            batches.into_iter().flatten().collect::<Vec<_>>()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn selected_sibling_repair_excludes_foreign_and_invalid_versions() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let (a, _, _) = build_version(20, 19, 100, Hash::new_unique());
+        let (b, _, _) = build_version(20, 19, 200, Hash::new_unique());
+        for s in &a {
+            window.insert_payload(s.payload()).unwrap();
+        }
+        for s in b.iter().filter(|s| s.index() != 5) {
+            window.insert_payload(s.payload()).unwrap();
+        }
+        let tag = b[0].merkle_root().unwrap();
+        let mut selection = RepairSelection {
+            root: 19,
+            confirmed_chain: vec![19],
+            versions: BTreeMap::from([(20, window.repair_version(20, tag).unwrap())]),
+            invalid_versions: BTreeSet::new(),
+        };
+        window.set_repair_selection(selection.clone());
+        let targets = window.repair_targets(8, 8, 0, &[19, 25]);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].missing, vec![5]);
+        let version = targets[0].version.unwrap();
+        assert!(window.repair_response_matches(b[5].payload(), Some(version)));
+        assert!(!window.repair_response_matches(a[5].payload(), Some(version)));
+        assert!(!window.repair_response_matches(
+            b[5].payload(),
+            Some(RepairVersion {
+                generation: version.generation + 1,
+                ..version
+            })
+        ));
+        assert_eq!(
+            window.insert_repair_payload(a[5].payload()).unwrap(),
+            InsertResult::Ignored
+        );
+        selection.invalid_versions.insert((20, version));
+        window.set_repair_selection(selection);
+        assert!(window.repair_targets(8, 8, 0, &[]).is_empty());
+        assert_eq!(
+            window.insert_repair_payload(b[5].payload()).unwrap(),
+            InsertResult::Ignored
+        );
+        assert!(
+            !window.inner.lock().unwrap().slots[&20].siblings[0]
+                .received
+                .contains(&5)
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queued_sibling_completions_are_generation_fenced_and_lossless() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let (a, _, _) = build_version(20, 19, 100, Hash::new_unique());
+        for s in &a {
+            window.insert_payload(s.payload()).unwrap();
+        }
+        for seed in 200..203 {
+            let (b, _, _) = build_version(20, 19, seed, Hash::new_unique());
+            let mut inner = window.inner.lock().unwrap();
+            for s in b {
+                inner.record_payload(s.payload()).unwrap();
+            }
+        }
+        // Replacing a version with the same tag must retire its queued signal.
+        window
+            .inner
+            .lock()
+            .unwrap()
+            .slots
+            .get_mut(&20)
+            .unwrap()
+            .siblings[0]
+            .generation = next_generation();
+        assert_eq!(window.drain_completions().len(), 2);
+        assert!(window.drain_completions().is_empty());
+        let (b, _, _) = build_version(20, 19, 500, Hash::new_unique());
+        {
+            let mut inner = window.inner.lock().unwrap();
+            for s in b {
+                inner.record_payload(s.payload()).unwrap();
+            }
+        }
+        window.prune_below(20).unwrap();
+        assert!(window.drain_completions().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sibling_later_fec_hole_recovers_with_data_or_coding_first() {
+        for coding_first in [false, true] {
+            let dir = temp_dir();
+            let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+            let keypair = Keypair::new();
+            let entries: Vec<_> = (0..2_000)
+                .map(|i| Entry::new(&Hash::default(), i + 1, Vec::new()))
+                .collect();
+            let primary = build_from_entries(&keypair, 20, 19, &entries, Hash::new_unique());
+            let shredder = Shredder::new(20, 19, 0, 0).unwrap();
+            let (data, coding) = shredder.entries_to_merkle_shreds_for_tests(
+                &keypair,
+                &entries,
+                true,
+                Hash::new_unique(),
+                0,
+                0,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            );
+            let width = DATA_SHREDS_PER_FEC_BLOCK as u32;
+            let hole = width + 5;
+            assert!(data.last().unwrap().fec_set_index() >= width);
+            let tag = data[0].merkle_root().unwrap();
+            assert_ne!(tag, data[hole as usize].merkle_root().unwrap());
+            for shred in &primary {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            // Establish the sibling at set 0, then lose an interior shred in set 1.
+            for shred in data.iter().filter(|s| s.fec_set_index() == 0) {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            let code = coding.iter().find(|s| s.fec_set_index() == width).unwrap();
+            if coding_first {
+                window.insert_payload(code.payload()).unwrap();
+            }
+            for shred in data
+                .iter()
+                .filter(|s| s.fec_set_index() > 0 && s.index() != hole)
+            {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            if !coding_first {
+                window.insert_payload(code.payload()).unwrap();
+            }
+            assert!(
+                window.completed_versions(20).contains(&tag),
+                "coding_first={coding_first}"
+            );
+            assert_eq!(window.recovered_total(), 1);
+            assert_eq!(
+                window.peek_slot_version(20, tag).unwrap().unwrap().1,
+                entries
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -4435,8 +6050,9 @@ mod tests {
 
         {
             let mut inner = window.inner.lock().unwrap();
+            let ticket = inner.recovery_ticket(32, None, fec_set_index).unwrap();
             inner
-                .record_recovered(32, fec_set_index, vec![valid_recovered, invalid_recovered])
+                .record_recovered(ticket, vec![valid_recovered, invalid_recovered])
                 .unwrap();
             assert_eq!(inner.recovered_shreds, 1);
             assert!(!inner.slots[&32].is_complete());

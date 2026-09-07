@@ -1,8 +1,7 @@
 //! Snapshot extraction. Walks the zstd/tar stream once, slurps every
 //! `accounts/<slot>.<id>` entry into a `Vec<u8>` and ships it to the
-//! caller for ingest. Every other entry is ignored — the new columnar
-//! store is the only artifact we keep, so non-AV files / dirs / symlinks
-//! / hardlinks never touch disk.
+//! caller for ingest. The bank manifest and `snapshots/status_cache` are
+//! captured inline; other files / dirs / symlinks / hardlinks never touch disk.
 //!
 //! The bank slot is derived from the tar paths themselves: we track the
 //! max `<slot>` seen in `snapshots/<slot>/...` entries and return it.
@@ -39,12 +38,14 @@ const MAX_ENTRY_PREALLOC: u64 = 512 * 1024 * 1024;
 
 /// What a single archive walk yields beyond the scattered append-vec rows:
 /// the bank slot (max `snapshots/<slot>/`) and the raw bytes of the
-/// highest-slot bank manifest captured inline.
+/// single bank manifest and status-cache input captured inline.
 pub(super) struct UnpackOutput {
     pub bank_slot: Slot,
-    /// The highest-slot `snapshots/<slot>/<slot>` entry seen. `None` only if
+    /// The single `snapshots/<slot>/<slot>` entry seen. `None` only if
     /// the archive carried no manifest.
     pub manifest: Option<crate::CapturedManifest>,
+    /// Exactly snapshots/status_cache, paired with this archive's manifest.
+    pub status_cache: Option<Vec<u8>>,
 }
 
 /// Walk the archive once over `reader`, slurp each AV entry, ship
@@ -73,6 +74,7 @@ pub(super) fn unpack_archive<R: Read>(
     let start = Instant::now();
     let mut bank_slot: Option<Slot> = None;
     let mut manifest: Option<crate::CapturedManifest> = None;
+    let mut status_cache = None;
     let mut bytes_extracted: u64 = 0;
     let mut files_extracted: u64 = 0;
     let mut bytes_since_log: u64 = 0;
@@ -93,23 +95,38 @@ pub(super) fn unpack_archive<R: Read>(
         }
 
         if !matches!(etype, EntryType::Regular | EntryType::Continuous) {
+            anyhow::ensure!(
+                path != std::path::Path::new("snapshots/status_cache"),
+                "snapshot status_cache is not a regular file"
+            );
             continue;
         }
 
-        // Inline manifest capture: `snapshots/<slot>/<slot>`. Keep the
-        // highest-slot one (the incremental archive's manifest wins over the
-        // full's). Validation is deferred to the caller (parse_manifest_bytes).
+        if path == std::path::Path::new("snapshots/status_cache") {
+            anyhow::ensure!(
+                status_cache.is_none(),
+                "duplicate snapshots/status_cache entry"
+            );
+            let mut bytes = Vec::with_capacity(size.min(MAX_ENTRY_PREALLOC) as usize);
+            entry.read_to_end(&mut bytes)?;
+            status_cache = Some(bytes);
+            continue;
+        }
+
+        // Inline manifest capture: exactly one per archive. The caller replaces
+        // the full input bundle with the incremental bundle, without fallback.
         if let Some(manifest_slot) = parse_manifest_path(&path) {
+            anyhow::ensure!(
+                manifest.is_none(),
+                "multiple bank manifests in one snapshot archive"
+            );
             let mut bytes = Vec::with_capacity(size.min(MAX_ENTRY_PREALLOC) as usize);
             entry.read_to_end(&mut bytes)?;
             let bytes = Arc::new(bytes);
             if let Some(tx) = manifest_tx {
                 let _ = tx.try_send((manifest_slot, Arc::clone(&bytes)));
             }
-            manifest = Some(match manifest {
-                Some((old_slot, old)) if old_slot >= manifest_slot => (old_slot, old),
-                _ => (manifest_slot, bytes),
-            });
+            manifest = Some((manifest_slot, bytes));
             continue;
         }
 
@@ -163,6 +180,7 @@ pub(super) fn unpack_archive<R: Read>(
     Ok(UnpackOutput {
         bank_slot,
         manifest,
+        status_cache,
     })
 }
 
@@ -223,7 +241,8 @@ mod tests {
         let archive = build_archive(&[
             ("version", b"1.2.0"),
             ("snapshots/100/100", b"manifest-bytes-100"),
-            ("snapshots/100/status_cache", b"status"),
+            ("snapshots/100/status_cache", b"wrong-path-status"),
+            ("snapshots/status_cache", b"status"),
             ("accounts/100.7", b"av-data-7"),
             ("accounts/90.3", b"av-data-3"),
         ]);
@@ -234,6 +253,7 @@ mod tests {
         drop(tx);
 
         assert_eq!(out.bank_slot, 100);
+        assert_eq!(out.status_cache.as_deref(), Some(b"status".as_slice()));
         let (mslot, mblob) = out.manifest.expect("manifest captured");
         assert_eq!(mslot, 100);
         assert_eq!(*mblob, b"manifest-bytes-100");
@@ -268,6 +288,7 @@ mod tests {
         drop(tx);
         assert_eq!(out.bank_slot, 50);
         assert!(out.manifest.is_none());
+        assert!(out.status_cache.is_none());
         assert_eq!(rx.into_iter().count(), 1);
     }
 
@@ -276,5 +297,23 @@ mod tests {
         let archive = build_archive(&[("version", b"1.2.0"), ("accounts/50.0", b"x")]);
         let (tx, _rx) = crossbeam_channel::unbounded();
         assert!(unpack_archive(archive.as_slice(), &tx, None).is_err());
+    }
+
+    #[test]
+    fn duplicate_status_or_manifest_entries_are_errors() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        for entries in [
+            vec![
+                ("snapshots/5/5", b"manifest".as_slice()),
+                ("snapshots/status_cache", b"one"),
+                ("snapshots/status_cache", b"two"),
+            ],
+            vec![
+                ("snapshots/5/5", b"one".as_slice()),
+                ("snapshots/5/5", b"two"),
+            ],
+        ] {
+            assert!(unpack_archive(build_archive(&entries).as_slice(), &tx, None).is_err());
+        }
     }
 }

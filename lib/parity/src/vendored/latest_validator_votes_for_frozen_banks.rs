@@ -116,16 +116,6 @@ impl LatestValidatorVotesForFrozenBanks {
         &self.max_gossip_frozen_votes
     }
 
-    // [bm-parity deviation, 2026-09-04] Upstream has no reader for the
-    // replay-vote map (its switch-proof loop reads per-bank lockout
-    // intervals from the progress map instead; the replay map feeds HSF
-    // subtree weights through `take_votes_dirty_set`). bm's shadow switch
-    // assembly approximates that lockout-interval evidence with the
-    // replayed latest-frozen votes, so the mirror accessor is exposed here.
-    pub fn max_replay_frozen_votes(&self) -> &HashMap<Pubkey, (Slot, Vec<Hash>)> {
-        &self.max_replay_frozen_votes
-    }
-
     #[cfg(test)]
     fn latest_vote(&self, pubkey: &Pubkey, is_replay_vote: bool) -> Option<&(Slot, Vec<Hash>)> {
         let vote_map = if is_replay_vote {

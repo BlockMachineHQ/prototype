@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
-    sync::RwLock,
+    sync::{Arc, Mutex, RwLock, Weak},
 };
 
 use rayon::prelude::*;
@@ -18,6 +18,8 @@ use solana_stake_interface::{
 use solana_vote::vote_account::VoteAccount;
 use solana_vote_program::vote_state::VoteStateVersions;
 use thiserror::Error;
+
+use crate::overlay::{OverlayError, PinnedOverlayReader, RetainedCharge};
 
 pub const CHECKPOINT_SECTION: &str = "replay_stakes_v1";
 const CHECKPOINT_VERSION: u32 = 1;
@@ -196,26 +198,60 @@ struct ReplayStakes {
     /// can intentionally leave stale vote and/or stake entries behind.
     exception_candidates: HashSet<Pubkey>,
     speculative_undo: Option<SpeculativeStakesUndo>,
+    historical: Vec<Weak<HistoricalStakes>>,
 }
 
-/// The serial same-epoch speculative window borrows the live cache. Only the
+/// The serial speculative window borrows the live cache. Only the
 /// small voter maps are cloned; stake accounts and exception membership are
 /// saved on first mutation, never by scanning the delegation catalog.
 #[derive(Debug)]
 struct SpeculativeStakesUndo {
     epoch: Epoch,
+    stake_history: StakeHistory,
     vote_accounts: ReplayVoteAccounts,
     delegated_stakes: ReplayDelegatedStakes,
     entries: HashMap<Pubkey, (Option<CachedStakeAccount>, bool)>,
+    historical: Option<Arc<HistoricalStakes>>,
 }
 
-/// Cumulative same-epoch cache images relative to the original canonical cache.
-/// The caller must enforce that exact canonical anchor and inactive rewards.
-/// Missing keys inherit canonical state; `None` explicitly removes membership.
+/// First raw cache preimages, captured at canonical cache mutation, not account
+/// promotion. In particular, owner-directed stale membership and indirect voter
+/// totals cannot be recovered by replaying the final account delta.
+struct HistoricalStakes {
+    identity: Arc<()>,
+    pin: PinnedOverlayReader,
+    entries: Mutex<HashMap<Pubkey, HistoricalEntry>>,
+    _charge: RetainedCharge,
+}
+
+struct HistoricalEntry {
+    vote: Option<(u64, VoteAccount)>,
+    stake: Option<CachedStakeAccount>,
+    delegated: Option<u64>,
+    exception: bool,
+    _charge: RetainedCharge,
+}
+
+impl std::fmt::Debug for HistoricalStakes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoricalStakes").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for HistoricalStakes {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+/// Cumulative cache images relative to an exact historical canonical cache.
+/// Missing keys inherit that pinned baseline; `None` removes membership.
 /// Cloning shares VoteAccount and AccountSharedData payloads through their Arcs.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BranchStakesDelta {
     epoch: Epoch,
+    stake_history: StakeHistory,
+    historical: Option<Arc<HistoricalStakes>>,
     vote_accounts: HashMap<Pubkey, Option<(u64, VoteAccount)>>,
     stake_accounts: HashMap<Pubkey, Option<CachedStakeAccount>>,
     delegated_stakes: HashMap<Pubkey, Option<u64>>,
@@ -264,6 +300,7 @@ impl BranchStakesDelta {
 pub struct ReplayStakesCache {
     state: RwLock<ReplayStakes>,
     manifest_fingerprint: [u8; 32],
+    identity: Arc<()>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -367,9 +404,46 @@ impl ReplayStakesCache {
                 stake_history,
                 exception_candidates: HashSet::new(),
                 speculative_undo: None,
+                historical: Vec::new(),
             }),
             manifest_fingerprint,
+            identity: Arc::new(()),
         })
+    }
+
+    /// Register an exact, sparse historical cache baseline alongside the account
+    /// pin. The serial caller must do this between banks, before any new commit.
+    pub(crate) fn pin_history(
+        &self,
+        pin: PinnedOverlayReader,
+    ) -> Result<BranchStakesDelta, OverlayError> {
+        let mut state = self.write();
+        assert!(state.speculative_undo.is_none(), "pin during speculation");
+        let charge = pin.reserve_retained_bytes(32_768)?;
+        let historical = Arc::new(HistoricalStakes {
+            identity: self.identity.clone(),
+            pin,
+            entries: Mutex::new(HashMap::new()),
+            _charge: charge,
+        });
+        state.historical.retain(|entry| entry.strong_count() != 0);
+        state.historical.push(Arc::downgrade(&historical));
+        Ok(BranchStakesDelta {
+            epoch: state.epoch,
+            stake_history: state.stake_history.clone(),
+            historical: Some(historical),
+            vote_accounts: HashMap::new(),
+            stake_accounts: HashMap::new(),
+            delegated_stakes: HashMap::new(),
+            exception_candidates: HashMap::new(),
+        })
+    }
+
+    pub(crate) fn owns_history(&self, delta: &BranchStakesDelta) -> bool {
+        delta
+            .historical
+            .as_ref()
+            .is_some_and(|history| Arc::ptr_eq(&history.identity, &self.identity))
     }
 
     pub(crate) fn begin_speculative(&self) {
@@ -380,9 +454,11 @@ impl ReplayStakesCache {
         );
         state.speculative_undo = Some(SpeculativeStakesUndo {
             epoch: state.epoch,
+            stake_history: state.stake_history.clone(),
             vote_accounts: state.vote_accounts.clone(),
             delegated_stakes: state.delegated_stakes.clone(),
             entries: HashMap::new(),
+            historical: None,
         });
     }
 
@@ -390,6 +466,10 @@ impl ReplayStakesCache {
     /// images. Never replay account writes here: their order and owner history
     /// cannot be recovered from final account images.
     pub(crate) fn begin_speculative_from(&self, parent: &BranchStakesDelta) {
+        assert!(
+            parent.historical.is_none() || self.owns_history(parent),
+            "foreign historical stake cache"
+        );
         self.begin_speculative();
         let mut state = self.write();
         let undo = state
@@ -400,10 +480,29 @@ impl ReplayStakesCache {
             state.epoch, undo.epoch,
             "speculative stake cache crossed epoch"
         );
-        assert_eq!(
-            parent.epoch, state.epoch,
-            "branch stake delta epoch mismatch"
-        );
+        if parent.historical.is_none() {
+            assert_eq!(
+                parent.epoch, state.epoch,
+                "branch stake delta epoch mismatch"
+            );
+        }
+        state.speculative_undo.as_mut().unwrap().historical = parent.historical.clone();
+        if let Some(history) = &parent.historical {
+            let entries = history.entries.lock().unwrap();
+            for (pubkey, before) in entries.iter() {
+                state.record_speculative_undo(pubkey);
+                restore_entry(&mut state.vote_accounts, *pubkey, before.vote.clone());
+                restore_entry(&mut state.stake_accounts, *pubkey, before.stake.clone());
+                restore_entry(&mut state.delegated_stakes, *pubkey, before.delegated);
+                if before.exception {
+                    state.exception_candidates.insert(*pubkey);
+                } else {
+                    state.exception_candidates.remove(pubkey);
+                }
+            }
+        }
+        state.epoch = parent.epoch;
+        state.stake_history = parent.stake_history.clone();
 
         // Save canonical before-images before installing ANY inherited images.
         for pubkey in parent
@@ -475,24 +574,40 @@ impl ReplayStakesCache {
             .speculative_undo
             .as_ref()
             .expect("missing speculative stake undo");
-        assert_eq!(
-            state.epoch, undo.epoch,
-            "speculative stake cache crossed epoch"
-        );
+        let history = undo
+            .historical
+            .as_ref()
+            .map(|history| history.entries.lock().unwrap());
+        let mut before_votes = undo.vote_accounts.clone();
+        let mut before_delegated = undo.delegated_stakes.clone();
+        if let Some(history) = &history {
+            for (pubkey, before) in history.iter() {
+                restore_entry(&mut before_votes, *pubkey, before.vote.clone());
+                restore_entry(&mut before_delegated, *pubkey, before.delegated);
+            }
+        }
         let mut delta = BranchStakesDelta {
             epoch: state.epoch,
-            vote_accounts: overrides(&state.vote_accounts, &undo.vote_accounts),
+            stake_history: state.stake_history.clone(),
+            historical: undo.historical.clone(),
+            vote_accounts: overrides(&state.vote_accounts, &before_votes),
             stake_accounts: HashMap::new(),
-            delegated_stakes: overrides(&state.delegated_stakes, &undo.delegated_stakes),
+            delegated_stakes: overrides(&state.delegated_stakes, &before_delegated),
             exception_candidates: HashMap::new(),
         };
         for (&pubkey, (before, was_exception)) in &undo.entries {
+            let (before, was_exception) = history
+                .as_ref()
+                .and_then(|history| history.get(&pubkey))
+                .map_or((before, *was_exception), |entry| {
+                    (&entry.stake, entry.exception)
+                });
             let account = state.stake_accounts.get(&pubkey);
             if account != before.as_ref() {
                 delta.stake_accounts.insert(pubkey, account.cloned());
             }
             let is_exception = state.exception_candidates.contains(&pubkey);
-            if is_exception != *was_exception {
+            if is_exception != was_exception {
                 delta
                     .exception_candidates
                     .insert(pubkey, is_exception.then_some(()));
@@ -502,15 +617,16 @@ impl ReplayStakesCache {
     }
 
     pub(crate) fn end_speculative(&self) {
-        let mut state = self.write();
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let undo = state
             .speculative_undo
             .take()
             .expect("missing speculative stake undo");
-        assert_eq!(
-            state.epoch, undo.epoch,
-            "speculative stake cache crossed epoch"
-        );
+        state.epoch = undo.epoch;
+        state.stake_history = undo.stake_history;
         state.vote_accounts = undo.vote_accounts;
         state.delegated_stakes = undo.delegated_stakes;
         for (pubkey, (account, was_exception)) in undo.entries {
@@ -533,6 +649,59 @@ impl ReplayStakesCache {
     /// Applies one replayed account write using Agave 4.1.1's owner-directed
     /// cache update behavior.
     pub fn check_and_store(
+        &self,
+        pubkey: &Pubkey,
+        account: &AccountSharedData,
+        new_rate_activation_epoch: Option<Epoch>,
+        use_fixed_point_stake_math: bool,
+    ) {
+        self.try_check_and_store(
+            pubkey,
+            account,
+            new_rate_activation_epoch,
+            use_fixed_point_stake_math,
+        )
+        .expect("historical stake cache retention exhausted");
+    }
+
+    pub(crate) fn try_check_and_store(
+        &self,
+        pubkey: &Pubkey,
+        account: &AccountSharedData,
+        new_rate_activation_epoch: Option<Epoch>,
+        use_fixed_point_stake_math: bool,
+    ) -> Result<(), OverlayError> {
+        {
+            let mut state = self.write();
+            if state.speculative_undo.is_none() && !state.historical.is_empty() {
+                let mut keys = vec![*pubkey];
+                if let Some(old) = state.stake_accounts.get(pubkey) {
+                    keys.push(old.delegation().voter_pubkey);
+                }
+                if stake_program::check_id(account.owner()) {
+                    if let Ok(new) = CachedStakeAccount::try_from_account(*pubkey, account.clone())
+                    {
+                        keys.push(new.delegation().voter_pubkey);
+                    }
+                } else if !solana_vote_program::check_id(account.owner())
+                    && !state.stake_accounts.contains_key(pubkey)
+                    && !state.vote_accounts.contains_key(pubkey)
+                {
+                    return Ok(());
+                }
+                state.preserve_history(&keys)?;
+            }
+        }
+        self.check_and_store_unpinned(
+            pubkey,
+            account,
+            new_rate_activation_epoch,
+            use_fixed_point_stake_math,
+        );
+        Ok(())
+    }
+
+    fn check_and_store_unpinned(
         &self,
         pubkey: &Pubkey,
         account: &AccountSharedData,
@@ -641,6 +810,13 @@ impl ReplayStakesCache {
         use_fixed_point_stake_math: bool,
     ) {
         let mut state = self.write();
+        let mut keys = vec![*pubkey];
+        if let Some(old) = state.stake_accounts.get(pubkey) {
+            keys.push(old.delegation().voter_pubkey);
+        }
+        state
+            .preserve_history(&keys)
+            .expect("historical tombstone retention exhausted");
         state.record_speculative_undo(pubkey);
         state.vote_accounts.remove(pubkey);
         state.remove_stake_delegation(
@@ -715,10 +891,17 @@ impl ReplayStakesCache {
         delegated_stakes: ReplayDelegatedStakes,
     ) {
         let mut state = self.write();
-        assert!(
-            state.speculative_undo.is_none(),
-            "epoch activation during speculation"
-        );
+        let keys: Vec<_> = state
+            .vote_accounts
+            .keys()
+            .chain(vote_accounts.keys())
+            .chain(state.delegated_stakes.keys())
+            .chain(delegated_stakes.keys())
+            .copied()
+            .collect();
+        state
+            .preserve_history(&keys)
+            .expect("historical epoch retention exhausted");
         state.epoch = next_epoch;
         state.stake_history = stake_history;
         state.vote_accounts = vote_accounts;
@@ -737,13 +920,23 @@ impl ReplayStakesCache {
             state.speculative_undo.is_none(),
             "stake refresh during speculation"
         );
-        state.delegated_stakes = calculate_delegated_stakes(
+        let delegated_stakes = calculate_delegated_stakes(
             state.stake_accounts.values(),
             state.epoch,
             &state.stake_history,
             new_rate_activation_epoch,
             use_fixed_point_stake_math,
         );
+        let keys: Vec<_> = state
+            .delegated_stakes
+            .keys()
+            .chain(delegated_stakes.keys())
+            .copied()
+            .collect();
+        state
+            .preserve_history(&keys)
+            .expect("historical stake refresh retention exhausted");
+        state.delegated_stakes = delegated_stakes;
     }
 
     /// Serialize the small non-account state plus exact overrides for pubkeys
@@ -828,6 +1021,13 @@ impl ReplayStakesCache {
             state.speculative_undo.is_none(),
             "checkpoint restore during speculation"
         );
+        if state
+            .historical
+            .iter()
+            .any(|history| history.strong_count() != 0)
+        {
+            return Err("checkpoint restore with retained stake history".into());
+        }
         let mut prior = None;
         for entry in checkpoint.overrides {
             if prior.is_some_and(|prior| prior >= entry.pubkey) {
@@ -934,6 +1134,53 @@ impl ReplayStakesCache {
 }
 
 impl ReplayStakes {
+    fn preserve_history(&mut self, keys: &[Pubkey]) -> Result<(), OverlayError> {
+        if self.speculative_undo.is_some() {
+            return Ok(());
+        }
+        self.historical
+            .retain(|history| history.strong_count() != 0);
+        // Reserve all preimages before changing any registration or cache entry.
+        let mut pending = Vec::new();
+        for history in self.historical.iter().filter_map(Weak::upgrade) {
+            let entries = history.entries.lock().unwrap();
+            let mut unique = HashSet::new();
+            for pubkey in keys {
+                if entries.contains_key(pubkey) || !unique.insert(*pubkey) {
+                    continue;
+                }
+                let vote = self.vote_accounts.get(pubkey).cloned();
+                let stake = self.stake_accounts.get(pubkey).cloned();
+                let bytes = 1024u64
+                    .saturating_add(
+                        vote.as_ref()
+                            .map_or(0, |(_, vote)| vote.account().capacity() as u64 + 1024),
+                    )
+                    .saturating_add(
+                        stake
+                            .as_ref()
+                            .map_or(0, |stake| stake.account.capacity() as u64),
+                    );
+                let charge = history.pin.reserve_retained_bytes(bytes)?;
+                pending.push((
+                    history.clone(),
+                    *pubkey,
+                    HistoricalEntry {
+                        vote,
+                        stake,
+                        delegated: self.delegated_stakes.get(pubkey).copied(),
+                        exception: self.exception_candidates.contains(pubkey),
+                        _charge: charge,
+                    },
+                ));
+            }
+        }
+        for (history, pubkey, entry) in pending {
+            history.entries.lock().unwrap().insert(pubkey, entry);
+        }
+        Ok(())
+    }
+
     fn record_speculative_undo(&mut self, pubkey: &Pubkey) {
         if let Some(undo) = &mut self.speculative_undo {
             undo.entries.entry(*pubkey).or_insert_with(|| {
@@ -1068,6 +1315,17 @@ impl ReplayStakes {
             *current_stake = current_stake
                 .checked_sub(stake)
                 .expect("subtraction value exceeds vote account stake");
+        }
+    }
+}
+
+fn restore_entry<T>(map: &mut HashMap<Pubkey, T>, key: Pubkey, value: Option<T>) {
+    match value {
+        Some(value) => {
+            map.insert(key, value);
+        }
+        None => {
+            map.remove(&key);
         }
     }
 }
@@ -1742,13 +2000,20 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "speculative stake cache crossed epoch")]
-    fn branch_stakes_capture_rejects_epoch_change() {
+    fn branch_stakes_capture_restores_epoch_change() {
         let (seed, accounts, _, _, _) = one_stake_fixture(42);
         let cache = load_cache(seed, &accounts).unwrap();
         cache.begin_speculative();
-        cache.write().epoch += 1;
-        cache.capture_speculative();
+        let old_epoch = cache.epoch();
+        let (history, votes, delegated) =
+            cache.calculate_activated_stake(old_epoch + 1, None, false);
+        cache.activate_epoch(old_epoch + 1, history.clone(), votes, delegated);
+        let delta = cache.capture_speculative();
+        assert_eq!(delta.epoch, old_epoch + 1);
+        assert_eq!(delta.stake_history, history);
+        cache.end_speculative();
+        assert_eq!(cache.epoch(), old_epoch);
+        assert_eq!(cache.history(), StakeHistory::default());
     }
 
     #[test]

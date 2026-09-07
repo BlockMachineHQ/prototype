@@ -10,10 +10,12 @@ pub mod commitment;
 pub mod confirmed;
 pub mod driver;
 pub mod feed;
+mod frozen_banks;
 pub mod metrics;
 pub mod overlay;
 pub mod slot_params;
 pub mod stakes;
+pub mod status_cache;
 
 // Internal-only helpers — not part of the crate's public API.
 mod alt;

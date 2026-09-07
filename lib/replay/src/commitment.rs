@@ -41,6 +41,7 @@
 //! and re-crosses from live votes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use bm_shred::EpochStakeCatalog;
 use bm_shred::vote_tally::SlotConfirm;
@@ -48,8 +49,7 @@ use solana_clock::Slot;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
-/// Published crossing history budget. Pending hashes and crossings still
-/// inside the vote window are required evidence, not evictable history.
+/// Unknown future votes are bounded even while execution/root admission pauses.
 const CONFIRMED_RETENTION: usize = 8192;
 
 /// How far behind bm's committed frontier a vote's slot may lie and still
@@ -72,33 +72,17 @@ pub struct CommitmentStats {
     pub unknown_epoch_votes: u64,
     /// Crossings that latched before an exact-slot freeze was recorded.
     pub pending_publications: u64,
+    /// Optional unknown-bank votes refused under retained-evidence pressure.
+    pub capacity_votes: u64,
 }
 
-/// Stake-weighted vote-account root aggregation — the port of agave's
-/// `AggregateCommitmentService`/`get_highest_super_majority_root`
-/// (`core/src/commitment_service.rs:54-66, 246-319`): every vote account
-/// contributes its CURRENT root slot once, weighted by delegated stake;
-/// sorting roots descending and accumulating stake, the first root where
-/// cumulative stake exceeds `VOTE_THRESHOLD_SIZE` (2/3) is the finalized
-/// slot. bm's observer deviation (documented): stakes are snapshotted from
-/// each voter's last observed vote epoch rather than the replayed bank's
-/// vote-account table, and only gossip-carried roots feed the aggregation
-/// (full coverage at tip — every voting validator gossips every vote);
-/// the published value is clamped to bm's committed frontier, matching
-/// agave's in-BankForks finalized resolution.
+/// Pinned commitment_service.rs:54-64,246-303: one frozen bank's live vote
+/// accounts supply BOTH root weights and denominator. Gossip roots are not
+/// bank-state evidence and never authorize durability.
 #[derive(Default)]
 struct RootAggregation {
-    /// Latest observed root per vote account (roots are monotone per
-    /// account; an older root never overwrites a newer one).
-    roots: HashMap<Pubkey, Slot>,
-    /// Delegated stake per account, snapshotted at its last observed vote.
-    stakes: HashMap<Pubkey, u64>,
-    /// Total epoch stake at the last observed vote (the crossing
-    /// denominator).
-    total_stake: u64,
-    /// Highest supermajority root observed so far (unclamped; the public
-    /// getter clamps to the committed frontier).
     supermajority_root: Slot,
+    source_bank: Option<(Slot, Hash)>,
 }
 
 pub struct CommitmentTracker {
@@ -124,10 +108,15 @@ pub struct CommitmentTracker {
     visible_tip: Option<Slot>,
     /// bm's committed frontier, used for vote retention and finalized clamping.
     committed_frontier: Slot,
+    applied_floor: Slot,
     /// Vote-account root aggregation backing the finalized commitment.
     roots: RootAggregation,
     stake_catalog: EpochStakeCatalog,
     stats: CommitmentStats,
+    budget: Option<Arc<crate::overlay::RetainedBudget>>,
+    tally_charges: HashMap<Slot, crate::overlay::RetainedCharge>,
+    metadata_charge: Option<crate::overlay::RetainedCharge>,
+    evidence_failed: bool,
 }
 
 impl CommitmentTracker {
@@ -141,6 +130,7 @@ impl CommitmentTracker {
             frozen: BTreeSet::from([committed_frontier]),
             visible_tip: None,
             committed_frontier,
+            applied_floor: committed_frontier,
             roots: RootAggregation {
                 // The bootstrap/checkpoint slot is a cluster supermajority
                 // root by definition (a finalized snapshot root): seeding
@@ -154,7 +144,40 @@ impl CommitmentTracker {
             },
             stake_catalog,
             stats: CommitmentStats::default(),
+            budget: None,
+            tally_charges: HashMap::new(),
+            metadata_charge: None,
+            evidence_failed: false,
         }
+    }
+
+    /// Attach the shared pool after bootstrap, including any gossip tallies
+    /// accumulated before the account store existed. This retains no account pin.
+    pub(crate) fn bind_retention_budget(
+        &mut self,
+        store: &crate::overlay::OverlayStore,
+    ) -> Result<(), crate::overlay::OverlayError> {
+        assert!(self.budget.is_none(), "commitment budget already attached");
+        let budget = store.retention_budget();
+        let metadata = budget.reserve(3 * crate::observer::MAX_OBSERVER_BANKS as u64 * 1024)?;
+        let mut charges = HashMap::new();
+        for &slot in self.tallies.keys() {
+            let voters = self
+                .stake_catalog
+                .for_slot(slot)
+                .expect("retained tally epoch")
+                .records()
+                .len();
+            charges.insert(slot, budget.reserve(voters as u64 * 512)?);
+        }
+        self.metadata_charge = Some(metadata);
+        self.tally_charges = charges;
+        self.budget = Some(budget);
+        Ok(())
+    }
+
+    pub(crate) fn evidence_failed(&self) -> bool {
+        self.evidence_failed
     }
 
     /// Fold one attested `(voter, voted_slot, bank_hash)` vote into the exact
@@ -164,11 +187,23 @@ impl CommitmentTracker {
     /// Votes far behind the frontier are dropped-counted; an unknown-epoch
     /// slot credits zero stake (never crosses).
     pub fn observe_vote(&mut self, voter: Pubkey, slot: Slot, hash: Hash) -> Option<Slot> {
-        if slot <= self.committed_frontier.saturating_sub(VOTE_RETENTION_SLOTS) {
+        if slot < self.applied_floor
+            || (slot <= self.committed_frontier.saturating_sub(VOTE_RETENTION_SLOTS)
+                && !self.frozen.contains(&slot))
+            || (slot > self.committed_frontier.saturating_add(VOTE_RETENTION_SLOTS)
+                && !self.frozen.contains(&slot))
+        {
             self.stats.stale_votes += 1;
             return None;
         }
         if self.confirmed.contains_key(&slot) {
+            return None;
+        }
+        if !self.frozen.contains(&slot)
+            && !self.tallies.contains_key(&slot)
+            && self.tallies.len() + self.confirmed.len() >= CONFIRMED_RETENTION
+        {
+            self.stats.capacity_votes += 1;
             return None;
         }
         let context = match self.stake_catalog.for_slot(slot) {
@@ -179,9 +214,26 @@ impl CommitmentTracker {
             }
         };
         let stake = context.stakes().get(&voter).copied().unwrap_or(0);
+        if stake == 0 {
+            return None;
+        }
         let total = context.total_stake().get();
         let duplicate_threshold = bm_shred::vote_tally::threshold_stake(total);
         let supermajority_threshold = bm_shred::vote_tally::supermajority_stake(total);
+        if !self.tallies.contains_key(&slot)
+            && let Some(budget) = &self.budget
+        {
+            match budget.reserve(context.records().len() as u64 * 512) {
+                Ok(charge) => {
+                    self.tally_charges.insert(slot, charge);
+                }
+                Err(_) => {
+                    self.stats.capacity_votes += 1;
+                    self.evidence_failed |= self.frozen.contains(&slot);
+                    return None;
+                }
+            }
+        }
         let tally = self.tallies.entry(slot).or_default();
         let outcome = tally.add(
             voter,
@@ -201,6 +253,7 @@ impl CommitmentTracker {
         // The tally is dead once both thresholds latched; 2/3 > 1/2, so the
         // duplicate crossing fired first or in this same vote.
         self.tallies.remove(&slot);
+        self.tally_charges.remove(&slot);
         if self.frozen.contains(&slot) {
             // This includes speculative siblings above the committed frontier.
             self.visible_tip = self.visible_tip.max(Some(slot));
@@ -218,9 +271,15 @@ impl CommitmentTracker {
     /// whatever bank it froze at the slot). Exact-slot: crossings on other
     /// still-unfrozen slots stay pending even below this one.
     pub fn note_frozen(&mut self, slot: Slot) -> Vec<Slot> {
-        if slot > self.committed_frontier.saturating_sub(VOTE_RETENTION_SLOTS) {
-            self.frozen.insert(slot);
+        if slot < self.applied_floor {
+            return Vec::new();
         }
+        assert!(
+            self.frozen.contains(&slot)
+                || self.frozen.len() < crate::observer::MAX_OBSERVER_BANKS + 1,
+            "frozen commitment evidence exceeds bank admission capacity"
+        );
+        self.frozen.insert(slot);
         if self.pending.remove(&slot) {
             self.visible_tip = self.visible_tip.max(Some(slot));
             vec![slot]
@@ -238,63 +297,33 @@ impl CommitmentTracker {
             return Vec::new();
         }
         self.committed_frontier = slot;
-        let visible = self.note_frozen(slot);
         self.prune();
-        visible
+        self.note_frozen(slot)
     }
 
-    /// Fold one vote account's observed Tower root (agave
-    /// `TowerSync.root` / `VoteStateUpdate.root`) into the root aggregation.
-    /// `voted_slot` names the vote that carried the root and resolves the
-    /// stake context. Returns the newly advanced (already frontier-clamped)
-    /// finalized slot, if it advanced. A `None` root (a pre-Tower vote)
-    /// refreshes the account's stake snapshot but contributes no root.
-    pub fn observe_root(
+    /// Capture must come from the exact selected bank before workspace rollback.
+    /// The feed verifies that this bank actually descends from the proposed root.
+    pub fn observe_bank_roots(
         &mut self,
-        voter: Pubkey,
-        root: Option<Slot>,
-        voted_slot: Slot,
+        bank: (Slot, Hash),
+        mut rooted_stake: Vec<(Slot, u64)>,
+        total: u64,
     ) -> Option<Slot> {
-        let context = self.stake_catalog.for_slot(voted_slot)?;
-        self.roots.total_stake = context.total_stake().get();
-        self.roots
-            .stakes
-            .insert(voter, context.stakes().get(&voter).copied().unwrap_or(0));
-        let root = root?;
-        let prev = self.roots.roots.get(&voter).copied();
-        if prev.is_some_and(|p| p >= root) {
-            return None;
-        }
-        self.roots.roots.insert(voter, root);
-        let advanced = self.recompute_supermajority_root();
-        advanced.filter(|&slot| slot <= self.committed_frontier)
-    }
-
-    /// `get_highest_super_majority_root`: roots sorted descending, the first
-    /// root whose cumulative stake strictly exceeds 2/3 of total. Returns the
-    /// newly advanced unclamped root when it moved.
-    fn recompute_supermajority_root(&mut self) -> Option<Slot> {
-        let mut rooted_stake: Vec<(Slot, u64)> = self
-            .roots
-            .roots
-            .iter()
-            .filter_map(|(voter, root)| self.roots.stakes.get(voter).map(|stake| (*root, *stake)))
-            .collect();
-        let total = self.roots.total_stake;
         rooted_stake.sort_by(|a, b| a.0.cmp(&b.0).reverse());
         let mut stake_sum = 0u64;
         let mut highest = 0u64;
         for (root, stake) in rooted_stake {
-            stake_sum = stake_sum.saturating_add(stake);
-            if (stake_sum as f64 / total.max(1) as f64)
-                > bm_shred::vote_tally::SUPERMAJORITY_THRESHOLD
-            {
+            stake_sum = stake_sum
+                .checked_add(stake)
+                .expect("bank root stake overflow");
+            if (stake_sum as f64 / total as f64) > bm_shred::vote_tally::SUPERMAJORITY_THRESHOLD {
                 highest = root;
                 break;
             }
         }
         if highest > self.roots.supermajority_root {
             self.roots.supermajority_root = highest;
+            self.roots.source_bank = Some(bank);
             Some(highest)
         } else {
             None
@@ -314,6 +343,24 @@ impl CommitmentTracker {
     /// delta).
     pub fn supermajority_root(&self) -> Slot {
         self.roots.supermajority_root
+    }
+
+    pub fn root_source_bank(&self) -> Option<(Slot, Hash)> {
+        self.roots.source_bank
+    }
+
+    /// Retire adjudicated evidence and close its intake permanently. Keep the
+    /// root's own attestation until the next root so delayed conflicts at that
+    /// exact boundary can still be checked by the coordinator.
+    pub fn note_applied_root(&mut self, root: Slot) {
+        self.applied_floor = self.applied_floor.max(root);
+        self.tallies.retain(|slot, _| *slot >= self.applied_floor);
+        self.tally_charges
+            .retain(|slot, _| *slot >= self.applied_floor);
+        self.confirmed.retain(|slot, _| *slot >= self.applied_floor);
+        self.pending.retain(|slot| *slot >= self.applied_floor);
+        self.frozen.retain(|slot| *slot >= self.applied_floor);
+        self.visible_tip = self.visible_tip.max(Some(root));
     }
 
     /// The highest VISIBLE confirmed slot — the monotone publication tip
@@ -347,20 +394,12 @@ impl CommitmentTracker {
 
     fn prune(&mut self) {
         let stale_through = self.committed_frontier.saturating_sub(VOTE_RETENTION_SLOTS);
-        self.tallies.retain(|&slot, _| slot > stale_through);
-        self.frozen.retain(|&slot| slot > stale_through);
-        // Forget a latch only when no future accepted vote can reconstruct it.
-        // Pending hashes remain necessary for freeze/chain sync even when old;
-        // retiring them requires applied-root knowledge this tracker lacks.
-        let obsolete: Vec<_> = self
-            .confirmed
-            .range(..=stale_through)
-            .filter_map(|(&slot, _)| (!self.pending.contains(&slot)).then_some(slot))
-            .take(self.confirmed.len().saturating_sub(CONFIRMED_RETENTION))
-            .collect();
-        for slot in obsolete {
-            self.confirmed.remove(&slot);
-        }
+        self.tallies
+            .retain(|&slot, _| slot > stale_through || self.frozen.contains(&slot));
+        self.tally_charges
+            .retain(|&slot, _| self.tallies.contains_key(&slot));
+        // Crossings above the applied floor are root-adjudication evidence,
+        // even when their votes have aged out. Only root application retires it.
     }
 }
 
@@ -570,13 +609,17 @@ mod tests {
         for i in 0..7u8 {
             assert_eq!(tracker.observe_vote(pk(i), 101, h(1)), None);
         }
-        assert_eq!(tracker.pending_len(), 1);
+        assert_eq!(
+            tracker.pending_len(),
+            0,
+            "below-root votes are retired, not pending"
+        );
         for i in 0..6u8 {
             assert_eq!(tracker.observe_vote(pk(i), 105, h(5)), None);
         }
         assert_eq!(tracker.observe_vote(pk(6), 105, h(5)), Some(105));
         assert_eq!(tracker.confirmed_slot(), Some(105));
-        assert_eq!(tracker.pending_len(), 1);
+        assert_eq!(tracker.pending_len(), 0);
         assert!(tracker.note_committed(105).is_empty());
     }
 
@@ -675,20 +718,20 @@ mod tests {
     #[test]
     fn retention_keeps_pending_hashes_until_exact_freeze() {
         let mut tracker = CommitmentTracker::new(100, catalog_10());
-        for slot in 101..=101 + CONFIRMED_RETENTION as Slot {
+        for slot in 101..=100 + CONFIRMED_RETENTION as Slot {
             for i in 0..7u8 {
                 tracker.observe_vote(pk(i), slot, h(7));
             }
         }
         // Even old pending crossings need their hash for confirmed-chain sync.
         assert!(tracker.note_committed(20_000).is_empty());
-        assert_eq!(tracker.pending_len(), CONFIRMED_RETENTION + 1);
-        assert_eq!(tracker.confirmed_entries().count(), CONFIRMED_RETENTION + 1);
+        assert_eq!(tracker.pending_len(), CONFIRMED_RETENTION);
+        assert_eq!(tracker.confirmed_entries().count(), CONFIRMED_RETENTION);
         assert_eq!(tracker.confirmed_hash(101), Some(h(7)));
         assert_eq!(tracker.note_frozen(101), vec![101]);
         assert!(tracker.note_committed(20_001).is_empty());
         assert_eq!(tracker.confirmed_entries().count(), CONFIRMED_RETENTION);
-        assert_eq!(tracker.confirmed_hash(101), None);
+        assert_eq!(tracker.confirmed_hash(101), Some(h(7)));
         assert_eq!(tracker.confirmed_slot(), Some(101));
         assert_eq!(tracker.observe_vote(pk(0), 101, h(8)), None);
         assert!(tracker.note_frozen(101).is_empty());
@@ -698,7 +741,7 @@ mod tests {
     fn retention_does_not_allow_recent_crossings_to_be_reconstructed() {
         let mut tracker = CommitmentTracker::new(100, catalog_10());
         // Future crossings can exceed the history budget before catch-up.
-        for slot in 101..=101 + CONFIRMED_RETENTION as Slot {
+        for slot in 101..100 + CONFIRMED_RETENTION as Slot {
             tracker.note_frozen(slot);
             for i in 0..7u8 {
                 tracker.observe_vote(pk(i), slot, h(7));
@@ -711,17 +754,21 @@ mod tests {
         }
         assert_eq!(
             tracker.stats().confirmed_total,
-            (CONFIRMED_RETENTION + 1) as u64
+            (CONFIRMED_RETENTION - 1) as u64
         );
-        // Once stale, a published hash can leave history without re-crossing.
+        // Numeric age cannot retire evidence for a still-unrooted frozen bank.
         tracker.note_committed(101 + VOTE_RETENTION_SLOTS);
+        assert_eq!(tracker.confirmed_hash(101), Some(h(7)));
+        assert_eq!(tracker.confirmed_entries().count(), CONFIRMED_RETENTION - 1);
+        assert_eq!(tracker.observe_vote(pk(0), 101, h(8)), None);
+        tracker.note_applied_root(102);
         assert_eq!(tracker.confirmed_hash(101), None);
-        assert_eq!(tracker.confirmed_entries().count(), CONFIRMED_RETENTION);
+        assert!(tracker.note_frozen(101).is_empty());
         assert_eq!(tracker.observe_vote(pk(0), 101, h(8)), None);
     }
 
     #[test]
-    fn retention_prunes_stale_tallies_but_keeps_the_catchup_boundary() {
+    fn retention_preserves_unrooted_frozen_tallies_across_sparse_slot_gaps() {
         let mut tracker = CommitmentTracker::new(100, catalog_10());
         for slot in [101, 102] {
             tracker.note_frozen(slot);
@@ -730,17 +777,13 @@ mod tests {
             }
         }
         tracker.note_committed(101 + VOTE_RETENTION_SLOTS);
-        assert!(!tracker.tallies.contains_key(&101));
+        assert!(tracker.tallies.contains_key(&101));
         assert!(tracker.tallies.contains_key(&102));
-        assert!(!tracker.frozen.contains(&101));
+        assert!(tracker.frozen.contains(&101));
         assert!(tracker.frozen.contains(&102));
         assert!(tracker.note_frozen(101).is_empty());
-        assert!(
-            !tracker.frozen.contains(&101),
-            "stale freeze is not retained"
-        );
-        assert_eq!(tracker.observe_vote(pk(6), 101, h(7)), None);
-        assert_eq!(tracker.stats().stale_votes, 1);
+        assert_eq!(tracker.observe_vote(pk(6), 101, h(7)), Some(101));
+        assert_eq!(tracker.stats().stale_votes, 0);
         assert_eq!(tracker.observe_vote(pk(6), 102, h(7)), Some(102));
     }
 
@@ -830,18 +873,25 @@ mod tests {
         // 6 accounts rooted at 150: 60 stake, below 2/3 — the baseline
         // (the seeded bootstrap root) holds.
         for i in 0..6u8 {
-            let advanced = tracker.observe_root(pk(i), Some(150), 190);
+            let advanced =
+                tracker.observe_bank_roots((190, h(1)), vec![(150, (i as u64 + 1) * 10)], 100);
             assert_eq!(advanced, None);
         }
         assert_eq!(tracker.finalized_slot(), 100);
         // The 7th account roots at 120: sorted descending, 150×6 + 120×1 = 70
         // stake — the crossing root is 120 (the one that tipped the sum).
-        assert_eq!(tracker.observe_root(pk(6), Some(120), 190), Some(120));
+        assert_eq!(
+            tracker.observe_bank_roots((190, h(1)), vec![(150, 60), (120, 10)], 100),
+            Some(120)
+        );
         assert_eq!(tracker.finalized_slot(), 120);
         // An 8th account rooting at 130 does not LOWER the finalized tip; the
         // aggregation keeps the highest crossed root (150×6 + 130 + 120 = 85
         // crosses at 130 now — it advances, monotone).
-        assert_eq!(tracker.observe_root(pk(7), Some(130), 190), Some(130));
+        assert_eq!(
+            tracker.observe_bank_roots((191, h(2)), vec![(150, 60), (130, 10), (120, 10)], 100),
+            Some(130)
+        );
         assert_eq!(tracker.finalized_slot(), 130);
     }
 
@@ -849,12 +899,13 @@ mod tests {
     fn root_moving_backwards_is_ignored() {
         let mut tracker = CommitmentTracker::new(100, catalog_10());
         tracker.note_committed(200);
-        for i in 0..7u8 {
-            tracker.observe_root(pk(i), Some(150), 190);
-        }
+        tracker.observe_bank_roots((190, h(1)), vec![(150, 70)], 100);
         assert_eq!(tracker.finalized_slot(), 150);
         // A stale replayed vote carries an older root: ignored.
-        assert_eq!(tracker.observe_root(pk(0), Some(90), 190), None);
+        assert_eq!(
+            tracker.observe_bank_roots((191, h(2)), vec![(90, 70)], 100),
+            None
+        );
         assert_eq!(tracker.finalized_slot(), 150);
     }
 
@@ -866,11 +917,10 @@ mod tests {
         // seed at 0-equivalent by constructing at 0.)
         let mut tracker = CommitmentTracker::new(0, catalog_10());
         tracker.note_committed(100);
-        for i in 0..7u8 {
-            // The unclamped root crossing is not published while it sits
-            // above bm's frontier, regardless of which vote tipped it.
-            assert_eq!(tracker.observe_root(pk(i), Some(150), 190), None);
-        }
+        assert_eq!(
+            tracker.observe_bank_roots((190, h(1)), vec![(150, 70)], 100),
+            Some(150)
+        );
         assert_eq!(tracker.finalized_slot(), 100);
         // bm commits through 150: the aggregation's root becomes visible.
         tracker.note_committed(150);
@@ -878,13 +928,20 @@ mod tests {
     }
 
     #[test]
-    fn none_root_refreshes_stake_but_contributes_no_root() {
+    fn unrooted_live_stake_does_not_supply_a_root() {
         let mut tracker = CommitmentTracker::new(200, catalog_10());
         // A pre-Tower Vote instruction: no root, but the account's stake
         // snapshot still updates (it will root later).
-        assert_eq!(tracker.observe_root(pk(0), None, 190), None);
-        assert!(tracker.roots.roots.is_empty());
-        assert_eq!(tracker.observe_root(pk(0), Some(150), 190), None);
-        assert_eq!(tracker.roots.roots.get(&pk(0)), Some(&150));
+        assert_eq!(
+            tracker.observe_bank_roots((201, h(1)), Vec::new(), 100),
+            None
+        );
+        assert_eq!(tracker.root_source_bank(), None);
+        assert_eq!(
+            tracker.observe_bank_roots((202, h(2)), vec![(150, 100)], 100),
+            None
+        );
+        assert_eq!(tracker.supermajority_root(), 200);
+        assert_eq!(tracker.root_source_bank(), None);
     }
 }

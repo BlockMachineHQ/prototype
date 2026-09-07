@@ -76,6 +76,8 @@ pub struct ConfirmedChainStats {
 pub struct ConfirmedChain {
     entries: BTreeMap<Slot, ConfirmedEntry>,
     stats: ConfirmedChainStats,
+    applied_floor: Option<Slot>,
+    pub(crate) frozen: crate::frozen_banks::FrozenBanks,
 }
 
 impl ConfirmedChain {
@@ -106,6 +108,9 @@ impl ConfirmedChain {
         E: Fn(Slot) -> Epoch,
     {
         for (slot, attested) in crossings {
+            if self.applied_floor.is_some_and(|floor| slot <= floor) {
+                continue;
+            }
             if self.entries.contains_key(&slot) {
                 continue;
             }
@@ -116,23 +121,7 @@ impl ConfirmedChain {
             };
             let mut ambiguous = false;
             if let Some((previous_slot, previous_served)) = self.tip_evidence() {
-                let canonical = |served: SlotHashKey, computed: Option<Hash>| {
-                    computed.is_some_and(|hash| hash == served.1)
-                };
-                let consistent = if slot > previous_slot
-                    && canonical(served, canonical_of(slot))
-                    && self.tip_is_canonical()
-                {
-                    // Both entries serve bm's CANONICAL banks: the canonical
-                    // chain is linear (parent = frontier), so any higher
-                    // canonical slot descends from any lower one — by
-                    // construction, no ancestry walk needed. This is also
-                    // what survives a reroot-pruned HSF (confirmed slots
-                    // are sparse — typically every 4-8 slots, only
-                    // direct-attestation slots cross — so entries are
-                    // rarely contiguous).
-                    true
-                } else if slot > previous_slot {
+                let consistent = if slot > previous_slot {
                     // A sibling-served entry extends the chain: it must
                     // descend from the previous tip exactly.
                     ancestry_contains(served, previous_served)
@@ -160,8 +149,11 @@ impl ConfirmedChain {
             if epoch_of(slot) != base_epoch {
                 self.stats.cross_epoch += 1;
             }
+            assert!(
+                self.entries.len() < CHAIN_RETENTION,
+                "unadjudicated confirmed evidence capacity exceeded"
+            );
             self.entries.insert(slot, entry);
-            self.enforce_retention();
         }
     }
 
@@ -170,23 +162,6 @@ impl ConfirmedChain {
             .iter()
             .next_back()
             .map(|(&slot, entry)| (slot, entry.served))
-    }
-
-    /// Whether the current tip's served bank is bm's canonical bank at its
-    /// slot (the canonical-contiguous fast path's other half).
-    fn tip_is_canonical(&self) -> bool {
-        self.entries
-            .values()
-            .next_back()
-            .is_some_and(|entry| entry.canonical_computed == Some(entry.served.1))
-    }
-
-    fn enforce_retention(&mut self) {
-        while self.entries.len() > CHAIN_RETENTION {
-            let oldest = *self.entries.keys().next().expect("chain exceeds retention");
-            self.entries.remove(&oldest);
-            self.stats.evicted += 1;
-        }
     }
 
     /// The highest recorded slot (the chain tip; crossings above it may
@@ -219,14 +194,17 @@ impl ConfirmedChain {
         from: Slot,
         to: Slot,
     ) -> impl Iterator<Item = (&Slot, &ConfirmedEntry)> {
-        self.entries.range((from + 1)..=to)
+        self.entries.range((
+            std::ops::Bound::Excluded(from),
+            std::ops::Bound::Included(to.max(from)),
+        ))
     }
 
     /// Retire entries at/below `root` (the applied root retired their
     /// pending-root evidence; Phase 5's application path).
     pub fn retire_below(&mut self, root: Slot) {
-        let split = self.entries.split_off(&(root + 1));
-        self.entries = split;
+        self.applied_floor = Some(self.applied_floor.map_or(root, |floor| floor.max(root)));
+        self.entries.retain(|slot, _| *slot > root);
     }
 
     pub fn stats(&self) -> &ConfirmedChainStats {
@@ -426,7 +404,8 @@ mod tests {
     }
 
     #[test]
-    fn retention_bound_evicts_oldest_with_evidence() {
+    #[should_panic(expected = "unadjudicated confirmed evidence capacity exceeded")]
+    fn retention_never_discards_unadjudicated_evidence() {
         let mut fork = Fork::default();
         for slot in 0..CHAIN_RETENTION as Slot + 8 {
             fork.freeze(slot, 0);
@@ -443,13 +422,10 @@ mod tests {
             epoch_of,
             0,
         );
-        assert_eq!(chain.len(), CHAIN_RETENTION);
-        assert_eq!(chain.stats().evicted, 8);
-        assert_eq!(chain.tip(), Some(CHAIN_RETENTION as Slot + 7));
     }
 
     #[test]
-    fn contiguous_canonical_entries_survive_a_purged_ancestry() {
+    fn missing_ancestry_is_not_proven_by_canonical_hash_labels() {
         // Regression (2026-09-04, A1 slot 444302802): the crossing latched
         // between the slot's freeze and its commit, so the entry recorded
         // at the commit-site sync AFTER the housekeeping reroot purged the
@@ -496,7 +472,7 @@ mod tests {
             epoch_of,
             0,
         );
-        assert_eq!(chain.stats().ambiguous, 1);
+        assert_eq!(chain.stats().ambiguous, 2);
         assert!(chain.get(103).unwrap().ambiguous);
     }
 
@@ -517,5 +493,26 @@ mod tests {
         );
         assert_eq!(chain.stats().cross_epoch, 1);
         assert_eq!(chain.len_above(100), 1, "the unrooted entry above the base");
+    }
+
+    #[test]
+    fn applied_floor_prevents_retired_crossing_reinsertion() {
+        let mut chain = ConfirmedChain::new();
+        let sync = |chain: &mut ConfirmedChain| {
+            chain.sync(
+                [(3, Fork::key(3, 0).1), (8, Fork::key(8, 0).1)].into_iter(),
+                |slot, hash| Some((slot, hash)),
+                Fork::ancestry,
+                |_| None,
+                epoch_of,
+                0,
+            )
+        };
+        sync(&mut chain);
+        chain.retire_below(3);
+        sync(&mut chain);
+        assert!(chain.get(3).is_none());
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain.tip(), Some(8));
     }
 }

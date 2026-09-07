@@ -47,7 +47,7 @@ use crate::{
         REPAIR_UNVERIFIED_PEERS, REPAIR_VERIFIED_PEERS,
     },
     sigverify::SharedSlotPubkeys,
-    window::{RepairTarget, ShredWindow},
+    window::{RepairTarget, RepairVersion, ShredWindow},
 };
 
 const REPAIR_TICK: Duration = Duration::from_millis(100);
@@ -244,6 +244,9 @@ struct RequestKey {
     kind: RequestKind,
     slot: Slot,
     index: u64,
+    /// Internal only: legacy WindowIndex/HighestWindowIndex wire bytes have no
+    /// FEC hash. Match the selected version locally after authenticating replies.
+    version: Option<RepairVersion>,
 }
 
 struct InflightRequest {
@@ -316,7 +319,7 @@ fn run(
         // batching it onto the rayon pool keeps response processing from
         // bottlenecking the higher request rates the per-tick peer caching
         // unlocked.
-        let mut pending: Vec<Packet> = Vec::new();
+        let mut pending = Vec::new();
         loop {
             match socket.recv_from(&mut buf) {
                 Ok((size, from_addr)) => {
@@ -356,6 +359,8 @@ fn run(
             &cache,
             &insert_tx,
             &mut stats,
+            &window,
+            &mut in_flight,
         );
 
         let now = Instant::now();
@@ -452,7 +457,7 @@ fn run(
 /// challenge (and re-queue that peer's in-flight requests), or nonce-match a
 /// shred response against `in_flight`. Returns the packet to sigverify when it's
 /// a matched shred response; `None` otherwise. The expensive ed25519 verify is
-/// deferred to [`verify_and_insert_batch`] so it can run off this thread.
+/// deferred to [`verify_and_forward_batch`] so it can run off this thread.
 #[allow(clippy::too_many_arguments)]
 fn prepare_response(
     socket: &UdpSocket,
@@ -463,7 +468,7 @@ fn prepare_response(
     stats: &mut RepairStats,
     bytes: &[u8],
     from_addr: SocketAddr,
-) -> Option<Packet> {
+) -> Option<(Packet, Nonce, RequestKey)> {
     if bytes.len() == REPAIR_RESPONSE_SERIALIZED_PING_BYTES
         && let Ok(RepairResponse::Ping(ping)) = bincode::options()
             .with_limit(bytes.len() as u64)
@@ -514,15 +519,19 @@ fn prepare_response(
     let shred_slot = layout::get_slot(shred)?;
     let shred_index = layout::get_index(shred).map(u64::from)?;
 
-    let Some(inflight) = in_flight.remove(&nonce) else {
+    let Some(inflight) = in_flight.get(&nonce) else {
         stats.nonce_misses += 1;
         return None;
     };
-    if !inflight.matches(shred_slot, shred_index) {
+    if !inflight.matches(shred_slot, shred_index)
+        || inflight.peer != from_addr
+        || Instant::now() >= inflight.expires
+        || layout::get_flags(shred).is_err()
+    {
         stats.nonce_mismatches += 1;
         return None;
     }
-    Some(packet)
+    Some((packet, nonce, inflight.key))
 }
 
 /// Sigverify a drained batch of nonce-matched responses in parallel, then
@@ -531,26 +540,37 @@ fn prepare_response(
 /// window mutex per shred, so a response flood contends a channel (which sheds:
 /// a dropped shred is re-requested after the cooldown) instead of the critical
 /// section the feed's take_slot needs. Completion signals now come from decode.
+#[allow(clippy::too_many_arguments)]
 fn verify_and_forward_batch(
-    pending: Vec<Packet>,
+    pending: Vec<(Packet, Nonce, RequestKey)>,
     pool: &ThreadPool,
     slot_pubkeys: &SharedSlotPubkeys,
     cache: &RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
     insert_tx: &Sender<Vec<u8>>,
     stats: &mut RepairStats,
+    window: &ShredWindow,
+    in_flight: &mut HashMap<Nonce, InflightRequest>,
 ) {
     if pending.is_empty() {
         return;
     }
     let leaders = slot_pubkeys.snapshot();
-    let verdicts: Vec<bool> = pool.install(|| {
+    let verdicts: Vec<Option<bool>> = pool.install(|| {
         pending
             .par_iter()
-            .map(|packet| verify_shred_cpu(packet.into(), &leaders, cache))
+            .map(|(packet, _, key)| {
+                layout::get_shred(packet)
+                    .filter(|shred| window.repair_response_matches(shred, key.version))
+                    .map(|_| verify_shred_cpu(packet.into(), &leaders, cache))
+            })
             .collect()
     });
 
-    for (packet, ok) in pending.iter().zip(verdicts) {
+    for ((packet, nonce, key), ok) in pending.iter().zip(verdicts) {
+        let Some(ok) = ok else {
+            stats.nonce_mismatches += 1;
+            continue;
+        };
         if !ok {
             stats.sigverify_failed += 1;
             continue;
@@ -558,9 +578,21 @@ fn verify_and_forward_batch(
         let Some(shred) = layout::get_shred(packet) else {
             continue;
         };
+        if !in_flight
+            .get(nonce)
+            .is_some_and(|r| Instant::now() < r.expires)
+        {
+            continue;
+        }
+        in_flight.remove(nonce);
         stats.responses += 1;
         // Ownership moves with the message (the payload borrows the packet).
-        match insert_tx.try_send(shred.to_vec()) {
+        let message = bincode::serialize(&crate::decode::RepairPayload {
+            version: key.version,
+            payload: shred.to_vec(),
+        })
+        .expect("serialize local repair envelope");
+        match insert_tx.try_send(message) {
             Ok(()) => stats.forwarded += 1,
             // Full or disconnected: shed. Best-effort transport by design —
             // the window's missing-index tracking re-requests after cooldown.
@@ -590,16 +622,22 @@ fn send_repair_requests(
     // instead of re-probing every skipped slot number forever. This is the
     // Agave-evidence basis (live `stake_voted_subtree >= DUPLICATE_THRESHOLD`
     // per `repair/repair_weight.rs`), NOT bm's 52% commit latch: repair
-    // exclusion keeps working through harvest outages that stall the latch
-    // and survives the Phase 3 latch removal. The two locks never nest: we
+    // exclusion keeps working through harvest outages that stall the latch.
+    // This is transitional: feed must install generation-qualified HSF/duplicate
+    // validity via set_repair_selection before removing the latch dependency.
+    // Once installed, legacy ForkChoice is not read. The two locks never nest: we
     // drop fork choice before `repair_targets` takes the window lock.
     // (The old heaviest_chain_from_root() walk here was dead weight: its result
     // was ignored by repair_targets, and the walk is O(lag-depth) tree hops under
     // the mutex the feed contends — removed by the 2026-07-09 audit.)
-    let confirmed_chain = fork_choice
-        .lock()
-        .unwrap()
-        .duplicate_confirmed_chain_from_root();
+    let confirmed_chain = if window.has_repair_selection() {
+        Vec::new()
+    } else {
+        fork_choice
+            .lock()
+            .unwrap()
+            .duplicate_confirmed_chain_from_root()
+    };
     let targets = window.repair_targets(
         config.max_target_slots,
         MAX_MISSING_PER_SLOT,
@@ -646,6 +684,7 @@ fn send_repair_requests(
                 kind: RequestKind::Highest,
                 slot: target.slot,
                 index,
+                version: target.version,
             };
             sent += try_send_request(
                 socket,
@@ -675,6 +714,7 @@ fn send_repair_requests(
                 kind: RequestKind::Window,
                 slot: target.slot,
                 index: u64::from(index),
+                version: target.version,
             };
             sent += try_send_request(
                 socket,
@@ -970,6 +1010,404 @@ mod tests {
 
     use super::*;
 
+    fn three_set_block(
+        leader: &Keypair,
+        seeds: [u64; 3],
+    ) -> (
+        Vec<solana_ledger::shred::Shred>,
+        Vec<solana_entry::entry::Entry>,
+    ) {
+        use solana_entry::entry::Entry;
+        use solana_hash::Hash;
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        let mut chained = Hash::default();
+        let mut data = Vec::new();
+        let mut entries = Vec::new();
+        for (set, seed) in seeds.into_iter().enumerate() {
+            let entry = Entry::new(&Hash::default(), seed, Vec::new());
+            let (batch, _) = Shredder::new(20, 19, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    leader,
+                    std::slice::from_ref(&entry),
+                    set == 2,
+                    chained,
+                    data.len() as u32,
+                    data.len() as u32,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            chained = batch.last().unwrap().merkle_root().unwrap();
+            data.extend(batch);
+            entries.push(entry);
+        }
+        assert_eq!(data.len(), 96);
+        (data, entries)
+    }
+
+    #[test]
+    fn turbine_off_highest_and_window_responses_complete_three_set_block() {
+        use crate::{
+            decode::insert_repair_message,
+            window::{RepairSelection, WindowConfig},
+        };
+        use solana_hash::Hash;
+        let leader = Keypair::new();
+        let (data, entries) = three_set_block(&leader, [1, 2, 3]);
+        for (competing, first_highest) in [[1, 2, 3], [4, 5, 6], [1, 5, 6]]
+            .into_iter()
+            .flat_map(|seeds| [91, 95].into_iter().map(move |index| (seeds, index)))
+        {
+            let (other, _) = three_set_block(&leader, competing);
+            let dir =
+                std::env::temp_dir().join(format!("bm-repair-discovery-{}", Hash::new_unique()));
+            let window = ShredWindow::open(
+                &dir,
+                WindowConfig {
+                    ram_slots: 128,
+                    ram_bytes: 0,
+                },
+                19,
+            )
+            .unwrap();
+            for s in &data[..32] {
+                window.insert_payload(s.payload()).unwrap();
+            }
+            let tag = data[0].merkle_root().unwrap();
+            let version = window.repair_version(20, tag).unwrap();
+            window.set_repair_selection(RepairSelection {
+                root: 19,
+                confirmed_chain: vec![19],
+                versions: [(20, version)].into_iter().collect(),
+                ..Default::default()
+            });
+            let peer: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let identity = Keypair::new();
+            let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let leaders = SharedSlotPubkeys::default();
+            leaders.replace([(20, leader.pubkey())].into_iter().collect());
+            let cache = RwLock::new(SigverifyLru::new(128));
+            let (tx, rx) = crossbeam_channel::bounded(256);
+            let mut requests = HashMap::new();
+            let mut cooldowns = HashMap::new();
+            let mut verified = HashMap::new();
+            let mut stats = RepairStats::default();
+            let mut nonce: Nonce = 0;
+            for round in 0..6 {
+                let mut pending = Vec::new();
+                for target in window.repair_targets(1, 128, 0, &[]) {
+                    let keys = target
+                        .highest_request_index
+                        .map(|index| RequestKey {
+                            kind: RequestKind::Highest,
+                            slot: target.slot,
+                            index,
+                            version: target.version,
+                        })
+                        .into_iter()
+                        .chain(target.missing.iter().map(|&index| RequestKey {
+                            kind: RequestKind::Window,
+                            slot: target.slot,
+                            index: index as u64,
+                            version: target.version,
+                        }));
+                    for key in keys {
+                        // Pinned repair_handler: Highest returns received-1, not
+                        // the requested index, and has no adjacency requirement.
+                        let response = match key.kind {
+                            RequestKind::Highest if key.index < 96 => {
+                                if round == 0 {
+                                    &other[first_highest]
+                                } else {
+                                    &data[95]
+                                }
+                            }
+                            RequestKind::Window => &data[key.index as usize],
+                            _ => continue,
+                        };
+                        nonce += 1;
+                        requests.insert(
+                            nonce,
+                            InflightRequest {
+                                key,
+                                peer,
+                                expires: Instant::now() + REQUEST_EXPIRATION,
+                            },
+                        );
+                        let bytes = [response.payload().as_ref(), &nonce.to_le_bytes()].concat();
+                        pending.push(
+                            prepare_response(
+                                &socket,
+                                &identity,
+                                &mut requests,
+                                &mut cooldowns,
+                                &mut verified,
+                                &mut stats,
+                                &bytes,
+                                peer,
+                            )
+                            .unwrap(),
+                        );
+                    }
+                }
+                pending.reverse(); // Tail data can beat the missing middle set.
+                verify_and_forward_batch(
+                    pending,
+                    &pool,
+                    &leaders,
+                    &cache,
+                    &tx,
+                    &mut stats,
+                    &window,
+                    &mut requests,
+                );
+                let messages: Vec<_> = rx.try_iter().collect();
+                assert!(
+                    !messages.is_empty(),
+                    "repair stalled: round={round}, competing={competing:?}"
+                );
+                for message in messages {
+                    insert_repair_message(&window, &message).unwrap();
+                }
+                if round == 0 {
+                    assert!(window.completed_versions(20).is_empty());
+                    assert!(
+                        window.repair_targets(1, 128, 0, &[])[0]
+                            .missing
+                            .contains(&32)
+                    );
+                }
+                if window.completed_versions(20).contains(&tag) {
+                    break;
+                }
+            }
+            assert_eq!(window.take_slot(20).unwrap().unwrap().1, entries);
+            assert_eq!(
+                window.sibling_stats().bytes,
+                0,
+                "attached/foreign fragments are released"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn queued_discovery_keeps_request_generation_after_promotion_and_prune() {
+        use crate::{
+            decode::{RepairPayload, insert_repair_message},
+            window::{InsertResult, RepairSelection, WindowConfig},
+        };
+        use solana_hash::Hash;
+        let leader = Keypair::new();
+        let (data, _) = three_set_block(&leader, [1, 2, 3]);
+        let (replacement, _) = three_set_block(&leader, [1, 5, 6]);
+        for prune in [false, true] {
+            let dir = std::env::temp_dir().join(format!("bm-repair-stale-{}", Hash::new_unique()));
+            let window = ShredWindow::open(
+                &dir,
+                WindowConfig {
+                    ram_slots: 128,
+                    ram_bytes: 0,
+                },
+                19,
+            )
+            .unwrap();
+            for s in &data[..33] {
+                window.insert_payload(s.payload()).unwrap();
+            }
+            let tag = data[0].merkle_root().unwrap();
+            let old = window.repair_version(20, tag).unwrap();
+            let message = bincode::serialize(&RepairPayload {
+                version: Some(old),
+                payload: data[95].payload().to_vec(),
+            })
+            .unwrap();
+            if prune {
+                window.prune_below(20).unwrap();
+            } else {
+                for s in &replacement {
+                    window.insert_payload(s.payload()).unwrap();
+                }
+                let current = window.repair_version(20, tag).unwrap();
+                assert_ne!(current, old);
+                window.set_repair_selection(RepairSelection {
+                    root: 19,
+                    confirmed_chain: vec![19],
+                    versions: [(20, current)].into_iter().collect(),
+                    ..Default::default()
+                });
+            }
+            let before = window.sibling_stats();
+            assert_eq!(
+                insert_repair_message(&window, &message).unwrap(),
+                InsertResult::Ignored
+            );
+            assert_eq!(window.sibling_stats(), before);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn selected_version_changes_cooldown_identity_not_wire_bytes() {
+        let identity = Keypair::new();
+        let peer = Pubkey::new_unique();
+        let mut keys = Vec::new();
+        let mut encoded = Vec::new();
+        for generation in [1, 2] {
+            let key = RequestKey {
+                kind: RequestKind::Window,
+                slot: 20,
+                index: 5,
+                version: Some(RepairVersion {
+                    version_tag: solana_hash::Hash::new_unique(),
+                    generation,
+                }),
+            };
+            let mut request = repair_request(key, &identity, peer, 7);
+            if let RepairProtocol::WindowIndex { header, .. } = &mut request {
+                header.timestamp = 1;
+            }
+            encoded.push(repair_proto_to_bytes(&request, &identity).unwrap());
+            keys.push(key);
+        }
+        assert_ne!(keys[0], keys[1]);
+        assert_eq!(encoded[0], encoded[1]);
+        assert_eq!(encoded[0].len(), 160);
+    }
+
+    #[test]
+    fn repair_reply_identity_and_signature_rejections_do_not_consume_nonce() {
+        use solana_entry::entry::Entry;
+        use solana_hash::Hash;
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        let dir = std::env::temp_dir().join(format!(
+            "bm-repair-{}-{}",
+            std::process::id(),
+            Hash::new_unique()
+        ));
+        let window = ShredWindow::open(
+            &dir,
+            crate::window::WindowConfig {
+                ram_slots: 128,
+                ram_bytes: 0,
+            },
+            19,
+        )
+        .unwrap();
+        let leader = Keypair::new();
+        let (data, coding) = Shredder::new(20, 19, 0, 0)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                &leader,
+                &[Entry::new(&Hash::default(), 1, Vec::new())],
+                true,
+                Hash::new_unique(),
+                0,
+                0,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            );
+        window.insert_payload(data[0].payload()).unwrap();
+        let version = window.repair_targets(1, 32, 0, &[])[0].version;
+        let key = RequestKey {
+            kind: RequestKind::Window,
+            slot: 20,
+            index: 5,
+            version,
+        };
+        let nonce: Nonce = 7;
+        let peer: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let identity = Keypair::new();
+        let mut requests = HashMap::from([(
+            nonce,
+            InflightRequest {
+                key,
+                peer,
+                expires: Instant::now() + REQUEST_EXPIRATION,
+            },
+        )]);
+        let mut cooldowns = HashMap::new();
+        let mut verified = HashMap::new();
+        let mut stats = RepairStats::default();
+        let reply = |payload: &[u8]| [payload, &nonce.to_le_bytes()].concat();
+        for bytes in [reply(coding[5].payload()), reply(data[4].payload())] {
+            assert!(
+                prepare_response(
+                    &socket,
+                    &identity,
+                    &mut requests,
+                    &mut cooldowns,
+                    &mut verified,
+                    &mut stats,
+                    &bytes,
+                    peer
+                )
+                .is_none()
+            );
+            assert!(requests.contains_key(&nonce));
+        }
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let leaders = SharedSlotPubkeys::default();
+        leaders.replace([(20, leader.pubkey())].into_iter().collect());
+        let cache = RwLock::new(SigverifyLru::new(16));
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let mut bad_signature = reply(data[5].payload());
+        bad_signature[0] ^= 1;
+        let packet = prepare_response(
+            &socket,
+            &identity,
+            &mut requests,
+            &mut cooldowns,
+            &mut verified,
+            &mut stats,
+            &bad_signature,
+            peer,
+        )
+        .unwrap();
+        verify_and_forward_batch(
+            vec![packet],
+            &pool,
+            &leaders,
+            &cache,
+            &tx,
+            &mut stats,
+            &window,
+            &mut requests,
+        );
+        assert!(requests.contains_key(&nonce));
+        assert!(rx.is_empty());
+        let valid = reply(data[5].payload());
+        let packet = prepare_response(
+            &socket,
+            &identity,
+            &mut requests,
+            &mut cooldowns,
+            &mut verified,
+            &mut stats,
+            &valid,
+            peer,
+        )
+        .unwrap();
+        verify_and_forward_batch(
+            vec![packet],
+            &pool,
+            &leaders,
+            &cache,
+            &tx,
+            &mut stats,
+            &window,
+            &mut requests,
+        );
+        assert!(!requests.contains_key(&nonce));
+        let message: crate::decode::RepairPayload =
+            bincode::deserialize(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(message.payload, data[5].payload().to_vec());
+        assert_eq!(message.version, version);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn request_redundancy_is_nonzero() {
         assert_eq!(REQUEST_REDUNDANCY.get(), 3);
@@ -987,6 +1425,7 @@ mod tests {
                     kind: RequestKind::Window,
                     slot: 1,
                     index: 0,
+                    version: None,
                 },
                 peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 expires: Instant::now(),
@@ -1012,6 +1451,7 @@ mod tests {
                 kind: RequestKind::Window,
                 slot: 42,
                 index: 7,
+                version: None,
             },
             &keypair,
             recipient,
@@ -1039,6 +1479,7 @@ mod tests {
                 kind: RequestKind::Highest,
                 slot: 42,
                 index: 7,
+                version: None,
             },
             &keypair,
             Pubkey::new_unique(),
@@ -1065,6 +1506,7 @@ mod tests {
                 kind: RequestKind::Highest,
                 slot: 10,
                 index: 4,
+                version: None,
             },
             peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             expires: Instant::now(),

@@ -351,8 +351,8 @@ pub struct CliArgs {
     )]
     pub metrics_bind: SocketAddr,
 
-    /// Opt-in TCP bind for the JSON-RPC 2.0 query plugin (bridge view +
-    /// committed account reads on a private plugin thread). Bare `--rpc-bind`
+    /// Opt-in TCP bind for the JSON-RPC 2.0 query plugin (commitment-pinned
+    /// bank reads on a private plugin thread). Bare `--rpc-bind`
     /// uses the loopback default; omitting the flag leaves the plugin off.
     #[arg(
         long,
@@ -377,6 +377,9 @@ pub struct CliArgs {
         value_parser = parse_addr,
     )]
     pub stream_bind: Option<SocketAddr>,
+
+    #[command(flatten)]
+    pub bank_capture: crate::bank_capture::Config,
 }
 
 pub fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {

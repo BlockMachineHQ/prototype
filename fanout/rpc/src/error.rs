@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 error object (pre-defined codes only).
+//! JSON-RPC 2.0 error object.
 
 use serde::Serialize;
 
@@ -11,6 +11,8 @@ pub(crate) const INTERNAL_ERROR: i64 = -32603;
 pub(crate) struct RpcError {
     pub(crate) code: i64,
     pub(crate) message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) data: Option<serde_json::Value>,
 }
 
 impl RpcError {
@@ -18,6 +20,7 @@ impl RpcError {
         Self {
             code,
             message: message.into(),
+            data: None,
         }
     }
 

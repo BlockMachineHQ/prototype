@@ -1,4 +1,8 @@
-//! Lock-free query snapshot over the replayer's chain state.
+//! Legacy diagnostic watermarks over the replayer's chain state.
+//!
+//! This is NOT a coherent query snapshot. Existing substrate callers retain
+//! these setters/getters for diagnostics, but RPC and stream must pin a
+//! [`crate::BankSnapshot`] instead. No watermark authorizes account serving.
 //!
 //! Written by the substrate at slot cadence (the feed thread's commit
 //! sequence, once observer hooks land) and read by plugins at request
@@ -89,8 +93,8 @@ impl BridgeView {
         self.committed_slot.store(slot, Ordering::Relaxed);
     }
 
-    /// Monotone processed-tip advance (the tower's selection publishes
-    /// from the feed thread; compare-and-swap for safety).
+    /// Legacy monotone processed watermark. This cannot represent actual bank
+    /// selection (returns or same-slot replacements); use `publish_bank`.
     pub fn advance_processed_slot(&self, slot: u64) {
         self.processed_slot.fetch_max(slot, Ordering::Relaxed);
     }

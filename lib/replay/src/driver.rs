@@ -48,7 +48,7 @@ use solana_pubkey::Pubkey;
 use solana_runtime_transaction::transaction_meta::TransactionMeta;
 use solana_sdk_ids::{incinerator, sysvar};
 use solana_slot_hashes::SlotHashes;
-use solana_slot_history::SlotHistory;
+pub use solana_slot_history::SlotHistory;
 use solana_stake_interface::stake_history::{SIZE as STAKE_HISTORY_SIZE, StakeHistory};
 use solana_stake_interface::state::StakeStateV2;
 use solana_svm::{
@@ -79,6 +79,9 @@ use crate::overlay::{OverlayError, OverlayStore, RetainedCharge};
 use crate::rewards::{self, DelegatedVoteState, PointValue, StakeRewardItem};
 use crate::slot_params::{SlotParamsArchive, archive_for_snapshot, check_matches_slot_params};
 use crate::stakes::{BranchStakesDelta, ReplayStakesCache, ReplayVoteAccounts};
+use crate::status_cache::{
+    BranchStatusCache, ReexecutionToken, STATUS_CACHE_CHECKPOINT_SECTION, StatusBankId,
+};
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
 /// Exact observed fork ancestry (Phase 2): the `(slot → parent)` edges the
@@ -232,12 +235,12 @@ const VAT_TO_BURN_PER_EPOCH: u64 = 1_600_000_000;
 /// `Bank::get_account_with_fixed_root` adapter for the core-BPF migration
 /// checks: a store I/O error is a process fault (fail loud), never a "missing
 /// account" that a warn-and-continue migration could paper over.
-struct MigrationStoreReader<'a>(&'a Arc<OverlayStore>);
+struct MigrationStoreReader<'a>(&'a ReplayDriver);
 
 impl crate::core_bpf_migration::AccountReader for MigrationStoreReader<'_> {
     fn read(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
         self.0
-            .get(pubkey)
+            .active_view(pubkey, self.0.current_slot())
             .unwrap_or_else(|error| {
                 panic!("fatal store error reading {pubkey} during core-BPF migration: {error}")
             })
@@ -254,6 +257,15 @@ pub const INFLATION_CHECKPOINT_SECTION: &str = "replay_inflation_v1";
 /// checkpointed store without it predates root application and is refused
 /// on resume.
 pub const APPLIED_ROOT_CHECKPOINT_SECTION: &str = "applied_root_v1";
+pub const EXECUTED_ROOT_CHECKPOINT_SECTION: &str = "executed_root_v1";
+pub const BLOCKHASH_AGES_CHECKPOINT_SECTION: &str = "blockhash_ages_v1";
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ExecutedRoot {
+    pub id: StatusBankId,
+    pub bank_hash: Hash,
+    pub parent_slot: Option<Slot>,
+}
 /// How many recent slots of the parent-hash chain to retain. Cluster-skipped
 /// slots have no bank, so an actual parent is always a few slots back at most;
 /// 512 matches the SlotHashes ring and comfortably bounds the map.
@@ -349,7 +361,7 @@ pub struct ResumeSeed {
 
 /// Validate the opaque replay checkpoint blobs before driver construction. The
 /// blockhash window is inspected but never normalized, truncated, or reordered;
-/// a valid resume restores the exact persisted window.
+/// a valid resume restores its actual queue-index ages, including gaps.
 pub fn validate_resume_checkpoint_blobs(
     resume_slot: Slot,
     accounts_lt_hash_bytes: &[u8],
@@ -357,6 +369,7 @@ pub fn validate_resume_checkpoint_blobs(
     recent_blockhashes_bytes: &[u8],
     block_height: u64,
     recent_blockhashes_sysvar_data: &[u8],
+    blockhash_ages: &[u64],
 ) -> Result<(), String> {
     let expected_lt_hash_bytes = LtHash::NUM_ELEMENTS * 2;
     if accounts_lt_hash_bytes.len() != expected_lt_hash_bytes {
@@ -379,12 +392,16 @@ pub fn validate_resume_checkpoint_blobs(
     let max_window_len = MAX_PROCESSING_AGE
         .checked_add(1)
         .ok_or_else(|| "maximum recent-blockhash window length overflow".to_string())?;
-    let max_window_len_u64 = u64::try_from(max_window_len)
-        .map_err(|_| "maximum recent-blockhash window length does not fit u64".to_string())?;
-    let expected_window_len =
-        usize::try_from(block_height.saturating_add(1).min(max_window_len_u64)).map_err(|_| {
-            "expected recent-blockhash window length does not fit usize".to_string()
-        })?;
+    let expected_window_len = blockhash_ages.len();
+    if expected_window_len > max_window_len
+        || blockhash_ages.first() != Some(&0)
+        || blockhash_ages
+            .iter()
+            .any(|age| *age > MAX_PROCESSING_AGE as u64 || *age > block_height)
+        || !blockhash_ages.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return Err("invalid checkpoint blockhash ages".into());
+    }
     if recent_blockhashes.len() != expected_window_len {
         return Err(format!(
             "recent-blockhash window has {} entries; expected {expected_window_len} at block \
@@ -396,9 +413,9 @@ pub fn validate_resume_checkpoint_blobs(
     let sysvar_entries = parse_recent_blockhashes(recent_blockhashes_sysvar_data)
         .map_err(|error| format!("parse RecentBlockhashes sysvar: {error}"))?;
     let expected_sysvar_len = expected_window_len.min(MAX_RECENT_BLOCKHASHES);
-    if sysvar_entries.len() != expected_sysvar_len {
+    if sysvar_entries.len() < expected_sysvar_len {
         return Err(format!(
-            "RecentBlockhashes sysvar has {} entries; expected {expected_sysvar_len} at block \
+            "RecentBlockhashes sysvar has {} entries; expected at least {expected_sysvar_len} at block \
              height {block_height}",
             sysvar_entries.len(),
         ));
@@ -479,7 +496,17 @@ impl DriverSeed {
 #[derive(Clone)]
 struct FrozenBranchState {
     slot: Slot,
-    epoch: Epoch,
+    execution: Option<(StatusBankId, Option<Slot>)>,
+    completion: Option<CompletedSlotVersion>,
+    blockhash_ages: VecDeque<u64>,
+    epoch: Arc<EpochContext>,
+    runtime_environment: ProgramRuntimeEnvironment,
+    upcoming_environment: (Epoch, Option<ProgramRuntimeEnvironment>),
+    rewards: rewards::RewardStatus,
+    reward_charge: Option<Arc<RetainedCharge>>,
+    context_charge: Option<Arc<RetainedCharge>>,
+    epoch_stakes: HashMap<Pubkey, (u64, ())>,
+    leaders: Arc<HashMap<Slot, SlotLeader>>,
     capitalization: u64,
     block_height: u64,
     recent_blockhashes: VecDeque<Hash>,
@@ -489,13 +516,34 @@ struct FrozenBranchState {
     vote_timestamps: HashMap<Pubkey, (Slot, UnixTimestamp)>,
 }
 
-/// Exact executed bank, usable only while its canonical cache anchor is current.
-/// Account views can independently outlive execution eligibility and own no sender.
+/// Exact executed bank with sender-free accounts and a historical raw cache pin.
 /// User programs cold-load from these exact accounts for each execution. Pinned
 /// v3/v4 account metadata carries deployment slots; v1/v2 management is refused
 /// by the pinned loader. Compiled entries/tombstones never cross sibling caches.
 pub(crate) struct RetainedExecution {
     pub metadata: CompletedSlotVersion,
+    bank: Arc<FrozenBank>,
+}
+
+impl std::ops::Deref for RetainedExecution {
+    type Target = FrozenBank;
+    fn deref(&self) -> &Self::Target {
+        &self.bank
+    }
+}
+
+impl RetainedExecution {
+    pub fn frozen_bank(&self) -> Arc<FrozenBank> {
+        self.bank.clone()
+    }
+}
+
+/// An exact frozen bank, including a snapshot bootstrap bank for which no shred
+/// completion/version metadata exists. Holding it never retains a flush sender.
+pub struct FrozenBank {
+    driver_id: Arc<()>,
+    pub id: StatusBankId,
+    pub parent_slot: Option<Slot>,
     pub hash: Hash,
     pub anchor: (Slot, Hash),
     pub accounts: Arc<crate::observer::FrozenAccountView>,
@@ -505,6 +553,190 @@ pub(crate) struct RetainedExecution {
     _charge: RetainedCharge,
 }
 
+struct FrozenSnapshotReader {
+    accounts: Arc<crate::observer::FrozenAccountView>,
+    _charge: RetainedCharge,
+}
+
+impl bm_bridge::BankAccountReader for FrozenSnapshotReader {
+    fn get(
+        &self,
+        pubkey: &[u8; 32],
+    ) -> Result<Option<bm_bridge::BridgeAccount>, bm_bridge::AccountReadError> {
+        self.accounts
+            .get(&Pubkey::new_from_array(*pubkey))
+            .map(|account| {
+                account.map(|entry| bm_bridge::BridgeAccount {
+                    lamports: entry.account.lamports(),
+                    owner: entry.account.owner().to_bytes(),
+                    executable: entry.account.executable(),
+                    rent_epoch: entry.account.rent_epoch(),
+                    data: entry.account.data().to_vec(),
+                })
+            })
+            .map_err(|error| bm_bridge::AccountReadError::Store(error.to_string()))
+    }
+}
+
+impl FrozenBank {
+    pub fn completion(&self) -> Option<CompletedSlotVersion> {
+        self.state.completion
+    }
+    pub fn epoch_stakes(&self, epoch: Epoch) -> Option<Arc<EpochStakeContext>> {
+        if epoch == self.state.epoch.bank_stakes.epoch() {
+            return Some(self.state.epoch.bank_stakes.clone());
+        }
+        if epoch == self.state.epoch.svm_stakes.epoch() {
+            return Some(self.state.epoch.svm_stakes.clone());
+        }
+        self.state
+            .epoch
+            .frozen_epochs
+            .get(&epoch)
+            .map(|entry| entry.context.clone())
+    }
+    pub fn executed_root(&self) -> ExecutedRoot {
+        ExecutedRoot {
+            id: self.id,
+            bank_hash: self.hash,
+            parent_slot: self.parent_slot,
+        }
+    }
+
+    pub fn bank_snapshot(&self) -> Result<Arc<bm_bridge::BankSnapshot>, OverlayError> {
+        assert_eq!(
+            self.id.slot, self.state.slot,
+            "snapshot bank identity changed"
+        );
+        assert_eq!(
+            self.state.bank_hashes.get(&self.id.slot),
+            Some(&self.hash),
+            "snapshot bank hash changed"
+        );
+        bank_snapshot(
+            self.id.slot,
+            self.hash,
+            self.parent_slot,
+            self.state.block_height,
+            self.state.capitalization,
+            &self.state.recent_blockhashes,
+            &self.state.blockhash_ages,
+            self.accounts.clone(),
+        )
+    }
+
+    pub fn slot_history(&self) -> Result<SlotHistory, String> {
+        let account = self
+            .accounts
+            .get(&sysvar::slot_history::id())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "frozen bank has no SlotHistory".to_string())?;
+        bincode::deserialize(account.account.data()).map_err(|e| format!("frozen SlotHistory: {e}"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bank_snapshot(
+    slot: Slot,
+    hash: Hash,
+    parent_slot: Option<Slot>,
+    height: u64,
+    capitalization: u64,
+    hashes: &VecDeque<Hash>,
+    ages: &VecDeque<u64>,
+    accounts: Arc<crate::observer::FrozenAccountView>,
+) -> Result<Arc<bm_bridge::BankSnapshot>, OverlayError> {
+    assert_eq!(
+        accounts.slot, slot,
+        "snapshot account view belongs to another bank"
+    );
+    assert_eq!(hashes.len(), ages.len(), "bank recency ages missing");
+    let blockhashes = hashes
+        .iter()
+        .zip(ages)
+        .map(|(hash, age)| bm_bridge::BankBlockhash {
+            hash: hash.to_bytes(),
+            last_valid_block_height: height
+                .checked_add(MAX_PROCESSING_AGE as u64)
+                .and_then(|h| h.checked_sub(*age))
+                .expect("blockhash height overflow"),
+        })
+        .collect();
+    let charge = accounts
+        .anchor
+        .reserve_retained_bytes(1024 + hashes.len() as u64 * 128)?;
+    Ok(Arc::new(
+        bm_bridge::BankSnapshot::new(
+            bm_bridge::BankIdentity {
+                slot,
+                bank_hash: hash.to_bytes(),
+            },
+            parent_slot,
+            height,
+            capitalization,
+            blockhashes,
+            Arc::new(FrozenSnapshotReader {
+                accounts,
+                _charge: charge,
+            }),
+        )
+        .expect("validated frozen bank snapshot"),
+    ))
+}
+
+struct StatusBankLifecycle {
+    parent: Option<StatusBankId>,
+    frozen_hash: Option<Hash>,
+    charges: Vec<RetainedCharge>,
+}
+
+struct StatusRuntime {
+    cache: BranchStatusCache,
+    banks: HashMap<StatusBankId, StatusBankLifecycle>,
+    root_charges: BTreeMap<Slot, Vec<RetainedCharge>>,
+    bootstrap_roots: HashSet<Slot>,
+    shared_charges: Vec<RetainedCharge>,
+    roots_since_reprice: usize,
+    attempt: Option<BankAttempt>,
+}
+
+struct BankAttempt {
+    bank: StatusBankId,
+    previous_execution: (StatusBankId, Option<Slot>),
+    previous_completion: Option<CompletedSlotVersion>,
+    prior_hash: Option<Hash>,
+    token: Option<ReexecutionToken>,
+    charges: Vec<RetainedCharge>,
+    frozen: bool,
+}
+
+impl StatusRuntime {
+    fn descendants_including(&self, ancestor: StatusBankId) -> HashSet<StatusBankId> {
+        let mut banks: Vec<_> = self.banks.iter().collect();
+        banks.sort_unstable_by_key(|(id, _)| **id);
+        let mut descendants = HashSet::from([ancestor]);
+        for (&id, bank) in banks {
+            if bank
+                .parent
+                .is_some_and(|parent| descendants.contains(&parent))
+            {
+                descendants.insert(id);
+            }
+        }
+        descendants
+    }
+}
+
+/// Frozen epoch inputs inherited by a bank. The map is copied only at an epoch
+/// insertion; account payloads and contexts are shared, never rebuilt from the
+/// live catalog when a retained parent executes.
+struct BranchEpoch {
+    context: Arc<EpochStakeContext>,
+    vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
+    generated_at: Option<Slot>,
+    published: AtomicBool,
+}
+
 pub(crate) struct SpeculativeOutcome<T> {
     pub outcome: T,
     pub bank: Option<Arc<RetainedExecution>>,
@@ -512,7 +744,8 @@ pub(crate) struct SpeculativeOutcome<T> {
 }
 
 /// Canonical workspace saved by move where possible, restored before returning
-/// even a failed candidate. Epoch/reward transitions are refused, not copied.
+/// even a failed candidate. Epoch inputs and reward plans are immutable and shared;
+/// each bank owns its distribution progress and runtime-environment selection.
 pub(crate) struct SpeculativeSnapshot {
     state: FrozenBranchState,
     processor: TransactionBatchProcessor<ForkAncestry>,
@@ -602,9 +835,18 @@ pub trait EpochSource: Send + Sync {
     /// `epoch`. Returns raw accounts (parsed to `VoteAccount` at the call site) so
     /// this trait stays free of `solana_vote`.
     fn epoch_vote_accounts(&self, epoch: u64) -> Option<HashMap<Pubkey, AccountSharedData>>;
-    /// Freeze and publish an epoch-stakes artifact produced from the activated
-    /// replay StakesCache. Implementations build the exact leader schedule,
-    /// selected authorized voters, shared catalog context, and sigverify map.
+    /// Pure RAM preparation. Must not publish to shared catalogs, sigverify,
+    /// files, or checkpoint references. Unsupported sources fail closed.
+    fn prepare_epoch(
+        &self,
+        _epoch: Epoch,
+        _vote_accounts: &HashMap<Pubkey, (u64, AccountSharedData)>,
+    ) -> Result<(EpochStakes, Arc<EpochStakeContext>), String> {
+        Err("epoch source does not support isolated preparation".into())
+    }
+    /// Root-only publication of frozen epoch inputs. This mutates durable
+    /// artifacts, shared stake catalogs and sigverify; never call it from
+    /// speculative computation or attempt to roll its side effects back.
     fn publish_epoch(
         &self,
         epoch: Epoch,
@@ -689,9 +931,14 @@ struct EpochContext {
     /// PoH hashes-per-tick, and inflation math look up per slot, so the swap
     /// only matters when a slot-time gate newly activates.
     slot_params: Arc<SlotParamsArchive>,
+    frozen_epochs: Arc<BTreeMap<Epoch, Arc<BranchEpoch>>>,
+    retention: Mutex<std::sync::Weak<RetainedCharge>>,
+    pending_features: Vec<Pubkey>,
 }
 
 pub struct ReplayDriver {
+    identity: Arc<()>,
+    status: Mutex<Option<StatusRuntime>>,
     pub store: Arc<OverlayStore>,
     /// Behind an `RwLock` so a group of entries can execute concurrently under a
     /// shared read lock (the global program cache is itself an internal
@@ -772,9 +1019,12 @@ pub struct ReplayDriver {
     fatal_evidence_dir: Mutex<Option<std::path::PathBuf>>,
 }
 
-/// Active bank workspace plus canonical-only reward/publication state. Execution
+/// Active bank workspace plus canonical-only account publication state. Execution
 /// windows are serial; entry handlers can still run concurrently within a bank.
 struct BranchLocalState {
+    execution: Mutex<Option<(StatusBankId, Option<Slot>)>>,
+    completion: Mutex<Option<CompletedSlotVersion>>,
+    blockhash_ages: Mutex<VecDeque<u64>>,
     /// Running total lamport supply — seeded from the manifest/checkpoint and
     /// maintained every slot (fee burn ↓ at freeze; reward mint ↑ at a boundary).
     /// The inflation-reward multiplicand at an epoch boundary, so it must be exact
@@ -892,12 +1142,17 @@ pub(crate) struct ApplyWritesProfile {
     pub(crate) staged_writes: u64,
 }
 
+// Transaction blockhash, message hash, first signature, and processed status.
+type TransactionStatusUpdate = (Hash, Hash, [u8; 64], Result<(), TransactionError>);
+
 /// What one entry's execution produced, returned by `execute_entry` for the
 /// caller to commit in order. It holds no borrow of the driver's shared mutable
 /// state (no bank-hash accumulator, no overlay staging), so a group of mutually
 /// non-conflicting entries can be produced concurrently and committed afterwards
 /// — the structural basis for multicore replay.
 pub(crate) struct EntryExec {
+    status_bank: Option<StatusBankId>,
+    status_updates: Vec<TransactionStatusUpdate>,
     /// Net writable-account post-states (success) / rollback accounts (failure),
     /// deduped per pubkey in entry order (last writable tx wins, matching the
     /// previous `commit_results` collection).
@@ -960,6 +1215,462 @@ impl SlotExecEnv {
 }
 
 impl ReplayDriver {
+    /// Mandatory startup seam. The cache was decoded from the selected snapshot
+    /// or exact-root checkpoint; ages are actual queue-index differences.
+    pub fn initialize_status_cache(
+        &self,
+        cache: BranchStatusCache,
+        parent_slot: Option<Slot>,
+        ages: Vec<u64>,
+    ) -> Result<(), String> {
+        if self.replay_started.load(Ordering::Acquire) || self.status.lock().unwrap().is_some() {
+            return Err("status cache must be initialized exactly once before replay".into());
+        }
+        let root = cache.root();
+        let (slot, hash) = self.chain_head();
+        if root.slot != slot
+            || slot != self.current_slot()
+            || parent_slot.is_some_and(|p| p >= slot)
+        {
+            return Err("status bootstrap identity does not match the frozen driver".into());
+        }
+        if ages.len() != self.branch.recent_blockhashes.lock().unwrap().len()
+            || ages.first() != Some(&0)
+            || ages
+                .iter()
+                .any(|age| *age > MAX_PROCESSING_AGE as u64 || *age > self.block_height())
+            || !ages.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err("invalid exact blockhash queue ages".into());
+        }
+        let history = self
+            .store
+            .get(&sysvar::slot_history::id())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "mandatory bootstrap SlotHistory missing".to_string())?;
+        let history: SlotHistory =
+            bincode::deserialize(history.account.data()).map_err(|e| e.to_string())?;
+        cache.validate_root(root, hash, &history)?;
+        let root_sizes = cache.root_delta_retained_bytes();
+        let delta_bytes = root_sizes.iter().map(|(_, bytes)| *bytes).sum::<u64>();
+        let shared_bytes = cache
+            .current_retained_bytes()
+            .saturating_sub(delta_bytes)
+            .saturating_mul(2)
+            .saturating_add(4096);
+        let mut shared_charges = Vec::new();
+        // Small independent leases can be released without a transient second
+        // reservation for the same allocation when the cache is repriced.
+        let mut remaining = shared_bytes;
+        while remaining != 0 {
+            let bytes = remaining.min(64 << 10);
+            shared_charges.push(
+                self.store
+                    .reserve_retained_bytes(bytes)
+                    .map_err(|e| e.to_string())?,
+            );
+            remaining -= bytes;
+        }
+        let mut root_charges = BTreeMap::new();
+        for (slot, bytes) in root_sizes {
+            root_charges.insert(
+                slot,
+                vec![
+                    self.store
+                        .reserve_retained_bytes(bytes.saturating_mul(2).saturating_add(1024))
+                        .map_err(|e| e.to_string())?,
+                ],
+            );
+        }
+        let bootstrap_roots = cache.roots().collect();
+        *self.status.lock().unwrap() = Some(StatusRuntime {
+            cache,
+            banks: HashMap::from([(
+                root,
+                StatusBankLifecycle {
+                    parent: None,
+                    frozen_hash: Some(hash),
+                    charges: Vec::new(),
+                },
+            )]),
+            root_charges,
+            bootstrap_roots,
+            shared_charges,
+            roots_since_reprice: 0,
+            attempt: None,
+        });
+        *self.branch.execution.lock().unwrap() = Some((root, parent_slot));
+        *self.branch.blockhash_ages.lock().unwrap() = ages.into();
+        Ok(())
+    }
+
+    pub fn current_bank_id(&self) -> StatusBankId {
+        self.branch
+            .execution
+            .lock()
+            .unwrap()
+            .expect("exact bank identity not initialized")
+            .0
+    }
+
+    pub fn execution_epoch_stakes(&self) -> Arc<EpochStakeContext> {
+        self.epoch_ctx().svm_stakes.clone()
+    }
+
+    /// Call before epoch preparation/replay, including empty banks. Neither a
+    /// numeric parent slot nor a bank hash can replace the protocol block ID.
+    pub fn begin_bank(&self, metadata: CompletedSlotVersion) -> Result<(), String> {
+        self.begin_bank_with_charge(metadata, None)
+    }
+
+    fn begin_bank_with_charge(
+        &self,
+        metadata: CompletedSlotVersion,
+        charge: Option<RetainedCharge>,
+    ) -> Result<(), String> {
+        if self.active_scratch().is_some() {
+            return Err("begin_bank with an active scratch".into());
+        }
+        let bank = StatusBankId {
+            slot: metadata.slot,
+            block_id: metadata.block_id,
+        };
+        let parent = StatusBankId {
+            slot: metadata.parent_slot,
+            block_id: metadata.parent_block_id,
+        };
+        let previous_execution = self
+            .branch
+            .execution
+            .lock()
+            .unwrap()
+            .as_ref()
+            .copied()
+            .ok_or_else(|| "mandatory exact bootstrap identity is not initialized".to_string())?;
+        let installed = previous_execution.0;
+        if installed != parent && installed != bank {
+            return Err("bank parent is not the installed exact execution workspace".into());
+        }
+        let mut status = self.status.lock().unwrap();
+        let status = status
+            .as_mut()
+            .ok_or_else(|| "mandatory status cache is not initialized".to_string())?;
+        if let Some(attempt) = &status.attempt {
+            return if attempt.bank == bank
+                && !attempt.frozen
+                && *self.branch.completion.lock().unwrap() == Some(metadata)
+            {
+                Ok(())
+            } else {
+                Err("finish or abort the current bank attempt before beginning another".into())
+            };
+        }
+        if self.chain_head().0 != parent.slot
+            || status
+                .banks
+                .get(&parent)
+                .and_then(|entry| entry.frozen_hash)
+                != self.bank_hash_at(parent.slot)
+        {
+            return Err("bank parent is not an exact frozen workspace".into());
+        }
+        let charge = match charge {
+            Some(charge) => charge,
+            None => self
+                .store
+                .reserve_retained_bytes(1024)
+                .map_err(|e| e.to_string())?,
+        };
+        let prior_hash = status.banks.get(&bank).and_then(|entry| entry.frozen_hash);
+        let token = if status.banks.contains_key(&bank) {
+            if status.banks[&bank].parent != Some(parent) || prior_hash.is_none() {
+                return Err("reexecution requires the prior exact frozen parent and bank".into());
+            }
+            Some(status.cache.begin_reexecution(bank)?)
+        } else {
+            status.cache.register_bank(bank, parent)?;
+            status.banks.insert(
+                bank,
+                StatusBankLifecycle {
+                    parent: Some(parent),
+                    frozen_hash: None,
+                    charges: Vec::new(),
+                },
+            );
+            None
+        };
+        let mut charges = vec![charge];
+        if token.is_none() {
+            status
+                .banks
+                .get_mut(&bank)
+                .unwrap()
+                .charges
+                .append(&mut charges);
+        }
+        status.attempt = Some(BankAttempt {
+            bank,
+            previous_execution,
+            previous_completion: *self.branch.completion.lock().unwrap(),
+            prior_hash,
+            token,
+            charges,
+            frozen: false,
+        });
+        *self.branch.execution.lock().unwrap() = Some((bank, Some(parent.slot)));
+        *self.branch.completion.lock().unwrap() = Some(metadata);
+        Ok(())
+    }
+
+    pub fn discard_status_bank(&self, bank: StatusBankId) -> Result<(), String> {
+        let mut status = lock_recover(&self.status);
+        if status
+            .as_ref()
+            .and_then(|status| status.attempt.as_ref())
+            .is_some_and(|attempt| attempt.bank == bank)
+        {
+            drop(status);
+            return self.abort_bank();
+        }
+        let status = status
+            .as_mut()
+            .ok_or_else(|| "status cache not initialized".to_string())?;
+        if !status.banks.contains_key(&bank) {
+            return Ok(());
+        }
+        let removed = status.descendants_including(bank);
+        status.cache.discard_subtree(bank)?;
+        status.banks.retain(|id, _| !removed.contains(id));
+        Ok(())
+    }
+
+    /// Abort the serial attempt, never a retained bank's subtree. A refused
+    /// preflight restores the installed parent's identity; speculative callers
+    /// also restore their complete workspace before returning/rethrowing.
+    pub fn abort_bank(&self) -> Result<(), String> {
+        let mut status = lock_recover(&self.status);
+        let status = status
+            .as_mut()
+            .ok_or_else(|| "status cache not initialized".to_string())?;
+        let Some(mut attempt) = status.attempt.take() else {
+            return Ok(());
+        };
+        if let Some(token) = attempt.token.take() {
+            status.cache.abort_reexecution(token)?;
+        } else if attempt.prior_hash.is_none() {
+            // A new attempt cannot have descendants: begin_bank fences every
+            // graph insertion until the current attempt is finished.
+            status.cache.discard_subtree(attempt.bank)?;
+            status.banks.remove(&attempt.bank);
+        }
+        if self.active_scratch().is_none()
+            && self.chain_head().0 == attempt.previous_execution.0.slot
+        {
+            *self.branch.execution.lock().unwrap() = Some(attempt.previous_execution);
+            *self.branch.completion.lock().unwrap() = attempt.previous_completion;
+        }
+        Ok(())
+    }
+
+    fn freeze_status_bank(&self, bank: StatusBankId, hash: Hash) -> Result<(), String> {
+        let mut status = self.status.lock().unwrap();
+        let status = status.as_mut().expect("status initialized");
+        let attempt = status
+            .attempt
+            .as_mut()
+            .ok_or_else(|| "freeze without a bank attempt".to_string())?;
+        if attempt.bank != bank || attempt.frozen {
+            return Err("wrong or repeated bank attempt freeze".into());
+        }
+        if attempt.prior_hash.is_some_and(|prior| prior != hash) {
+            return Err("reexecuted bank hash differs from its prior exact frozen bank".into());
+        }
+        if let Some(token) = attempt.token.take() {
+            let charged = attempt
+                .charges
+                .iter()
+                .map(RetainedCharge::bytes)
+                .sum::<u64>();
+            if token.retained_bytes() > charged {
+                return Err("reexecution allocation exceeds reserved status charges".into());
+            }
+            status.cache.finish_reexecution(token)?;
+            attempt.charges.clear();
+        }
+        attempt.frozen = true;
+        status
+            .banks
+            .get_mut(&bank)
+            .expect("status bank registered")
+            .frozen_hash = Some(hash);
+        Ok(())
+    }
+
+    fn finish_bank_attempt(&self) {
+        let mut status = self.status.lock().unwrap();
+        let status = status.as_mut().expect("status initialized");
+        let attempt = status
+            .attempt
+            .take()
+            .expect("missing bank attempt completion");
+        assert!(attempt.token.is_none(), "unfinished status reexecution");
+        assert!(
+            attempt.prior_hash.is_none() || attempt.frozen,
+            "reexecution was not frozen"
+        );
+    }
+
+    /// Root adjudication owns authorization. This mutates only RAM status state,
+    /// using the exact executed root's immutable SlotHistory and bank hash.
+    pub fn advance_status_root(&self, bank: &FrozenBank) -> Result<(), String> {
+        if self.is_speculative() || !Arc::ptr_eq(&self.identity, &bank.driver_id) {
+            return Err("foreign or speculative status root publication".into());
+        }
+        let history = bank.slot_history()?;
+        let mut status = self.status.lock().unwrap();
+        let status = status
+            .as_mut()
+            .ok_or_else(|| "status cache not initialized".to_string())?;
+        if status.banks.get(&bank.id).and_then(|b| b.frozen_hash) != Some(bank.hash) {
+            return Err("status root is not the exact frozen bank".into());
+        }
+        let descendants = status.descendants_including(bank.id);
+        let mut ancestors = HashSet::new();
+        let mut cursor = Some(bank.id);
+        while let Some(id) = cursor {
+            ancestors.insert(id);
+            cursor = status.banks.get(&id).and_then(|b| b.parent);
+        }
+        status.cache.advance_root(bank.id, bank.hash, &history)?;
+        for id in ancestors {
+            let charges =
+                std::mem::take(&mut status.banks.get_mut(&id).expect("known ancestor").charges);
+            status
+                .root_charges
+                .entry(id.slot)
+                .or_default()
+                .extend(charges);
+        }
+        status.banks.retain(|id, _| descendants.contains(id));
+        status.banks.get_mut(&bank.id).unwrap().parent = None;
+        let roots: HashSet<_> = status.cache.roots().collect();
+        let expired: Vec<_> = status
+            .root_charges
+            .keys()
+            .filter(|slot| !roots.contains(slot))
+            .copied()
+            .collect();
+        for slot in expired {
+            // Shared lookup capacity can outlive the root that allocated it.
+            // Keep a reserve until measured repricing, not a permanent original
+            // snapshot charge or a guessed share of the wire length.
+            status
+                .shared_charges
+                .extend(status.root_charges.remove(&slot).unwrap());
+        }
+        let had_bootstrap = !status.bootstrap_roots.is_empty();
+        status.bootstrap_roots.retain(|slot| roots.contains(slot));
+        status.roots_since_reprice += 1;
+        if status.roots_since_reprice >= 32 || (had_bootstrap && status.bootstrap_roots.is_empty())
+        {
+            let live = status
+                .root_charges
+                .values()
+                .flatten()
+                .chain(status.banks.values().flat_map(|bank| &bank.charges))
+                .map(RetainedCharge::bytes)
+                .sum::<u64>();
+            let needed = status
+                .cache
+                .current_retained_bytes()
+                .saturating_mul(2)
+                .saturating_add(4096)
+                .saturating_sub(live);
+            let shared = status
+                .shared_charges
+                .iter()
+                .map(RetainedCharge::bytes)
+                .sum::<u64>();
+            if needed > shared {
+                status.shared_charges.push(
+                    self.store
+                        .reserve_retained_bytes(needed - shared)
+                        .map_err(|e| e.to_string())?,
+                );
+            } else {
+                let mut excess = shared - needed;
+                status.shared_charges.retain(|charge| {
+                    if charge.bytes() <= excess {
+                        excess -= charge.bytes();
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            status.roots_since_reprice = 0;
+        }
+        Ok(())
+    }
+
+    pub fn status_checkpoint_sections(
+        &self,
+        bank: &FrozenBank,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        if !Arc::ptr_eq(&self.identity, &bank.driver_id) {
+            return Err("foreign frozen bank".into());
+        }
+        let history = bank.slot_history()?;
+        let status = self.status.lock().unwrap();
+        let status = status
+            .as_ref()
+            .ok_or_else(|| "status cache not initialized".to_string())?;
+        if status.banks.get(&bank.id).and_then(|b| b.frozen_hash) != Some(bank.hash) {
+            return Err("status checkpoint bank not frozen".into());
+        }
+        let blob = status
+            .cache
+            .rooted_projection(bank.id, bank.hash, &history)?
+            .checkpoint_blob()?;
+        Ok(vec![
+            (STATUS_CACHE_CHECKPOINT_SECTION.into(), blob),
+            (
+                EXECUTED_ROOT_CHECKPOINT_SECTION.into(),
+                bincode::serialize(&bank.executed_root()).map_err(|e| e.to_string())?,
+            ),
+            (
+                BLOCKHASH_AGES_CHECKPOINT_SECTION.into(),
+                bincode::serialize(&bank.state.blockhash_ages).map_err(|e| e.to_string())?,
+            ),
+        ])
+    }
+
+    /// Bootstrap serving does not retain an execution context that still needs
+    /// epoch-source attachment. It pins accounts and copies only serving fields.
+    pub fn pin_current_bank_snapshot(&self) -> Result<Arc<bm_bridge::BankSnapshot>, OverlayError> {
+        let (id, parent) = self
+            .branch
+            .execution
+            .lock()
+            .unwrap()
+            .expect("bank identity required");
+        let (slot, hash) = self.chain_head();
+        assert_eq!(slot, id.slot);
+        assert_eq!(self.current_slot(), slot);
+        assert!(self.active_scratch().is_none() && !self.is_speculative());
+        let accounts = crate::observer::FrozenAccountView::anchor(slot, self.store.pin_current()?)?;
+        bank_snapshot(
+            slot,
+            hash,
+            parent,
+            self.block_height(),
+            self.capitalization(),
+            &self.branch.recent_blockhashes.lock().unwrap(),
+            &self.branch.blockhash_ages.lock().unwrap(),
+            accounts,
+        )
+    }
+
     pub fn new(
         store: Arc<OverlayStore>,
         clock: Clock,
@@ -1240,6 +1951,9 @@ impl ReplayDriver {
         };
 
         let epoch_ctx = EpochContext {
+            frozen_epochs: Arc::new(BTreeMap::new()),
+            retention: Mutex::default(),
+            pending_features: Vec::new(),
             epoch,
             feature_set: Arc::new(feature_set),
             svm_feature_set,
@@ -1257,6 +1971,8 @@ impl ReplayDriver {
 
         Self {
             store,
+            identity: Arc::new(()),
+            status: Mutex::new(None),
             processor: RwLock::new(processor),
             fork_graph,
             active_scratch: Mutex::new(None),
@@ -1276,6 +1992,9 @@ impl ReplayDriver {
             epoch_schedule,
             hard_forks,
             branch: BranchLocalState {
+                execution: Mutex::new(None),
+                completion: Mutex::new(None),
+                blockhash_ages: Mutex::new(VecDeque::new()),
                 capitalization: AtomicU64::new(capitalization),
                 block_height: AtomicU64::new(block_height),
                 reward_status: Mutex::new(crate::rewards::RewardStatus::Inactive),
@@ -1583,6 +2302,30 @@ impl ReplayDriver {
     }
     /// Wire the epoch coordinator before the feed starts (single-threaded setup).
     pub fn set_epoch_source(&mut self, source: Arc<dyn EpochSource>) {
+        let mut frozen = BTreeMap::new();
+        for (&epoch, context) in self.epoch_stake_catalog.snapshot().iter() {
+            if let Some(accounts) = source.epoch_vote_accounts(epoch) {
+                let vote_accounts = accounts
+                    .into_iter()
+                    .map(|(pubkey, account)| {
+                        let stake = context.stakes().get(&pubkey).copied().unwrap_or(0);
+                        (pubkey, (stake, account))
+                    })
+                    .collect();
+                frozen.insert(
+                    epoch,
+                    Arc::new(BranchEpoch {
+                        context: context.clone(),
+                        vote_accounts,
+                        generated_at: None,
+                        published: AtomicBool::new(false),
+                    }),
+                );
+            }
+        }
+        Arc::get_mut(&mut *self.epoch.write().unwrap())
+            .expect("epoch source must be attached before retaining banks")
+            .frozen_epochs = Arc::new(frozen);
         self.epoch_source = Some(source);
     }
 
@@ -1885,14 +2628,17 @@ impl ReplayDriver {
         let remaining_rewards = all_stake_rewards.len();
         *self.branch.reward_status.lock().unwrap() =
             crate::rewards::RewardStatus::Active(crate::rewards::ActiveRewards {
-                distribution_starting_block_height: epoch_rewards
-                    .distribution_starting_block_height,
-                parent_blockhash: epoch_rewards.parent_blockhash,
-                num_partitions,
-                all_stake_rewards,
-                partitions: Some(partitions),
-                total_points: epoch_rewards.total_points,
-                total_rewards: epoch_rewards.total_rewards,
+                plan: Arc::new(crate::rewards::RewardPlan {
+                    distribution_starting_block_height: epoch_rewards
+                        .distribution_starting_block_height,
+                    parent_blockhash: epoch_rewards.parent_blockhash,
+                    num_partitions,
+                    all_stake_rewards,
+                    partitions: std::sync::OnceLock::from(partitions),
+                    total_points: epoch_rewards.total_points,
+                    total_rewards: epoch_rewards.total_rewards,
+                    retention: Mutex::default(),
+                }),
                 distributed_rewards: epoch_rewards.distributed_rewards,
             });
         tracing::info!(
@@ -1907,38 +2653,41 @@ impl ReplayDriver {
         Ok(())
     }
 
-    /// Cross into `new_epoch`: recompute all epoch-scoped state (feature set,
-    /// sanitize params, runtime environments + builtins, distinct bank/SVM stake
-    /// contexts, leaders) and extend shred sigverify, then swap it in atomically.
-    /// Returns `Ok(false)` when the replay stake cache is not ready or the
-    /// source, bank epoch context, or leader-schedule epoch context is
-    /// unavailable — the INTENTIONAL fail-closed preflight (the feed clean-halts
-    /// with exit zero). Returns `Err` for a hard failure while publishing or
-    /// installing generated epoch state — a storage/integrity fault on a
-    /// supported transition, which the feed treats as FATAL (never a clean
-    /// scope limit). Called BETWEEN slots (no execute in flight), the same
-    /// invariant `prepare_slot`'s `new_from` swap relies on.
-    ///
-    /// Boundary preflight remains fail-closed for Alpenglow, missing durable
-    /// stake state, or unavailable frozen contexts before account mutation.
-    /// Generic-write-only pending features no longer refuse: `prepare_slot`
-    /// applies their gate-account writes at the boundary block. No
-    /// epoch-boundary bank hash has yet been live-validated on this candidate.
+    /// Compute and install branch-local RAM epoch state between banks. No shared
+    /// catalog, sigverify, file, or checkpoint-reference publication occurs here.
+    /// `prepare_slot` applies the boundary account writes. Unsupported features
+    /// and missing inherited contexts return false; invalid prepared inputs are
+    /// hard errors. Root integration must call `publish_rooted_epoch_artifacts`.
     pub fn advance_epoch(&self, boundary_slot: Slot) -> Result<bool, String> {
-        assert!(
-            !self.is_speculative(),
-            "epoch activation during retained execution"
-        );
+        let result = self.advance_epoch_inner(boundary_slot);
+        if matches!(result, Ok(false) | Err(_)) && !self.is_speculative() {
+            self.abort_bank()?;
+        }
+        result
+    }
+
+    fn advance_epoch_inner(&self, boundary_slot: Slot) -> Result<bool, String> {
         let new_epoch = self.epoch_schedule.get_epoch(boundary_slot);
+        let old_context = self.epoch_ctx();
+        if new_epoch <= old_context.epoch {
+            return Ok(new_epoch == old_context.epoch);
+        }
         if !self.stakes_cache_ready() {
             return Ok(false);
         }
         let Some(source) = self.epoch_source.clone() else {
             return Ok(false);
         };
-        let Some(stakes) = source.epoch_stakes(new_epoch) else {
+        let Some(bank_epoch) = old_context.frozen_epochs.get(&new_epoch) else {
             return Ok(false);
         };
+        let (stakes, prepared_context) =
+            source.prepare_epoch(new_epoch, &bank_epoch.vote_accounts)?;
+        if prepared_context.fingerprint() != bank_epoch.context.fingerprint() {
+            return Err(format!(
+                "prepared epoch {new_epoch} differs from the inherited frozen context"
+            ));
+        }
 
         // Generation is keyed by the leader-schedule epoch, exactly as agave
         // POPULATES epoch_stakes (bank.rs:1440-1441 `new_from_parent` →
@@ -1949,11 +2698,13 @@ impl ReplayDriver {
         // loud at the read rather than silently substituting a context.
         let leader_schedule_epoch = self.epoch_schedule.get_leader_schedule_epoch(boundary_slot);
         let svm_stakes_epoch = new_epoch.saturating_add(1);
-        let Some(bank_stakes) = self.epoch_stake_catalog.get(new_epoch) else {
-            return Ok(false);
-        };
-        let (feature_set, pending_features) =
-            features::active_feature_set_with_pending(&self.store, boundary_slot, true);
+        let bank_stakes = bank_epoch.context.clone();
+        let (feature_set, pending_features) = features::compute_feature_set_from(
+            &old_context.feature_set,
+            |key| self.active_view(key, boundary_slot),
+            boundary_slot,
+            true,
+        );
         // `active_feature_set_with_pending` includes gates activating at this
         // boundary, so one check covers both pending and already-active
         // Alpenglow. It is the sole feature scope limit; every Tower-era
@@ -2019,10 +2770,8 @@ impl ReplayDriver {
             } else {
                 vote_accounts.clone()
             };
-        let publish_epoch = self
-            .epoch_stake_catalog
-            .get(leader_schedule_epoch)
-            .is_none();
+        let mut frozen_epochs = (*old_context.frozen_epochs).clone();
+        let publish_epoch = !frozen_epochs.contains_key(&leader_schedule_epoch);
         if publish_epoch {
             let frozen_vote_accounts = boundary_vote_accounts
                 .iter()
@@ -2030,30 +2779,33 @@ impl ReplayDriver {
                     (pubkey, (*stake, vote_account.account().clone()))
                 })
                 .collect();
-            // A publication failure on a SUPPORTED transition is a hard
-            // storage/integrity fault, not a scope limit — surface it as Err so
-            // the feed goes fatal instead of reporting a clean boundary halt.
-            source
-                .publish_epoch(leader_schedule_epoch, frozen_vote_accounts)
-                .map_err(|error| {
-                    format!(
-                        "publish generated epoch {leader_schedule_epoch} stakes at boundary \
-                         {boundary_slot}: {error}"
-                    )
-                })?;
+            let (_, context) =
+                source.prepare_epoch(leader_schedule_epoch, &frozen_vote_accounts)?;
+            frozen_epochs.insert(
+                leader_schedule_epoch,
+                Arc::new(BranchEpoch {
+                    context,
+                    vote_accounts: frozen_vote_accounts,
+                    generated_at: Some(boundary_slot),
+                    published: AtomicBool::new(false),
+                }),
+            );
+            // Pinned Bank::update_epoch_stakes retains five leader epochs.
+            frozen_epochs.retain(|&epoch, _| epoch >= leader_schedule_epoch.saturating_sub(4));
         }
         // Agave `current_epoch_stakes()`: the unconditional `epoch + 1` read
         // (bank.rs:5277-5284). After a successful publication of the
         // leader-schedule epoch this must exist on a mainnet-shaped schedule;
         // its absence is an internal consistency failure (or a warmup/offset
         // schedule bm does not support), never a clean scope limit.
-        let Some(svm_stakes) = self.epoch_stake_catalog.get(svm_stakes_epoch) else {
+        let Some(svm_epoch) = frozen_epochs.get(&svm_stakes_epoch) else {
             return Err(format!(
                 "epoch stake catalog lacks the SVM epoch {svm_stakes_epoch} (= new epoch \
                  {new_epoch} + 1) context after successful publication of leader-schedule \
                  epoch {leader_schedule_epoch}"
             ));
         };
+        let svm_stakes = svm_epoch.context.clone();
         cache.activate_epoch(new_epoch, stake_history, vote_accounts, delegated_stakes);
         let svm_feature_set = feature_set.runtime_features();
         let sanitize = derive_sanitize(&feature_set);
@@ -2065,7 +2817,7 @@ impl ReplayDriver {
         let (environment, compute_budget) = build_runtime(&svm_feature_set);
         {
             let mut proc = self.processor.write().unwrap();
-            proc.program_runtime_environment = environment;
+            proc.set_program_runtime_environment(environment);
             proc.set_execution_cost(compute_budget.to_cost());
             register_builtins(&proc, &feature_set);
         }
@@ -2079,12 +2831,26 @@ impl ReplayDriver {
                 .iter()
                 .map(|(vote_pubkey, stake)| (*vote_pubkey, (*stake, ())))
                 .collect();
-            let vote_timestamps = seed_vote_timestamps(&self.store, &epoch_stakes);
+            let vote_timestamps = cache
+                .vote_accounts()
+                .iter()
+                .filter_map(|(pubkey, (_, vote))| {
+                    if !epoch_stakes.contains_key(pubkey) {
+                        return None;
+                    }
+                    let timestamp = vote.vote_state_view().last_timestamp();
+                    Some((*pubkey, (timestamp.slot, timestamp.timestamp)))
+                })
+                .collect();
             let mut bh = lock_recover(&self.branch.bankhash);
             bh.epoch_stakes = epoch_stakes;
             bh.vote_timestamps = vote_timestamps;
             let mut leaders = (*bh.leaders).clone();
             leaders.extend(stakes.leaders);
+            let first_retained_slot = self
+                .epoch_schedule
+                .get_first_slot_in_epoch(leader_schedule_epoch.saturating_sub(4));
+            leaders.retain(|slot, _| *slot >= first_retained_slot);
             bh.leaders = Arc::new(leaders);
         }
 
@@ -2110,6 +2876,9 @@ impl ReplayDriver {
         ));
         let boundary_vote_accounts = Arc::new(boundary_vote_accounts);
         let ctx = EpochContext {
+            frozen_epochs: Arc::new(frozen_epochs),
+            retention: Mutex::default(),
+            pending_features,
             epoch: new_epoch,
             feature_set: Arc::new(feature_set),
             svm_feature_set,
@@ -2132,8 +2901,8 @@ impl ReplayDriver {
             .unwrap()
             .update_slot_params(slot_params);
 
-        // Now that replay understands the epoch, let its shreds verify.
-        source.extend_sigverify(new_epoch);
+        // Shared catalogs, sigverify and durable artifact references are updated
+        // only by the explicit rooted publication seam, never by RAM computation.
 
         tracing::info!(
             new_epoch,
@@ -2144,6 +2913,68 @@ impl ReplayDriver {
             "advanced replay across the epoch boundary",
         );
         Ok(true)
+    }
+
+    /// Root integration seam for the canonical workspace. The caller must first
+    /// authorize this exact (slot, bank hash) as an applied cluster root. Merely
+    /// freezing or selecting a bank never authorizes artifact publication.
+    pub fn publish_rooted_epoch_artifacts(&self, slot: Slot, hash: Hash) -> Result<(), String> {
+        if self.is_speculative()
+            || slot > self.applied_root()
+            || self.bank_hash_at(slot) != Some(hash)
+        {
+            return Err(
+                "epoch artifact publication requires an exact applied canonical root".into(),
+            );
+        }
+        self.publish_epoch_context(&self.epoch_ctx(), slot)
+    }
+
+    /// Root integration for an explicitly retained bank, including roots older
+    /// than the canonical hash ring. `root` must come from the feed's verified
+    /// root decision, not from the candidate itself. This publishes artifacts
+    /// only; it does not adopt the bank or promote its account delta.
+    pub(crate) fn publish_retained_root_epoch_artifacts(
+        &self,
+        bank: &FrozenBank,
+        root: (Slot, Hash),
+    ) -> Result<(), String> {
+        if self.is_speculative()
+            || !Arc::ptr_eq(&self.identity, &bank.driver_id)
+            || root != (bank.id.slot, bank.hash)
+            || root.0 != self.applied_root()
+        {
+            return Err(
+                "epoch artifact publication requires the exact applied retained root".into(),
+            );
+        }
+        self.publish_epoch_context(&bank.state.epoch, root.0)
+    }
+
+    fn publish_epoch_context(&self, context: &EpochContext, slot: Slot) -> Result<(), String> {
+        let Some(source) = &self.epoch_source else {
+            return Ok(());
+        };
+        for (&epoch, data) in context.frozen_epochs.iter() {
+            if data.generated_at.is_some_and(|boundary| boundary <= slot)
+                && !data.published.load(Ordering::Acquire)
+            {
+                if self
+                    .epoch_stake_catalog
+                    .get(epoch)
+                    .is_some_and(|existing| existing.fingerprint() != data.context.fingerprint())
+                {
+                    return Err(format!(
+                        "rooted epoch {epoch} conflicts with published context"
+                    ));
+                }
+                // Source publication validates the full raw account artifact,
+                // not just the stake/authorized-voter context fingerprint.
+                source.publish_epoch(epoch, data.vote_accounts.clone())?;
+                data.published.store(true, Ordering::Release);
+            }
+        }
+        Ok(())
     }
 
     /// Clone the current epoch context (a cheap `Arc` bump). Readers use this so
@@ -2288,6 +3119,28 @@ impl ReplayDriver {
             .prune(root_slot, None, &graph);
     }
 
+    /// Pinned Bank::prune_program_cache, using the actual root's environment,
+    /// not the potentially newer canonical workspace. Frozen private caches
+    /// remain independent; this only reroots the shared canonical cache.
+    pub fn reroot_program_cache_at(&self, root: &FrozenBank) {
+        assert!(Arc::ptr_eq(&self.identity, &root.driver_id));
+        assert!(!self.is_speculative());
+        let processor = self.processor.read().unwrap();
+        let crossed = processor
+            .epoch_boundary_preparation
+            .write()
+            .unwrap()
+            .reroot(root.state.epoch.epoch)
+            .is_some();
+        let environment = crossed.then(|| root.state.runtime_environment.clone());
+        let graph = self.fork_graph.read().unwrap();
+        processor
+            .global_program_cache
+            .write()
+            .unwrap()
+            .prune(root.id.slot, environment, &graph);
+    }
+
     /// Cheap exact snapshot of the branch-local scalars (Phase 2
     /// observer-bank groundwork): the values a speculative observer bank
     /// freezes at creation from its parent. See
@@ -2348,24 +3201,23 @@ impl ReplayDriver {
     /// BEFORE the slot's transactions execute (mirrors agave's
     /// `prepare_for_block_execution` / sysvar updates in `new_from_parent`).
     pub fn prepare_slot(&self, slot: Slot, parent_slot: Slot) -> Result<(), OverlayError> {
+        let (id, parent) = self
+            .branch
+            .execution
+            .lock()
+            .unwrap()
+            .expect("prepare requires registered exact bank");
+        assert_eq!(
+            (id.slot, parent),
+            (slot, Some(parent_slot)),
+            "begin_bank must precede prepare_slot with exact parent"
+        );
         if self.is_speculative() {
             let epoch = self.epoch_ctx().epoch;
             assert_eq!(
                 self.epoch_schedule.get_epoch(slot),
                 epoch,
                 "speculative epoch transition"
-            );
-            assert_eq!(
-                self.epoch_schedule.get_epoch(parent_slot),
-                epoch,
-                "speculative parent epoch"
-            );
-            assert!(
-                matches!(
-                    *self.branch.reward_status.lock().unwrap(),
-                    crate::rewards::RewardStatus::Inactive
-                ),
-                "speculative rewards active"
             );
             self.active_fork_graph
                 .lock()
@@ -2448,9 +3300,8 @@ impl ReplayDriver {
         // epoch, compute + pay commissions + create the EpochRewards sysvar; then
         // every block pays one partition. Reward writes fold into THIS slot's
         // lattice delta (order-independent), read pre-tx account state. The epoch
-        // context was already swapped to the new epoch by the feed's
-        // `advance_epoch` (which also extended shred sigverify — a precondition for
-        // the boundary block to have arrived at all).
+        // context was already swapped by canonical preflight or the retained
+        // execution scope. Sigverify publication belongs to root integration.
         //
         // Feature activation is the FIRST boundary action (agave
         // `process_new_epoch` bank.rs:1749-1751 runs
@@ -2489,7 +3340,39 @@ impl ReplayDriver {
         self.apply_writes(slot, vec![clock], None)?;
         self.update_last_restart_slot(slot)?;
         self.refresh_sysvar_cache(slot);
+        self.prepare_program_environment(slot);
         Ok(())
+    }
+
+    fn prepare_program_environment(&self, slot: Slot) {
+        let (epoch, index) = self.epoch_schedule.get_epoch_and_slot_index(slot);
+        let slots = self.epoch_schedule.get_slots_in_epoch(epoch);
+        let preparation_slots =
+            (solana_program_runtime::loaded_programs::MAX_LOADED_ENTRY_COUNT as u64).min(slots) / 2;
+        let processor = self.processor.read().unwrap();
+        let mut preparation = processor.epoch_boundary_preparation.write().unwrap();
+        if (preparation.upcoming_epoch > epoch && preparation.upcoming_environment.is_some())
+            || index.saturating_add(preparation_slots) < slots
+        {
+            return;
+        }
+        let (features, _) = features::compute_feature_set_from(
+            &self.epoch_ctx().feature_set,
+            |key| self.active_view(key, slot),
+            slot,
+            true,
+        );
+        let (environment, _) = build_runtime(&features.runtime_features());
+        preparation.upcoming_epoch = epoch.saturating_add(1);
+        preparation.programs_to_recompile.clear();
+        preparation.upcoming_environment =
+            Some(if *environment == *processor.program_runtime_environment {
+                processor.program_runtime_environment.clone()
+            } else {
+                environment
+            });
+        // Private caches cold-load only this exact branch. Eager recompilation
+        // changes cache residency, not execution or deployment environments.
     }
 
     fn begin_slot(&self) {
@@ -2518,10 +3401,9 @@ impl ReplayDriver {
     /// sanitize state via `derive_sanitize(post-activation feature_set)`,
     /// whose `ReservedAccountKeys::update_active_set` is the same call.
     fn apply_new_feature_activations(&self, slot: Slot) -> Result<(), OverlayError> {
-        // Recompute the pending set from the store (identical to the
-        // `advance_epoch` preflight's — nothing writes between the preflight
-        // and the boundary block's prepare).
-        let (_, pending) = features::active_feature_set_with_pending(&self.store, slot, true);
+        // Use exactly the newly activated set selected from this parent, not a
+        // second reconstruction that could reconsider already-active gates.
+        let pending = self.epoch_ctx().pending_features.clone();
         if pending.is_empty() {
             return Ok(());
         }
@@ -2537,7 +3419,7 @@ impl ReplayDriver {
             // agave bank.rs:5593-5602 verbatim: a missing or unparseable gate
             // account is skipped (tolerant), and the write lands only if the
             // serialized Feature fits the existing account data.
-            if let Some(overlay) = self.store.get(feature_id)? {
+            if let Some(overlay) = self.active_view(feature_id, slot)? {
                 let mut account = overlay.account;
                 if let Some(mut feature) =
                     solana_feature_gate_interface::state::from_account(&account)
@@ -2566,8 +3448,7 @@ impl ReplayDriver {
             let ec = self.epoch_ctx();
             let id = sysvar::rent::id();
             let template = self
-                .store
-                .get(&id)?
+                .active_view(&id, slot)?
                 .unwrap_or_else(|| panic!("required Rent sysvar {id} is absent"))
                 .account;
             let account =
@@ -2620,7 +3501,9 @@ impl ReplayDriver {
             if let Some(feature_id) = builtin.enable_feature_id
                 && pending.contains(&feature_id)
             {
-                let existing = self.store.get(&builtin.program_id)?.map(|o| o.account);
+                let existing = self
+                    .active_view(&builtin.program_id, slot)?
+                    .map(|o| o.account);
                 let genuine = existing
                     .as_ref()
                     .is_some_and(|a| solana_sdk_ids::native_loader::check_id(a.owner()));
@@ -2768,7 +3651,7 @@ impl ReplayDriver {
             slot,
             "core-BPF builtin migration"
         );
-        let reader = MigrationStoreReader(&self.store);
+        let reader = MigrationStoreReader(self);
         let target = mig::TargetBuiltin::new_checked(
             &reader,
             builtin_program_id,
@@ -2849,7 +3732,7 @@ impl ReplayDriver {
     ) -> Result<(), crate::core_bpf_migration::CoreBpfMigrationError> {
         use crate::core_bpf_migration as mig;
         tracing::info!(name = datapoint_name, slot, "core-BPF program upgrade");
-        let reader = MigrationStoreReader(&self.store);
+        let reader = MigrationStoreReader(self);
         let target = mig::TargetCoreBpf::new_checked(&reader, core_bpf_program_address)?;
         let source = mig::SourceBuffer::new_checked(&reader, source_buffer_address)?;
         let ec = self.epoch_ctx();
@@ -2899,7 +3782,7 @@ impl ReplayDriver {
     ) -> Result<(), crate::core_bpf_migration::CoreBpfMigrationError> {
         use crate::core_bpf_migration as mig;
         tracing::info!(slot, "loader-v2 → loader-v3 program replacement");
-        let reader = MigrationStoreReader(&self.store);
+        let reader = MigrationStoreReader(self);
         let target =
             mig::TargetBpfV2::new_checked(&reader, loader_v2_bpf_program_address, allow_prefunded)?;
         let source = mig::SourceBuffer::new_checked(&reader, source_buffer_address)?;
@@ -2999,12 +3882,14 @@ impl ReplayDriver {
             // validator; the fallback hardcodes `simd_0268_active = false`.
             let compute_budget = ComputeBudget::new_with_defaults(false);
             let mut sysvar_cache = SysvarCache::default();
-            sysvar_cache.fill_missing_entries(|pubkey, set_sysvar| match self.store.get(pubkey) {
-                Ok(Some(overlay)) => set_sysvar(overlay.account.data()),
-                Ok(None) => {}
-                Err(error) => panic!(
-                    "fatal store error reading sysvar {pubkey} for migration deploy: {error}"
-                ),
+            sysvar_cache.fill_missing_entries(|pubkey, set_sysvar| {
+                match self.active_view(pubkey, slot) {
+                    Ok(Some(overlay)) => set_sysvar(overlay.account.data()),
+                    Ok(None) => {}
+                    Err(error) => panic!(
+                        "fatal store error reading sysvar {pubkey} for migration deploy: {error}"
+                    ),
+                }
             });
             let ec = self.epoch_ctx();
             let mut dummy_transaction_context = TransactionContext::new(
@@ -3073,8 +3958,7 @@ impl ReplayDriver {
         let history = cache.history();
         let id = sysvar::stake_history::id();
         let template = self
-            .store
-            .get(&id)?
+            .active_view(&id, slot)?
             .unwrap_or_else(|| panic!("required StakeHistory sysvar {id} is absent"))
             .account;
         let account = crate::sysvars::sysvar_account(
@@ -3201,8 +4085,7 @@ impl ReplayDriver {
         let mut total_vat = 0u64;
         for vote_pubkey in vote_accounts.keys() {
             let mut account = self
-                .store
-                .get(vote_pubkey)?
+                .active_view(vote_pubkey, slot)?
                 .unwrap_or_else(|| panic!("VAT-selected vote account {vote_pubkey} is missing"))
                 .account;
             total_vat += VAT_TO_BURN_PER_EPOCH;
@@ -3217,8 +4100,7 @@ impl ReplayDriver {
 
         let incinerator_id = incinerator::id();
         let mut incinerator_account = self
-            .store
-            .get(&incinerator_id)?
+            .active_view(&incinerator_id, slot)?
             .map(|entry| entry.account)
             .unwrap_or_default();
         incinerator_account.set_lamports(
@@ -3240,7 +4122,11 @@ impl ReplayDriver {
     /// `create_account` (bincode-serialize into a zero-filled buffer, sysvar
     /// owner, lamports = `max(rent_min(len), inherited)`).
     fn build_epoch_rewards_account(&self, epoch_rewards: &EpochRewards) -> AccountSharedData {
-        let template = read_sysvar_account(&self.store, &sysvar::epoch_rewards::id());
+        let template = self
+            .active_view(&sysvar::epoch_rewards::id(), self.current_slot())
+            .expect("read EpochRewards template")
+            .map(|entry| entry.account)
+            .unwrap_or_default();
         crate::sysvars::sysvar_account(
             &template,
             epoch_rewards,
@@ -3318,29 +4204,23 @@ impl ReplayDriver {
             // fall through to the live commission (== the inactive behavior) and
             // the bank hash would diverge. Fail loud instead, exactly as agave
             // aborts on divergence.
-            let source = self.epoch_source.as_ref().unwrap_or_else(|| {
-                panic!(
-                    "delay_commission_updates active but no EpochSource wired — cannot \
-                     source the prior-epoch commission snapshot (agave calculation.rs:487)"
-                )
-            });
             let commissions_for = |epoch: u64| -> Option<HashMap<Pubkey, u16>> {
-                let accounts = source.epoch_vote_accounts(epoch)?;
+                let accounts = &ec.frozen_epochs.get(&epoch)?.vote_accounts;
                 Some(
                     accounts
-                        .into_iter()
-                        .map(|(pk, acct)| {
+                        .iter()
+                        .map(|(pk, (_, acct))| {
                             // Every frozen epoch-stakes account passed
                             // `VoteAccount::try_from` at manifest parse /
                             // publish time; one failing HERE means a corrupt
                             // artifact, and silently dropping it would fall
                             // through to the wrong commission tier (the
                             // restore path already hard-errors on this).
-                            let va = VoteAccount::try_from(acct).unwrap_or_else(|error| {
+                            let va = VoteAccount::try_from(acct.clone()).unwrap_or_else(|error| {
                                 panic!("frozen epoch-{epoch} vote account {pk} is invalid: {error}")
                             });
                             (
-                                pk,
+                                *pk,
                                 rewards::commission_bps(va.vote_state_view(), commission_in_bps),
                             )
                         })
@@ -3530,7 +4410,10 @@ impl ReplayDriver {
             // Agave deliberately reloads the CURRENT commission destination
             // after epoch-stake generation (and possible VAT writes) instead of
             // storing the earlier reward-calculation snapshot.
-            let Some(mut acct) = self.store.get(vote_pubkey)?.map(|entry| entry.account) else {
+            let Some(mut acct) = self
+                .active_view(vote_pubkey, boundary_slot)?
+                .map(|entry| entry.account)
+            else {
                 continue;
             };
             if acct.checked_add_lamports(*commission).is_err() {
@@ -3617,8 +4500,7 @@ impl ReplayDriver {
         };
         let epoch_rewards_id = sysvar::epoch_rewards::id();
         let old_epoch_rewards_lamports = self
-            .store
-            .get(&epoch_rewards_id)?
+            .active_view(&epoch_rewards_id, boundary_slot)?
             .map(|account| account.account.lamports())
             .unwrap_or(0);
         let epoch_rewards_account = self.build_epoch_rewards_account(&epoch_rewards);
@@ -3643,13 +4525,16 @@ impl ReplayDriver {
         );
 
         *self.branch.reward_status.lock().unwrap() = RewardStatus::Active(ActiveRewards {
-            distribution_starting_block_height,
-            parent_blockhash,
-            num_partitions,
-            all_stake_rewards,
-            partitions: None,
-            total_points,
-            total_rewards: point_value.rewards,
+            plan: Arc::new(rewards::RewardPlan {
+                distribution_starting_block_height,
+                parent_blockhash,
+                num_partitions,
+                all_stake_rewards,
+                partitions: std::sync::OnceLock::new(),
+                total_points,
+                total_rewards: point_value.rewards,
+                retention: Mutex::default(),
+            }),
             distributed_rewards: total_commissions,
         });
         Ok(())
@@ -3677,19 +4562,19 @@ impl ReplayDriver {
         }
         // First distribution block: hash rewards into partitions using the sysvar
         // seed (the boundary bank's last blockhash).
-        if active.partitions.is_none() {
+        active.partitions.get_or_init(|| {
             let iter = active
                 .all_stake_rewards
                 .iter()
                 .enumerate()
                 .map(|(i, item)| (i, item.stake_pubkey));
-            active.partitions = Some(rewards::hash_rewards_into_partitions(
+            rewards::hash_rewards_into_partitions(
                 iter,
                 &active.parent_blockhash,
                 active.num_partitions,
-            ));
-        }
-        let num_partition_blocks = active.partitions.as_ref().unwrap().len() as u64;
+            )
+        });
+        let num_partition_blocks = active.partitions.get().unwrap().len() as u64;
         // agave asserts the distribution fits inside one epoch of blocks
         // (distribution.rs:102-108); the partition-count clamp guarantees it.
         assert!(
@@ -3713,7 +4598,7 @@ impl ReplayDriver {
         let mut distributed: u64 = 0;
         let mut burned: u64 = 0;
         if block_height < distribution_end {
-            let indices = active.partitions.as_ref().unwrap()[partition_index].clone();
+            let indices = active.partitions.get().unwrap()[partition_index].clone();
             for idx in indices {
                 let item = &active.all_stake_rewards[idx];
                 // agave reads the CURRENT stake account (from the StakesCache),
@@ -3908,6 +4793,28 @@ impl ReplayDriver {
             .is_active(&relax_intrabatch_account_locks::id())
     }
 
+    /// Pinned Bank::try_lock_accounts_with_results (bank.rs:3673-3686), for
+    /// replay's already-sanitized, all-Ok lock inputs. Duplicate full message
+    /// hashes invalidate the batch even when SIMD-83 permits account conflicts.
+    ///
+    /// Call for EVERY entry before dispatching any entry to execution. Return
+    /// this as a bank admission error, not a per-transaction check result: Agave
+    /// rejects the entry without executing its first copy or charging fees
+    /// (blockstore_processor.rs:4380-4414). This set never crosses entry/bank
+    /// boundaries and does not read or mutate the transaction status cache.
+    pub(crate) fn check_entry_batch(
+        &self,
+        txs: &[impl TransactionMeta],
+    ) -> Result<(), TransactionError> {
+        let mut message_hashes = HashSet::with_capacity(txs.len());
+        for tx in txs {
+            if !message_hashes.insert(tx.message_hash()) {
+                return Err(TransactionError::AlreadyProcessed);
+            }
+        }
+        Ok(())
+    }
+
     /// Per-slot block-cost admission over the sanitized transactions, in
     /// replay order (Phase 2 item: per-bank `CostTracker::try_add` from the
     /// pinned crate — exact upstream cost-model math and limits). Mirrors
@@ -3999,7 +4906,8 @@ impl ReplayDriver {
     /// free of driver-shared mutation, so a group of mutually non-conflicting
     /// entries can be executed concurrently (the SVM call takes a processor read
     /// lock; account reads come from the overlay's pre-group state, which is safe
-    /// because the group's writable sets are disjoint).
+    /// because the group's writable sets are disjoint). The feed must validate
+    /// every entry with `check_entry_batch` before starting these handlers.
     pub(crate) fn execute_entry(
         &self,
         env: &SlotExecEnv,
@@ -4060,6 +4968,31 @@ impl ReplayDriver {
             .iter()
             .map(|tx| self.check_result(&ec, tx, &env.recent_set, &env.next_durable_nonce))
             .collect();
+        let status_bank = self.current_bank_id();
+        assert_eq!(
+            status_bank.slot, slot,
+            "transaction checked in a foreign bank"
+        );
+        let check_results = {
+            let status = self.status.lock().unwrap();
+            let cache = &status
+                .as_ref()
+                .expect("mandatory transaction status cache")
+                .cache;
+            txs.iter()
+                .zip(check_results)
+                .map(|(tx, prior)| {
+                    cache
+                        .check_transaction(
+                            status_bank,
+                            tx.message_hash(),
+                            tx.recent_blockhash(),
+                            prior,
+                        )
+                        .unwrap_or_else(|error| panic!("status check integration failed: {error}"))
+                })
+                .collect()
+        };
         let check_ns = elapsed_ns(check_start);
 
         let svm_start = Instant::now();
@@ -4109,6 +5042,7 @@ impl ReplayDriver {
         let mut successful_tx_indices = Vec::new();
         let mut stake_cache_updates = Vec::new();
         let mut program_updates = Vec::new();
+        let mut status_updates = Vec::new();
         let mut vote_funnel = [[0u64; VOTE_FUNNEL_ERRORS.len()]; VOTE_FUNNEL_VERDICTS.len()];
         for (tx_index, (tx, result)) in txs.iter().zip(output.processing_results.iter()).enumerate()
         {
@@ -4198,6 +5132,12 @@ impl ReplayDriver {
             let Ok(processed) = result else {
                 continue;
             };
+            status_updates.push((
+                *tx.recent_blockhash(),
+                *tx.message_hash(),
+                tx.signature().as_ref().try_into().expect("signature size"),
+                processed.status(),
+            ));
             // Actual-cost admission (agave replay's committed-cost
             // verification): every PROCESSED tx feeds its real executed
             // units + loaded data size into the slot's actual tracker.
@@ -4281,6 +5221,8 @@ impl ReplayDriver {
         let collect_ns = elapsed_ns(collect_start);
 
         Ok(EntryExec {
+            status_bank: Some(status_bank),
+            status_updates,
             writes: writes.into_iter().collect(),
             initial_states: cb.take_initial_states(),
             signature_count,
@@ -4326,12 +5268,12 @@ impl ReplayDriver {
             let applied = self.apply_writes(slot, entry.writes, Some(&entry.initial_states))?;
             if let Some(cache) = stakes_cache {
                 for (pubkey, account) in entry.stake_cache_updates {
-                    cache.check_and_store(
+                    cache.try_check_and_store(
                         &pubkey,
                         &account,
                         self.new_warmup_cooldown_rate_epoch(),
                         self.use_fixed_point_stake_math(),
-                    );
+                    )?;
                 }
             }
             if !entry.program_updates.is_empty() {
@@ -4339,6 +5281,44 @@ impl ReplayDriver {
                 let mut cache = processor.global_program_cache.write().unwrap();
                 for updates in entry.program_updates {
                     cache.merge(&processor.program_runtime_environment, slot, &updates);
+                }
+            }
+            if !entry.status_updates.is_empty() {
+                let bank = entry
+                    .status_bank
+                    .expect("processed statuses have no exact bank");
+                assert_eq!(
+                    bank,
+                    self.current_bank_id(),
+                    "status commit in foreign bank"
+                );
+                let charge = self
+                    .store
+                    .reserve_retained_bytes(entry.status_updates.len() as u64 * 2048)?;
+                let mut status = self.status.lock().unwrap();
+                let status = status.as_mut().expect("mandatory transaction status cache");
+                for (blockhash, message, signature, result) in entry.status_updates {
+                    status
+                        .cache
+                        .record_transaction(bank, &blockhash, &message, &signature, &Ok(result))
+                        .unwrap_or_else(|error| {
+                            panic!("status insertion integration failed: {error}")
+                        });
+                }
+                if let Some(attempt) = status
+                    .attempt
+                    .as_mut()
+                    .filter(|attempt| attempt.prior_hash.is_some())
+                {
+                    assert_eq!(attempt.bank, bank);
+                    attempt.charges.push(charge);
+                } else {
+                    status
+                        .banks
+                        .get_mut(&bank)
+                        .expect("registered status bank")
+                        .charges
+                        .push(charge);
                 }
             }
             profile.ns = profile.ns.saturating_add(applied.ns);
@@ -4449,31 +5429,28 @@ impl ReplayDriver {
     /// (fee_distribution.rs:137).
     fn block_revenue_collector(&self, ec: &EpochContext, leader: &SlotLeader) -> Pubkey {
         let collectors = ec.block_revenue_collectors.get_or_init(|| {
-            let source = self.epoch_source.as_ref().unwrap_or_else(|| {
-                panic!(
-                    "custom_commission_collector active but no EpochSource wired — cannot \
-                     source the leader-schedule epoch-stakes vote accounts \
-                     (fee_distribution.rs:127-137)"
-                )
-            });
-            let accounts = source.epoch_vote_accounts(ec.epoch).unwrap_or_else(|| {
-                panic!(
-                    "custom_commission_collector active but epoch {} vote accounts are \
+            let accounts = &ec
+                .frozen_epochs
+                .get(&ec.epoch)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "custom_commission_collector active but epoch {} vote accounts are \
                      unavailable from the epoch source",
-                    ec.epoch
-                )
-            });
+                        ec.epoch
+                    )
+                })
+                .vote_accounts;
             let map = accounts
-                .into_iter()
-                .map(|(vote_pubkey, account)| {
-                    let va = VoteAccount::try_from(account).unwrap_or_else(|error| {
+                .iter()
+                .map(|(vote_pubkey, (_, account))| {
+                    let va = VoteAccount::try_from(account.clone()).unwrap_or_else(|error| {
                         panic!(
                             "frozen epoch-{} vote account {vote_pubkey} is invalid: {error}",
                             ec.epoch
                         )
                     });
                     (
-                        vote_pubkey,
+                        *vote_pubkey,
                         va.vote_state_view().block_revenue_collector().copied(),
                     )
                 })
@@ -4505,8 +5482,24 @@ impl ReplayDriver {
         // it as its parent's `last_blockhash`.
         {
             let mut window = self.branch.recent_blockhashes.lock().unwrap();
+            let mut ages = self.branch.blockhash_ages.lock().unwrap();
+            assert_eq!(
+                window.len(),
+                ages.len(),
+                "missing bank-local blockhash ages"
+            );
+            for age in ages.iter_mut() {
+                *age = age.checked_add(1).expect("blockhash age overflow");
+            }
             window.push_front(last_blockhash);
-            window.truncate(MAX_PROCESSING_AGE + 1);
+            ages.push_front(0);
+            while ages
+                .back()
+                .is_some_and(|age| *age > MAX_PROCESSING_AGE as u64)
+            {
+                ages.pop_back();
+                window.pop_back();
+            }
         }
 
         let ec = self.epoch_ctx();
@@ -4695,6 +5688,10 @@ impl ReplayDriver {
             .get(&slot)
             .copied()
             .expect("bank hash just chained for this slot");
+        let bank = self.current_bank_id();
+        assert_eq!(bank.slot, slot, "freezing foreign status bank");
+        self.freeze_status_bank(bank, bank_hash)
+            .unwrap_or_else(|error| panic!("status freeze failed: {error}"));
         Ok(bank_hash)
     }
 
@@ -4755,6 +5752,54 @@ impl ReplayDriver {
             APPLIED_ROOT_CHECKPOINT_SECTION.to_string(),
             self.applied_root().to_le_bytes().to_vec(),
         ));
+        let (id, parent_slot) = self
+            .branch
+            .execution
+            .lock()
+            .unwrap()
+            .expect("mandatory exact checkpoint identity");
+        assert_eq!(
+            id.slot, slot,
+            "checkpoint must describe the exact current frozen bank"
+        );
+        let hash = self
+            .bank_hash_at(slot)
+            .expect("checkpoint bank hash missing");
+        let history = self
+            .active_view(&sysvar::slot_history::id(), slot)
+            .expect("checkpoint SlotHistory read")
+            .expect("checkpoint SlotHistory missing");
+        let history: SlotHistory =
+            bincode::deserialize(history.account.data()).expect("checkpoint SlotHistory decode");
+        let status = self.status.lock().unwrap();
+        let status = status.as_ref().expect("mandatory status checkpoint");
+        assert_eq!(
+            status.banks.get(&id).and_then(|bank| bank.frozen_hash),
+            Some(hash),
+            "checkpoint bank not frozen"
+        );
+        sections.push((
+            STATUS_CACHE_CHECKPOINT_SECTION.into(),
+            status
+                .cache
+                .rooted_projection(id, hash, &history)
+                .and_then(|cache| cache.checkpoint_blob())
+                .expect("exact rooted status checkpoint"),
+        ));
+        sections.push((
+            EXECUTED_ROOT_CHECKPOINT_SECTION.into(),
+            bincode::serialize(&ExecutedRoot {
+                id,
+                bank_hash: hash,
+                parent_slot,
+            })
+            .expect("serialize executed root"),
+        ));
+        sections.push((
+            BLOCKHASH_AGES_CHECKPOINT_SECTION.into(),
+            bincode::serialize(&*self.branch.blockhash_ages.lock().unwrap())
+                .expect("serialize exact queue ages"),
+        ));
 
         bm_store::Checkpoint {
             lt_hash,
@@ -4800,9 +5845,7 @@ impl ReplayDriver {
     /// branch state for `end_speculative` to restore. `prepare_slot` allocates
     /// the candidate's scratch. Refuses an unpromoted canonical scratch
     /// (a programming error — speculation runs only between slots) and an
-    /// active reward distribution (its `ActiveRewards` progress is not
-    /// cheaply snapshottable; the ~375-slot window per epoch simply skips
-    /// speculation).
+    /// nested execution. Reward payloads are shared; progress is bank-local.
     #[cfg(test)]
     pub(crate) fn begin_speculative(&self) -> Option<SpeculativeSnapshot> {
         self.begin_speculative_from(None)
@@ -4812,7 +5855,29 @@ impl ReplayDriver {
         let bh = lock_recover(&self.branch.bankhash);
         FrozenBranchState {
             slot,
-            epoch: self.epoch_ctx().epoch,
+            execution: *self.branch.execution.lock().unwrap(),
+            completion: *self.branch.completion.lock().unwrap(),
+            blockhash_ages: self.branch.blockhash_ages.lock().unwrap().clone(),
+            epoch: self.epoch_ctx(),
+            runtime_environment: self
+                .processor
+                .read()
+                .unwrap()
+                .program_runtime_environment
+                .clone(),
+            upcoming_environment: {
+                let processor = self.processor.read().unwrap();
+                let preparation = processor.epoch_boundary_preparation.read().unwrap();
+                (
+                    preparation.upcoming_epoch,
+                    preparation.upcoming_environment.clone(),
+                )
+            },
+            rewards: self.branch.reward_status.lock().unwrap().clone(),
+            reward_charge: None,
+            context_charge: None,
+            epoch_stakes: bh.epoch_stakes.clone(),
+            leaders: bh.leaders.clone(),
             capitalization: self.capitalization(),
             block_height: self.block_height(),
             recent_blockhashes: self.branch.recent_blockhashes.lock().unwrap().clone(),
@@ -4824,7 +5889,14 @@ impl ReplayDriver {
     }
 
     fn install_branch_state(&self, state: FrozenBranchState) {
-        assert_eq!(state.epoch, self.epoch_ctx().epoch, "branch epoch changed");
+        *lock_recover(&self.branch.execution) = state.execution;
+        *lock_recover(&self.branch.completion) = state.completion;
+        *lock_recover(&self.branch.blockhash_ages) = state.blockhash_ages;
+        *self
+            .epoch
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state.epoch;
+        *lock_recover(&self.branch.reward_status) = state.rewards;
         self.set_slot(state.slot);
         self.branch
             .capitalization
@@ -4835,15 +5907,14 @@ impl ReplayDriver {
         *lock_recover(&self.branch.recent_blockhashes) = state.recent_blockhashes;
         *lock_recover(&self.branch.sysvars) = state.sysvars;
         let mut bh = lock_recover(&self.branch.bankhash);
+        bh.epoch_stakes = state.epoch_stakes;
+        bh.leaders = state.leaders;
         bh.accumulator = state.accumulator;
         bh.bank_hashes = state.bank_hashes;
         bh.vote_timestamps = state.vote_timestamps;
     }
 
-    fn begin_speculative_from(
-        &self,
-        parent: Option<&RetainedExecution>,
-    ) -> Option<SpeculativeSnapshot> {
+    fn begin_speculative_from(&self, parent: Option<&FrozenBank>) -> Option<SpeculativeSnapshot> {
         {
             let scratch = self.active_scratch.lock().unwrap();
             assert!(
@@ -4852,14 +5923,7 @@ impl ReplayDriver {
             );
             assert!(!self.is_speculative(), "nested speculative execution");
         }
-        let reward_active = !matches!(
-            *self.branch.reward_status.lock().unwrap(),
-            crate::rewards::RewardStatus::Inactive
-        );
-        if reward_active {
-            return None;
-        }
-        let ec = self.epoch_ctx();
+        let ec = parent.map_or_else(|| self.epoch_ctx(), |parent| parent.state.epoch.clone());
         let state = self.capture_branch_state(self.current_slot());
         let mut graph = ForkAncestry::new(parent.map_or(state.slot, |parent| parent.anchor.0));
         graph.strict = true;
@@ -4870,12 +5934,16 @@ impl ReplayDriver {
         }
         let graph = SvmArc::new(SvmRwLock::new(graph));
         let mut processor = TransactionBatchProcessor::new_uninitialized(state.slot, ec.epoch);
-        processor.program_runtime_environment = self
-            .processor
-            .read()
-            .unwrap()
-            .program_runtime_environment
-            .clone();
+        processor.program_runtime_environment = parent.map_or_else(
+            || state.runtime_environment.clone(),
+            |parent| parent.state.runtime_environment.clone(),
+        );
+        {
+            let inherited = parent.map_or(&state, |parent| &parent.state);
+            let mut preparation = processor.epoch_boundary_preparation.write().unwrap();
+            preparation.upcoming_epoch = inherited.upcoming_environment.0;
+            preparation.upcoming_environment = inherited.upcoming_environment.1.clone();
+        }
         processor.set_execution_cost(
             ComputeBudget::new_with_defaults(ec.svm_feature_set.raise_cpi_nesting_limit_to_8)
                 .to_cost(),
@@ -4930,6 +5998,11 @@ impl ReplayDriver {
     /// Restore canonical workspace immediately. A successful retained capture
     /// already detached its scratch; failures discard the remaining private view.
     pub(crate) fn end_speculative(&self, snapshot: SpeculativeSnapshot) {
+        let abandoned_status = self
+            .active_scratch()
+            .is_some()
+            .then(|| self.current_bank_id())
+            .filter(|id| snapshot.state.execution.map(|(parent, _)| parent) != Some(*id));
         // Restore driver state even if a shared cache lock was poisoned. Such a
         // fault is terminal, never downgraded to a dead speculative candidate.
         let cache_restore = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4939,6 +6012,7 @@ impl ReplayDriver {
         }));
         self.end_speculative_noop();
         self.install_branch_state(snapshot.state);
+        let status_restore = abandoned_status.map_or(Ok(()), |_| self.abort_bank());
         *self
             .processor
             .write()
@@ -4964,43 +6038,99 @@ impl ReplayDriver {
         if let Err(panic) = cache_restore {
             std::panic::resume_unwind(panic);
         }
+        status_restore.expect("discard unretained status attempt");
     }
 
-    pub(crate) fn note_canonical_block(&self, metadata: CompletedSlotVersion, hash: Hash) {
+    pub fn note_canonical_block(&self, metadata: CompletedSlotVersion, hash: Hash) {
         assert!(!self.is_speculative());
         assert_eq!((metadata.slot, hash), self.chain_head());
         assert_eq!(metadata.slot, self.current_slot());
+        assert_eq!(
+            self.current_bank_id(),
+            StatusBankId {
+                slot: metadata.slot,
+                block_id: metadata.block_id
+            }
+        );
+        assert_eq!(
+            *self.branch.completion.lock().unwrap(),
+            Some(metadata),
+            "canonical completion differs from execution input"
+        );
         *self.canonical_block.lock().unwrap() = Some((metadata, hash));
     }
 
     pub(crate) fn retained_canonical_identity(&self) -> Option<(CompletedSlotVersion, Hash)> {
+        if self.is_speculative() || self.active_scratch().is_some() {
+            return None;
+        }
         (*self.canonical_block.lock().unwrap()).filter(|(metadata, hash)| {
-            (metadata.slot, *hash) == self.chain_head() && metadata.slot == self.current_slot()
+            (metadata.slot, *hash) == self.chain_head()
+                && metadata.slot == self.current_slot()
+                && self.epoch_ctx().epoch == self.epoch_schedule.get_epoch(metadata.slot)
         })
     }
 
     pub(crate) fn retained_canonical_parent(
         &self,
     ) -> Result<Option<Arc<RetainedExecution>>, OverlayError> {
-        let Some((metadata, hash)) = self.retained_canonical_identity() else {
+        let Some((metadata, _)) = self.retained_canonical_identity() else {
             return Ok(None);
         };
-        let accounts =
-            crate::observer::FrozenAccountView::anchor(metadata.slot, self.store.pin_current()?)?;
-        let state = self.capture_branch_state(metadata.slot);
+        Ok(Some(Arc::new(RetainedExecution {
+            metadata,
+            bank: self.pin_current_bank()?,
+        })))
+    }
+
+    pub fn pin_current_bank(&self) -> Result<Arc<FrozenBank>, OverlayError> {
+        assert!(
+            self.active_scratch().is_none() && !self.is_speculative(),
+            "pin only after freeze and canonical promotion"
+        );
+        let (id, parent_slot) = self
+            .branch
+            .execution
+            .lock()
+            .unwrap()
+            .expect("exact bank identity required");
+        let (slot, hash) = self.chain_head();
+        assert_eq!((id.slot, self.current_slot()), (slot, slot));
+        assert_eq!(self.epoch_ctx().epoch, self.epoch_schedule.get_epoch(slot));
+        assert_eq!(
+            self.status
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("status initialized")
+                .banks
+                .get(&id)
+                .and_then(|b| b.frozen_hash),
+            Some(hash)
+        );
+        let accounts = crate::observer::FrozenAccountView::anchor(slot, self.store.pin_current()?)?;
+        let mut state = self.capture_branch_state(slot);
+        state.reward_charge = state.rewards.retain(&accounts.anchor)?;
+        state.context_charge = Some(self.retain_epoch_context(&state, &accounts.anchor)?);
+        let stakes = self
+            .ready_stakes_cache()
+            .expect("retained parent requires stake cache")
+            .pin_history(accounts.anchor.clone())?;
         let charge = accounts
             .anchor
             .reserve_retained_bytes(self.retained_state_bytes(&state, None, 0))?;
-        Ok(Some(Arc::new(RetainedExecution {
-            metadata,
+        Ok(Arc::new(FrozenBank {
+            driver_id: self.identity.clone(),
+            id,
+            parent_slot,
             hash,
-            anchor: (metadata.slot, hash),
+            anchor: (slot, hash),
             accounts,
             state,
-            stakes: None,
+            stakes: Some(stakes),
             ancestry: Vec::new(),
             _charge: charge,
-        })))
+        }))
     }
 
     fn retained_state_bytes(
@@ -5015,40 +6145,92 @@ impl ReplayDriver {
             .saturating_add(self.sysvar_template_bytes)
             .saturating_add((state.bank_hashes.capacity() as u64).saturating_mul(128))
             .saturating_add((state.vote_timestamps.capacity() as u64).saturating_mul(128))
+            .saturating_add((state.epoch_stakes.capacity() as u64).saturating_mul(128))
             .saturating_add(stakes.map_or(0, |delta| delta.retained_bytes() as u64))
             .saturating_add((depth as u64).saturating_mul(64))
     }
 
-    pub(crate) fn retained_parent_eligible(
+    fn retain_epoch_context(
         &self,
-        parent: &RetainedExecution,
-        metadata: &CompletedSlotVersion,
-    ) -> bool {
-        parent.anchor == self.chain_head()
-            && parent.anchor.0 == self.current_slot()
-            && parent.accounts.anchor.is_current()
-            && metadata.parent_slot == parent.metadata.slot
-            && metadata.parent_block_id == parent.metadata.block_id
-            && parent.accounts.depth < crate::observer::MAX_BRANCH_DEPTH
-            && parent.state.epoch == self.epoch_ctx().epoch
-            && self.retained_slot_supported(metadata)
+        state: &FrozenBranchState,
+        pin: &crate::overlay::PinnedOverlayReader,
+    ) -> Result<Arc<RetainedCharge>, OverlayError> {
+        let mut retained = state.epoch.retention.lock().unwrap();
+        if let Some(charge) = retained.upgrade() {
+            return Ok(charge);
+        }
+        let ec = &state.epoch;
+        let mut bytes = (1u64 << 20)
+            .saturating_add((state.leaders.capacity() as u64).saturating_mul(256))
+            .saturating_add((ec.bank_stakes.records().len() as u64).saturating_mul(512))
+            .saturating_add((ec.svm_stakes.records().len() as u64).saturating_mul(512));
+        for data in ec.frozen_epochs.values() {
+            bytes =
+                bytes.saturating_add((data.vote_accounts.capacity() as u64).saturating_mul(1024));
+            for (_, account) in data.vote_accounts.values() {
+                bytes = bytes.saturating_add(crate::overlay::retained_account_bytes(Some(account)));
+            }
+        }
+        if let Some(votes) = &ec.boundary_vote_accounts {
+            bytes = bytes.saturating_add((votes.capacity() as u64).saturating_mul(2048));
+            for (_, vote) in votes.values() {
+                bytes = bytes.saturating_add(vote.account().capacity() as u64);
+            }
+        }
+        let charge = Arc::new(pin.reserve_retained_bytes(bytes)?);
+        *retained = Arc::downgrade(&charge);
+        Ok(charge)
     }
 
-    /// Metadata-only scope test, before allocating an anchor or deserializing
-    /// cached candidates' payloads again. Deployment may need the next epoch.
+    pub(crate) fn retained_parent_eligible(
+        &self,
+        parent: &FrozenBank,
+        metadata: &CompletedSlotVersion,
+    ) -> bool {
+        self.frozen_parent_eligible(parent, metadata)
+    }
+
+    /// A bootstrap root and an executed bank obey the same identity/ancestry
+    /// fence. No shred completion is synthesized for the bootstrap parent.
+    pub(crate) fn frozen_parent_eligible(
+        &self,
+        parent: &FrozenBank,
+        metadata: &CompletedSlotVersion,
+    ) -> bool {
+        Arc::ptr_eq(&self.identity, &parent.driver_id)
+            && self.status.lock().unwrap().as_ref().and_then(|status| {
+                status
+                    .banks
+                    .get(&parent.id)
+                    .and_then(|bank| bank.frozen_hash)
+            }) == Some(parent.hash)
+            && parent.id.slot == parent.state.slot
+            && parent.accounts.slot == parent.state.slot
+            && parent.state.epoch.epoch == self.epoch_schedule.get_epoch(parent.state.slot)
+            && parent.state.bank_hashes.get(&parent.state.slot) == Some(&parent.hash)
+            && self.ready_stakes_cache().is_some_and(|cache| {
+                parent
+                    .stakes
+                    .as_ref()
+                    .is_some_and(|stakes| cache.owns_history(stakes))
+            })
+            && metadata.parent_slot == parent.id.slot
+            && metadata.parent_block_id == parent.id.block_id
+            && parent.accounts.depth < crate::observer::MAX_BRANCH_DEPTH
+            && metadata.slot > metadata.parent_slot
+            && (self.epoch_schedule.get_epoch(metadata.slot) == parent.state.epoch.epoch
+                || (self.epoch_source.is_some()
+                    && parent
+                        .state
+                        .epoch
+                        .frozen_epochs
+                        .contains_key(&self.epoch_schedule.get_epoch(metadata.slot))))
+    }
+
+    /// Metadata-only ordering test. Exact parent/context eligibility is checked
+    /// after parent resolution; it must not inherit the canonical epoch number.
     pub(crate) fn retained_slot_supported(&self, metadata: &CompletedSlotVersion) -> bool {
-        let epoch = self.epoch_ctx().epoch;
         metadata.slot > metadata.parent_slot
-            && metadata.slot > self.current_slot()
-            && self.epoch_schedule.get_epoch(metadata.parent_slot) == epoch
-            && self
-                .epoch_schedule
-                .get_epoch(metadata.slot.saturating_add(DELAY_VISIBILITY_SLOT_OFFSET))
-                == epoch
-            && matches!(
-                *self.branch.reward_status.lock().unwrap(),
-                crate::rewards::RewardStatus::Inactive
-            )
     }
 
     /// The only production speculative entry point. The callback executes and
@@ -5056,19 +6238,40 @@ impl ReplayDriver {
     /// state. Protocol validation errors are classified by the feed, not here.
     pub(crate) fn with_retained_parent<T, E: From<OverlayError>>(
         &self,
-        parent: &RetainedExecution,
+        parent: &FrozenBank,
+        metadata: CompletedSlotVersion,
+        replay: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<SpeculativeOutcome<T>>, E> {
+        self.with_frozen_parent(parent, metadata, replay)
+    }
+
+    pub(crate) fn with_frozen_parent<T, E: From<OverlayError>>(
+        &self,
+        parent: &FrozenBank,
         metadata: CompletedSlotVersion,
         replay: impl FnOnce() -> Result<T, E>,
     ) -> Result<Option<SpeculativeOutcome<T>>, E> {
         self.store.check_flush_worker()?;
-        if !self.retained_parent_eligible(parent, &metadata) {
+        if !self.frozen_parent_eligible(parent, &metadata) {
             return Ok(None);
         }
         let Some(snapshot) = self.begin_speculative_from(Some(parent)) else {
             return Ok(None);
         };
+        let mut registered = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.install_branch_state(parent.state.clone());
+            let status_charge = parent.accounts.anchor.reserve_retained_bytes(1024)?;
+            self.begin_bank_with_charge(metadata, Some(status_charge))
+                .unwrap_or_else(|error| panic!("begin exact retained bank: {error}"));
+            registered = true;
+            if self.epoch_schedule.get_epoch(metadata.slot) > self.epoch_ctx().epoch
+                && !self
+                    .advance_epoch(metadata.slot)
+                    .unwrap_or_else(|error| panic!("isolated epoch preparation failed: {error}"))
+            {
+                return Ok(None);
+            }
             let outcome = replay()?;
             self.store.check_flush_worker()?;
             let overcost = self.actual_cost_exceeded();
@@ -5076,7 +6279,10 @@ impl ReplayDriver {
                 if overcost {
                     None
                 } else {
-                    let state = self.capture_branch_state(metadata.slot);
+                    let mut state = self.capture_branch_state(metadata.slot);
+                    state.reward_charge = state.rewards.retain(&parent.accounts.anchor)?;
+                    state.context_charge =
+                        Some(self.retain_epoch_context(&state, &parent.accounts.anchor)?);
                     let hash = *state
                         .bank_hashes
                         .get(&metadata.slot)
@@ -5093,24 +6299,46 @@ impl ReplayDriver {
                     self.active_scratch.lock().unwrap().take();
                     Some(Arc::new(RetainedExecution {
                         metadata,
-                        hash,
-                        anchor: parent.anchor,
-                        accounts,
-                        state,
-                        stakes: Some(stakes),
-                        ancestry,
-                        _charge: charge,
+                        bank: Arc::new(FrozenBank {
+                            driver_id: self.identity.clone(),
+                            id: StatusBankId {
+                                slot: metadata.slot,
+                                block_id: metadata.block_id,
+                            },
+                            parent_slot: Some(metadata.parent_slot),
+                            hash,
+                            anchor: parent.anchor,
+                            accounts,
+                            state,
+                            stakes: Some(stakes),
+                            ancestry,
+                            _charge: charge,
+                        }),
                     }))
                 };
-            Ok(SpeculativeOutcome {
+            if bank.is_some() {
+                self.finish_bank_attempt();
+            }
+            Ok(Some(SpeculativeOutcome {
                 outcome,
                 bank,
                 overcost,
-            })
+            }))
         }));
+        let status_cleanup = if registered
+            && !matches!(
+                &result,
+                Ok(Ok(Some(SpeculativeOutcome { bank: Some(_), .. })))
+            ) {
+            self.abort_bank()
+        } else {
+            Ok(())
+        };
         self.end_speculative(snapshot);
+        status_cleanup
+            .unwrap_or_else(|error| panic!("discard failed retained status attempt: {error}"));
         match result {
-            Ok(result) => result.map(Some),
+            Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
         }
     }
@@ -5222,6 +6450,7 @@ impl ReplayDriver {
             })
             .collect();
         self.store.stage_commit(slot, writes)?;
+        self.finish_bank_attempt();
         tracing::debug!(
             slot,
             scratch_id = scratch.id(),
@@ -5367,12 +6596,12 @@ impl ReplayDriver {
         self.stage_active(slot, writes, scratch)?;
         if let (Some(cache), Some(updates)) = (direct_stakes_cache, direct_stake_updates) {
             for (pubkey, account) in updates {
-                cache.check_and_store(
+                cache.try_check_and_store(
                     &pubkey,
                     &account,
                     self.new_warmup_cooldown_rate_epoch(),
                     self.use_fixed_point_stake_math(),
-                );
+                )?;
             }
         }
         Ok(ApplyWritesProfile {
@@ -6514,23 +7743,63 @@ mod tests {
             Some(HashMap::new())
         }
 
+        fn prepare_epoch(
+            &self,
+            epoch: Epoch,
+            votes: &HashMap<Pubkey, (u64, AccountSharedData)>,
+        ) -> Result<(EpochStakes, Arc<EpochStakeContext>), String> {
+            if !votes.is_empty() {
+                let context = EpochStakeContext::new(
+                    epoch,
+                    votes
+                        .iter()
+                        .filter(|(_, (stake, _))| *stake != 0)
+                        .map(|(pubkey, (stake, _))| bm_shred::EpochStakeRecord {
+                            vote_pubkey: *pubkey,
+                            stake: *stake,
+                            authorized_voter: *pubkey,
+                        })
+                        .collect(),
+                )
+                .map_err(|error| error.to_string())?;
+                return Ok((
+                    EpochStakes {
+                        vote_stakes: votes
+                            .iter()
+                            .map(|(key, (stake, _))| (*key, (*stake, ())))
+                            .collect(),
+                        total_stake: context.total_stake().get(),
+                        leaders: HashMap::new(),
+                    },
+                    Arc::new(context),
+                ));
+            }
+            Ok((
+                self.epoch_stakes(epoch).unwrap(),
+                self.catalog.get(epoch).unwrap_or_else(|| {
+                    Arc::new(
+                        EpochStakeContext::new(
+                            epoch,
+                            vec![bm_shred::EpochStakeRecord {
+                                vote_pubkey: self.vote_pubkey,
+                                stake: 1,
+                                authorized_voter: self.vote_pubkey,
+                            }],
+                        )
+                        .unwrap(),
+                    )
+                }),
+            ))
+        }
+
         fn publish_epoch(
             &self,
             epoch: Epoch,
-            _vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
+            vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
         ) -> Result<(), String> {
+            let (_, context) = self.prepare_epoch(epoch, &vote_accounts)?;
             self.catalog
-                .publish(
-                    EpochStakeContext::new(
-                        epoch,
-                        vec![bm_shred::EpochStakeRecord {
-                            vote_pubkey: self.vote_pubkey,
-                            stake: 1,
-                            authorized_voter: Pubkey::new_unique(),
-                        }],
-                    )
-                    .unwrap(),
-                )
+                .publish((*context).clone())
                 .map_err(|error| error.to_string())?;
             self.published.store(true, Ordering::Relaxed);
             Ok(())
@@ -6583,11 +7852,70 @@ mod tests {
             &recent,
             block_height,
             &test_recent_blockhashes_sysvar(sysvar_hashes),
+            &(0..block_height
+                .saturating_add(1)
+                .min(MAX_PROCESSING_AGE as u64 + 1))
+                .collect::<Vec<_>>(),
         )
     }
 
+    struct TestDriver(ReplayDriver);
+
+    impl std::ops::Deref for TestDriver {
+        type Target = ReplayDriver;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for TestDriver {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    impl TestDriver {
+        // Fixtures declare a protocol bank ID before execution. Production never
+        // generates one or bypasses begin_bank's exact-parent registration.
+        fn prepare_slot(&self, slot: Slot, parent: Slot) -> Result<(), OverlayError> {
+            if self.active_scratch().is_none() && self.current_bank_id().slot != slot {
+                let parent_id = self.current_bank_id();
+                assert_eq!(parent_id.slot, parent);
+                self.begin_bank(CompletedSlotVersion {
+                    slot,
+                    parent_slot: parent,
+                    block_id: Hash::new_unique(),
+                    parent_block_id: parent_id.block_id,
+                    version_tag: Hash::new_unique(),
+                })
+                .unwrap();
+            }
+            self.0.prepare_slot(slot, parent)
+        }
+
+        fn completed_metadata(&self) -> CompletedSlotVersion {
+            self.branch
+                .completion
+                .lock()
+                .unwrap()
+                .expect("fixture declared bank metadata before execution")
+        }
+    }
+
     fn stake_cache_test_driver() -> (
-        ReplayDriver,
+        TestDriver,
+        Arc<ReplayStakesCache>,
+        crate::overlay::OverlayFlushWorker,
+        std::path::PathBuf,
+    ) {
+        stake_cache_test_driver_with_inputs(EpochSchedule::default(), 0)
+    }
+
+    fn stake_cache_test_driver_with_inputs(
+        epoch_schedule: EpochSchedule,
+        statuses_per_root: usize,
+    ) -> (
+        TestDriver,
         Arc<ReplayStakesCache>,
         crate::overlay::OverlayFlushWorker,
         std::path::PathBuf,
@@ -6610,9 +7938,20 @@ mod tests {
         let rent_data = bincode::serialize(&rent).unwrap();
         let stake_history_data = bincode::serialize(&StakeHistory::default()).unwrap();
         let recent_blockhashes_data = vec![0u8; MAX_RECENT_BLOCKHASHES * 40 + 8];
+        let mut history = SlotHistory::default();
+        history.add(1);
+        let history_data = bincode::serialize(&history).unwrap();
         base.commit_slot(
             1,
             &[
+                AccountWrite {
+                    pubkey: sysvar::slot_history::id(),
+                    lamports: rent.minimum_balance(history_data.len()),
+                    rent_epoch: 0,
+                    owner: sysvar::id(),
+                    executable: false,
+                    data: &history_data,
+                },
                 AccountWrite {
                     pubkey: sysvar::rent::id(),
                     lamports: rent.minimum_balance(rent_data.len()).max(1),
@@ -6644,7 +7983,6 @@ mod tests {
         .unwrap();
         let (overlay, worker) = OverlayStore::spawn(base, 0);
 
-        let epoch_schedule = EpochSchedule::default();
         let clock = Clock {
             slot: 1,
             epoch: epoch_schedule.get_epoch(1),
@@ -6736,7 +8074,37 @@ mod tests {
                 None,
             )
             .unwrap();
-        (driver, cache, worker, dir)
+        let roots: Vec<_> = (0..=1u64)
+            .map(|slot| {
+                let mut entries = BTreeMap::<Hash, (usize, Vec<([u8; 20], Result<(), ()>)>)>::new();
+                if statuses_per_root != 0 {
+                    let keys = (0..statuses_per_root)
+                        .map(|index| {
+                            let mut key = [0; 20];
+                            key[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                            (key, Ok(()))
+                        })
+                        .collect();
+                    entries.insert(Hash::new_from_array([slot as u8 + 9; 32]), (9, keys));
+                }
+                (slot, true, entries)
+            })
+            .collect();
+        let wire = bincode::serialize(&roots).unwrap();
+        let status = BranchStatusCache::from_snapshot(
+            StatusBankId {
+                slot: 1,
+                block_id: Hash::new_unique(),
+            },
+            driver.chain_head().1,
+            &wire,
+            &history,
+        )
+        .unwrap();
+        driver
+            .initialize_status_cache(status, Some(0), vec![0])
+            .unwrap();
+        (TestDriver(driver), cache, worker, dir)
     }
 
     #[test]
@@ -6869,13 +8237,7 @@ mod tests {
             .unwrap();
         driver.promote_scratch(2).unwrap();
         driver.set_slot(2);
-        let metadata = CompletedSlotVersion {
-            slot: 2,
-            parent_slot: 1,
-            version_tag: Hash::new_unique(),
-            parent_block_id: Hash::new_unique(),
-            block_id: Hash::new_unique(),
-        };
+        let metadata = driver.completed_metadata();
         driver.note_canonical_block(metadata, hash);
         let parent = driver.retained_canonical_parent().unwrap().unwrap();
         let candidate = CompletedSlotVersion {
@@ -6920,6 +8282,9 @@ mod tests {
                 bh.slot_final.clone(),
             )
         };
+        let write_key = Pubkey::new_unique();
+        let stake_account = test_stake_account(Pubkey::new_unique());
+        let blockhash = Hash::new_unique();
         for exit in 0..6 {
             let mut exhaustion = if exit == 4 {
                 Some(
@@ -6940,14 +8305,7 @@ mod tests {
                         &program_cache,
                         &driver.processor.read().unwrap().global_program_cache
                     ));
-                    driver.apply_writes(
-                        3,
-                        vec![(
-                            Pubkey::new_unique(),
-                            test_stake_account(Pubkey::new_unique()),
-                        )],
-                        None,
-                    )?;
+                    driver.apply_writes(3, vec![(write_key, stake_account.clone())], None)?;
                     assert_eq!(cache.stake_account_count(), 1);
                     driver.record_fatal_tx(FatalTxCapture {
                         slot: 3,
@@ -6963,7 +8321,7 @@ mod tests {
                     if exit == 2 {
                         panic!("injected candidate invariant");
                     }
-                    driver.finalize_slot(3, 2, Hash::new_unique(), &pool)?;
+                    driver.finalize_slot(3, 2, blockhash, &pool)?;
                     if exit == 3 {
                         driver
                             .branch
@@ -7049,31 +8407,1493 @@ mod tests {
         assert!(!driver.retained_parent_eligible(&parent, &cross_epoch));
         cross_epoch.slot -= 1;
         assert!(
-            !driver.retained_parent_eligible(&parent, &cross_epoch),
-            "unknown next-epoch deployment environment"
+            driver.retained_parent_eligible(&parent, &cross_epoch),
+            "next-epoch deployment environment is prepared from branch features"
         );
         *driver.branch.reward_status.lock().unwrap() =
             crate::rewards::RewardStatus::Active(crate::rewards::ActiveRewards {
-                distribution_starting_block_height: 4,
-                parent_blockhash: Hash::new_unique(),
-                num_partitions: 1,
-                all_stake_rewards: vec![],
-                partitions: None,
-                total_points: 1,
-                total_rewards: 1,
+                plan: Arc::new(crate::rewards::RewardPlan {
+                    distribution_starting_block_height: 4,
+                    parent_blockhash: Hash::new_unique(),
+                    num_partitions: 1,
+                    all_stake_rewards: vec![],
+                    partitions: std::sync::OnceLock::new(),
+                    total_points: 1,
+                    total_rewards: 1,
+                    retention: Mutex::default(),
+                }),
                 distributed_rewards: 0,
             });
-        assert!(!driver.retained_parent_eligible(&parent, &candidate));
-        assert!(
+        assert!(driver.retained_parent_eligible(&parent, &candidate));
+        driver
+            .with_retained_parent(&parent, candidate, || -> Result<(), OverlayError> {
+                assert!(matches!(
+                    *driver.branch.reward_status.lock().unwrap(),
+                    rewards::RewardStatus::Inactive
+                ));
+                driver.prepare_slot(3, 2)?;
+                driver.apply_writes(3, vec![(write_key, stake_account.clone())], None)?;
+                driver.finalize_slot(3, 2, blockhash, &pool)?;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            *driver.branch.reward_status.lock().unwrap(),
+            rewards::RewardStatus::Active(_)
+        ));
+        *driver.branch.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+        drop(parent);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn retained_test_vote(voter: Pubkey) -> AccountSharedData {
+        use solana_vote_program::vote_state::{VoteInit, VoteStateV3, VoteStateVersions};
+        let mut state = VoteStateV3::new(
+            &VoteInit {
+                node_pubkey: voter,
+                authorized_voter: voter,
+                authorized_withdrawer: voter,
+                commission: 7,
+            },
+            &Clock::default(),
+        );
+        state.epoch_credits = vec![(0, 100, 0)];
+        let mut account = AccountSharedData::new(
+            100_000_000,
+            VoteStateV3::size_of(),
+            &solana_vote_program::id(),
+        );
+        VoteStateV3::serialize(
+            &VoteStateVersions::new_v3(state),
+            account.data_as_mut_slice(),
+        )
+        .unwrap();
+        account
+    }
+
+    #[test]
+    fn bootstrap_frozen_parent_executes_first_child_without_canonical_latch_execution() {
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let parent = driver.pin_current_bank().unwrap();
+        assert!(parent.completion().is_none());
+        assert!(driver.retained_canonical_identity().is_none());
+        let mut harness = crate::feed::ReplayHarness::new(&driver, 1).unwrap();
+        let metadata = CompletedSlotVersion {
+            slot: 2,
+            parent_slot: parent.id.slot,
+            parent_block_id: parent.id.block_id,
+            block_id: Hash::new_unique(),
+            version_tag: Hash::new_unique(),
+        };
+        assert!(driver.frozen_parent_eligible(&parent, &metadata));
+        let entries = solana_entry::entry::create_ticks(1, 1, driver.last_blockhash().unwrap());
+        let child = driver
+            .with_frozen_parent(&parent, metadata, || -> Result<_, OverlayError> {
+                Ok(harness
+                    .replay(2, 1, entries, &driver)
+                    .expect("bootstrap child executes through SVM replay")
+                    .computed_hash)
+            })
+            .unwrap()
+            .unwrap();
+        let bank = child.bank.unwrap();
+        assert_eq!(bank.hash, child.outcome);
+        assert_eq!(bank.bank_snapshot().unwrap().slot(), 2);
+        assert_eq!(driver.current_bank_id(), parent.id);
+        assert_eq!(driver.chain_head(), (parent.id.slot, parent.hash));
+        assert!(driver.retained_canonical_identity().is_none());
+        assert_eq!(
+            driver.store.unsealed_slots(),
+            0,
+            "first-child speculation must not promote writes"
+        );
+        drop(bank);
+        drop(parent);
+        drop(harness);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refused_epoch_preflight_restores_exact_parent_and_allows_retry() {
+        let (mut driver, cache, worker, dir) = stake_cache_test_driver();
+        let parent = driver.current_bank_id();
+        let metadata = CompletedSlotVersion {
+            slot: 32,
+            parent_slot: parent.slot,
+            parent_block_id: parent.block_id,
+            block_id: Hash::new_unique(),
+            version_tag: Hash::new_unique(),
+        };
+        let before = driver.shutdown_checkpoint(1);
+        driver.begin_bank(metadata).unwrap();
+        assert!(!driver.advance_epoch(32).unwrap());
+        assert_eq!(driver.current_bank_id(), parent);
+        assert!(driver.branch.completion.lock().unwrap().is_none());
+        assert_eq!(driver.shutdown_checkpoint(1).sections, before.sections);
+        let source = Arc::new(TestEpochSource {
+            catalog: driver.epoch_stake_catalog(),
+            vote_pubkey: Pubkey::new_unique(),
+            published: AtomicBool::new(false),
+        });
+        driver.set_epoch_source(source);
+        driver.begin_bank(metadata).unwrap();
+        assert!(driver.advance_epoch(32).unwrap());
+        assert_eq!(driver.current_bank_id().block_id, metadata.block_id);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bootstrap_status_allocations_retire_with_actual_roots_not_process_lifetime() {
+        let (driver, cache, worker, dir) =
+            stake_cache_test_driver_with_inputs(EpochSchedule::custom(1024, 1024, false), 4000);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let charged = |driver: &ReplayDriver| {
+            let status = driver.status.lock().unwrap();
+            let status = status.as_ref().unwrap();
+            status
+                .root_charges
+                .values()
+                .flatten()
+                .chain(&status.shared_charges)
+                .chain(status.banks.values().flat_map(|bank| &bank.charges))
+                .map(RetainedCharge::bytes)
+                .sum::<u64>()
+        };
+        let initial = charged(&driver);
+        assert!(initial > 1 << 20);
+        for slot in 2..=301 {
+            driver.prepare_slot(slot, slot - 1).unwrap();
             driver
-                .with_retained_parent(&parent, candidate, || -> Result<(), OverlayError> {
-                    panic!("active rewards entered speculation");
+                .finalize_slot(slot, slot - 1, Hash::new_unique(), &pool)
+                .unwrap();
+            driver.promote_scratch(slot).unwrap();
+            driver.set_slot(slot);
+            let bank = driver.pin_current_bank().unwrap();
+            driver.advance_status_root(&bank).unwrap();
+            driver.set_applied_root(slot);
+            driver.seal_slot(slot).unwrap();
+        }
+        {
+            let status = driver.status.lock().unwrap();
+            let status = status.as_ref().unwrap();
+            assert!(status.bootstrap_roots.is_empty());
+            assert!(
+                status.shared_charges.is_empty(),
+                "old lookup reserve must be repriced after bootstrap roots expire"
+            );
+            assert!(status.cache.roots().all(|slot| slot > 1));
+            assert_eq!(status.root_charges.len(), 300);
+        }
+        assert!(charged(&driver) < initial / 2);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn svm_status_checks_include_processed_failures_and_exclude_siblings_and_future_roots() {
+        use solana_keypair::Keypair;
+        use solana_signer::Signer;
+        use solana_transaction::{
+            Transaction,
+            sanitized::MessageHash,
+            versioned::{VersionedTransaction, sanitized::SanitizedVersionedTransaction},
+        };
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let payer = Keypair::new();
+        let missing_payer = Keypair::new();
+        let recipient = Pubkey::new_unique();
+        let mut system = AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
+        system.set_executable(true);
+        driver
+            .branch
+            .capitalization
+            .store(20_000_000_000, Ordering::Relaxed);
+        driver.prepare_slot(2, 1).unwrap();
+        driver
+            .apply_writes(
+                2,
+                vec![
+                    (solana_system_program::id(), system),
+                    (
+                        payer.pubkey(),
+                        AccountSharedData::new(10_000_000_000, 0, &solana_system_program::id()),
+                    ),
+                    (
+                        recipient,
+                        AccountSharedData::new(1_000_000_000, 0, &solana_system_program::id()),
+                    ),
+                ],
+                None,
+            )
+            .unwrap();
+        driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+        let parent = driver.pin_current_bank().unwrap();
+        let blockhash = driver.last_blockhash().unwrap();
+        let transfer = |payer: &Keypair, amount| {
+            Transaction::new_signed_with_payer(
+                &[solana_system_interface::instruction::transfer(
+                    &payer.pubkey(),
+                    &recipient,
+                    amount,
+                )],
+                Some(&payer.pubkey()),
+                &[payer],
+                blockhash,
+            )
+        };
+        let signed = [
+            transfer(&payer, 1),
+            transfer(&payer, u64::MAX),
+            Transaction::new_signed_with_payer(
+                &[solana_instruction::Instruction::new_with_bytes(
+                    Pubkey::new_unique(),
+                    &[],
+                    vec![],
+                )],
+                Some(&payer.pubkey()),
+                &[&payer],
+                blockhash,
+            ),
+            transfer(&missing_payer, 1),
+        ];
+        let sanitize = |tx: Transaction| {
+            let staged = solana_runtime_transaction::runtime_transaction::RuntimeTransaction::<
+                SanitizedVersionedTransaction,
+            >::try_from(
+                SanitizedVersionedTransaction::try_from(VersionedTransaction::from(tx)).unwrap(),
+                MessageHash::Compute,
+                None,
+            )
+            .unwrap();
+            ReplayTransaction::try_from(
+                staged,
+                solana_message::SimpleAddressLoader::Disabled,
+                &driver.sanitize_params().reserved_account_keys,
+            )
+            .unwrap()
+        };
+        let transactions: Vec<_> = signed.iter().cloned().map(&sanitize).collect();
+        let metadata = |parent: &FrozenBank, slot| CompletedSlotVersion {
+            slot,
+            parent_slot: parent.id.slot,
+            parent_block_id: parent.id.block_id,
+            version_tag: Hash::new_unique(),
+            block_id: Hash::new_unique(),
+        };
+        let before = driver.shutdown_checkpoint(2);
+        let used = driver.store.retained_bytes();
+        let exhausted = driver
+            .store
+            .reserve_retained_bytes(crate::overlay::MAX_RETAINED_BYTES - used)
+            .unwrap();
+        let refused = driver.with_retained_parent(
+            &parent,
+            metadata(&parent, 3),
+            || -> Result<(), OverlayError> {
+                panic!("status admission capacity refusal must precede execution");
+            },
+        );
+        assert!(matches!(
+            refused,
+            Err(OverlayError::RetentionExceeded { .. })
+        ));
+        drop(exhausted);
+        assert_eq!(driver.store.retained_bytes(), used);
+        assert_eq!(driver.current_bank_id(), parent.id);
+        assert_eq!(driver.shutdown_checkpoint(2).sections, before.sections);
+        let a = driver
+            .with_retained_parent(
+                &parent,
+                metadata(&parent, 3),
+                || -> Result<(), OverlayError> {
+                    driver.prepare_slot(3, 2)?;
+                    let env = driver.slot_exec_env();
+                    for (index, tx) in transactions.iter().enumerate() {
+                        let entry = driver.execute_entry(&env, 3, std::slice::from_ref(tx))?;
+                        assert_eq!(entry.status_updates.len(), usize::from(index != 3));
+                        if index == 0 {
+                            assert_eq!(entry.status_updates[0].3, Ok(()));
+                        }
+                        if index == 1 {
+                            assert!(matches!(
+                                entry.status_updates[0].3,
+                                Err(TransactionError::InstructionError(..))
+                            ));
+                        }
+                        if index == 2 {
+                            assert_eq!(
+                                entry.status_updates[0].3,
+                                Err(TransactionError::ProgramAccountNotFound)
+                            );
+                        }
+                        driver.commit_group(3, vec![entry])?;
+                    }
+                    let duplicate =
+                        driver.execute_entry(&env, 3, std::slice::from_ref(&transactions[0]))?;
+                    assert!(duplicate.status_updates.is_empty());
+                    assert_eq!(duplicate.signature_count, 0);
+                    let status = driver.status.lock().unwrap();
+                    let id = driver.current_bank_id();
+                    let prior = status
+                        .as_ref()
+                        .unwrap()
+                        .cache
+                        .check_transaction(
+                            id,
+                            transactions[0].message_hash(),
+                            &blockhash,
+                            Err::<(), _>(TransactionError::BlockhashNotFound),
+                        )
+                        .unwrap();
+                    assert_eq!(prior, Err(TransactionError::BlockhashNotFound));
+                    drop(status);
+                    driver.finalize_slot(3, 2, Hash::new_unique(), &pool)?;
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .bank
+            .unwrap();
+        let b = driver
+            .with_retained_parent(
+                &parent,
+                metadata(&parent, 3),
+                || -> Result<(), OverlayError> {
+                    driver.prepare_slot(3, 2)?;
+                    let entry = driver.execute_entry(
+                        &driver.slot_exec_env(),
+                        3,
+                        std::slice::from_ref(&transactions[0]),
+                    )?;
+                    assert_eq!(
+                        entry.status_updates.len(),
+                        1,
+                        "same-slot sibling must not see A statuses"
+                    );
+                    driver.commit_group(3, vec![entry])?;
+                    driver.finalize_slot(3, 2, Hash::new_unique(), &pool)?;
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .bank
+            .unwrap();
+        let future_tx = sanitize(transfer(&payer, 2));
+        let child = driver
+            .with_retained_parent(&a, metadata(&a, 4), || -> Result<(), OverlayError> {
+                driver.prepare_slot(4, 3)?;
+                let env = driver.slot_exec_env();
+                let duplicate =
+                    driver.execute_entry(&env, 4, std::slice::from_ref(&transactions[1]))?;
+                assert!(
+                    duplicate.status_updates.is_empty(),
+                    "processed execution error must be duplicated too"
+                );
+                let entry = driver.execute_entry(&env, 4, std::slice::from_ref(&future_tx))?;
+                assert_eq!(entry.status_updates.len(), 1);
+                driver.commit_group(4, vec![entry])?;
+                driver.finalize_slot(4, 3, Hash::new_unique(), &pool)?;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap()
+            .bank
+            .unwrap();
+        let prior_descendant = driver.status_checkpoint_sections(&child).unwrap();
+        let original_last_blockhash = *a.state.recent_blockhashes.front().unwrap();
+        for exit in 0..5 {
+            let used = driver.store.retained_bytes();
+            let mut exhausted = None;
+            let replay = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                driver.with_frozen_parent(&parent, a.metadata, || -> Result<(), OverlayError> {
+                    driver.prepare_slot(3, 2)?;
+                    let env = driver.slot_exec_env();
+                    for (index, tx) in transactions.iter().enumerate() {
+                        let entry = driver.execute_entry(&env, 3, std::slice::from_ref(tx))?;
+                        driver.commit_group(3, vec![entry])?;
+                        if index == 0 {
+                            if exit == 1 {
+                                return Err(OverlayError::FlushFailed(
+                                    "injected partial reexecution".into(),
+                                ));
+                            }
+                            if exit == 2 {
+                                panic!("injected status replay unwind");
+                            }
+                            if exit == 3 {
+                                exhausted = Some(driver.store.reserve_retained_bytes(
+                                    crate::overlay::MAX_RETAINED_BYTES
+                                        - driver.store.retained_bytes(),
+                                )?);
+                            }
+                        }
+                    }
+                    driver.finalize_slot(
+                        3,
+                        2,
+                        if exit == 4 {
+                            Hash::new_unique()
+                        } else {
+                            original_last_blockhash
+                        },
+                        &pool,
+                    )?;
+                    Ok(())
                 })
+            }));
+            match (exit, replay) {
+                (0, Ok(Ok(Some(outcome)))) => assert_eq!(outcome.bank.unwrap().hash, a.hash),
+                (1, Ok(Err(OverlayError::FlushFailed(_))))
+                | (3, Ok(Err(OverlayError::RetentionExceeded { .. })))
+                | (2 | 4, Err(_)) => {}
+                _ => panic!("unexpected replay exit {exit}"),
+            }
+            drop(exhausted);
+            assert_eq!(
+                driver.store.retained_bytes(),
+                used,
+                "reexecution temporary charges leak at exit {exit}"
+            );
+            assert_eq!(
+                driver.status_checkpoint_sections(&child).unwrap(),
+                prior_descendant
+            );
+            let status = driver.status.lock().unwrap();
+            assert!(status.as_ref().unwrap().banks.contains_key(&b.id));
+            assert!(status.as_ref().unwrap().attempt.is_none());
+        }
+        let sections = driver.status_checkpoint_sections(&a).unwrap();
+        let blob = &sections
+            .iter()
+            .find(|(name, _)| name == STATUS_CACHE_CHECKPOINT_SECTION)
+            .unwrap()
+            .1;
+        let restored =
+            BranchStatusCache::from_checkpoint(blob, a.id, a.hash, &a.slot_history().unwrap())
+                .unwrap();
+        for (index, tx) in transactions.iter().enumerate() {
+            for key in [tx.message_hash().as_ref(), tx.signature().as_ref()] {
+                let found = restored.get_status(a.id, key, &blockhash).unwrap();
+                assert_eq!(found.is_some(), index != 3);
+                if index == 1 || index == 2 {
+                    assert!(found.unwrap().1.is_err());
+                }
+            }
+        }
+        assert!(
+            restored
+                .get_status(a.id, future_tx.message_hash().as_ref(), &blockhash)
                 .unwrap()
                 .is_none()
         );
-        *driver.branch.reward_status.lock().unwrap() = crate::rewards::RewardStatus::Inactive;
+        driver.advance_status_root(&a).unwrap();
+        let status = driver.status.lock().unwrap();
+        assert!(!status.as_ref().unwrap().banks.contains_key(&b.id));
+        assert!(
+            status
+                .as_ref()
+                .unwrap()
+                .cache
+                .get_status(child.id, future_tx.message_hash().as_ref(), &blockhash)
+                .unwrap()
+                .is_some()
+        );
+        drop(status);
+        drop(child);
+        drop(a);
+        drop(b);
         drop(parent);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_entry_duplicate_rejects_before_execution_with_one_or_many_handlers() {
+        use solana_entry::entry::Entry;
+        use solana_keypair::Keypair;
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        use solana_signer::Signer;
+        use solana_transaction::Transaction;
+        type ReplayResult = Result<Hash, Box<dyn std::error::Error + Send + Sync>>;
+
+        for handlers in [1, 4] {
+            for relaxed in [true, false] {
+                for use_nonce in [false, true] {
+                    let (mut driver, stakes, worker, dir) = stake_cache_test_driver();
+                    // Valid low-power PoH permits different entry counts. The
+                    // transaction lock feature is an explicit fixture input.
+                    driver.hashes_per_tick_enabled = false;
+                    if relaxed {
+                        let mut epoch = driver.epoch.write().unwrap();
+                        let epoch = Arc::get_mut(&mut epoch).unwrap();
+                        Arc::make_mut(&mut epoch.feature_set)
+                            .activate(&relax_intrabatch_account_locks::id(), 0);
+                        epoch.svm_feature_set = epoch.feature_set.runtime_features();
+                    }
+                    assert_eq!(driver.relax_intrabatch_locks(), relaxed);
+                    let payer = Keypair::new();
+                    let other_payer = Keypair::new();
+                    let nonce = Keypair::new();
+                    let recipient = Pubkey::new_unique();
+                    let other_recipient = Pubkey::new_unique();
+                    let mut system =
+                        AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
+                    system.set_executable(true);
+                    let balance = 50_000_000;
+                    driver
+                        .branch
+                        .capitalization
+                        .store(4 * balance, Ordering::Relaxed);
+                    driver.prepare_slot(2, 1).unwrap();
+                    driver
+                        .apply_writes(
+                            2,
+                            vec![
+                                (solana_system_program::id(), system),
+                                (
+                                    payer.pubkey(),
+                                    AccountSharedData::new(
+                                        balance,
+                                        0,
+                                        &solana_system_program::id(),
+                                    ),
+                                ),
+                                (
+                                    other_payer.pubkey(),
+                                    AccountSharedData::new(
+                                        balance,
+                                        0,
+                                        &solana_system_program::id(),
+                                    ),
+                                ),
+                                (
+                                    recipient,
+                                    AccountSharedData::new(
+                                        balance,
+                                        0,
+                                        &solana_system_program::id(),
+                                    ),
+                                ),
+                                (
+                                    other_recipient,
+                                    AccountSharedData::new(
+                                        balance,
+                                        0,
+                                        &solana_system_program::id(),
+                                    ),
+                                ),
+                            ],
+                            None,
+                        )
+                        .unwrap();
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(1)
+                        .build()
+                        .unwrap();
+                    driver
+                        .finalize_slot(2, 1, Hash::new_unique(), &pool)
+                        .unwrap();
+                    driver.promote_scratch(2).unwrap();
+                    driver.set_slot(2);
+                    let anchor = driver.pin_current_bank().unwrap();
+                    let metadata = |parent: &FrozenBank, entries: &[Entry]| {
+                        let (data, _) = Shredder::new(parent.id.slot + 1, parent.id.slot, 0, 0)
+                            .unwrap()
+                            .entries_to_merkle_shreds_for_tests(
+                                &payer,
+                                entries,
+                                true,
+                                parent.id.block_id,
+                                0,
+                                0,
+                                &ReedSolomonCache::default(),
+                                &mut ProcessShredsStats::default(),
+                            );
+                        CompletedSlotVersion {
+                            slot: parent.id.slot + 1,
+                            parent_slot: parent.id.slot,
+                            parent_block_id: parent.id.block_id,
+                            version_tag: data[0].merkle_root().unwrap(),
+                            block_id: data.last().unwrap().merkle_root().unwrap(),
+                        }
+                    };
+                    let parent = if use_nonce {
+                        let hash = *anchor.state.recent_blockhashes.front().unwrap();
+                        let create = Transaction::new_signed_with_payer(
+                            &solana_system_interface::instruction::create_nonce_account(
+                                &payer.pubkey(),
+                                &nonce.pubkey(),
+                                &payer.pubkey(),
+                                2_000_000,
+                            ),
+                            Some(&payer.pubkey()),
+                            &[&payer, &nonce],
+                            hash,
+                        );
+                        let entry = Entry::new(&hash, 1, vec![create]);
+                        let tick = Entry::new(&entry.hash, 1, vec![]);
+                        let entries = vec![entry, tick];
+                        let meta = metadata(&anchor, &entries);
+                        let mut harness =
+                            crate::feed::ReplayHarness::new(&driver, handlers).unwrap();
+                        driver
+                            .with_frozen_parent(&anchor, meta, || -> ReplayResult {
+                                Ok(harness
+                                    .replay(meta.slot, meta.parent_slot, entries, &driver)?
+                                    .computed_hash)
+                            })
+                            .unwrap()
+                            .unwrap()
+                            .bank
+                            .unwrap()
+                            .frozen_bank()
+                    } else {
+                        anchor.clone()
+                    };
+                    let parent_hash = *parent.state.recent_blockhashes.front().unwrap();
+                    let transfer = solana_system_interface::instruction::transfer(
+                        &payer.pubkey(),
+                        &recipient,
+                        1000,
+                    );
+                    let (instructions, transaction_hash) = if use_nonce {
+                        let hash = *DurableNonce::from_blockhash(
+                            anchor.state.recent_blockhashes.front().unwrap(),
+                        )
+                        .as_hash();
+                        let account = parent
+                            .accounts
+                            .get(&nonce.pubkey())
+                            .unwrap()
+                            .unwrap()
+                            .account;
+                        assert!(
+                            solana_nonce_account::verify_nonce_account(&account, &hash).is_some()
+                        );
+                        (
+                            vec![
+                                solana_system_interface::instruction::advance_nonce_account(
+                                    &nonce.pubkey(),
+                                    &payer.pubkey(),
+                                ),
+                                transfer,
+                            ],
+                            hash,
+                        )
+                    } else {
+                        (vec![transfer], parent_hash)
+                    };
+                    let tx = Transaction::new_signed_with_payer(
+                        &instructions,
+                        Some(&payer.pubkey()),
+                        &[&payer],
+                        transaction_hash,
+                    );
+                    // This disjoint earlier entry must not race the invalid one
+                    // into execution on a multi-handler dataflow schedule.
+                    let leading = Transaction::new_signed_with_payer(
+                        &[solana_system_interface::instruction::transfer(
+                            &other_payer.pubkey(),
+                            &other_recipient,
+                            77,
+                        )],
+                        Some(&other_payer.pubkey()),
+                        &[&other_payer],
+                        parent_hash,
+                    );
+                    let leading = Entry::new(&parent_hash, 1, vec![leading]);
+                    let duplicate = Entry::new(&leading.hash, 1, vec![tx.clone(), tx.clone()]);
+                    let tick = Entry::new(&duplicate.hash, 1, vec![]);
+                    let entries = vec![leading, duplicate, tick];
+                    let meta = metadata(&parent, &entries);
+                    let watched = [
+                        payer.pubkey(),
+                        other_payer.pubkey(),
+                        recipient,
+                        other_recipient,
+                        nonce.pubkey(),
+                    ];
+                    let before: Vec<_> = watched
+                        .iter()
+                        .map(|key| parent.accounts.get(key).unwrap().map(|entry| entry.account))
+                        .collect();
+                    let checkpoint = driver.shutdown_checkpoint(2);
+                    let mut harness = crate::feed::ReplayHarness::new(&driver, handlers).unwrap();
+                    let rejected = driver.with_frozen_parent(&parent, meta, || -> ReplayResult {
+                        let result = harness.replay(meta.slot, meta.parent_slot, entries, &driver);
+                        assert_eq!(
+                            result.as_ref().err().map(String::as_str),
+                            Some(TransactionError::AlreadyProcessed.to_string().as_str()),
+                            "handlers={handlers}, relaxed={relaxed}, nonce={use_nonce}"
+                        );
+                        for (key, before) in watched.iter().zip(&before) {
+                            assert_eq!(
+                                driver
+                                    .active_view(key, meta.slot)
+                                    .unwrap()
+                                    .map(|entry| entry.account),
+                                *before,
+                                "no transaction write or nonce advance may occur before rejection"
+                            );
+                        }
+                        let bankhash = lock_recover(&driver.branch.bankhash);
+                        assert_eq!(bankhash.signature_count, 0);
+                        assert_eq!(bankhash.fee_collector.deposit_and_burn(), (0, 0));
+                        drop(bankhash);
+                        Ok(result?.computed_hash)
+                    });
+                    assert_eq!(
+                        rejected.err().unwrap().to_string(),
+                        TransactionError::AlreadyProcessed.to_string()
+                    );
+                    assert_eq!(driver.shutdown_checkpoint(2).sections, checkpoint.sections);
+                    assert!(driver.active_scratch().is_none());
+                    assert_eq!(driver.store.unsealed_slots(), 1); // Only canonical fixture slot 2.
+                    assert!(
+                        !driver
+                            .status
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .banks
+                            .contains_key(&StatusBankId {
+                                slot: meta.slot,
+                                block_id: meta.block_id
+                            })
+                    );
+
+                    // The set is entry-local: identical signed input is valid on
+                    // two distinct sibling blocks with different PoH entries.
+                    if relaxed {
+                        let mut siblings = Vec::new();
+                        for hashes in [1, 2] {
+                            let entry = Entry::new(&parent_hash, hashes, vec![tx.clone()]);
+                            let tick = Entry::new(&entry.hash, 1, vec![]);
+                            let entries = vec![entry, tick];
+                            let meta = metadata(&parent, &entries);
+                            let mut harness =
+                                crate::feed::ReplayHarness::new(&driver, handlers).unwrap();
+                            let bank = driver
+                                .with_frozen_parent(&parent, meta, || -> ReplayResult {
+                                    Ok(harness
+                                        .replay(meta.slot, meta.parent_slot, entries, &driver)?
+                                        .computed_hash)
+                                })
+                                .unwrap()
+                                .unwrap()
+                                .bank
+                                .unwrap();
+                            assert_eq!(
+                                bank.accounts
+                                    .get(&payer.pubkey())
+                                    .unwrap()
+                                    .unwrap()
+                                    .account
+                                    .lamports(),
+                                before[0].as_ref().unwrap().lamports()
+                                    - 1000
+                                    - LAMPORTS_PER_SIGNATURE
+                            );
+                            assert_eq!(
+                                bank.accounts
+                                    .get(&recipient)
+                                    .unwrap()
+                                    .unwrap()
+                                    .account
+                                    .lamports(),
+                                before[2].as_ref().unwrap().lamports() + 1000
+                            );
+                            siblings.push(bank);
+                        }
+                        assert_ne!(siblings[0].id, siblings[1].id);
+                        if !use_nonce {
+                            let different = Transaction::new_signed_with_payer(
+                                &[solana_system_interface::instruction::transfer(
+                                    &payer.pubkey(),
+                                    &recipient,
+                                    2000,
+                                )],
+                                Some(&payer.pubkey()),
+                                &[&payer],
+                                parent_hash,
+                            );
+                            let entry = Entry::new(&parent_hash, 1, vec![tx.clone(), different]);
+                            let tick = Entry::new(&entry.hash, 1, vec![]);
+                            let entries = vec![entry, tick];
+                            let meta = metadata(&parent, &entries);
+                            let mut harness =
+                                crate::feed::ReplayHarness::new(&driver, handlers).unwrap();
+                            let bank = driver
+                                .with_frozen_parent(&parent, meta, || -> ReplayResult {
+                                    Ok(harness
+                                        .replay(meta.slot, meta.parent_slot, entries, &driver)?
+                                        .computed_hash)
+                                })
+                                .unwrap()
+                                .unwrap()
+                                .bank
+                                .unwrap();
+                            assert_eq!(
+                                bank.accounts
+                                    .get(&payer.pubkey())
+                                    .unwrap()
+                                    .unwrap()
+                                    .account
+                                    .lamports(),
+                                before[0].as_ref().unwrap().lamports()
+                                    - 3000
+                                    - 2 * LAMPORTS_PER_SIGNATURE,
+                                "SIMD-83 must still execute distinct messages sharing a payer"
+                            );
+                        }
+                    }
+                    drop(harness);
+                    drop(parent);
+                    drop(anchor);
+                    drop(driver);
+                    drop(stakes);
+                    worker.join().unwrap();
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entry_batch_duplicate_key_is_full_message_hash_not_signature_or_status_slice() {
+        use solana_keypair::Keypair;
+        use solana_signer::Signer;
+        use solana_transaction::{
+            Transaction,
+            sanitized::MessageHash,
+            versioned::{VersionedTransaction, sanitized::SanitizedVersionedTransaction},
+        };
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let payer = Keypair::new();
+        let transaction = Transaction::new_signed_with_payer(
+            &[solana_system_interface::instruction::transfer(
+                &payer.pubkey(),
+                &Pubkey::new_unique(),
+                1,
+            )],
+            Some(&payer.pubkey()),
+            &[&payer],
+            driver.last_blockhash().unwrap(),
+        );
+        let stage = |transaction, message_hash| {
+            solana_runtime_transaction::runtime_transaction::RuntimeTransaction::<
+                SanitizedVersionedTransaction,
+            >::try_from(
+                SanitizedVersionedTransaction::try_from(VersionedTransaction::from(transaction))
+                    .unwrap(),
+                message_hash,
+                None,
+            )
+            .unwrap()
+        };
+        let mut other_signature = transaction.clone();
+        other_signature.signatures[0] = solana_signature::Signature::from([7; 64]);
+        let first = stage(transaction.clone(), MessageHash::Compute);
+        let second = stage(other_signature, MessageHash::Compute);
+        assert_eq!(first.message_hash(), second.message_hash());
+        assert_eq!(
+            driver.check_entry_batch(&[first, second]),
+            Err(TransactionError::AlreadyProcessed)
+        );
+
+        // Supplied metadata hashes make the otherwise impractical truncated-key
+        // collision explicit. Batch locking uses all 32 bytes, not cache slices.
+        let first_hash = Hash::new_from_array([21; 32]);
+        let mut second_hash = first_hash.to_bytes();
+        second_hash[31] ^= 1;
+        let first = stage(transaction.clone(), MessageHash::Precomputed(first_hash));
+        let second = stage(
+            transaction,
+            MessageHash::Precomputed(Hash::new_from_array(second_hash)),
+        );
+        assert!(
+            driver
+                .check_entry_batch(std::slice::from_ref(&first))
+                .is_ok()
+        );
+        assert!(
+            driver
+                .check_entry_batch(std::slice::from_ref(&first))
+                .is_ok(),
+            "no cross-entry reservation"
+        );
+        assert!(driver.check_entry_batch(&[first, second]).is_ok());
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_historical_parent_survives_untouched_cache_mutations_and_multiple_flushes() {
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let voter = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let untouched = Pubkey::new_unique();
+        let inherited = Pubkey::new_unique();
+        driver.prepare_slot(2, 1).unwrap();
+        driver
+            .apply_writes(
+                2,
+                vec![
+                    (voter, retained_test_vote(voter)),
+                    (other, retained_test_vote(other)),
+                    (untouched, test_stake_account(voter)),
+                ],
+                None,
+            )
+            .unwrap();
+        let hash = driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+        let metadata = driver.completed_metadata();
+        driver.note_canonical_block(metadata, hash);
+        let anchor = driver.retained_canonical_parent().unwrap().unwrap();
+        let budget_before = driver.store.retained_bytes();
+        let budget = driver
+            .store
+            .reserve_retained_bytes(crate::overlay::MAX_RETAINED_BYTES - budget_before - 1500)
+            .unwrap();
+        let exhausted = driver.store.retained_bytes();
+        assert!(matches!(
+            cache.try_check_and_store(&untouched, &test_stake_account(other), None, false),
+            Err(OverlayError::RetentionExceeded { .. })
+        ));
+        assert_eq!(
+            driver.store.retained_bytes(),
+            exhausted,
+            "partial historical reservations must roll back"
+        );
+        assert_eq!(
+            cache.stake_account(&untouched),
+            Some(test_stake_account(voter))
+        );
+        drop(budget);
+        assert_eq!(driver.store.retained_bytes(), budget_before);
+        let a_meta = CompletedSlotVersion {
+            slot: 4,
+            parent_slot: 2,
+            parent_block_id: metadata.block_id,
+            block_id: Hash::new_unique(),
+            version_tag: Hash::new_unique(),
+        };
+        let a = driver
+            .with_retained_parent(&anchor, a_meta, || -> Result<(), OverlayError> {
+                driver.prepare_slot(4, 2)?;
+                driver.apply_writes(4, vec![(inherited, test_stake_account(other))], None)?;
+                driver.finalize_slot(4, 2, Hash::new_unique(), &pool)?;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap()
+            .bank
+            .unwrap();
+        let child_meta = CompletedSlotVersion {
+            slot: 6,
+            parent_slot: 4,
+            parent_block_id: a_meta.block_id,
+            block_id: Hash::new_unique(),
+            version_tag: Hash::new_unique(),
+        };
+        let child_hash = Hash::new_unique();
+        let execute_child = || {
+            driver
+                .with_retained_parent(&a, child_meta, || -> Result<_, OverlayError> {
+                    assert_eq!(
+                        cache.stake_account(&untouched),
+                        Some(test_stake_account(voter))
+                    );
+                    assert_eq!(
+                        cache.delegated_stakes(),
+                        HashMap::from([(voter, 42), (other, 42)])
+                    );
+                    driver.prepare_slot(6, 4)?;
+                    driver.apply_writes(6, vec![(untouched, test_stake_account(other))], None)?;
+                    let hash = driver.finalize_slot(6, 4, child_hash, &pool)?;
+                    Ok((
+                        hash,
+                        cache.vote_accounts(),
+                        cache.stake_accounts(),
+                        cache.delegated_stakes(),
+                    ))
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let straight_line = execute_child();
+        driver.set_applied_root(2);
+        driver.seal_slot(2).unwrap();
+        driver.store.drain_for_fatal_evidence().unwrap();
+        for (slot, parent) in [(3, 2), (5, 3)] {
+            driver.prepare_slot(slot, parent).unwrap();
+            if slot == 3 {
+                driver
+                    .apply_writes(slot, vec![(untouched, test_stake_account(other))], None)
+                    .unwrap();
+            } else {
+                // Successful cache updates include a removal before the final
+                // unrelated-owner image. Promotion cannot reconstruct this.
+                let system = AccountSharedData::new(1, 0, &solana_system_program::id());
+                driver
+                    .commit_group(
+                        slot,
+                        vec![EntryExec {
+                            status_bank: None,
+                            status_updates: Vec::new(),
+                            writes: vec![(untouched, system.clone()), (voter, system.clone())],
+                            initial_states: [untouched, voter]
+                                .into_iter()
+                                .map(|key| {
+                                    (
+                                        key,
+                                        driver
+                                            .active_view(&key, slot)
+                                            .unwrap()
+                                            .map(|entry| entry.account),
+                                    )
+                                })
+                                .collect(),
+                            signature_count: 0,
+                            fee: FeeDetails::new(0, 0),
+                            successful_tx_indices: vec![0, 1],
+                            program_updates: Vec::new(),
+                            stake_cache_updates: vec![
+                                (
+                                    untouched,
+                                    AccountSharedData::new(0, 0, &solana_sdk_ids::stake::id()),
+                                ),
+                                (untouched, system.clone()),
+                                (
+                                    voter,
+                                    AccountSharedData::new(0, 0, &solana_vote_program::id()),
+                                ),
+                                (voter, system),
+                            ],
+                            check_ns: 0,
+                            svm_ns: 0,
+                            load_ns: 0,
+                            load_count: 0,
+                            collect_ns: 0,
+                        }],
+                    )
+                    .unwrap();
+            }
+            driver
+                .finalize_slot(slot, parent, Hash::new_unique(), &pool)
+                .unwrap();
+            driver.promote_scratch(slot).unwrap();
+            driver.set_slot(slot);
+            driver.set_applied_root(slot);
+            driver.seal_slot(slot).unwrap();
+            driver.store.drain_for_fatal_evidence().unwrap();
+        }
+        assert!(!a.accounts.anchor.is_current());
+        assert!(cache.stake_account(&untouched).is_none());
+        assert!(!cache.vote_accounts().contains_key(&voter));
+        let mut forks = crate::observer::ObserverForks::new();
+        forks.set_canonical(anchor.clone());
+        let current = driver.completed_metadata();
+        driver.note_canonical_block(current, driver.chain_head().1);
+        let current_bank = driver.retained_canonical_parent().unwrap().unwrap();
+        assert!(forks.admit_validated(current, &driver.store).unwrap());
+        assert!(forks.mark_frozen(current_bank.clone()));
+        forks
+            .advance_canonical(current_bank.clone(), &driver.store)
+            .unwrap();
+        let current_child = CompletedSlotVersion {
+            slot: 7,
+            parent_slot: 5,
+            parent_block_id: current.block_id,
+            block_id: Hash::new_unique(),
+            version_tag: Hash::new_unique(),
+        };
+        assert!(Arc::ptr_eq(
+            &forks.exact_parent(&current_child).unwrap().unwrap(),
+            &current_bank
+        ));
+        drop(current_bank);
+        assert!(Arc::ptr_eq(
+            &forks.exact_parent(&a_meta).unwrap().unwrap(),
+            &anchor
+        ));
+        let before = driver.shutdown_checkpoint(5);
+        let usage = driver.store.retained_bytes();
+        let historical = execute_child();
+        assert_eq!(historical.outcome, straight_line.outcome);
+        for key in [
+            voter,
+            other,
+            untouched,
+            inherited,
+            sysvar::clock::id(),
+            sysvar::epoch_rewards::id(),
+        ] {
+            let account = |bank: &RetainedExecution| {
+                bank.accounts
+                    .get(&key)
+                    .unwrap()
+                    .map(|entry| (entry.slot, entry.account))
+            };
+            assert_eq!(
+                account(historical.bank.as_ref().unwrap()),
+                account(straight_line.bank.as_ref().unwrap())
+            );
+        }
+        drop(historical);
+        assert_eq!(driver.store.retained_bytes(), usage);
+        let after = driver.shutdown_checkpoint(5);
+        assert_eq!(before.lt_hash, after.lt_hash);
+        assert_eq!(before.sections, after.sections);
+        assert_eq!(before.bank_hashes, after.bank_hashes);
+        assert!(cache.stake_account(&untouched).is_none());
+        drop(straight_line);
+        drop(forks);
+        drop(a);
+        drop(anchor);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_competing_epoch_contexts_rewards_and_environments_are_isolated() {
+        let (mut driver, cache, worker, dir) = stake_cache_test_driver();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let voter = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let stake = Pubkey::new_unique();
+        let source = Arc::new(TestEpochSource {
+            catalog: driver.epoch_stake_catalog(),
+            vote_pubkey: voter,
+            published: AtomicBool::new(false),
+        });
+        driver.set_epoch_source(source.clone());
+        driver
+            .branch
+            .capitalization
+            .store(1_000_000_000_000_000, Ordering::Relaxed);
+        driver.prepare_slot(2, 1).unwrap();
+        driver
+            .apply_writes(
+                2,
+                vec![
+                    (voter, retained_test_vote(voter)),
+                    (other, retained_test_vote(other)),
+                    (stake, test_stake_account(voter)),
+                ],
+                None,
+            )
+            .unwrap();
+        let hash = driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+        let metadata = driver.completed_metadata();
+        driver.note_canonical_block(metadata, hash);
+        let anchor = driver.retained_canonical_parent().unwrap().unwrap();
+        let child_meta = |parent: &RetainedExecution, slot| CompletedSlotVersion {
+            slot,
+            parent_slot: parent.metadata.slot,
+            parent_block_id: parent.metadata.block_id,
+            block_id: Hash::new_unique(),
+            version_tag: Hash::new_unique(),
+        };
+        let gate = agave_feature_set::enable_get_epoch_stake_syscall::id();
+        let rent_gate = agave_feature_set::set_lamports_per_byte_to_6333::id();
+        let pending = AccountSharedData::new(
+            1_000_000,
+            solana_feature_gate_interface::state::Feature::size_of(),
+            &solana_sdk_ids::feature::id(),
+        );
+        let freeze =
+            |parent: &RetainedExecution, metadata: CompletedSlotVersion, writes: Vec<_>| {
+                driver
+                    .with_retained_parent(parent, metadata, || -> Result<(), OverlayError> {
+                        driver.prepare_slot(metadata.slot, metadata.parent_slot)?;
+                        driver.apply_writes(metadata.slot, writes, None)?;
+                        driver.finalize_slot(
+                            metadata.slot,
+                            metadata.parent_slot,
+                            Hash::new_unique(),
+                            &pool,
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap()
+                    .unwrap()
+                    .bank
+                    .unwrap()
+            };
+        let a15 = freeze(
+            &anchor,
+            child_meta(&anchor, 15),
+            vec![
+                (gate, pending.clone()),
+                (rent_gate, pending.clone()),
+                (agave_feature_set::reduce_slot_time_to_350ms::id(), pending),
+            ],
+        );
+        let b15 = freeze(
+            &anchor,
+            child_meta(&anchor, 15),
+            vec![
+                (stake, test_stake_account(other)),
+                (Pubkey::new_unique(), test_stake_account(other)),
+            ],
+        );
+        let a31 = freeze(&a15, child_meta(&a15, 31), vec![]);
+        let b31 = freeze(&b15, child_meta(&b15, 31), vec![]);
+        assert_ne!(
+            **a31.state.upcoming_environment.1.as_ref().unwrap(),
+            **b31.state.upcoming_environment.1.as_ref().unwrap(),
+            "next-epoch deployment environments must use branch feature accounts"
+        );
+        let before = driver.shutdown_checkpoint(2);
+        let a32 = freeze(&a31, child_meta(&a31, 32), vec![]);
+        let b32 = freeze(&b31, child_meta(&b31, 32), vec![]);
+        assert_eq!(a32.state.epoch.epoch, 1);
+        assert_eq!(b32.state.epoch.epoch, 1);
+        assert_eq!(
+            a32.state.epoch.svm_stakes.stakes().as_ref(),
+            &HashMap::from([(voter, 42)])
+        );
+        assert_eq!(
+            b32.state.epoch.svm_stakes.stakes().as_ref(),
+            &HashMap::from([(other, 84)])
+        );
+        assert!(a32.state.epoch.feature_set.is_active(&gate));
+        assert!(!b32.state.epoch.feature_set.is_active(&gate));
+        assert_ne!(a32.state.epoch.rent, b32.state.epoch.rent);
+        let effective_slot = driver.epoch_schedule.get_first_slot_in_epoch(2);
+        assert_eq!(
+            a32.state
+                .epoch
+                .slot_params
+                .params_at_slot(effective_slot)
+                .ns_per_slot(),
+            350_000_000
+        );
+        assert_eq!(
+            b32.state
+                .epoch
+                .slot_params
+                .params_at_slot(effective_slot)
+                .ns_per_slot(),
+            400_000_000
+        );
+        assert_eq!(driver.epoch_ctx().epoch, 0);
+        assert_eq!(cache.epoch(), 0);
+        assert!(!source.published.load(Ordering::Relaxed));
+        assert!(source.catalog.get(2).is_none());
+        assert!(driver.store.get(&gate).unwrap().is_none());
+        assert_eq!(driver.shutdown_checkpoint(2).sections, before.sections);
+        let rewards::RewardStatus::Active(a_rewards) = &a32.state.rewards else {
+            panic!("boundary plan missing")
+        };
+        let rewards::RewardStatus::Active(b_rewards) = &b32.state.rewards else {
+            panic!("boundary plan missing")
+        };
+        assert!(!Arc::ptr_eq(&a_rewards.plan, &b_rewards.plan));
+        let original_progress = (a_rewards.distributed_rewards, b_rewards.distributed_rewards);
+        assert!(!a_rewards.all_stake_rewards.is_empty());
+        assert!(a_rewards.all_stake_rewards[0].stake_reward > 0);
+        let distribute = |parent: &RetainedExecution, blockhash| {
+            driver
+                .with_retained_parent(
+                    parent,
+                    child_meta(parent, 33),
+                    || -> Result<_, OverlayError> {
+                        let rewards::RewardStatus::Active(current) =
+                            driver.branch.reward_status.lock().unwrap().clone()
+                        else {
+                            panic!("inherited rewards missing")
+                        };
+                        let rewards::RewardStatus::Active(inherited) = &parent.state.rewards else {
+                            unreachable!()
+                        };
+                        assert!(Arc::ptr_eq(&current.plan, &inherited.plan));
+                        driver.prepare_slot(33, 32)?;
+                        assert!(matches!(
+                            *driver.branch.reward_status.lock().unwrap(),
+                            rewards::RewardStatus::Inactive
+                        ));
+                        let hash = driver.finalize_slot(33, 32, blockhash, &pool)?;
+                        Ok((
+                            hash,
+                            cache.stake_account(&stake).unwrap(),
+                            driver.capitalization(),
+                        ))
+                    },
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let last = Hash::new_unique();
+        let expected_a = distribute(&a32, last);
+        let expected_b = distribute(&b32, last);
+        assert_ne!(expected_a.outcome, expected_b.outcome);
+        // Canonical RAM advances through the boundary on yet another path. Old
+        // epoch and reward inputs must survive both canonical activation and I/O.
+        driver.set_applied_root(2);
+        driver.seal_slot(2).unwrap();
+        assert!(driver.advance_epoch(32).unwrap());
+        driver.prepare_slot(32, 2).unwrap();
+        let rooted_hash = driver
+            .finalize_slot(32, 2, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(32).unwrap();
+        driver.set_slot(32);
+        driver.note_canonical_block(driver.completed_metadata(), rooted_hash);
+        let root_bank = driver.retained_canonical_parent().unwrap().unwrap();
+        assert!(
+            driver
+                .publish_retained_root_epoch_artifacts(&root_bank, (32, rooted_hash))
+                .is_err()
+        );
+        assert!(
+            driver
+                .publish_rooted_epoch_artifacts(32, rooted_hash)
+                .is_err()
+        );
+        assert!(!source.published.load(Ordering::Relaxed));
+        driver.set_applied_root(32);
+        driver
+            .publish_rooted_epoch_artifacts(32, rooted_hash)
+            .unwrap();
+        assert!(source.published.load(Ordering::Relaxed));
+        driver
+            .publish_retained_root_epoch_artifacts(&root_bank, (32, rooted_hash))
+            .unwrap();
+        {
+            let processor = driver.processor.read().unwrap();
+            let mut preparation = processor.epoch_boundary_preparation.write().unwrap();
+            preparation.upcoming_epoch = 1;
+            preparation.upcoming_environment = Some(root_bank.state.runtime_environment.clone());
+        }
+        driver.fork_graph.write().unwrap().set_root(32);
+        driver.reroot_program_cache_at(&root_bank);
+        assert!(
+            driver
+                .processor
+                .read()
+                .unwrap()
+                .epoch_boundary_preparation
+                .read()
+                .unwrap()
+                .upcoming_environment
+                .is_none()
+        );
+        assert!(
+            a32.state.upcoming_environment.1.is_some(),
+            "root pruning must not mutate retained branch preparation"
+        );
+        assert!(
+            driver
+                .publish_retained_root_epoch_artifacts(&b32, (32, rooted_hash))
+                .is_err()
+        );
+        assert!(
+            driver
+                .publish_rooted_epoch_artifacts(32, Hash::new_unique())
+                .is_err()
+        );
+        driver.seal_slot(32).unwrap();
+        driver.store.drain_for_fatal_evidence().unwrap();
+        let canonical = driver.shutdown_checkpoint(32);
+        assert_eq!(distribute(&a32, last).outcome, expected_a.outcome);
+        assert_eq!(distribute(&b32, last).outcome, expected_b.outcome);
+        assert_eq!(driver.shutdown_checkpoint(32).sections, canonical.sections);
+        for exit in 0..3 {
+            let usage = driver.store.retained_bytes();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                driver.with_retained_parent(
+                    &a32,
+                    child_meta(&a32, 33),
+                    || -> Result<(), OverlayError> {
+                        let exhaustion = (exit == 2).then(|| {
+                            driver
+                                .store
+                                .reserve_retained_bytes(
+                                    crate::overlay::MAX_RETAINED_BYTES
+                                        - driver.store.retained_bytes(),
+                                )
+                                .unwrap()
+                        });
+                        driver.prepare_slot(33, 32)?;
+                        drop(exhaustion);
+                        if exit == 1 {
+                            panic!("reward progress unwind");
+                        }
+                        Err(OverlayError::FlushFailed(
+                            "injected post-reward error".into(),
+                        ))
+                    },
+                )
+            }));
+            assert!(matches!(result, Err(_) | Ok(Err(_))));
+            assert_eq!(driver.store.retained_bytes(), usage);
+            assert_eq!(driver.shutdown_checkpoint(32).sections, canonical.sections);
+            assert_eq!(driver.shutdown_checkpoint(32).lt_hash, canonical.lt_hash);
+            assert_eq!(cache.epoch(), 1);
+            assert_eq!(
+                (a_rewards.distributed_rewards, b_rewards.distributed_rewards),
+                original_progress
+            );
+        }
+        drop(expected_a);
+        drop(expected_b);
+        drop(root_bank);
+        drop(a32);
+        drop(b32);
+        drop(a31);
+        drop(b31);
+        drop(a15);
+        drop(b15);
+        drop(anchor);
         drop(driver);
         drop(cache);
         worker.join().unwrap();
@@ -7242,9 +10062,10 @@ mod tests {
         assert!(driver.advance_epoch(boundary_slot).unwrap());
         assert_eq!(cache.epoch(), new_epoch);
         assert!(cache.history().get(old_epoch).is_some());
-        assert!(catalog.get(target_epoch).is_some());
+        assert!(driver.epoch_ctx().frozen_epochs.contains_key(&target_epoch));
         if target_epoch != new_epoch {
-            assert!(source.published.load(Ordering::Relaxed));
+            assert!(!source.published.load(Ordering::Relaxed));
+            assert!(catalog.get(target_epoch).is_none());
         }
         assert_eq!(driver.epoch_beyond_support(boundary_slot), None);
         driver
@@ -7444,6 +10265,7 @@ mod tests {
                 &recent,
                 0,
                 &sysvar,
+                &[0],
             )
             .is_ok()
         );
@@ -7455,6 +10277,7 @@ mod tests {
                 &recent,
                 0,
                 &sysvar,
+                &[0],
             )
             .is_err()
         );
@@ -7466,6 +10289,7 @@ mod tests {
                 &recent,
                 0,
                 &sysvar,
+                &[0],
             )
             .is_err()
         );
@@ -7477,6 +10301,7 @@ mod tests {
                 &recent,
                 0,
                 &sysvar,
+                &[0],
             )
             .is_err()
         );
@@ -7489,6 +10314,7 @@ mod tests {
                 &empty_recent,
                 0,
                 &sysvar,
+                &[0],
             )
             .is_err()
         );
@@ -7501,6 +10327,48 @@ mod tests {
             validate_test_window(1_000_000, &hashes, &hashes[..MAX_RECENT_BLOCKHASHES]).is_ok()
         );
         assert!(validate_test_window(u64::MAX, &hashes, &hashes[..MAX_RECENT_BLOCKHASHES]).is_ok());
+    }
+
+    #[test]
+    fn resume_validates_explicit_sparse_queue_ages_without_inventing_registration_ages() {
+        let hashes = test_hashes(4);
+        let bank_hashes =
+            bincode::serialize(&HashMap::from([(TEST_RESUME_SLOT, Hash::new_unique())])).unwrap();
+        let recent = bincode::serialize(&VecDeque::from(hashes[..3].to_vec())).unwrap();
+        let lt = vec![0; LtHash::NUM_ELEMENTS * 2];
+        let sysvar = test_recent_blockhashes_sysvar(&hashes);
+        assert!(
+            validate_resume_checkpoint_blobs(
+                TEST_RESUME_SLOT,
+                &lt,
+                &bank_hashes,
+                &recent,
+                200,
+                &sysvar,
+                &[0, 2, 150]
+            )
+            .is_ok()
+        );
+        for invalid in [
+            vec![],
+            vec![0, 2],
+            vec![0, 2, 151],
+            vec![0, 2, 2],
+            vec![1, 2, 150],
+        ] {
+            assert!(
+                validate_resume_checkpoint_blobs(
+                    TEST_RESUME_SLOT,
+                    &lt,
+                    &bank_hashes,
+                    &recent,
+                    200,
+                    &sysvar,
+                    &invalid
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -7560,6 +10428,7 @@ mod tests {
                 &recent,
                 1_000_000,
                 &truncated,
+                &(0..=MAX_PROCESSING_AGE as u64).collect::<Vec<_>>(),
             )
             .is_err()
         );
@@ -7574,6 +10443,7 @@ mod tests {
                 &recent,
                 1_000_000,
                 &excessive_count,
+                &(0..=MAX_PROCESSING_AGE as u64).collect::<Vec<_>>(),
             )
             .is_err()
         );
@@ -7591,6 +10461,7 @@ mod tests {
                 &early_recent,
                 1,
                 &nonzero_padding,
+                &[0, 1],
             )
             .is_err()
         );
@@ -7668,6 +10539,8 @@ mod tests {
                     .commit_group(
                         2,
                         vec![EntryExec {
+                            status_bank: None,
+                            status_updates: Vec::new(),
                             writes: vec![(voter, system.clone())],
                             initial_states: HashMap::from([(voter, Some(parent_vote.clone()))]),
                             signature_count: 0,
@@ -7766,6 +10639,8 @@ mod tests {
             .commit_group(
                 1,
                 vec![EntryExec {
+                    status_bank: None,
+                    status_updates: Vec::new(),
                     writes: vec![(rollback_pubkey, test_stake_account(Pubkey::new_unique()))],
                     initial_states: HashMap::from([(rollback_pubkey, None)]),
                     signature_count: 0,

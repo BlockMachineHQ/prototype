@@ -10,7 +10,7 @@
 //! activate at epoch boundaries, so this is built once at construction and is
 //! constant for an intra-epoch replay.
 
-use agave_feature_set::{FEATURE_NAMES, FeatureSet};
+use agave_feature_set::FeatureSet;
 use solana_clock::Slot;
 use solana_feature_gate_interface::state::from_account as feature_from_account;
 use solana_pubkey::Pubkey;
@@ -47,14 +47,30 @@ pub fn active_feature_set_with_pending(
     slot: Slot,
     include_pending: bool,
 ) -> (FeatureSet, Vec<Pubkey>) {
-    let mut feature_set = FeatureSet::default();
+    active_feature_set_from(|key| store.get(key), slot, include_pending)
+}
+
+pub(crate) fn active_feature_set_from(
+    load: impl Fn(&Pubkey) -> bm_store::Result<Option<crate::overlay::OverlayAccount>>,
+    slot: Slot,
+    include_pending: bool,
+) -> (FeatureSet, Vec<Pubkey>) {
+    compute_feature_set_from(&FeatureSet::default(), load, slot, include_pending)
+}
+
+pub(crate) fn compute_feature_set_from(
+    parent: &FeatureSet,
+    load: impl Fn(&Pubkey) -> bm_store::Result<Option<crate::overlay::OverlayAccount>>,
+    slot: Slot,
+    include_pending: bool,
+) -> (FeatureSet, Vec<Pubkey>) {
+    let mut feature_set = parent.clone();
     let mut pending = Vec::new();
-    for feature_id in FEATURE_NAMES.keys() {
+    for feature_id in parent.inactive() {
         // A StoreError reading a feature gate is FATAL — a masked error would
         // drop a landed feature and reconstruct the wrong FeatureSet, diverging
         // execution. A genuinely absent gate account is skipped (not activated).
-        let account = store
-            .get(feature_id)
+        let account = load(feature_id)
             .unwrap_or_else(|e| panic!("fatal store error reading feature gate {feature_id}: {e}"));
         let Some(account) = account else {
             continue;
@@ -189,6 +205,24 @@ pub fn inflation_after_activations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_active_features_are_not_reloaded_from_branch_accounts() {
+        let id = agave_feature_set::enable_get_epoch_stake_syscall::id();
+        let mut parent = FeatureSet::default();
+        parent.activate(&id, 7);
+        let (child, pending) = compute_feature_set_from(
+            &parent,
+            |key| {
+                assert_ne!(*key, id, "pinned Bank only reads inactive feature gates");
+                Ok(None)
+            },
+            32,
+            true,
+        );
+        assert_eq!(child.activated_slot(&id), Some(7));
+        assert!(pending.is_empty());
+    }
 
     /// Every BUILTINS/STATELESS_BUILTINS transition (enable or migration) is
     /// handled generically by the driver's boundary loops, and every 4.1.2

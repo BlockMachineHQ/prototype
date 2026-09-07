@@ -1,0 +1,2 @@
+# A blank unified-diff context line is a significant single space.
+ops/observer/*.patch whitespace=-blank-at-eol

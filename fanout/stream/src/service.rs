@@ -2,15 +2,15 @@
 //!
 //! Slot subscriptions stream bridge hub events; account subscriptions stream
 //! the net per-slot account-update batches from the bridge's accounts hub;
-//! unary queries read the bridge's lock-free view. Everything else is refused
+//! unary queries pin an immutable commitment bank. Everything else is refused
 //! until bm has a data source for it. Phase mapping from bm-neutral bridge
 //! vocabulary:
 //!
 //! | bridge phase | Yellowstone status | meaning |
 //! |---|---|---|
 //! | `WindowComplete` | `SLOT_COMPLETED` | shred window completed the slot |
-//! | `Committed` | `SLOT_PROCESSED` | bm replayed and advanced its frontier |
-//! | `ConfirmedGate` | `SLOT_CONFIRMED` | bm's transitional 52% gate — not Solana `confirmed` |
+//! | `Processed` | `SLOT_PROCESSED` | actual selected bank changed |
+//! | `Committed` / `ConfirmedGate` | not forwarded | local latch lifecycle only |
 //! | `Confirmed` | `SLOT_CONFIRMED` | cluster exact-hash >2/3 optimistic confirmation |
 //! | `Rooted` | `SLOT_FINALIZED` | slot became bm's root |
 //!
@@ -20,8 +20,7 @@
 //! accepted but not applied (subscription streams are not
 //! commitment-filtered; the unary methods resolve `confirmed`/`finalized` to
 //! the cluster commitments), `interslot_updates` selects all-phases vs
-//! confirmed/rooted-only, and `IsBlockhashValid` ignores its `commitment`
-//! field.
+//! confirmed/rooted-only. All unary state queries apply commitment.
 //!
 //! Account-subscription deviations: updates are the slot's NET post-state per
 //! changed account (not per-transaction post-states), carry no
@@ -34,7 +33,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bm_bridge::{Bridge, BridgeEvent, RecvTimeoutError, SlotPhase, Subscription};
+use bm_bridge::{
+    BankSnapshot, Bridge, BridgeEvent, Commitment, RecvTimeoutError, SlotPhase, Subscription,
+};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -86,41 +87,22 @@ impl GeyserService {
         }
     }
 
-    /// Resolve a `CommitmentLevel` to the view's slot for it. Unspecified
-    /// commitment means `PROCESSED` (the Tower-votable bank; the committed
-    /// frontier until the tower's first selection).
-    fn slot_for(&self, commitment: Option<i32>) -> Result<u64, Status> {
+    /// Preserve the shipped PROCESSED default, but never guess a missing bank.
+    fn bank_for(&self, commitment: Option<i32>) -> Result<Arc<BankSnapshot>, Status> {
         let level = match commitment {
             None => CommitmentLevel::Processed,
             Some(raw) => CommitmentLevel::try_from(raw)
                 .map_err(|_| Status::invalid_argument(format!("unknown commitment level {raw}")))?,
         };
-        Ok(match level {
-            // agave `processed` semantics: the Tower-votable bank (0 until
-            // the tower's first selection — the committed frontier).
-            CommitmentLevel::Processed => {
-                let processed = self.bridge.view.processed_slot();
-                if processed > 0 {
-                    processed
-                } else {
-                    self.bridge.view.committed_slot()
-                }
-            }
-            // agave `confirmed` semantics: the cluster optimistically
-            // confirmed tip (exact-(slot, hash) >2/3 votes), not bm's local
-            // 52% gate.
-            CommitmentLevel::Confirmed => self.bridge.view.cluster_confirmed_slot(),
-            // agave `finalized` semantics: the applied supermajority root
-            // (durable).
-            CommitmentLevel::Finalized => {
-                let root = self.bridge.view.root_slot();
-                if root > 0 {
-                    root
-                } else {
-                    self.bridge.view.cluster_finalized_slot()
-                }
-            }
-        })
+        let level = match level {
+            CommitmentLevel::Processed => Commitment::Processed,
+            CommitmentLevel::Confirmed => Commitment::Confirmed,
+            CommitmentLevel::Finalized => Commitment::Finalized,
+        };
+        self.bridge
+            .pin_bank(level)
+            .map(|selection| selection.bank)
+            .map_err(|error| Status::unavailable(error.to_string()))
     }
 }
 
@@ -131,7 +113,7 @@ struct FilterPlan {
     /// filter matches every slot update).
     slot_names: Vec<String>,
     /// `interslot_updates`: forward every observed phase instead of only
-    /// confirmed (gate or cluster) / rooted.
+    /// cluster-confirmed / rooted.
     interslot: bool,
     /// Compiled account filters (name + matcher).
     accounts: Vec<AccountFilter>,
@@ -203,24 +185,19 @@ fn validate(request: &SubscribeRequest) -> Result<FilterPlan, Status> {
     Ok(plan)
 }
 
-fn phase_status(phase: SlotPhase) -> SlotStatus {
+fn phase_status(phase: SlotPhase) -> Option<SlotStatus> {
     match phase {
-        SlotPhase::WindowComplete => SlotStatus::SlotCompleted,
-        SlotPhase::Committed => SlotStatus::SlotProcessed,
-        // Both the transitional 52% gate phase and the exact-hash >2/3
-        // cluster confirmation map to `SlotConfirmed`; the gate phase is
-        // removed when the observer-bank runtime replaces the latch.
-        SlotPhase::ConfirmedGate | SlotPhase::Confirmed => SlotStatus::SlotConfirmed,
-        SlotPhase::Rooted => SlotStatus::SlotFinalized,
+        SlotPhase::WindowComplete => Some(SlotStatus::SlotCompleted),
+        SlotPhase::Processed => Some(SlotStatus::SlotProcessed),
+        SlotPhase::Committed | SlotPhase::ConfirmedGate => None,
+        SlotPhase::Confirmed => Some(SlotStatus::SlotConfirmed),
+        SlotPhase::Rooted => Some(SlotStatus::SlotFinalized),
     }
 }
 
 fn phase_forwarded(phase: SlotPhase, interslot: bool) -> bool {
-    interslot
-        || matches!(
-            phase,
-            SlotPhase::ConfirmedGate | SlotPhase::Confirmed | SlotPhase::Rooted
-        )
+    phase_status(phase).is_some()
+        && (interslot || matches!(phase, SlotPhase::Confirmed | SlotPhase::Rooted))
 }
 
 fn now_timestamp() -> prost_types::Timestamp {
@@ -259,7 +236,7 @@ fn forward_slot_events(
                     update_oneof: Some(UpdateOneof::Slot(SubscribeUpdateSlot {
                         slot: event.slot,
                         parent: event.parent,
-                        status: phase_status(event.phase) as i32,
+                        status: phase_status(event.phase).expect("forwarded phase") as i32,
                         dead_error: None,
                     })),
                 };
@@ -423,15 +400,12 @@ impl Geyser for GeyserService {
 
     async fn get_latest_blockhash(
         &self,
-        _request: Request<crate::proto::geyser::GetLatestBlockhashRequest>,
+        request: Request<crate::proto::geyser::GetLatestBlockhashRequest>,
     ) -> Result<Response<GetLatestBlockhashResponse>, Status> {
-        let entry = self
-            .bridge
-            .view
-            .latest_blockhash()
-            .ok_or_else(|| Status::not_found("no blockhash observed yet"))?;
+        let bank = self.bank_for(request.into_inner().commitment)?;
+        let entry = bank.latest_blockhash();
         Ok(Response::new(GetLatestBlockhashResponse {
-            slot: entry.slot,
+            slot: bank.slot(),
             blockhash: bs58::encode(entry.hash).into_string(),
             last_valid_block_height: entry.last_valid_block_height,
         }))
@@ -439,10 +413,11 @@ impl Geyser for GeyserService {
 
     async fn get_block_height(
         &self,
-        _request: Request<crate::proto::geyser::GetBlockHeightRequest>,
+        request: Request<crate::proto::geyser::GetBlockHeightRequest>,
     ) -> Result<Response<GetBlockHeightResponse>, Status> {
+        let bank = self.bank_for(request.into_inner().commitment)?;
         Ok(Response::new(GetBlockHeightResponse {
-            block_height: self.bridge.view.block_height(),
+            block_height: bank.block_height(),
         }))
     }
 
@@ -450,7 +425,7 @@ impl Geyser for GeyserService {
         &self,
         request: Request<crate::proto::geyser::GetSlotRequest>,
     ) -> Result<Response<GetSlotResponse>, Status> {
-        let slot = self.slot_for(request.into_inner().commitment)?;
+        let slot = self.bank_for(request.into_inner().commitment)?.slot();
         Ok(Response::new(GetSlotResponse { slot }))
     }
 
@@ -467,13 +442,9 @@ impl Geyser for GeyserService {
         let hash: [u8; 32] = decoded
             .try_into()
             .map_err(|_| Status::invalid_argument("blockhash must decode to 32 bytes"))?;
-        // The commitment field is not applied: the view's ring is the only
-        // blockhash source and spans every level bm tracks.
-        let checked_at = self.bridge.view.committed_slot();
-        let valid =
-            self.bridge.view.find_blockhash(&hash).is_some_and(|entry| {
-                self.bridge.view.block_height() <= entry.last_valid_block_height
-            });
+        let bank = self.bank_for(request.commitment)?;
+        let checked_at = bank.slot();
+        let valid = bank.is_blockhash_valid(&hash);
         Ok(Response::new(IsBlockhashValidResponse {
             slot: checked_at,
             valid,
@@ -574,25 +545,62 @@ mod tests {
     fn phase_mapping_covers_the_observed_lifecycle() {
         assert_eq!(
             phase_status(SlotPhase::WindowComplete),
-            SlotStatus::SlotCompleted
+            Some(SlotStatus::SlotCompleted)
         );
         assert_eq!(
-            phase_status(SlotPhase::Committed),
-            SlotStatus::SlotProcessed
+            phase_status(SlotPhase::Processed),
+            Some(SlotStatus::SlotProcessed)
+        );
+        assert_eq!(phase_status(SlotPhase::Committed), None);
+        assert_eq!(phase_status(SlotPhase::ConfirmedGate), None);
+        assert_eq!(
+            phase_status(SlotPhase::Confirmed),
+            Some(SlotStatus::SlotConfirmed)
         );
         assert_eq!(
-            phase_status(SlotPhase::ConfirmedGate),
-            SlotStatus::SlotConfirmed
+            phase_status(SlotPhase::Rooted),
+            Some(SlotStatus::SlotFinalized)
         );
-        assert_eq!(phase_status(SlotPhase::Rooted), SlotStatus::SlotFinalized);
     }
 
     #[test]
-    fn default_subscription_forwards_only_gate_and_root() {
+    fn default_subscription_forwards_only_cluster_confirmed_and_root() {
         assert!(!phase_forwarded(SlotPhase::WindowComplete, false));
         assert!(!phase_forwarded(SlotPhase::Committed, false));
-        assert!(phase_forwarded(SlotPhase::ConfirmedGate, false));
+        assert!(!phase_forwarded(SlotPhase::ConfirmedGate, false));
+        assert!(!phase_forwarded(SlotPhase::ConfirmedGate, true));
+        assert!(!phase_forwarded(SlotPhase::Committed, true));
+        assert!(!phase_forwarded(SlotPhase::Processed, false));
+        assert!(phase_forwarded(SlotPhase::Processed, true));
+        assert!(phase_forwarded(SlotPhase::Confirmed, false));
         assert!(phase_forwarded(SlotPhase::Rooted, false));
         assert!(phase_forwarded(SlotPhase::WindowComplete, true));
+    }
+
+    #[test]
+    fn slot_forwarder_reports_bounded_eviction_loudly() {
+        let bridge = Bridge::new();
+        let subscription = bridge.hub.subscribe(1);
+        for slot in [10, 11] {
+            bridge
+                .hub
+                .publish(BridgeEvent::Slot(bm_bridge::SlotEvent::new(
+                    slot,
+                    SlotPhase::Processed,
+                )));
+        }
+        let (tx, mut rx) = mpsc::channel(2);
+        forward_slot_events(
+            subscription,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            vec!["test".into()],
+            true,
+            tx,
+        );
+        assert!(rx.try_recv().unwrap().is_ok());
+        let status = rx.try_recv().unwrap().unwrap_err();
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert!(status.message().contains("backlog exceeded"));
     }
 }

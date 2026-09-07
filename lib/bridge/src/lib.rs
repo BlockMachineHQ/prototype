@@ -8,9 +8,9 @@
 //!   events ([`event`]) at replay cadence; each subscriber receives them on a
 //!   private bounded crossbeam channel. Committed-account update batches
 //!   ([`account_batch`]) run on a second hub with their own backlog.
-//! - a **query view** ([`view`]): lock-free snapshot state (slots, block
-//!   height, latest/recent blockhashes) written by the substrate at slot
-//!   cadence and read by plugins without taking any substrate lock.
+//! - **immutable bank pins** ([`bank`]): accounts, context, height and recency
+//!   come from one explicitly published commitment bank per request. A short
+//!   bridge-owned lock clones the pin; no lock is held across account reads.
 //!
 //! Containment contract: this crate is substrate-side and threads-only — no
 //! tokio, no tonic, no prost types. Plugin code (which owns private async
@@ -22,27 +22,30 @@
 //! Solana's `confirmed` commitment, and [`SlotPhase::ConfirmedGate`] names the
 //! bm gate, not cluster confirmation.
 //!
-//! Publisher state: wired end to end. The replay feed
-//! (`lib/replay/src/feed.rs`) publishes slot-lifecycle events, the view, and
-//! each committed slot's net account-update batch at commit cadence, `bin/bm`'s
-//! gossip vote listener publishes `ConfirmedGate` latches off the fork-choice
-//! gate, and `bin/bm` seeds the view from the driver at startup, installs the
-//! committed-account reader, and spawns both API plugins (`--rpc-bind` /
-//! `--stream-bind`, opt-in).
+//! Legacy watermarks ([`view`]) and [`AccountReader`] are retained for existing
+//! substrate callers, not unary serving. Actual replay publication must use
+//! [`Bridge::publish_bank`]; missing banks fail closed. `ADAPTER.md` names the
+//! startup, selection, confirmed/root and strict-capture producer hooks.
 
 pub mod account_batch;
 pub mod accounts;
+pub mod bank;
 pub mod event;
 pub mod hub;
 pub mod view;
 
 pub use crate::account_batch::{AccountBatch, AccountUpdate};
 pub use crate::accounts::{AccountReadError, AccountReader, BridgeAccount};
+pub use crate::bank::{
+    BankAccountReader, BankBlockhash, BankCapture, BankError, BankIdentity, BankSelection,
+    BankSnapshot, BankTransition, Commitment,
+};
 pub use crate::event::{BridgeEvent, SlotEvent, SlotPhase};
 pub use crate::hub::{BridgeHub, RecvTimeoutError, Subscription};
 pub use crate::view::{BlockhashEntry, BridgeView};
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -58,8 +61,8 @@ pub const ACCOUNTS_HUB_CAPACITY: usize = 64;
 /// The bridge handle shared with the plugins.
 ///
 /// One `Arc<Bridge>` is the single object handed to plugin `spawn` calls.
-/// Cheap to share: the hub registries lock only at event cadence and the view
-/// is atomic state written once per slot.
+/// Cheap to share: bank selection and hub registries use bridge-owned locks,
+/// never held by a request during account access or serialization.
 #[derive(Default)]
 pub struct Bridge {
     /// Slot-lifecycle event bus (subscribe/publish).
@@ -67,8 +70,9 @@ pub struct Bridge {
     /// Committed-account update batches (subscribe/publish). Separate hub so
     /// batch backlogs and slot-event backlogs evict independently.
     pub accounts_hub: BridgeHub<AccountBatch>,
-    /// Lock-free query snapshot for unary reads.
+    /// Legacy substrate diagnostics. NOT a coherent unary query source.
     pub view: BridgeView,
+    banks: Mutex<bank::PublishedBanks>,
     /// Global monotone sequence stamped onto published account updates.
     /// Yellowstone's write_version is agave's per-account storage version;
     /// bm does not track one, so this is a bridge-assigned global sequence —
@@ -100,12 +104,13 @@ impl Bridge {
             hub: BridgeHub::new(),
             accounts_hub: BridgeHub::new(),
             view: BridgeView::new(),
+            banks: Mutex::default(),
             write_version: AtomicU64::new(0),
             accounts: OnceLock::new(),
         })
     }
 
-    /// Publish one committed slot's net account delta: stamp each update with
+    /// Publish one rooted slot's net account delta: stamp each update with
     /// the next global write versions, then broadcast to the accounts hub.
     /// Empty deltas publish nothing (nothing changed; mirrors Yellowstone
     /// emitting no updates for a store that wrote nothing).
@@ -129,6 +134,7 @@ impl Bridge {
         });
     }
 
+    /// Legacy substrate wiring, NOT used by RPC/stream commitment queries.
     /// Install the committed-account reader. Startup wiring: the first install
     /// wins and later attempts fail loudly rather than silently swapping the
     /// query surface under live plugins.
@@ -139,7 +145,8 @@ impl Bridge {
         self.accounts.set(reader)
     }
 
-    /// The committed account at `pubkey`: `Ok(None)` when absent, deleted,
+    /// Legacy mutable read; never pair this with a commitment context.
+    /// The account at `pubkey`: `Ok(None)` when absent, deleted,
     /// or (fail-closed) no reader installed; `Err` when the installed
     /// reader's store read failed — surfaced by the query surface rather
     /// than conflated with absence.

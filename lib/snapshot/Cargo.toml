@@ -11,10 +11,13 @@ bm-store = { workspace = true }
 solana-clock = { workspace = true }
 solana-account = { workspace = true }
 solana-hash = { workspace = true }
+solana-instruction = { workspace = true }
 solana-lattice-hash = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-sdk-ids = { workspace = true }
+solana-slot-history = { workspace = true }
 solana-stake-interface = { workspace = true }
+solana-transaction-error = { workspace = true }
 solana-vote = { workspace = true }
 
 anyhow = { workspace = true }
@@ -28,6 +31,7 @@ metrics = { workspace = true }
 tar = { workspace = true }
 tracing = { workspace = true }
 ureq = { workspace = true }
+wincode = { workspace = true }
 zstd = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }

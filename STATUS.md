@@ -6,9 +6,58 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-06 (22:00Z A1 retained-bank diagnostic soak handoff).
+**Last updated:** 2026-09-07 (unattended pre-latch execution authorized).
 
 ## Current state
+
+### Unattended pre-latch session (2026-09-07)
+
+The operator authorized executing the all-night prerequisite plan, including
+previously deferred branch-local RAM epoch/reward execution, snapshot protocol
+block identity and status-cache bootstrap/restart state, exact retained execution,
+identity/repair, selection, rooted-only durability, commitment-pinned serving,
+and independent lossless transition capture. Commit/push and parallel P1, D1,
+A1, and sahil use are approved. This supersedes the earlier epoch/bootstrap
+deferral, not the requirement for pinned-source behavior and actual evidence.
+
+Necessary destructive cleanup/replacement is authorized for this task after
+exact process/path checks and preservation of revisions, logs, failure artifacts,
+accounting and data-state classification. Dirty state must never be reopened or
+repaired into acceptance evidence. Stop bm from its unchanged checkout before
+replacing its executable; no blind signal escalation or OOM/restart loop. Source
+changes in unrelated worktrees and credential material remain excluded.
+
+The execution lanes are P1 for Linux gates and isolated pressure/restart tests,
+D1 for a fresh canary after handing off its existing capacity-bench run, sahil
+for a capture-instrumented reference based on the exact Cargo Agave pin, and A1
+for the integrated candidate and matched sustained diagnostic. Sahil's starting
+profile uses the pinned `minimal` disk index, small account caches, no voting,
+plugins, secondary indexes or history services; this is not an OOM-free claim.
+Its new owned run root is `/home/aniket/observer/pre-latch-20260907`; source,
+build, ledger, accounts, index, snapshots, Tower, logs and capture are isolated.
+The supplied credential-bearing RPC is authorized only as supplemental evidence;
+its URL must not be recorded in repository artifacts.
+
+The latch stays enabled until a separate S7 authority-switch decision. S6 must
+compare complete, independently produced bank transitions, not RPC polls or
+freeze inventories. The integrated local candidate passed the full `make gate`
+(688 top-level tests, formatting, all-target check/Clippy and release build).
+It implements the previously deferred state and production caller wiring;
+local proof is not runtime acceptance. Snapshot/checkpoint inputs are now
+mandatory, so deployment requires fresh extraction rather than an old checkpoint.
+The [local report](docs/reports/2026-09-07-prelatch-integration.md) owns changes,
+review regressions, validation and remaining limits.
+
+P1 and D1 are now idle and prepared for candidate gates/canary. Necessary old
+test/canary/bench data was removed after evidence preservation; D1 clean-stopped
+at `444968250`. Their exact paths and disposition are in the
+[preparation report](docs/reports/2026-09-07-prelatch-host-preparation.md).
+Sahil built and launched the exact pin plus a capture-only patch, but remains in
+snapshot acquisition. Its resolver journal explicitly does not satisfy strict
+S6 capture; source visibility and common-window barriers remain open. The
+[reference report](docs/reports/2026-09-07-pinned-observer-night.md) owns its
+identity, evidence and limits. A1's dated baseline below has not been rotated by
+this session. No S6, S7, or S8 pass is claimed.
 
 ### Active host handoff (2026-09-06 22:00Z)
 

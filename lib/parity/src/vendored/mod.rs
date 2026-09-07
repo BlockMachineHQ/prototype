@@ -6,9 +6,10 @@
 //!   `3e516432e5d4029c16ee88c59a9bda02e997cb5a` (upstream Agave
 //!   `v4.2.1 @ c4b48df` plus bm's Bank-free `shred::recover` export), the
 //!   same revision pinned by the workspace `[patch.crates-io]` entries.
-//! - Body text is verbatim upstream except for deviations explicitly listed
-//!   in each file's provenance header and marked inline with
-//!   `[bm-parity]` comments.
+//! - Complete-module bodies are unchanged except for enumerated adaptations;
+//!   Tower assembly/progress are adapted projections, not verbatim modules.
+//!   DEPENDENCIES.md and SOURCE_MANIFEST.txt own the exact cut, allowed
+//!   adaptations and source identities; headers route to those distinctions.
 //! - Upstream `#[cfg(test)]` unit tests are preserved where their interfaces
 //!   permit; where a test module requires upstream test infrastructure that
 //!   is not vendored (e.g. `core/src/vote_simulator.rs`, `Bank` fixtures),

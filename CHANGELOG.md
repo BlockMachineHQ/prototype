@@ -1,5 +1,24 @@
 # bm — changelog
 
+## 2026-09-07 (integrated pre-latch prerequisites; local gate)
+
+- Integrated exact snapshot block identity and status-cache bootstrap/restart,
+  historical retained execution, branch-local epoch/reward state, bank-state
+  root evidence, exact ancestry/retention, pinned commitment serving and bm
+  source capture. Completed the associated shred recovery/repair and Tower
+  input work. The canonical latch remains enabled and has the only live store
+  promotion path. Full local `make gate`: **688 tests**, formatting, all-target
+  check/Clippy and release build passed. Earlier integration failures and
+  review-triggered regressions are recorded in the
+  [local report](docs/reports/2026-09-07-prelatch-integration.md).
+- P1/D1 capacity preparation completed with explicit inventories and preserved
+  evidence; D1 supported stop published a clean checkpoint before obsolete bench
+  data disposal. No store was reopened. [Preparation evidence](docs/reports/2026-09-07-prelatch-host-preparation.md).
+- Sahil built and launched the pinned minimal-index observer with a derivative
+  resolver journal. Bootstrap and complete independent transition capture are
+  not established; the journal is explicitly incomplete, not S6 evidence.
+  [Reference lane](docs/reports/2026-09-07-pinned-observer-night.md).
+
 ## 2026-09-06 (retained-bank host diagnostics; A1 left running)
 
 - Candidate `cb2a9e5` passed the full 570-test gate on both hosts using isolated

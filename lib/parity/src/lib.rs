@@ -8,19 +8,19 @@
 //! vendored modules and bm's re-implemented ports with identical inputs,
 //! asserting identical state transitions.
 //!
-//! This crate is a **test and evidence surface only**. Nothing here is wired
-//! into the bm runtime. It is also **not** the final vendored cut: open
-//! review gate 6 (operator decision on the exact vendored source cut) owns
-//! that; [`DEPENDENCIES.md`](../DEPENDENCIES.md) records the compile-level
-//! dependency findings this cut produced.
+//! The replay shadow selector consumes the vendored HSF and Tower leaves;
+//! this crate also provides algorithm and transition-evidence harnesses.
+//! Source-cut and runtime acceptance are separate: `DEPENDENCIES.md` records
+//! the implemented cut and adaptations, and `SOURCE_MANIFEST.txt` pins the
+//! exact upstream source identities. Neither document claims a gate pass.
 //!
 //! ## Vendoring policy
 //!
 //! Every file under [`vendored`] carries a provenance header naming the
 //! pinned BlockMachineHQ/Agave revision (`3e51643`) and source path, plus the
-//! exact deviations from upstream (see [`vendored`] for the common rules:
-//! verbatim body text, `#[rustfmt::skip]`, module-level clippy exemption,
-//! every cut or import change marked inline with `[bm-parity]`).
+//! adaptations from upstream (see [`vendored`] for the common rules).
+//! Complete-module bodies and adapted progress/assembly projections have
+//! distinct provenance guarantees, enforced by source and algorithm tests.
 //!
 //! ## Differential contract
 //!

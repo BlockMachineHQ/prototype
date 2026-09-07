@@ -1,6 +1,7 @@
 use std::{
+    collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{Builder, JoinHandle},
@@ -10,7 +11,10 @@ use std::{
 use ::metrics::{counter, gauge};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use solana_clock::Slot;
-use solana_ledger::shred::layout;
+use solana_ledger::shred::{
+    DATA_SHREDS_PER_FEC_BLOCK, MAX_CODE_SHREDS_PER_SLOT, MAX_DATA_SHREDS_PER_SLOT, Shred,
+    ShredFlags, layout,
+};
 use solana_streamer::packet::PacketBatch;
 use solana_streamer::streamer::StreamerReceiveStats;
 
@@ -22,48 +26,116 @@ use crate::metrics::{
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// bm-local shred discard gate.
-///
-/// agave 4.1 removed the public `should_discard_shred` free function: the logic
-/// moved into a `Bank`-coupled `ShredFilterContext` and its structural getters
-/// (`get_shred_variant`/`get_parent_offset`/`get_erasure_config`), the
-/// `verify_shred_slots` helper, and even `ShredFetchStats`'s counter fields are
-/// now `pub(super)`/`pub(crate)` — unreachable from a no-`Bank` crate like bm.
-/// We therefore reproduce the subset agave applies that IS reachable through the
-/// public `layout` API: the shred-version match (agave `layout::get_version`,
-/// offset 77..79) and the `(root, max_slot]` slot window (agave's
-/// `slot_out_of_range` / `verify_shred_slots` bounds, minus the code/data split
-/// which needs the private variant getter). The deferred structural checks
-/// (index bounds, FEC-set alignment, erasure config, parent offset) are non-hash
-/// defense-in-depth. Sigverify rejects corrupt/unsigned shreds, but it does not
-/// replace agave's structural checks for leader-signed inconsistencies (audit
-/// §3.4): the window enforces agave's data/code index bounds and data `last_index`
-/// guards, but still accepts conflicting coding erasure configs (parity backlog,
-/// see docs/reports/2026-07-13-full-implementation-audit.md).
-/// bm keeps its own
-/// `PREFILTER_*` counters for
-/// observability in place of the now-private `ShredFetchStats` fields.
-fn should_discard_shred(data: &[u8], root: Slot, max_slot: Slot, shred_version: u16) -> bool {
-    // Shred version must match our cluster (agave `layout::get_version`).
-    match data.get(77..79).map(|b| u16::from_le_bytes([b[0], b[1]])) {
-        Some(v) if v == shred_version => {}
-        _ => return true,
-    }
-    // Slot must fall in the forward window (root, max_slot]. agave discards
-    // `slot > max_slot` (out of range) and, per branch, `slot <= root`
-    // (already-rooted); both bounds hold here without the variant split.
-    match layout::get_slot(data) {
-        Some(slot) => slot > max_slot || slot <= root,
-        None => true,
+/// Root-bank-derived rules effective starting at a particular shred slot.
+/// The publisher must apply Agave's historical limits and one-epoch-delayed
+/// DATA_COMPLETE feature activation, not the replay frontier's feature state.
+#[derive(Debug, Clone, Copy)]
+pub struct ShredAdmissionRules {
+    pub max_data_shreds: u32,
+    pub max_code_shreds: u32,
+    pub discard_unexpected_data_complete: bool,
+}
+
+impl Default for ShredAdmissionRules {
+    fn default() -> Self {
+        Self {
+            max_data_shreds: MAX_DATA_SHREDS_PER_SLOT as u32,
+            max_code_shreds: MAX_CODE_SHREDS_PER_SLOT as u32,
+            discard_unexpected_data_complete: false,
+        }
     }
 }
 
-/// Snapshot the prefilter's view of the world. Updated externally as we learn
-/// the rooted slot from snapshot load and (later) the replay frontier.
-///
-/// The two predicates fed into `should_discard_shred` are bank-feature gates
-/// in agave; until we have a bank, both stay false (don't enforce anything
-/// yet). Wired through here so M5/M7 can flip them without touching this file.
+/// Pinned fetch admission, also applied to recovery inputs. Recovery outputs use
+/// these checks only after SIMD-0337, according to explicitly published rules.
+pub(crate) fn validate_shred(
+    data: &[u8],
+    root: Slot,
+    max_slot: Slot,
+    version: Option<u16>,
+    rules: ShredAdmissionRules,
+) -> Result<Shred, crate::window::WindowError> {
+    use crate::window::WindowError;
+    let invalid = WindowError::InvalidShred;
+    let wire_version = data
+        .get(77..79)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .ok_or(invalid("missing shred version"))?;
+    if version.is_some_and(|v| v != wire_version) {
+        return Err(invalid("shred version mismatch"));
+    }
+    let slot = layout::get_slot(data).ok_or(invalid("missing slot"))?;
+    if slot > max_slot {
+        return Err(invalid("slot above admission window"));
+    }
+    let index = layout::get_index(data).ok_or(invalid("missing index"))?;
+    let fec = layout::get_fec_set_index(data).ok_or(invalid("missing FEC index"))?;
+    let flags = match layout::get_flags(data) {
+        Ok(flags) => Some(flags),
+        Err(solana_ledger::shred::Error::InvalidShredType) => None,
+        Err(error) => return Err(WindowError::Shred(error.to_string())),
+    };
+    let (kind, max_exclusive) = if flags.is_some() {
+        ("data", rules.max_data_shreds)
+    } else {
+        ("coding", rules.max_code_shreds)
+    };
+    if index >= max_exclusive {
+        return Err(WindowError::ShredIndexOutOfBounds {
+            slot,
+            kind,
+            index,
+            max_exclusive,
+        });
+    }
+    let width = DATA_SHREDS_PER_FEC_BLOCK as u32;
+    if let Some(flags) = flags {
+        let offset = data.get(83..85).ok_or(invalid("missing parent offset"))?;
+        let parent = slot
+            .checked_sub(u16::from_le_bytes([offset[0], offset[1]]) as Slot)
+            .ok_or(invalid("parent offset underflow"))?;
+        if !(root <= parent && parent < slot || slot == 0 && parent == 0 && root == 0) {
+            return Err(invalid("parent outside rooted ancestry window"));
+        }
+        if rules.discard_unexpected_data_complete
+            && flags.contains(ShredFlags::DATA_COMPLETE_SHRED)
+            && fec.checked_add(width).and_then(|end| end.checked_sub(1)) != Some(index)
+        {
+            return Err(invalid("unexpected DATA_COMPLETE index"));
+        }
+        if flags.contains(ShredFlags::LAST_SHRED_IN_SLOT) && !(index + 1).is_multiple_of(width) {
+            return Err(invalid("LAST data index is not fixed-FEC aligned"));
+        }
+    } else {
+        if slot <= root {
+            return Err(invalid("coding slot at or below root"));
+        }
+        let config = data.get(83..87).ok_or(invalid("missing erasure config"))?;
+        if u16::from_le_bytes([config[0], config[1]]) as u32 != width
+            || u16::from_le_bytes([config[2], config[3]]) as u32 != width
+        {
+            return Err(invalid("non-fixed erasure config"));
+        }
+    }
+    if !fec
+        .checked_add(width)
+        .is_some_and(|end| index >= fec && index < end && fec.is_multiple_of(width))
+    {
+        return Err(invalid("shred violates pinned fixed-FEC layout"));
+    }
+    let shred = Shred::new_from_serialized_shred(data.to_vec())
+        .map_err(|e| WindowError::Shred(e.to_string()))?;
+    shred
+        .merkle_root()
+        .map_err(|e| WindowError::Shred(e.to_string()))?;
+    shred
+        .chained_merkle_root()
+        .map_err(|e| WindowError::Shred(e.to_string()))?;
+    Ok(shred)
+}
+
+/// Shared rooted admission context. Root means the actual root, not a selected
+/// or executed frontier. Rules retain the shipped superset until published.
 #[derive(Clone)]
 pub struct ShredFilterState {
     inner: Arc<ShredFilterInner>,
@@ -73,6 +145,7 @@ struct ShredFilterInner {
     root: std::sync::atomic::AtomicU64,
     max_slot: std::sync::atomic::AtomicU64,
     shred_version: u16,
+    rules: RwLock<BTreeMap<Slot, ShredAdmissionRules>>,
 }
 
 impl ShredFilterState {
@@ -82,12 +155,61 @@ impl ShredFilterState {
                 root: std::sync::atomic::AtomicU64::new(0),
                 max_slot: std::sync::atomic::AtomicU64::new(Slot::MAX),
                 shred_version,
+                rules: RwLock::new(BTreeMap::new()),
             }),
         }
     }
 
     pub fn set_root(&self, slot: Slot) {
-        self.inner.root.store(slot, Ordering::Relaxed);
+        self.inner.root.fetch_max(slot, Ordering::Relaxed);
+    }
+
+    pub fn set_admission_rules(&self, first_slot: Slot, rules: ShredAdmissionRules) {
+        self.inner.rules.write().unwrap().insert(first_slot, rules);
+    }
+
+    /// Agave filter.rs:568-579 gates ALL post-recovery fetch checks on this
+    /// feature. Absence of root-bank rules is unknown, not an inactive feature.
+    pub(crate) fn filter_recovered(&self, slot: Slot) -> Result<bool, crate::window::WindowError> {
+        self.inner
+            .rules
+            .read()
+            .unwrap()
+            .range(..=slot)
+            .next_back()
+            .map(|(_, rules)| rules.discard_unexpected_data_complete)
+            .ok_or(crate::window::WindowError::InvalidShred(
+                "missing root-bank recovery admission rules",
+            ))
+    }
+
+    pub(crate) fn validate(&self, payload: &[u8]) -> Result<Shred, crate::window::WindowError> {
+        self.validate_at_root(payload, 0)
+    }
+
+    pub(crate) fn validate_at_root(
+        &self,
+        payload: &[u8],
+        minimum_root: Slot,
+    ) -> Result<Shred, crate::window::WindowError> {
+        let (root, max_slot, version) = self.snapshot();
+        let slot = layout::get_slot(payload).unwrap_or_default();
+        let rules = self
+            .inner
+            .rules
+            .read()
+            .unwrap()
+            .range(..=slot)
+            .next_back()
+            .map(|(_, rules)| *rules)
+            .unwrap_or_default();
+        validate_shred(
+            payload,
+            root.max(minimum_root),
+            max_slot,
+            Some(version),
+            rules,
+        )
     }
 
     pub fn set_max_slot(&self, slot: Slot) {
@@ -109,7 +231,7 @@ pub struct ShredPrefilter {
 }
 
 /// Drain `inbox` (the receiver half of the TVU EvictingSender), run
-/// `should_discard_shred` on every packet, mark losers via `Meta::set_discard`,
+/// admission on every packet, mark losers via `Meta::set_discard`,
 /// and forward the (possibly partially-marked) batch to `downstream`. Mirrors
 /// agave's `ShredFetchStage::modify_packets` (`core/src/shred_fetch_stage.rs:63`).
 ///
@@ -183,10 +305,7 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         };
 
-        let (root, max_slot, shred_version) = state.snapshot();
-        // Keep root < max_slot: the discard gate treats the window as
-        // (root, max_slot]. Guard in case a caller pokes set_max_slot backwards.
-        let max_slot = max_slot.max(root.saturating_add(1));
+        let (_, max_slot, shred_version) = state.snapshot();
 
         let mut batch_kept = 0usize;
         for mut pkt in batch.iter_mut() {
@@ -211,8 +330,7 @@ fn run(
                     }
                 }
             }
-            let discard =
-                data.is_none_or(|d| should_discard_shred(d, root, max_slot, shred_version));
+            let discard = data.is_none_or(|d| state.validate(d).is_err());
             if discard {
                 m_discarded.increment(1);
                 pkt.meta_mut().set_discard(true);
@@ -238,6 +356,113 @@ fn run(
         // in-window shreds is a real bottleneck signal, so count it.
         if downstream.try_send(batch).is_err() {
             m_forward_dropped.increment(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solana_entry::entry::Entry;
+    use solana_hash::Hash;
+    use solana_keypair::Keypair;
+    use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+
+    #[test]
+    fn pinned_admission_checks_erasure_parent_flags_and_layout() {
+        let (data, coding) = Shredder::new(20, 19, 0, 7)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                &Keypair::new(),
+                &[Entry::new(&Hash::default(), 1, Vec::new())],
+                true,
+                Hash::new_unique(),
+                0,
+                0,
+                &ReedSolomonCache::default(),
+                &mut ProcessShredsStats::default(),
+            );
+        let filter = ShredFilterState::new(7);
+        filter.set_root(19);
+        filter.set_max_slot(20);
+        assert!(
+            data.iter()
+                .chain(&coding)
+                .all(|s| filter.validate(s.payload()).is_ok())
+        );
+        let template = data[0].payload().to_vec();
+        for (range, bytes) in [
+            (77..79, 8u16.to_le_bytes().to_vec()),
+            (83..85, 2u16.to_le_bytes().to_vec()),
+            (83..85, 0u16.to_le_bytes().to_vec()),
+            (79..83, 1u32.to_le_bytes().to_vec()),
+            (85..86, vec![ShredFlags::LAST_SHRED_IN_SLOT.bits()]),
+        ] {
+            let mut payload = template.clone();
+            payload[range].copy_from_slice(&bytes);
+            assert!(filter.validate(&payload).is_err());
+        }
+        for count in [0u16, 1, 31, 33, u16::MAX] {
+            for range in [83..85, 85..87] {
+                let mut payload = coding[0].payload().to_vec();
+                payload[range].copy_from_slice(&count.to_le_bytes());
+                assert!(filter.validate(&payload).is_err());
+            }
+        }
+        let mut unexpected_complete = template;
+        unexpected_complete[85] = ShredFlags::DATA_COMPLETE_SHRED.bits();
+        assert!(filter.validate(&unexpected_complete).is_ok());
+        filter.set_admission_rules(
+            20,
+            ShredAdmissionRules {
+                discard_unexpected_data_complete: true,
+                ..Default::default()
+            },
+        );
+        assert!(filter.validate(&unexpected_complete).is_err());
+        for length in 0..100 {
+            assert!(filter.validate(&unexpected_complete[..length]).is_err());
+        }
+    }
+
+    #[test]
+    fn admission_uses_shred_slot_historical_limits_not_latest_rules() {
+        let filter = ShredFilterState::new(0);
+        // Pinned runtime/src/slot_params.rs, legacy through 200ms.
+        let caps = [32_768, 28_672, 24_576, 20_480, 16_384];
+        for (era, &cap) in caps.iter().enumerate() {
+            filter.set_admission_rules(
+                20 + era as Slot,
+                ShredAdmissionRules {
+                    max_data_shreds: cap,
+                    max_code_shreds: cap,
+                    discard_unexpected_data_complete: false,
+                },
+            );
+        }
+        for (era, &cap) in caps.iter().enumerate() {
+            let slot = 20 + era as Slot;
+            let base = cap - DATA_SHREDS_PER_FEC_BLOCK as u32;
+            let (data, coding) = Shredder::new(slot, slot - 1, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &Keypair::new(),
+                    &[Entry::new(&Hash::default(), 1, Vec::new())],
+                    true,
+                    Hash::new_unique(),
+                    base,
+                    base,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            for shred in data.iter().chain(&coding) {
+                assert!(filter.validate(shred.payload()).is_ok());
+                let mut over = shred.payload().to_vec();
+                over[73..77].copy_from_slice(&cap.to_le_bytes());
+                assert!(
+                    matches!(filter.validate(&over), Err(crate::window::WindowError::ShredIndexOutOfBounds { max_exclusive, .. }) if max_exclusive == cap)
+                );
+            }
         }
     }
 }

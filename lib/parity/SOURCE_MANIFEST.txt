@@ -1,0 +1,14 @@
+# BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
+# Git blob SHA-1 (not a local adapted-file hash), exact source path.
+e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
+0e073bee84a682ee2a130e9474cc0aa24d4cd773 core/src/consensus/fork_choice.rs
+ae04153cb0c3a9c5e2162cdbb7826bf9e854879d core/src/consensus/heaviest_subtree_fork_choice.rs
+124bc2d869433d4979f31cb25c5f3878c40a078e core/src/consensus/latest_validator_votes_for_frozen_banks.rs
+c919b72750f039f27d488c1d0f743a70beefa7a2 core/src/consensus/progress_map.rs
+920a23e8cd98d2ebf933aa31bae675498cc8f05f core/src/consensus/tower_vote_state.rs
+dc6980d625637dba9c6de86cbe0459d3b1e94b14 core/src/consensus/tree_diff.rs
+d83669c84558bc2bf43cb8c662aa2d6dfa849b7d core/src/consensus/vote_stake_tracker.rs
+63f8ebcd75194b75c5a564e6c6d11786642ff27c core/src/repair/cluster_slot_state_verifier.rs
+b49f0559d1404f8ce3b0c9af1af6db537f99681f core/src/unfrozen_gossip_verified_vote_hashes.rs
+781bb3d72203702288c037db0fc4e4aa3705cf07 runtime/src/commitment.rs
+e7ce137a5b655465b362736be968be86b3960b2f runtime/src/epoch_stakes.rs

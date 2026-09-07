@@ -11,6 +11,7 @@ use jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
+mod bank_capture;
 #[cfg(test)]
 mod boundary_test;
 mod cli;
@@ -92,6 +93,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // `exit`; the channel retains the signal until the replay join/persist path
     // is ready to consume it.
     let exit = Arc::new(AtomicBool::new(false));
+    let fatal = Arc::new(AtomicBool::new(false));
+    let ingress_lifetime = IngressLifetime::new();
+    // Some upstream stage handles report panics only when joined. Fence clean
+    // publication immediately, including panics caught by a worker supervisor.
+    let previous_panic_hook = std::panic::take_hook();
+    let panic_exit = exit.clone();
+    let panic_fatal = fatal.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        panic_fatal.store(true, Ordering::Release);
+        panic_exit.store(true, Ordering::Release);
+        previous_panic_hook(info);
+    }));
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
     let signal_exit = exit.clone();
     ctrlc::set_handler(move || {
@@ -146,6 +159,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         metrics_bind,
         rpc_bind,
         stream_bind,
+        bank_capture,
     } = cli::CliArgs::parse();
 
     // The TVU ingress source, resolved once and shared by the spool-phase and
@@ -348,6 +362,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         leader_window_behind,
                         leader_window_ahead,
                         exit.clone(),
+                        ingress_lifetime.exit.clone(),
                     )?)
                 }
                 Err(_) => None,
@@ -442,20 +457,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "bridge view seeded from driver"
         );
     }
-    // Committed-account reads for the plugins: the store is
-    // single-writer/many-reader, so plugin threads take only the same
-    // store-internal shard reads SVM loads take — never driver/overlay locks.
-    // Reads reflect the last flushed slot, lagging the frontier by the
-    // overlay's seal→flush backlog (normally about a slot, multiple under
-    // burst; monitored by `bm_overlay_flush_backlog`).
-    assert!(
-        bridge
-            .install_accounts(Arc::new(OverlayAccountReader {
-                store: overlay_store.read_handle(),
-            }))
-            .is_ok(),
-        "the bridge account reader is installed exactly once, at startup"
-    );
+    publish_bootstrap_bank(&driver, &bridge)?;
+    let bank_capture = bank_capture::start(&bridge, &bank_capture)?;
     // Opt-in API plugins (default off; bare flags use loopback defaults).
     // Binds resolve here so `:0` picks report real ports; the handles are held
     // for the process life and Drop-join their plugin threads at exit.
@@ -492,7 +495,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Otherwise (reuse / local archive) nothing overlapped the (absent) download:
     // connect gossip + start TVU cold, with an empty seed and no proxy yet.
     #[allow(clippy::type_complexity)]
-    let (gossip_table, mut stage, shred_window, decoded_rx, seed, spool_tip_proxy): (
+    let (gossip_table, stage, shred_window, decoded_rx, seed, spool_tip_proxy): (
         GossipTable,
         ShredStage,
         ShredWindow,
@@ -588,7 +591,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 tvu_ingress,
                 tvu_recv_buffer_bytes,
                 shred_window.clone(),
-                exit.clone(),
+                ingress_lifetime.exit.clone(),
             )?;
             stage
                 .slot_pubkeys
@@ -635,12 +638,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Arc::clone(&*gossip_table),
                 epoch_stake_catalog.clone(),
                 tip_slot.clone(),
-                exit.clone(),
+                ingress_lifetime.exit.clone(),
             )?;
             (handle, tip_slot)
         }
     };
-    stage.attach_thread(tip_proxy);
+    let mut input_workers = vec![("tip proxy", tip_proxy)];
 
     // Vote-driven fork choice, shared between the replay feed (which inserts
     // completed slots, harvests confirming votes, and gates commit on
@@ -676,22 +679,23 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // including its root drain. Disconnection also stops the listener if setup
     // fails or main unwinds before the feed starts (cold or adopted spool).
     let (vote_listener_lifetime, vote_listener_stop) = crossbeam_channel::bounded(0);
-    stage.attach_thread(vote_listener::spawn(
-        Arc::clone(&*gossip_table),
-        epoch_stake_catalog.clone(),
-        fork_choice.clone(),
-        commitment.clone(),
-        bridge.clone(),
-        shadow_votes_tx,
-        vote_listener_stop,
+    input_workers.push((
+        "verified vote listener",
+        vote_listener::spawn(
+            Arc::clone(&*gossip_table),
+            epoch_stake_catalog.clone(),
+            fork_choice.clone(),
+            commitment.clone(),
+            bridge.clone(),
+            shadow_votes_tx,
+            vote_listener_stop,
+        ),
     ));
 
     // Set by the feed on a fatal replay divergence: unlike a raw process::exit,
     // it flips `exit` and returns so main drains workers. A bank-hash mismatch
     // refuses the shutdown checkpoint so the dirty store is replaced from a
     // fresh snapshot on the next start.
-    let fatal = Arc::new(AtomicBool::new(false));
-
     // Wire the epoch-advance source so boundaries use manifest-frozen contexts
     // first, then generated/restored epoch artifacts. Missing structural state
     // still clean-halts before taking the boundary block.
@@ -724,9 +728,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             stage.slot_pubkeys.clone(),
             stage.repair_insert_sender(),
             fork_choice.clone(),
-            exit.clone(),
+            ingress_lifetime.exit.clone(),
         )?;
-        stage.attach_thread(repair_thread);
+        input_workers.push(("repair", repair_thread));
     }
 
     // Held separately (not `attach_thread`) so the run loop can supervise it:
@@ -761,7 +765,30 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // `exit` so a supervised halt routes through worker shutdown. Boundary-safe
     // exits queue a checkpoint; mid-slot failures deliberately remain dirty.
     let mut flush_failed_during_run = false;
+    let mut capture_failed = false;
     loop {
+        if let Some((name, _)) = input_workers
+            .iter()
+            .find(|(_, worker)| worker.is_finished())
+        {
+            tracing::error!(
+                worker = name,
+                "required input worker stopped before replay finished"
+            );
+            fatal.store(true, Ordering::Release);
+            if let Err(error) = store.record_fatal_exit() {
+                tracing::error!(%error, "failed to mark input failure unreusable");
+            }
+            flush_failed_during_run = true;
+            break;
+        }
+        if !capture_failed
+            && let Some(capture) = &bank_capture
+            && let Err(error) = capture.check()
+        {
+            tracing::error!(%error, "bank capture incomplete; replay continues without acceptance evidence");
+            capture_failed = true;
+        }
         match shutdown_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(()) => {
                 tracing::info!("process signal received, shutting down");
@@ -809,6 +836,28 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // sole checkpoint after all sealed slot requests. Dropping the final sender
     // lets the worker drain that FIFO before state.bin is published.
     let mut shutdown_failed = flush_failed_during_run;
+    while !feed_thread.is_finished() {
+        if !shutdown_failed {
+            let failed_worker = input_workers
+                .iter()
+                .find(|(_, worker)| worker.is_finished());
+            let flush_error = overlay_flush.check_error().err();
+            if fatal.load(Ordering::Acquire) || failed_worker.is_some() || flush_error.is_some() {
+                tracing::error!(
+                    worker = failed_worker.map(|(name, _)| *name),
+                    ?flush_error,
+                    "required worker failed during retained root drain"
+                );
+                fatal.store(true, Ordering::Release);
+                if let Err(error) = store.record_fatal_exit() {
+                    tracing::error!(%error, "failed to mark input failure unreusable");
+                }
+                shutdown_failed = true;
+                ingress_lifetime.stop();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // The feed owns the driver (and thus the last flush-channel sender), so it
     // is joined first — see the ordering note above. A panicked feed is a
     // fatal, un-clean run even when discovered only at shutdown.
@@ -822,8 +871,21 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             None
         }
     };
+    if !shutdown_failed && input_workers.iter().any(|(_, worker)| worker.is_finished()) {
+        tracing::error!("required input worker stopped before its authorized stop");
+        fatal.store(true, Ordering::Release);
+        shutdown_failed = true;
+    }
+    ingress_lifetime.stop();
     // The same ordering covers clean, fatal, and panicked feed completion.
     drop(vote_listener_lifetime);
+    for (name, worker) in input_workers {
+        if worker.join().is_err() {
+            tracing::error!(worker = name, "input worker panicked");
+            fatal.store(true, Ordering::Release);
+            shutdown_failed = true;
+        }
+    }
     if matches!(feed_exit, Some(bm_replay::FeedExit::Fatal)) {
         tracing::error!("replay feed exited fatal without checkpoint authorization");
         fatal.store(true, Ordering::Relaxed);
@@ -859,6 +921,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
     }
     gossip_table.shutdown();
+    if let Some(capture) = bank_capture {
+        let clean = may_persist_shutdown(feed_exit, shutdown_failed, fatal.load(Ordering::Relaxed))
+            && !capture_failed;
+        if let Err(error) = capture.finish(clean) {
+            tracing::error!(%error, "bank capture did not complete; no complete transition window claimed");
+            capture_failed = true;
+        }
+    }
 
     // Fidelity discipline: any replay divergence or storage failure exits
     // non-zero. A mismatch intentionally makes `persist_on_shutdown` fail; the
@@ -871,6 +941,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "fatal replay/store halt — exiting non-zero"
         );
         std::process::exit(1);
+    }
+    if capture_failed {
+        return Err("bank capture incomplete (replay/store outcome recorded separately)".into());
     }
 
     Ok(())
@@ -886,44 +959,42 @@ fn may_persist_shutdown(
         && matches!(feed_exit, Some(bm_replay::FeedExit::CleanCheckpointQueued))
 }
 
-/// Overlay account reader (Phase 5/6 serving): resolves bridge account
-/// queries through the replay overlay — hot tier (committed-but-unapplied
-/// writes, the unrooted RAM layer) → W2 read cache → the durable store.
-/// Before Phase 5 this read the durable base only, so every commitment
-/// level shared one flush-lagged view (the documented mixed-view defect);
-/// processed/confirmed queries now observe the committed frontier, with
-/// root-lag remaining only below the applied root (where it is correct).
-/// Reads take only the overlay's shard/hot locks (never
-/// driver/fork-choice), same as SVM loads.
-struct OverlayAccountReader {
-    /// Sender-free read handle: holding the store itself would keep the
-    /// flush worker's channel open past its join (the 2026-09-04 A1
-    /// shutdown hang).
-    store: bm_replay::OverlayReader,
+/// The signal stops canonical replay, not the sources required to finish its
+/// root drain. Dropping main on setup failure/unwind still stops those sources.
+struct IngressLifetime {
+    exit: Arc<AtomicBool>,
 }
 
-impl bm_bridge::AccountReader for OverlayAccountReader {
-    fn get(
-        &self,
-        pubkey: &[u8; 32],
-    ) -> Result<Option<bm_bridge::BridgeAccount>, bm_bridge::AccountReadError> {
-        use solana_account::ReadableAccount;
-        let key = Pubkey::new_from_array(*pubkey);
-        match self.store.get(&key) {
-            Ok(Some(account)) => Ok(Some(bm_bridge::BridgeAccount {
-                lamports: account.account.lamports(),
-                rent_epoch: account.account.rent_epoch(),
-                owner: account.account.owner().to_bytes(),
-                executable: account.account.executable(),
-                data: account.account.data().to_vec(),
-            })),
-            Ok(None) => Ok(None),
-            Err(error) => {
-                tracing::warn!(%error, "bridge account read failed");
-                Err(bm_bridge::AccountReadError::Store(error.to_string()))
-            }
+impl IngressLifetime {
+    fn new() -> Self {
+        Self {
+            exit: Arc::new(AtomicBool::new(false)),
         }
     }
+    fn stop(&self) {
+        self.exit.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for IngressLifetime {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn publish_bootstrap_bank(
+    driver: &bm_replay::ReplayDriver,
+    bridge: &bm_bridge::Bridge,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let bank = driver.pin_current_bank_snapshot()?;
+    for commitment in [
+        bm_bridge::Commitment::Processed,
+        bm_bridge::Commitment::Confirmed,
+        bm_bridge::Commitment::Finalized,
+    ] {
+        bridge.publish_bank(commitment, bank.clone(), None)?;
+    }
+    Ok(())
 }
 
 /// Live TVU spool started during the snapshot download (network-fetch path
@@ -975,6 +1046,7 @@ fn start_spool(
     leader_window_behind: u64,
     leader_window_ahead: u64,
     exit: Arc<AtomicBool>,
+    ingress_exit: Arc<AtomicBool>,
 ) -> Result<Spool, Box<dyn std::error::Error + Send + Sync>> {
     let window = ShredWindow::open(shreds_dir, window_config, snapshot_slot)?;
     let (stage, decoded_rx) = bm_shred::spawn(
@@ -982,7 +1054,7 @@ fn start_spool(
         tvu_ingress,
         tvu_recv_buffer_bytes,
         window.clone(),
-        exit.clone(),
+        ingress_exit.clone(),
     )?;
 
     // The manifest's epoch schedule, needed before the store exists. All five
@@ -1046,13 +1118,13 @@ fn start_spool(
     // Gossip vote-tip proxy — the only tip source (no RPC). Weighted by the
     // snapshot epoch's frozen stakes, exactly what phase 5 would seed it with
     // (`driver.epoch_stake_weights()` reads the same manifest stakes). Spawned
-    // on the global exit flag: phase 5 adopts it at hand-off.
+    // on the input lifetime: phase 5 adopts it through retained root drain.
     let tip_slot = Arc::new(AtomicU64::new(0));
     let tip_proxy = tip::spawn(
         Arc::clone(&*gossip_table),
         epoch_stake_catalog.clone(),
         tip_slot.clone(),
-        exit.clone(),
+        ingress_exit.clone(),
     )?;
 
     // Anchor the prefilter at the live tip. CRDS has been accumulating votes
@@ -1113,10 +1185,11 @@ fn start_spool(
         let filter = stage.filter.clone();
         let tip_slot = tip_slot.clone();
         let stop = window_slider_stop.clone();
+        let ingress_exit = ingress_exit.clone();
         std::thread::Builder::new()
             .name("bmSpoolWindow".into())
             .spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) && !ingress_exit.load(Ordering::Acquire) {
                     std::thread::sleep(SPOOL_WINDOW_SLIDE_INTERVAL);
                     let tip = tip_slot.load(Ordering::Relaxed);
                     filter.set_root(tip.saturating_sub(leader_window_behind));
@@ -1178,6 +1251,22 @@ fn init_replay(
     read_cache_bytes: usize,
     spool_catalog: Option<&bm_shred::EpochStakeCatalog>,
 ) -> Result<ReplayInit, Box<dyn std::error::Error + Send + Sync>> {
+    let bootstrap = bm_snapshot::load_bootstrap_status_cache(
+        extract_dir,
+        manifest_seed.bank_slot,
+        manifest_seed.bank_hash,
+        manifest_seed.block_id,
+    )?;
+    let snapshot_history = store
+        .base_get(&sysvar::slot_history::id())?
+        .ok_or("immutable snapshot SlotHistory missing")?;
+    let snapshot_history: bm_replay::driver::SlotHistory =
+        bincode::deserialize(&snapshot_history.data)?;
+    bm_snapshot::status_codec::validate_wire(
+        &bootstrap.wire,
+        manifest_seed.bank_slot,
+        &snapshot_history,
+    )?;
     // ---- Phase 2: leader schedule, direct from the in-process store.
     //
     // Fail fast if any step can't deliver — verified TVU ingest with an
@@ -1469,6 +1558,79 @@ fn init_replay(
         .into());
     };
 
+    let (status_cache, root_parent_slot, blockhash_ages) = match &driver_seed {
+        bm_replay::DriverSeed::Manifest(seed) => {
+            let cache = bm_replay::status_cache::BranchStatusCache::from_snapshot(
+                bm_replay::status_cache::StatusBankId {
+                    slot: seed.snapshot_slot,
+                    block_id: manifest_seed.block_id,
+                },
+                seed.bank_hash,
+                &bootstrap.wire,
+                &snapshot_history,
+            )?;
+            let ages = seed
+                .recent_blockhashes
+                .iter()
+                .map(|hash| {
+                    let entry = manifest_seed
+                        .blockhash_queue
+                        .hashes
+                        .iter()
+                        .find(|entry| entry.hash == *hash)
+                        .expect("validated manifest queue");
+                    manifest_seed
+                        .blockhash_queue
+                        .last_hash_index
+                        .checked_sub(entry.hash_index)
+                        .expect("validated queue index")
+                })
+                .collect();
+            (
+                cache,
+                (seed.snapshot_slot != 0).then_some(seed.parent_slot),
+                ages,
+            )
+        }
+        bm_replay::DriverSeed::Resume(seed) => {
+            let root_blob = store
+                .checkpoint_section(bm_replay::driver::EXECUTED_ROOT_CHECKPOINT_SECTION)
+                .ok_or(
+                    "checkpoint lacks executed_root_v1 protocol identity; fresh snapshot required",
+                )?;
+            let root: bm_replay::driver::ExecutedRoot = bincode::deserialize(&root_blob)?;
+            let hashes: HashMap<Slot, solana_hash::Hash> =
+                bincode::deserialize(&seed.bank_hashes_bytes)?;
+            if root.id.slot != seed.resume_slot
+                || hashes.get(&root.id.slot) != Some(&root.bank_hash)
+                || bincode::serialize(&root)? != root_blob
+            {
+                return Err("checkpoint executed root identity/hash mismatch".into());
+            }
+            let status_blob = store
+                .checkpoint_section(bm_replay::status_cache::STATUS_CACHE_CHECKPOINT_SECTION)
+                .ok_or("checkpoint lacks required status_cache_v1; fresh snapshot required")?;
+            let history = store
+                .get(&sysvar::slot_history::id())?
+                .ok_or("durable SlotHistory missing")?;
+            let history: bm_replay::driver::SlotHistory = bincode::deserialize(&history.data)?;
+            let cache = bm_replay::status_cache::BranchStatusCache::from_checkpoint(
+                &status_blob,
+                root.id,
+                root.bank_hash,
+                &history,
+            )?;
+            let ages_blob = store
+                .checkpoint_section(bm_replay::driver::BLOCKHASH_AGES_CHECKPOINT_SECTION)
+                .ok_or("checkpoint lacks required blockhash_ages_v1; fresh snapshot required")?;
+            let ages: Vec<u64> = bincode::deserialize(&ages_blob)?;
+            if bincode::serialize(&ages)? != ages_blob {
+                return Err("noncanonical blockhash age checkpoint".into());
+            }
+            (cache, root.parent_slot, ages)
+        }
+    };
+
     let stakes_cache = build_replay_stakes_cache(store, manifest_seed, extract_dir)?;
     let stakes_checkpoint = store.checkpoint_section(bm_replay::STAKES_CHECKPOINT_SECTION);
     // Every checkpoint written by a
@@ -1516,6 +1678,7 @@ fn init_replay(
         durable_stake_delta.tombstones,
         stakes_checkpoint.as_deref(),
     )?;
+    driver.initialize_status_cache(status_cache, root_parent_slot, blockhash_ages)?;
     let (vote_accounts, stake_accounts) = driver
         .stakes_cache_counts()
         .expect("initialized replay stake cache must report counts");
@@ -1623,6 +1786,11 @@ fn resolve_resume_checkpoint(
     let recent_blockhashes_bytes = store
         .recent_blockhashes_blob()
         .ok_or_else(|| "checkpoint is missing its recent_blockhashes blob".to_string())?;
+    let ages_blob = store
+        .checkpoint_section(bm_replay::driver::BLOCKHASH_AGES_CHECKPOINT_SECTION)
+        .ok_or("checkpoint is missing required blockhash_ages_v1")?;
+    let ages: Vec<u64> =
+        bincode::deserialize(&ages_blob).map_err(|e| format!("checkpoint blockhash ages: {e}"))?;
     bm_replay::driver::validate_resume_checkpoint_blobs(
         resume_slot,
         &accounts_lt_hash_bytes,
@@ -1630,6 +1798,7 @@ fn resolve_resume_checkpoint(
         &recent_blockhashes_bytes,
         running_state.1,
         &recent_blockhashes_sysvar_data,
+        &ages,
     )
     .map_err(|error| format!("invalid checkpoint at slot {resume_slot}: {error}"))?;
 
@@ -1847,6 +2016,53 @@ fn build_leader_schedule(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shutdown_request_keeps_inputs_alive_until_retained_feed_drain_finishes() {
+        use super::*;
+        let request = Arc::new(AtomicBool::new(false));
+        let ingress = IngressLifetime::new();
+        let (evidence, receiver) = crossbeam_channel::unbounded();
+        let mut workers = Vec::new();
+        for name in ["receive/decode", "repair", "tip"] {
+            let request = request.clone();
+            let exit = ingress.exit.clone();
+            let evidence = evidence.clone();
+            workers.push(std::thread::spawn(move || {
+                while !request.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                assert!(
+                    !exit.load(Ordering::Acquire),
+                    "{name} stopped before the drain"
+                );
+                evidence.send(name).unwrap();
+                while !exit.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        drop(evidence);
+        let feed = std::thread::spawn(move || {
+            for _ in 0..3 {
+                receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+        });
+        request.store(true, Ordering::Release);
+        feed.join().unwrap();
+        assert!(workers.iter().all(|worker| !worker.is_finished()));
+        ingress.stop();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let early_return = IngressLifetime::new();
+        let exit = early_return.exit.clone();
+        drop(early_return);
+        assert!(
+            exit.load(Ordering::Acquire),
+            "setup failure must still stop inputs"
+        );
+    }
+
     use super::{decode_running_state, may_persist_shutdown};
 
     /// P0-6 (Backlog #3): a resume must REFUSE a checkpoint without running

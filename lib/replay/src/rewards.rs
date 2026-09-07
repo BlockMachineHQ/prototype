@@ -23,6 +23,7 @@
 //! `distribute_partitioned_epoch_rewards`).
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use solana_clock::Epoch;
 use solana_epoch_rewards_hasher::EpochRewardsHasher;
@@ -554,12 +555,30 @@ pub struct StakeRewardItem {
 /// The reward-distribution state carried across the blocks of a new epoch —
 /// agave `EpochRewardStatus` (`Inactive` between epochs; `Active` while a
 /// boundary's partitioned rewards are being paid out block-by-block).
+#[derive(Clone)]
 pub enum RewardStatus {
     Inactive,
     Active(ActiveRewards),
 }
 
+#[derive(Clone)]
 pub struct ActiveRewards {
+    pub plan: Arc<RewardPlan>,
+    pub distributed_rewards: u64,
+}
+
+impl std::ops::Deref for ActiveRewards {
+    type Target = RewardPlan;
+
+    fn deref(&self) -> &Self::Target {
+        &self.plan
+    }
+}
+
+/// Calculation payload is immutable and shared by descendants. Only distribution
+/// progress belongs to a bank; lazily computed partition indices are identical
+/// for every descendant of this plan.
+pub struct RewardPlan {
     /// Block height at which distribution begins (calc block height + 1).
     pub distribution_starting_block_height: u64,
     /// SipHasher13 seed for partitioning (the boundary bank's last blockhash).
@@ -569,10 +588,35 @@ pub struct ActiveRewards {
     pub all_stake_rewards: Vec<StakeRewardItem>,
     /// Partition → indices into `all_stake_rewards`; computed lazily on the first
     /// distribution block (agave hashes then, from the sysvar's blockhash).
-    pub partitions: Option<Vec<Vec<usize>>>,
+    pub partitions: OnceLock<Vec<Vec<usize>>>,
     pub total_points: u128,
     pub total_rewards: u64,
-    pub distributed_rewards: u64,
+    pub(crate) retention: Mutex<Weak<crate::overlay::RetainedCharge>>,
+}
+
+impl RewardStatus {
+    pub(crate) fn retain(
+        &self,
+        pin: &crate::overlay::PinnedOverlayReader,
+    ) -> Result<Option<Arc<crate::overlay::RetainedCharge>>, crate::overlay::OverlayError> {
+        if let Self::Active(active) = self {
+            let mut charge = active.retention.lock().unwrap();
+            if let Some(charge) = charge.upgrade() {
+                return Ok(Some(charge));
+            } else {
+                // Include not-yet-materialized partition indices and Vec slack.
+                let bytes = 1024u64
+                    .saturating_add((active.all_stake_rewards.capacity() as u64).saturating_mul(
+                        (size_of::<StakeRewardItem>() + 2 * size_of::<usize>()) as u64,
+                    ))
+                    .saturating_add((active.num_partitions as u64).saturating_mul(128));
+                let lease = Arc::new(pin.reserve_retained_bytes(bytes)?);
+                *charge = Arc::downgrade(&lease);
+                return Ok(Some(lease));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

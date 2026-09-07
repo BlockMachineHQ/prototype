@@ -8,6 +8,7 @@ use std::{
 };
 
 use ::metrics::{counter, gauge};
+use bincode::Options as _;
 use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
 use solana_ledger::shred::layout;
 use solana_streamer::packet::PacketBatch;
@@ -21,7 +22,28 @@ use crate::metrics::{
     WINDOW_RESIDENT_SLOTS, WINDOW_SIBLING_BYTES, WINDOW_SIBLING_COMPLETIONS, WINDOW_SIBLING_DROPS,
     WINDOW_SIBLING_PROMOTIONS, WINDOW_SIBLING_SHREDS, WINDOW_SIBLING_SLOTS, WINDOW_SPAN_SLOTS,
 };
-use crate::window::{InsertResult, ShredWindow, SlotComplete, WindowError};
+use crate::window::{InsertResult, RepairVersion, ShredWindow, SlotComplete, WindowError};
+
+/// Local channel envelope, never a Solana repair wire message. Preserve the
+/// request generation until the single inserter checks it under the window lock.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RepairPayload {
+    pub version: Option<RepairVersion>,
+    pub payload: Vec<u8>,
+}
+
+pub(crate) fn insert_repair_message(
+    window: &ShredWindow,
+    message: &[u8],
+) -> Result<InsertResult, WindowError> {
+    let repair: RepairPayload = bincode::options()
+        .with_fixint_encoding()
+        .with_limit(message.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(message)
+        .map_err(|_| WindowError::InvalidShred("invalid local repair envelope"))?;
+    window.insert_repair_response(&repair.payload, repair.version)
+}
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_CADENCE: Duration = Duration::from_secs(5);
@@ -41,6 +63,7 @@ pub struct ShredDecode {
     /// Producer half of the repair->decode hand-off: repair sigverifies its
     /// responses and forwards the payloads here, making decode the SINGLE
     /// window inserter (repair no longer contends the window mutex per shred).
+    /// Messages are serialized `RepairPayload` envelopes, not bare shreds.
     pub repair_insert_tx: Sender<Vec<u8>>,
     pub thread: JoinHandle<()>,
 }
@@ -210,7 +233,7 @@ fn run(
             }
             recv(repair_inbox) -> msg => {
                 let Ok(payload) = msg else { break };
-                match window.insert_payload(&payload) {
+                match insert_repair_message(&window, &payload) {
                     Ok(InsertResult::Inserted) => m_repair_inserted.increment(1),
                     Ok(InsertResult::Completed(complete)) => {
                         m_repair_inserted.increment(1);
@@ -231,6 +254,13 @@ fn run(
                 }
             }
             default(RECV_TIMEOUT) => {}
+        }
+
+        for complete in window.drain_completions() {
+            m_completed.increment(1);
+            if downstream.send(complete).is_err() {
+                m_completion_dropped.increment(1);
+            }
         }
 
         // Drain queued Zone-H promotions (disk→RAM prefetch) here — off the

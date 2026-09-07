@@ -12,23 +12,20 @@
 //! and/or the accounts hub (net per-slot account-update batches), and
 //! `spawn_blocking` forwarders hand events to the async response stream;
 //! every other filter kind is refused until bm has a retention source. The
-//! unary methods (`GetSlot`, `GetBlockHeight`, `GetLatestBlockhash`,
-//! `IsBlockhashValid`, `Ping`, `GetVersion`) read the bridge's lock-free
-//! query view. `SubscribeDeshred` and `SubscribeReplayInfo` stay refused (no
+//! unary state methods (`GetSlot`, `GetBlockHeight`, `GetLatestBlockhash`,
+//! `IsBlockhashValid`) pin one immutable commitment bank. `Ping`/`GetVersion`
+//! report liveness. `SubscribeDeshred` and `SubscribeReplayInfo` stay refused (no
 //! data source). Slot phases map bm-neutral bridge vocabulary to Yellowstone
-//! statuses: the transitional 52% `ConfirmedGate` and the cluster
-//! exact-hash >2/3 `Confirmed` both map to `CONFIRMED` (the gate phase is
-//! removed when the observer-bank runtime replaces the latch), and the unary
-//! methods resolve `confirmed`/`finalized` to the cluster commitments —
-//! neither is bm's 52% gate.
+//! statuses: only actual bank selection `Processed` maps to `PROCESSED`;
+//! cluster `Confirmed` maps to `CONFIRMED`. Local `Committed`/`ConfirmedGate`
+//! events are not forwarded. Missing query banks are unavailable, with no
+//! mutable-reader or watermark fallback. Accounts remain root-cadence updates.
 //!
 //! Containment contract: plugin code must never call the threads-only
 //! substrate's sync helpers (`solana-net-utils` panics inside a runtime) or
-//! take substrate locks; replayer state arrives via crossbeam channels and
-//! lock-free view reads from the bridge. Wired into `bin/bm` behind the
-//! opt-in `--stream-bind` flag: the replay feed publishes slot-lifecycle
-//! events and the view; the gossip vote listener publishes `ConfirmedGate`
-//! latches.
+//! take driver/fork-choice locks; replayer state arrives via crossbeam channels
+//! and immutable bank pins. Wired into `bin/bm` behind opt-in `--stream-bind`;
+//! replay owns the exact-bank publication adapter.
 
 mod account_filters;
 mod runtime;

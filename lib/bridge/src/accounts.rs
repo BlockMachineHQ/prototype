@@ -1,18 +1,10 @@
-//! Committed-account query surface.
+//! Owned account values and the legacy mutable account-reader interface.
 //!
-//! The substrate installs one [`AccountReader`] at startup (before the plugins
-//! spawn), backed by the committed account store. Plugins call
-//! [`crate::Bridge::account`] at request cadence. The snapshot is an owned
-//! copy ([`BridgeAccount`]) — no mmap guard, no substrate lock, and no live
-//! reference into replay state crosses the bridge.
-//!
-//! Recency semantics: reads reflect the last **flushed** slot, which lags
-//! the committed frontier by the overlay's seal→flush backlog. The lag is
-//! normally about a slot in flight, but the backlog queue can span multiple
-//! slots when replay stages writes faster than the flush worker drains
-//! (monitored by `bm_overlay_flush_backlog`). The field set mirrors what
-//! bm's store persists for an account; anything the store does not keep is
-//! not invented here.
+//! Existing substrate wiring may install [`AccountReader`], but it supplies
+//! no bank identity or immutability guarantee. RPC/stream never read it. Their
+//! account/context queries use [`crate::BankSnapshot`] and its separate
+//! [`crate::BankAccountReader`] contract instead. An owned `BridgeAccount`
+//! alone is not a commitment-consistent snapshot.
 
 /// An owned committed-account snapshot served across the bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]

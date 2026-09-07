@@ -1,5 +1,5 @@
 //! The production `EpochSource`: manifest-frozen epoch stakes plus the
-//! generated epochs published at each boundary, persisted as content-addressed
+//! generated epochs prepared in RAM and published at root as content-addressed
 //! disk artifacts referenced from the store checkpoint. Extracted verbatim
 //! from `main.rs` so the integrated boundary test drives
 //! the identical publish/restore code `main` runs.
@@ -172,65 +172,34 @@ impl bm_replay::EpochSource for ManifestEpochSource {
         epoch: Epoch,
         vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>,
     ) -> Result<(), String> {
+        let (stakes, context) = self.prepare_epoch(epoch, &vote_accounts)?;
         let mut vote_stakes: Vec<_> = vote_accounts
             .into_iter()
             .map(|(pubkey, (stake, account))| (pubkey, stake, account))
             .collect();
         vote_stakes.sort_unstable_by_key(|(pubkey, _, _)| *pubkey);
+        if let Some(mut existing) = self.vote_stakes(epoch) {
+            existing.sort_unstable_by_key(|(pubkey, _, _)| *pubkey);
+            if existing != vote_stakes {
+                return Err(format!(
+                    "rooted epoch {epoch} conflicts with the published raw vote accounts"
+                ));
+            }
+        }
         let artifact = EpochArtifact {
             version: EPOCH_ARTIFACT_VERSION,
             epoch,
             vote_stakes: vote_stakes.clone(),
         };
-        let artifact_hash = persist_epoch_artifact(&self.artifact_dir, &artifact)?;
-
-        let slots_per_epoch = self.epoch_schedule.get_slots_in_epoch(epoch);
-        let (schedule, stats) =
-            leaders::build_from_epoch_stakes(epoch, slots_per_epoch, &vote_stakes)
-                .map_err(|error| format!("build generated epoch {epoch} leaders: {error}"))?;
-        let start = self.epoch_schedule.get_first_slot_in_epoch(epoch);
-        let end = start.saturating_add(slots_per_epoch);
-        let slot_pubkeys =
-            leaders::slot_pubkeys_for_range(&schedule, &self.epoch_schedule, epoch, start, end);
-
-        let records = vote_stakes
+        let slot_pubkeys = stakes
+            .leaders
             .iter()
-            .filter(|(_, stake, _)| *stake != 0)
-            .map(|(vote_pubkey, stake, account)| {
-                let vote_account = VoteAccount::try_from(account.clone()).map_err(|error| {
-                    format!(
-                        "generated epoch {epoch} vote account {vote_pubkey} is invalid: \
-                         {error:?}"
-                    )
-                })?;
-                let authorized_voter = vote_account
-                    .vote_state_view()
-                    .get_authorized_voter(epoch)
-                    .copied()
-                    .ok_or_else(|| {
-                        format!(
-                            "generated epoch {epoch} positive-stake vote account {vote_pubkey} \
-                             has no authorized voter"
-                        )
-                    })?;
-                Ok(bm_shred::EpochStakeRecord {
-                    vote_pubkey: *vote_pubkey,
-                    stake: *stake,
-                    authorized_voter,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let context = bm_shred::EpochStakeContext::new(epoch, records)
-            .map_err(|error| format!("build generated epoch {epoch} stake context: {error}"))?;
-        if context.total_stake().get() != stats.total_effective_stake {
-            return Err(format!(
-                "generated epoch {epoch} context total {} != leader total {}",
-                context.total_stake(),
-                stats.total_effective_stake,
-            ));
-        }
+            .map(|(&slot, leader)| (slot, leader.id))
+            .collect();
+        // No disk effect until all protocol inputs and derived state validate.
+        let artifact_hash = persist_epoch_artifact(&self.artifact_dir, &artifact)?;
         self.epoch_stake_catalog
-            .publish(context)
+            .publish((*context).clone())
             .map_err(|error| format!("publish generated epoch {epoch} context: {error}"))?;
         self.generated_epoch_vote_stakes
             .lock()
@@ -296,10 +265,60 @@ impl bm_replay::EpochSource for ManifestEpochSource {
             .map_err(|error| format!("install generated epoch {epoch} leaders: {error}"))?;
         tracing::info!(
             epoch,
-            total_stake = stats.total_effective_stake,
+            total_stake = stakes.total_stake,
             "generated and published future epoch stakes",
         );
         Ok(())
+    }
+
+    fn prepare_epoch(
+        &self,
+        epoch: Epoch,
+        vote_accounts: &HashMap<Pubkey, (u64, AccountSharedData)>,
+    ) -> Result<(bm_replay::EpochStakes, Arc<bm_shred::EpochStakeContext>), String> {
+        let mut rows: Vec<_> = vote_accounts
+            .iter()
+            .map(|(&pubkey, (stake, account))| (pubkey, *stake, account.clone()))
+            .collect();
+        rows.sort_unstable_by_key(|(pubkey, _, _)| *pubkey);
+        let records = rows.iter().filter(|(_, stake, _)| *stake != 0)
+            .map(|(pubkey, stake, account)| {
+                let vote = VoteAccount::try_from(account.clone())
+                    .map_err(|error| format!("generated epoch {epoch} vote account {pubkey}: {error}"))?;
+                let authorized_voter = vote.vote_state_view().get_authorized_voter(epoch).copied()
+                    .ok_or_else(|| format!("generated epoch {epoch} positive-stake vote account {pubkey} has no authorized voter"))?;
+                Ok(bm_shred::EpochStakeRecord { vote_pubkey: *pubkey, stake: *stake, authorized_voter })
+            }).collect::<Result<Vec<_>, String>>()?;
+        let context = bm_shred::EpochStakeContext::new(epoch, records)
+            .map_err(|error| format!("build generated epoch {epoch} stake context: {error}"))?;
+        let slots = self.epoch_schedule.get_slots_in_epoch(epoch);
+        let (schedule, stats) = leaders::build_from_epoch_stakes(epoch, slots, &rows)
+            .map_err(|error| format!("build generated epoch {epoch} leaders: {error}"))?;
+        if context.total_stake().get() != stats.total_effective_stake {
+            return Err(format!(
+                "generated epoch {epoch} context total {} != leader total {}",
+                context.total_stake(),
+                stats.total_effective_stake
+            ));
+        }
+        let start = self.epoch_schedule.get_first_slot_in_epoch(epoch);
+        Ok((
+            bm_replay::EpochStakes {
+                vote_stakes: rows
+                    .iter()
+                    .map(|(pubkey, stake, _)| (*pubkey, (*stake, ())))
+                    .collect(),
+                total_stake: stats.total_effective_stake,
+                leaders: leaders::slot_leaders_for_range(
+                    &schedule,
+                    &self.epoch_schedule,
+                    epoch,
+                    start,
+                    start.saturating_add(slots),
+                ),
+            },
+            Arc::new(context),
+        ))
     }
 
     fn checkpoint_blob(&self) -> Vec<u8> {
@@ -539,6 +558,105 @@ mod tests {
         assert_eq!(generated_epoch_retention_bound(4), 0);
         assert_eq!(generated_epoch_retention_bound(3), 0);
         assert_eq!(generated_epoch_retention_bound(0), 0);
+    }
+
+    #[test]
+    fn epoch_preparation_is_branch_local_and_has_no_publication_effects() {
+        use super::*;
+        use bm_replay::EpochSource;
+        use solana_account::WritableAccount;
+        use solana_clock::Clock;
+        use solana_vote_program::vote_state::{VoteInit, VoteStateV3, VoteStateVersions};
+
+        let dir = temp_dir();
+        let schedule = EpochSchedule::default();
+        let catalog = bm_shred::EpochStakeCatalog::new(schedule.clone());
+        let slot_pubkeys = bm_shred::SharedSlotPubkeys::default();
+        let source = ManifestEpochSource {
+            epoch_vote_stakes: HashMap::new(),
+            generated_epoch_vote_stakes: Mutex::new(HashMap::new()),
+            artifact_refs: Mutex::new(BTreeMap::new()),
+            artifact_dir: dir.clone(),
+            epoch_schedule: schedule,
+            epoch_stake_catalog: catalog.clone(),
+            slot_pubkeys: slot_pubkeys.clone(),
+        };
+        let voter = Pubkey::new_unique();
+        let state = VoteStateV3::new(
+            &VoteInit {
+                node_pubkey: voter,
+                authorized_voter: voter,
+                authorized_withdrawer: voter,
+                commission: 7,
+            },
+            &Clock::default(),
+        );
+        let mut account = AccountSharedData::new(
+            1_000_000,
+            VoteStateV3::size_of(),
+            &solana_vote_program::id(),
+        );
+        VoteStateV3::serialize(
+            &VoteStateVersions::new_v3(state),
+            account.data_as_mut_slice(),
+        )
+        .unwrap();
+        let a = HashMap::from([(voter, (42, account.clone()))]);
+        let b = HashMap::from([(voter, (84, account))]);
+        let before = source.checkpoint_blob();
+        let (a_stakes, a_context) = source.prepare_epoch(1, &a).unwrap();
+        let (b_stakes, b_context) = source.prepare_epoch(1, &b).unwrap();
+        assert_eq!(a_stakes.total_stake, 42);
+        assert_eq!(b_stakes.total_stake, 84);
+        assert_ne!(a_context.fingerprint(), b_context.fingerprint());
+        assert_eq!(
+            a_stakes.leaders.len(),
+            source.epoch_schedule.get_slots_in_epoch(1) as usize
+        );
+        assert!(catalog.get(1).is_none());
+        assert!(slot_pubkeys.snapshot().is_empty());
+        assert!(
+            source
+                .generated_epoch_vote_stakes
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(source.checkpoint_blob(), before);
+        assert!(!dir.exists());
+        let invalid = HashMap::from([(voter, (42, AccountSharedData::default()))]);
+        assert!(source.publish_epoch(1, invalid).is_err());
+        assert!(
+            !dir.exists(),
+            "invalid publication must fail before file creation"
+        );
+        source.publish_epoch(1, a).unwrap();
+        assert_eq!(
+            catalog.get(1).unwrap().fingerprint(),
+            a_context.fingerprint()
+        );
+        assert!(!slot_pubkeys.snapshot().is_empty());
+        assert_ne!(source.checkpoint_blob(), before);
+        let published = source.checkpoint_blob();
+        let mut same_weights_different_account = b;
+        let (stake, account) = same_weights_different_account.get_mut(&voter).unwrap();
+        *stake = 42;
+        account.checked_add_lamports(1).unwrap();
+        assert_eq!(
+            source
+                .prepare_epoch(1, &same_weights_different_account)
+                .unwrap()
+                .1
+                .fingerprint(),
+            a_context.fingerprint()
+        );
+        assert!(
+            source
+                .publish_epoch(1, same_weights_different_account)
+                .is_err()
+        );
+        assert_eq!(source.checkpoint_blob(), published);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

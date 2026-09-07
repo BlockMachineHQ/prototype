@@ -1,10 +1,11 @@
 //! Tower processing-selection checks (Phase 3 `processed` selection).
 //!
 //! Vendored from pinned BlockMachineHQ/agave `3e516432e5d4029c16ee88c59a9bda02e997cb5a`
-//! (= upstream `v4.2.1 @ c4b48df`), `core/src/consensus.rs`. Bodies are
-//! verbatim unless marked `[bm-parity]`.
+//! (= upstream `v4.2.1 @ c4b48df`), `core/src/consensus.rs` and
+//! `core/src/consensus/progress_map.rs`. This is an adapted source cut,
+//! NOT a verbatim copy. The exact cut and adaptations are in DEPENDENCIES.md.
 //!
-//! `[bm-parity]` deviations (all mechanical, none semantic):
+//! `[bm-parity]` adaptations:
 //! - Upstream these are methods on `Tower`; here they are free functions
 //!   over the vendored `TowerVoteState` (the vote stack) plus explicit
 //!   parameters for the two `Tower` config fields the checks read
@@ -13,10 +14,11 @@
 //!   not exist in bm (the observer profile keeps a session-local shadow
 //!   Tower by design).
 //! - `VOTE_THRESHOLD_SIZE` is re-declared from
-//!   `solana-runtime/src/commitment.rs:9` (the value upstream constructs
+//!   `runtime/src/commitment.rs:9` (the value upstream constructs
 //!   every `Tower` with); solana-runtime is deliberately not a dependency.
-//! - Upstream `trace!` logging (solana-log-logger) is dropped to the plain
-//!   `log` crate macro already used by this workspace.
+//! - Upstream trace/diagnostic logging is omitted; comment typos are corrected.
+//! - The simulated threshold stack has a distinct local name so the optimistic
+//!   bypass still reads the PRE-vote stack, as `self.vote_state` does upstream.
 //!
 //! Cut sites documented in `lib/parity/DEPENDENCIES.md`: `Tower` itself
 //! (persistence, `new_from_bankforks`, `record_bank_vote(&Bank)`,
@@ -28,10 +30,9 @@
 //! [`SwitchForkDecision`]: upstream
 //! `Tower::make_check_switch_threshold_decision`
 //! (`core/src/consensus.rs:959-1276`) over the vendored HSF and the
-//! vendored `LatestValidatorVotesForFrozenBanks`, with the bank-coupled
-//! progress-map lockout-interval loop approximated by the replayed
-//! latest-frozen-vote map (every deviation recorded in the function
-//! header). Upstream's `check_switch_threshold` wrapper (trace logging +
+//! vendored `LatestValidatorVotesForFrozenBanks`, with captured bank-local
+//! lockout intervals, computed flags and slot-keyed progress topology.
+//! Upstream's `check_switch_threshold` wrapper (trace logging +
 //! `last_switch_threshold_check` bookkeeping) is not re-homed: it only
 //! gates log volume.
 
@@ -52,12 +53,40 @@ const VOTE_THRESHOLD_DEPTH_SHALLOW: usize = 4;
 pub const VOTE_THRESHOLD_DEPTH: usize = 8;
 /// `core/src/consensus.rs:158`
 pub const SWITCH_FORK_THRESHOLD: f64 = 0.38;
-/// `solana-runtime/src/commitment.rs:9` (`2f64 / 3f64` there) — the value
+/// `runtime/src/commitment.rs:9` (`2f64 / 3f64` there) — the value
 /// upstream `Tower::new` seeds `threshold_size` with.
 pub const VOTE_THRESHOLD_SIZE: f64 = 2f64 / 3f64;
 
 pub type Stake = u64;
 pub type VotedStakes = HashMap<Slot, Stake, ahash::RandomState>;
+
+/// `core/src/consensus/progress_map.rs:23-33`. Equality derives are local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockoutInterval {
+    pub voter: Pubkey,
+    pub start: Slot,
+    pub end: Slot,
+}
+
+pub type LockoutIntervals = Vec<LockoutInterval>;
+
+/// Only the fields read by the switch check, borrowed from captured progress.
+/// A frozen bank with `computed == false` must not suppress its most recent
+/// computed ancestor. `hash` follows ProgressMap::get_hash.
+pub struct SwitchBankStats<'a> {
+    pub hash: Option<Hash>,
+    pub computed: bool,
+    pub lockout_intervals: &'a [LockoutInterval],
+}
+
+/// BankForks' slot-keyed topology and ProgressMap projection, NOT the HSF tree.
+/// Duplicate dump/repair removes progress entries but retains HSF history.
+#[derive(Default)]
+pub struct SwitchProgress<'a> {
+    pub ancestors: HashMap<Slot, HashSet<Slot>>,
+    pub descendants: HashMap<Slot, HashSet<Slot>>,
+    pub banks: HashMap<Slot, SwitchBankStats<'a>>,
+}
 
 /// `core/src/consensus.rs:52-63`
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
@@ -171,10 +200,8 @@ fn check_vote_stake_threshold<'a>(
     };
 
     let lockout = *fork_stake as f64 / total_stake as f64;
-    if optimistically_bypass_vote_stake_threshold_check(
-        tower_before_applying_vote,
-        threshold_vote,
-    ) || lockout > threshold_size
+    if optimistically_bypass_vote_stake_threshold_check(tower_before_applying_vote, threshold_vote)
+        || lockout > threshold_size
     {
         return ThresholdDecision::PassedThreshold;
     }
@@ -213,17 +240,15 @@ pub fn check_vote_stake_thresholds(
 
     // Check one by one and add any failures to be returned
     for (threshold_depth, threshold_size) in vote_thresholds_and_depths {
-        if let ThresholdDecision::FailedThreshold(vote_depth, stake) =
-            check_vote_stake_threshold(
-                simulated_vote_state.nth_recent_lockout(threshold_depth),
-                vote_state.votes.iter(),
-                threshold_depth,
-                threshold_size,
-                slot,
-                voted_stakes,
-                total_stake,
-            )
-        {
+        if let ThresholdDecision::FailedThreshold(vote_depth, stake) = check_vote_stake_threshold(
+            simulated_vote_state.nth_recent_lockout(threshold_depth),
+            vote_state.votes.iter(),
+            threshold_depth,
+            threshold_size,
+            slot,
+            voted_stakes,
+            total_stake,
+        ) {
             threshold_decisions.push(ThresholdDecision::FailedThreshold(vote_depth, stake));
         }
     }
@@ -267,65 +292,26 @@ pub struct SwitchThresholdInputs<'a> {
     /// `Tower::last_voted_slot_hash()` — hash-exact so a duplicate-slot
     /// sibling never masquerades as the voted branch.
     pub last_voted: Option<SlotHashKey>,
-    /// The switch candidate's epoch total stake.
-    pub total_stake: u64,
+    pub root: Slot,
+    /// Session-local observer towers pass false; no restored Tower is invented.
+    pub is_stray_last_vote: bool,
     /// The switch candidate's epoch vote accounts
     /// (`epoch_vote_accounts` upstream: voter → stake).
     pub epoch_stakes: &'a VersionedEpochStakes,
     /// `LatestValidatorVotesForFrozenBanks::max_gossip_frozen_votes()`.
     pub gossip_frozen_votes: &'a HashMap<Pubkey, (Slot, Vec<Hash>)>,
-    /// `LatestValidatorVotesForFrozenBanks::max_replay_frozen_votes()`
-    /// ([bm-parity] the replayed-vote approximation of upstream's
-    /// per-bank lockout-interval evidence — see the function header).
-    pub replay_frozen_votes: &'a HashMap<Pubkey, (Slot, Vec<Hash>)>,
-}
-
-/// Slot-keyed ancestry entry for one attested `(slot, hash)` version the
-/// tree holds: the slot set of the key's ancestor walk. Voters whose
-/// attested version is not in the tree answer `None` and the validity
-/// predicate skips them conservatively (upstream's gossip-loop
-/// `.unwrap_or(false)` for slots missing from BankForks).
-fn slot_ancestor_slots(
-    hsf: &HeaviestSubtreeForkChoice,
-    slot: Slot,
-    hashes: &[Hash],
-) -> Option<HashSet<Slot>> {
-    for hash in hashes {
-        if hsf.contains_block(&(slot, *hash)) {
-            return Some(hsf.ancestors((slot, *hash)).iter().map(|key| key.0).collect());
-        }
-    }
-    None
+    pub progress: &'a SwitchProgress<'a>,
 }
 
 /// The switch-threshold decision for switching from the last voted bank to
 /// `switch_key` (the HSF best-overall). Re-homed from
 /// `Tower::make_check_switch_threshold_decision`
-/// (`core/src/consensus.rs:959-1276`) with these recorded deviations:
-///
-/// - `[bm-parity]` Upstream reads the switch bank's hash from the progress
-///   map; here `switch_key` IS the frozen HSF key (same value by
-///   construction — only frozen banks join the tree).
-/// - `[bm-parity]` Upstream's FIRST accumulation loop counts per-bank
-///   `LockoutInterval` evidence from the progress map (built during bank
-///   replay); bm does not track lockout intervals. The replayed
-///   latest-frozen-vote map approximates that evidence with the exact
-///   validity predicate upstream applies to gossip votes in its second
-///   loop (`is_valid_switching_proof_vote`). A validator whose latest
-///   replayed vote is a valid switching vote is locked out on the other
-///   fork in the same evidence space; the approximation is conservative in
-///   the observer's liveness direction and loudly counted by the caller.
-/// - `[bm-parity]` Ancestry is hash-keyed in the HSF, so slot-keyed
-///   lookups resolve only for attested versions the tree actually holds
-///   (a vote for a version bm never froze is skipped, where upstream's
-///   slot-keyed BankForks would credit the version it holds).
-/// - `[bm-parity]` The session-local shadow tower is never restored, so
-///   the stray-last-vote paths (`is_stray_last_vote`) are unreachable;
-///   missing last-voted ancestry keeps upstream's non-stray panic.
-/// - Upstream's duplicate-rollback "purged last vote" check reads the
-///   progress map's slot-keyed hash; the hash-exact HSF containment check
-///   stands in (the freebie SwitchProof only fires when the exact voted
-///   key is gone).
+/// (`core/src/consensus.rs:959-1275`). The interval/gossip loops, predicate
+/// order, strict floating-point threshold and duplicate rollback semantics
+/// follow the pin. Adaptations: explicit Tower fields; borrowed progress;
+/// stake lookup and denominator from the candidate's epoch-stake projection;
+/// omit diagnostics/first-check log bookkeeping. A supplied HSF candidate
+/// must match the progress hash (upstream select_forks checked this earlier).
 pub fn make_switch_threshold_decision(
     hsf: &HeaviestSubtreeForkChoice,
     switch_key: SlotHashKey,
@@ -335,6 +321,18 @@ pub fn make_switch_threshold_decision(
         return SwitchForkDecision::SameFork;
     };
     let last_voted: SlotHashKey = (last_voted_slot, last_voted_hash);
+    let total_stake = inputs.epoch_stakes.total_stake();
+    let progress = inputs.progress;
+    let ancestors = &progress.ancestors;
+    let switch_hash = progress
+        .banks
+        .get(&switch_key.0)
+        .and_then(|stats| stats.hash)
+        .expect("Slot we're trying to switch to must exist AND be frozen in progress map");
+    assert_eq!(
+        switch_key.1, switch_hash,
+        "HSF candidate differs from progress bank"
+    );
 
     // HSF entries are not cleaned by duplicate block purging/rollback logic,
     // so this is safe to check here. We return here if the last voted slot
@@ -347,7 +345,13 @@ pub fn make_switch_threshold_decision(
         // switch check because there's no point in voting on an ancestor.
         if hsf.is_strict_ancestor(&switch_key, &last_voted) {
             return SwitchForkDecision::FailedSwitchDuplicateRollback(latest_duplicate_ancestor);
-        } else if !hsf.contains_block(&last_voted) {
+        } else if progress
+            .banks
+            .get(&last_voted_slot)
+            .and_then(|stats| stats.hash)
+            .map(|hash| hash != last_voted_hash)
+            .unwrap_or(true)
+        {
             // Our last vote slot was purged because it was on a duplicate
             // fork, don't continue below where checks may panic. We allow a
             // freebie vote here without checking the switch threshold as it
@@ -357,22 +361,15 @@ pub fn make_switch_threshold_decision(
         }
     }
 
-    // By this point, we know the `switch_slot` is on a different fork
-    // (is neither an ancestor nor descendant of `last_vote`), so a
-    // switching proof is necessary
-    let last_vote_ancestor_slots: HashSet<Slot> =
-        hsf.ancestors(last_voted).iter().map(|key| key.0).collect();
-    let switch_ancestor_slots: HashSet<Slot> =
-        hsf.ancestors(switch_key).iter().map(|key| key.0).collect();
-    // [bm-parity] Upstream fetches these from the slot-keyed BankForks
-    // ancestry maps and panics for a non-stray miss; the hash-keyed tree
-    // must resolve the exact voted key (the tower reroots in lockstep and
-    // clears the last vote at root time when its slot falls at/below the
-    // root — upstream `adjust_lockouts_after_replay`'s behavior).
-    assert!(
-        !last_vote_ancestor_slots.is_empty(),
-        "no ancestors found with slot: {last_voted_slot}"
-    );
+    let empty_ancestors = HashSet::new();
+    let last_vote_ancestor_slots = ancestors.get(&last_voted_slot).unwrap_or_else(|| {
+        if inputs.is_stray_last_vote {
+            &empty_ancestors
+        } else {
+            panic!("no ancestors found with slot: {last_voted_slot}");
+        }
+    });
+    let switch_ancestor_slots = ancestors.get(&switch_key.0).unwrap();
 
     if switch_key.0 == last_voted_slot || switch_ancestor_slots.contains(&last_voted_slot) {
         // If the `switch_slot` is a descendant of the last vote,
@@ -381,6 +378,9 @@ pub fn make_switch_threshold_decision(
     }
 
     if last_vote_ancestor_slots.contains(&switch_key.0) {
+        if inputs.is_stray_last_vote {
+            return SwitchForkDecision::FailedSwitchThreshold(0, total_stake);
+        }
         panic!(
             "Should never consider switching to ancestor ({}) of last vote: \
              {}, ancestors({:?})",
@@ -388,83 +388,64 @@ pub fn make_switch_threshold_decision(
         );
     }
 
-    // [bm-parity] Slot-keyed ancestry for the vendored validity predicate:
-    // entries for the switch and last-voted slots from their walks, plus
-    // per-candidate entries for attested versions the tree holds.
-    let mut ancestors: HashMap<Slot, HashSet<Slot>> = HashMap::new();
-    ancestors.insert(switch_key.0, switch_ancestor_slots.clone());
-    ancestors.insert(last_voted_slot, last_vote_ancestor_slots.clone());
-
     let switch_proof = Hash::default();
     let mut locked_out_stake: Stake = 0;
     let mut locked_out_vote_accounts = HashSet::new();
 
-    // [bm-parity deviation] Replayed-vote approximation of upstream's
-    // lockout-interval loop (see the function header). Same accumulation
-    // body as the gossip loop below.
-    for (vote_account_pubkey, (candidate_latest_frozen_vote, candidate_hashes)) in
-        inputs.replay_frozen_votes.iter()
-    {
-        if locked_out_vote_accounts.contains(vote_account_pubkey) {
+    for (candidate_slot, descendants) in &progress.descendants {
+        if !progress.banks.get(candidate_slot).map(|stats| stats.computed).unwrap_or(false)
+            || descendants.iter().any(|d| progress.banks.get(d)
+                .map(|stats| stats.computed).unwrap_or(false))
+            || *candidate_slot == last_voted_slot
+            || *candidate_slot <= inputs.root
+            || !is_valid_switching_proof_vote(
+                *candidate_slot, last_voted_slot, switch_key.0, ancestors,
+                last_vote_ancestor_slots, inputs.is_stray_last_vote,
+            ).expect("candidate_slot and switch_slot exist in descendants map, so they must exist in ancestors map")
+        {
             continue;
         }
-
-        let candidate_entry =
-            slot_ancestor_slots(hsf, *candidate_latest_frozen_vote, candidate_hashes);
-        if let Some(entry) = candidate_entry {
-            ancestors.insert(*candidate_latest_frozen_vote, entry);
-        }
-
-        if *candidate_latest_frozen_vote > last_voted_slot
-            && is_valid_switching_proof_vote(
-                *candidate_latest_frozen_vote,
-                last_voted_slot,
-                switch_key.0,
-                &ancestors,
-                &last_vote_ancestor_slots,
-                // The session-local tower is never restored, so the last
-                // vote is never stray.
-                false,
-            )
-            .unwrap_or(false)
+        assert!(!last_vote_ancestor_slots.contains(candidate_slot));
+        for interval in progress.banks[candidate_slot]
+            .lockout_intervals
+            .iter()
+            .filter(|interval| interval.end >= last_voted_slot)
         {
-            let stake = inputs.epoch_stakes.vote_account_stake(vote_account_pubkey);
-            locked_out_stake += stake;
-            if (locked_out_stake as f64 / inputs.total_stake as f64) > SWITCH_FORK_THRESHOLD {
-                return SwitchForkDecision::SwitchProof(switch_proof);
+            if locked_out_vote_accounts.contains(&interval.voter) {
+                continue;
             }
-            locked_out_vote_accounts.insert(*vote_account_pubkey);
+            if !last_vote_ancestor_slots.contains(&interval.start) && interval.start > inputs.root {
+                locked_out_stake += inputs.epoch_stakes.vote_account_stake(&interval.voter);
+                if (locked_out_stake as f64 / total_stake as f64) > SWITCH_FORK_THRESHOLD {
+                    return SwitchForkDecision::SwitchProof(switch_proof);
+                }
+                locked_out_vote_accounts.insert(interval.voter);
+            }
         }
     }
 
     // Check the latest votes for potentially gossip votes that haven't landed yet
-    for (vote_account_pubkey, (candidate_latest_frozen_vote, candidate_hashes)) in
+    for (vote_account_pubkey, (candidate_latest_frozen_vote, _candidate_hashes)) in
         inputs.gossip_frozen_votes.iter()
     {
         if locked_out_vote_accounts.contains(vote_account_pubkey) {
             continue;
         }
 
-        let candidate_entry =
-            slot_ancestor_slots(hsf, *candidate_latest_frozen_vote, candidate_hashes);
-        if let Some(entry) = candidate_entry {
-            ancestors.insert(*candidate_latest_frozen_vote, entry);
-        }
-
         if *candidate_latest_frozen_vote > last_voted_slot
             && is_valid_switching_proof_vote(
                 *candidate_latest_frozen_vote,
                 last_voted_slot,
                 switch_key.0,
-                &ancestors,
-                &last_vote_ancestor_slots,
-                false,
+                ancestors,
+                last_vote_ancestor_slots,
+                inputs.is_stray_last_vote,
             )
             .unwrap_or(false)
         {
             let stake = inputs.epoch_stakes.vote_account_stake(vote_account_pubkey);
             locked_out_stake += stake;
-            if (locked_out_stake as f64 / inputs.total_stake as f64) > SWITCH_FORK_THRESHOLD {
+            if (locked_out_stake as f64 / total_stake as f64) > SWITCH_FORK_THRESHOLD {
                 return SwitchForkDecision::SwitchProof(switch_proof);
             }
             locked_out_vote_accounts.insert(*vote_account_pubkey);
@@ -473,7 +454,7 @@ pub fn make_switch_threshold_decision(
 
     // We have not detected sufficient lockout past the last voted slot to generate
     // a switching proof
-    SwitchForkDecision::FailedSwitchThreshold(locked_out_stake, inputs.total_stake)
+    SwitchForkDecision::FailedSwitchThreshold(locked_out_stake, total_stake)
 }
 
 /// Checks if `maybe_descendant` is a descendant of `slot`.

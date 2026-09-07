@@ -1,11 +1,12 @@
 // [bm-parity] Vendored from BlockMachineHQ/agave git revision
 // 3e516432e5d4029c16ee88c59a9bda02e997cb5a (upstream v4.2.1 @ c4b48df):
 // core/src/unfrozen_gossip_verified_vote_hashes.rs
-// Deviations from upstream: exactly one — the
+// Adaptations from upstream: the
 // `LatestValidatorVotesForFrozenBanks` import moves from
 // `crate::consensus::latest_validator_votes_for_frozen_banks` to this
-// crate's vendored module of that name (same type). Body and upstream test
-// module otherwise verbatim.
+// crate's vendored module of that name (same type); `add_vote` is widened
+// from pub(crate) to pub for the replay caller. Bodies and upstream test
+// module otherwise verbatim (source_provenance verifies both adaptations).
 
 use {
     crate::vendored::latest_validator_votes_for_frozen_banks::LatestValidatorVotesForFrozenBanks,

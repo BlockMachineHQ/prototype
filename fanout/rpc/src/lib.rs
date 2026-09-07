@@ -3,32 +3,25 @@
 //! This crate is the wire-in point between the bm replayer's query surface
 //! (`lib/bridge`) and Solana-shaped RPC clients. A dedicated plugin thread
 //! owns a private tokio runtime (see [`runtime`]) and serves JSON-RPC 2.0
-//! over HTTP: the bridge view backs `getSlot` / `getBlockHeight` /
-//! `getLatestBlockhash` / `isBlockhashValid`, the committed-account reader
-//! backs `getAccountInfo` / `getBalance`, and `getHealth` / `getVersion`
+//! over HTTP: immutable commitment bank pins back `getSlot` / `getBlockHeight` /
+//! `getLatestBlockhash` / `isBlockhashValid` / `getAccountInfo` / `getBalance`.
+//! `getHealth` / `getVersion`
 //! are liveness. Everything else is method-not-found — bm serves only what
 //! it has a source for.
 //!
-//! Documented deviations from a Solana RPC: `processed` resolves to the
-//! Tower-votable frozen bank (agave `handle_votable_bank` semantics — the
-//! session tower's last vote, leading the latch commit frontier by the
-//! unconfirmed window; the committed frontier until its first selection);
-//! `confirmed` resolves to bm's cluster commitment — the exact-`(slot,
-//! hash)` >2/3 optimistically confirmed tip, published when a bm bank
-//! freezes at the slot (session-local RAM state); `finalized` resolves to
-//! bm's applied root (the verified supermajority root whose writes reached
-//! the durable store); and bm's transitional 52% `ConfirmedGate` is a
-//! separate bridge event, not a commitment;
-//! `getBlockHeight` and the blockhash ring are level-agnostic; account
-//! reads resolve through the replay overlay (committed-but-unapplied
-//! writes included; root-lag below the applied root is correct by
-//! construction — no optimistic durable commit exists); a store read
-//! failure answers `-32603` rather than a missing account.
+//! Each state query resolves commitment once and holds that bank through the
+//! response. No mutable canonical-reader or slot-watermark fallback exists.
+//! Confirmed serves the published slot-keyed frozen bank, not an attested-hash
+//! guess; finalized serves the published applied-root bank. Missing bank and
+//! store failures answer `-32603`, never account absence. Shipped deviations
+//! remain: omitted commitment means processed, omitted encoding means base64,
+//! and latest-blockhash value includes a slot field. `minContextSlot` is checked
+//! against the pinned bank, not a separately sampled watermark.
 //!
 //! Containment contract: plugin code must never call the threads-only
 //! substrate's sync helpers (`solana-net-utils` panics inside a runtime) or
-//! take substrate locks; replayer state arrives via the bridge's lock-free
-//! view and its installed account reader only.
+//! take driver/fork-choice locks; replayer state arrives via immutable bank
+//! pins. Storage/preimage locks inside the bank account reader are allowed.
 
 mod error;
 mod methods;

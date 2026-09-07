@@ -69,8 +69,8 @@
 //! Deliberately OUT of scope (covered elsewhere or open P0s): unclean/SIGKILL
 //! restart (promotion gate #2's fault matrix), live boundary validation
 //! (phase D — this test gates the attempt, it does not close P0-6), the
-//! permanent Alpenglow exception, and status-cache behavior across the resume
-//! seam (P0-3).
+//! permanent Alpenglow exception. Snapshot and checkpoint status-cache inputs
+//! are exercised by duplicate signed transactions before and after resumes.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -332,8 +332,53 @@ fn epoch_schedule() -> EpochSchedule {
     EpochSchedule::custom(SLOTS_PER_EPOCH, SLOTS_PER_EPOCH, false)
 }
 
+fn snapshot_entries() -> Vec<Entry> {
+    solana_entry::entry::create_ticks(1, 1, Hash::new_from_array([39; 32]))
+}
+
+fn snapshot_status_transaction(fixture: &Fixture) -> Transaction {
+    Transaction::new_signed_with_payer(
+        &[solana_system_interface::instruction::transfer(
+            &fixture.payer.pubkey(),
+            &transfer_sink(),
+            1,
+        )],
+        Some(&fixture.payer.pubkey()),
+        &[&fixture.payer],
+        Hash::new_from_array([39; 32]),
+    )
+}
+
+fn block_metadata(
+    slot: Slot,
+    parent: Slot,
+    parent_block_id: Hash,
+    entries: &[Entry],
+) -> bm_shred::CompletedSlotVersion {
+    use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+    let (data, _) = Shredder::new(slot, parent, 0, 0)
+        .unwrap()
+        .entries_to_merkle_shreds_for_tests(
+            &Keypair::new_from_array([91; 32]),
+            entries,
+            true,
+            parent_block_id,
+            0,
+            0,
+            &ReedSolomonCache::default(),
+            &mut ProcessShredsStats::default(),
+        );
+    bm_shred::CompletedSlotVersion {
+        slot,
+        parent_slot: parent,
+        parent_block_id,
+        version_tag: data[0].merkle_root().unwrap(),
+        block_id: data.last().unwrap().merkle_root().unwrap(),
+    }
+}
+
 fn build_manifest(validators: &[Validator], orphan: &(Pubkey, Delegation)) -> ManifestSeed {
-    let last_blockhash = Hash::new_from_array([40u8; 32]);
+    let last_blockhash = snapshot_entries().last().unwrap().hash;
     let parent_hash = Hash::new_from_array([2u8; 32]);
     // The driver self-checks the seed at construction: the declared bank hash
     // must equal the recomputed formula over the seed's own components.
@@ -368,6 +413,13 @@ fn build_manifest(validators: &[Validator], orphan: &(Pubkey, Delegation)) -> Ma
         manifest_slot: SNAPSHOT_SLOT,
         bank_slot: SNAPSHOT_SLOT,
         bank_hash,
+        block_id: block_metadata(
+            SNAPSHOT_SLOT,
+            SNAPSHOT_SLOT - 1,
+            Hash::new_from_array([139; 32]),
+            &snapshot_entries(),
+        )
+        .block_id,
         parent_hash,
         parent_slot: SNAPSHOT_SLOT - 1,
         hard_forks: vec![(HARD_FORK_SLOT, 2)],
@@ -381,7 +433,11 @@ fn build_manifest(validators: &[Validator], orphan: &(Pubkey, Delegation)) -> Ma
             // (min(block_height + 1, 151)), exactly like a real manifest.
             hashes: (0..=SNAPSHOT_SLOT)
                 .map(|index| BlockhashEntrySeed {
-                    hash: Hash::new_from_array([index as u8; 32]),
+                    hash: if index == SNAPSHOT_SLOT {
+                        last_blockhash
+                    } else {
+                        Hash::new_from_array([index as u8; 32])
+                    },
                     lamports_per_signature: LAMPORTS_PER_SIGNATURE,
                     hash_index: index,
                     timestamp: 0,
@@ -529,6 +585,11 @@ fn base_accounts(
     let schedule_data = bincode::serialize(&epoch_schedule()).unwrap();
     let rent_data = bincode::serialize(&Rent::default()).unwrap();
     let stake_history_data = bincode::serialize(&StakeHistory::default()).unwrap();
+    let mut slot_history = bm_replay::driver::SlotHistory::default();
+    for slot in 1..=SNAPSHOT_SLOT {
+        slot_history.add(slot);
+    }
+    let slot_history_data = bincode::serialize(&slot_history).unwrap();
     let last_restart_slot_data = bincode::serialize(&solana_last_restart_slot::LastRestartSlot {
         last_restart_slot: 0,
     })
@@ -541,12 +602,26 @@ fn base_accounts(
     let mut recent_blockhashes_data = Vec::with_capacity(8 + 150 * 40);
     recent_blockhashes_data.extend_from_slice(&(SNAPSHOT_SLOT + 1).to_le_bytes());
     for index in (0..=SNAPSHOT_SLOT).rev() {
-        recent_blockhashes_data.extend_from_slice(&[index as u8; 32]);
+        let hash = if index == SNAPSHOT_SLOT {
+            snapshot_entries().last().unwrap().hash
+        } else {
+            Hash::new_from_array([index as u8; 32])
+        };
+        recent_blockhashes_data.extend_from_slice(hash.as_ref());
         recent_blockhashes_data.extend_from_slice(&LAMPORTS_PER_SIGNATURE.to_le_bytes());
     }
     recent_blockhashes_data.resize(8 + 150 * 40, 0);
 
     let mut accounts = vec![
+        (
+            sysvar::slot_history::id(),
+            account(
+                rent.minimum_balance(slot_history_data.len()),
+                slot_history_data,
+                sysvar_owner,
+                false,
+            ),
+        ),
         (
             sysvar::clock::id(),
             account(
@@ -725,7 +800,11 @@ fn base_accounts(
 /// indexes + registry + bootstrap meta (the store base), plus the REAL v2
 /// stake-capture sidecar + capability marker the production stake-cache
 /// restore requires.
-fn build_store_dir(extract_dir: &Path, accounts: &[(Pubkey, AccountSharedData)]) {
+fn build_store_dir(
+    extract_dir: &Path,
+    accounts: &[(Pubkey, AccountSharedData)],
+    fixture: &Fixture,
+) {
     let db = extract_dir.join("db");
     let mut av = Vec::new();
     let mut offsets: Vec<(Pubkey, u64)> = Vec::new();
@@ -753,7 +832,6 @@ fn build_store_dir(extract_dir: &Path, accounts: &[(Pubkey, AccountSharedData)])
         bm_store::write_base_shard_index(&db, shard, &entries).unwrap();
     }
     bm_store::write_base_registry(&db, &["40.0".to_string()]).unwrap();
-    bm_store::write_bootstrap_meta(&db, SNAPSHOT_SLOT).unwrap();
 
     // The v2 sidecar + marker, exactly as extraction writes them: every
     // stake-program-owned record, offsets matching the landed base.
@@ -777,6 +855,44 @@ fn build_store_dir(extract_dir: &Path, accounts: &[(Pubkey, AccountSharedData)])
             .unwrap();
     }
     capture.finalize().unwrap();
+    // Actual pinned status wire and pristine sidecar envelope, validated by the
+    // production loader on every fresh and resumed leg. One historical signed
+    // transaction exercises nonempty snapshot status, including both key kinds.
+    let tx = snapshot_status_transaction(fixture);
+    let message = tx.message.hash();
+    let mut deltas: Vec<bm_snapshot::status_codec::SlotDelta> = (0..=SNAPSHOT_SLOT)
+        .map(|slot| (slot, true, vec![]))
+        .collect();
+    deltas.last_mut().unwrap().2.push((
+        Hash::new_from_array([39; 32]),
+        (
+            0,
+            vec![
+                (message.as_ref()[..20].try_into().unwrap(), Ok(())),
+                (tx.signatures[0].as_ref()[..20].try_into().unwrap(), Ok(())),
+            ],
+        ),
+    ));
+    let wire = bm_snapshot::status_codec::encode(&deltas).unwrap();
+    let mut bytes = b"BMSCBOOT".to_vec();
+    bytes.extend(1u32.to_le_bytes());
+    bytes.extend(SNAPSHOT_SLOT.to_le_bytes());
+    bytes.extend(fixture.manifest.bank_hash.as_ref());
+    bytes.extend(fixture.manifest.block_id.as_ref());
+    bytes.extend((wire.len() as u64).to_le_bytes());
+    let mut digest = blake3::Hasher::new();
+    digest.update(&bytes);
+    digest.update(&wire);
+    bytes.extend(digest.finalize().as_bytes());
+    bytes.extend(wire);
+    let status_path = db.join(bm_snapshot::status_cache::BOOTSTRAP_STATUS_FILE);
+    std::fs::write(&status_path, bytes).unwrap();
+    std::fs::File::open(status_path)
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    std::fs::File::open(&db).unwrap().sync_all().unwrap();
+    bm_store::write_bootstrap_meta(&db, SNAPSHOT_SLOT).unwrap();
 }
 
 /// Only the uninterrupted reference signs entries. The first validator's 6k
@@ -814,6 +930,11 @@ fn build_entries(slot: Slot, fixture: &Fixture, driver: &bm_replay::ReplayDriver
     let entry = Entry::new(&parent_blockhash, 1, votes);
     let mut prev = entry.hash;
     entries.push(entry);
+    if slot == SNAPSHOT_SLOT + 1 {
+        let duplicate = Entry::new(&prev, 1, vec![snapshot_status_transaction(fixture)]);
+        prev = duplicate.hash;
+        entries.push(duplicate);
+    }
 
     // The transfer touches a vote payer, so it belongs in a separate entry.
     if slot == 45 || slot == 70 || slot == LAST_SLOT {
@@ -946,6 +1067,7 @@ fn oracle_report(harness: &bm_replay::ReplayHarness) -> OracleReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SlotReport {
     hash: Hash,
+    protocol_block_id: Hash,
     votes: Vec<(Pubkey, Slot, Hash)>,
     oracle: OracleReport,
     accounts: BTreeMap<Pubkey, Option<AccountSharedData>>,
@@ -999,6 +1121,33 @@ fn run_leg(
         total_effective_stake,
         fixture.validators.iter().map(|v| v.delegated).sum::<u64>()
     );
+    let bootstrap_bridge = bm_bridge::Bridge::new();
+    crate::publish_bootstrap_bank(&driver, &bootstrap_bridge).unwrap();
+    let bootstrap_bank = bootstrap_bridge
+        .pin_bank(bm_bridge::Commitment::Finalized)
+        .unwrap()
+        .bank;
+    for level in [
+        bm_bridge::Commitment::Processed,
+        bm_bridge::Commitment::Confirmed,
+        bm_bridge::Commitment::Finalized,
+    ] {
+        assert_eq!(
+            bootstrap_bridge.pin_bank(level).unwrap().bank.identity(),
+            bootstrap_bank.identity()
+        );
+    }
+    let bootstrap_payer = bootstrap_bank
+        .account(&fixture.payer.pubkey().to_bytes())
+        .unwrap();
+    if bank_slot > SNAPSHOT_SLOT {
+        assert_eq!(
+            driver.current_bank_id().block_id,
+            reference.unwrap().slots[&bank_slot].protocol_block_id
+        );
+    } else {
+        assert_eq!(driver.current_bank_id().block_id, fixture.manifest.block_id);
+    }
     let restored_generated_epochs: Vec<Epoch> = restored_epoch_artifacts.keys().copied().collect();
 
     // The live sigverify handle the epoch source extends at each boundary —
@@ -1066,12 +1215,12 @@ fn run_leg(
             // clean halt — inside the supported fixture it means broken state.
             let advanced = driver.advance_epoch(slot).unwrap();
             assert!(advanced, "boundary at slot {slot} must cross, not halt");
-            // The boundary generates + publishes leader-schedule epoch
-            // epoch(slot)+1 from replayed (not manifest) stakes.
+            // Computation is branch-local; shared publication waits for the
+            // exact executed root below.
             let generated = epoch_schedule().get_epoch(slot) + 1;
-            let generated_context = epoch_stake_catalog
-                .get(generated)
-                .unwrap_or_else(|| panic!("boundary must publish generated epoch {generated}"));
+            let generated_context = driver.execution_epoch_stakes();
+            assert_eq!(generated_context.epoch(), generated);
+            assert!(epoch_stake_catalog.get(generated).is_none());
             assert_eq!(generated_context.stakes().len(), fixture.validators.len());
             for validator in &fixture.validators {
                 assert!(
@@ -1101,10 +1250,36 @@ fn run_leg(
             );
         }
         let parent = driver.current_slot();
-        let entries = match reference {
+        let mut entries = match reference {
             Some(reference) => reference.entries[&slot].clone(),
             None => build_entries(slot, fixture, &driver),
         };
+        if reference.is_none() && RESTARTS.contains(&(slot - 1)) {
+            // Replay the exact signed slot-45 transfer after every future resume.
+            // Run B receives these same bytes from A, so a missing restored
+            // status entry changes fees/accounts/hash immediately after restart.
+            let old: &Vec<Entry> = recorded_entries.get(&45).unwrap();
+            let duplicate = old
+                .iter()
+                .flat_map(|entry| &entry.transactions)
+                .find(|tx| tx.message.static_account_keys()[0] == fixture.payer.pubkey())
+                .unwrap()
+                .clone();
+            let tick = entries.pop().unwrap();
+            assert!(tick.transactions.is_empty());
+            let transactions = vec![duplicate];
+            let duplicate = Entry {
+                num_hashes: 1,
+                hash: solana_entry::entry::next_hash(
+                    &entries.last().unwrap().hash,
+                    1,
+                    &transactions,
+                ),
+                transactions,
+            };
+            let tick = Entry::new(&duplicate.hash, tick.num_hashes, vec![]);
+            entries.extend([duplicate, tick]);
+        }
         let expected_votes: Vec<_> = fixture
             .validators
             .iter()
@@ -1127,6 +1302,8 @@ fn run_leg(
             .collect();
         assert!(!expected_votes.is_empty());
         recorded_entries.insert(slot, entries.clone());
+        let metadata = block_metadata(slot, parent, driver.current_bank_id().block_id, &entries);
+        driver.begin_bank(metadata).unwrap();
         let outcome = harness
             .replay(slot, parent, entries, &driver)
             .unwrap_or_else(|error| panic!("slot {slot} failed to replay: {error}"));
@@ -1141,9 +1318,13 @@ fn run_leg(
         // root before the seal (this harness has no cluster-root feed, so
         // it roots each slot as the cluster would).
         driver.promote_scratch(slot).unwrap();
-        driver.set_applied_root(slot);
-        driver.seal_slot(slot).unwrap();
         driver.set_slot(slot);
+        driver.note_canonical_block(metadata, hash);
+        let frozen = driver.pin_current_bank().unwrap();
+        driver.advance_status_root(&frozen).unwrap();
+        driver.set_applied_root(slot);
+        driver.publish_rooted_epoch_artifacts(slot, hash).unwrap();
+        driver.seal_slot(slot).unwrap();
         let oracle = oracle_report(&harness);
         assert_eq!(oracle.computed, slot - SNAPSHOT_SLOT + 1);
         assert_eq!(oracle.matched, slot.saturating_sub(SNAPSHOT_SLOT + 1));
@@ -1158,6 +1339,7 @@ fn run_leg(
         assert_eq!(oracle.computed, oracle.matched + oracle.pending as u64);
         let report = SlotReport {
             hash,
+            protocol_block_id: metadata.block_id,
             votes,
             oracle,
             accounts: account_keys
@@ -1170,6 +1352,16 @@ fn run_leg(
                 })
                 .collect(),
         };
+        if slot == SNAPSHOT_SLOT + 1 {
+            assert_eq!(
+                report.accounts[&fixture.payer.pubkey()]
+                    .as_ref()
+                    .unwrap()
+                    .lamports(),
+                10 * SOL,
+                "snapshot status must suppress the historical transaction without charging fees"
+            );
+        }
         if slot >= BIRTH_SLOT {
             let spends = if slot == BIRTH_SLOT { 1 } else { 2 };
             assert_eq!(
@@ -1545,6 +1737,13 @@ fn run_leg(
     drop(driver);
     drop(overlay_store);
     overlay_flush.join().unwrap();
+    assert_eq!(
+        bootstrap_bank
+            .account(&fixture.payer.pubkey().to_bytes())
+            .unwrap(),
+        bootstrap_payer,
+        "bootstrap account pin must survive replay and flush without keeping a sender alive"
+    );
     store.persist_on_shutdown().unwrap();
     for (key, expected) in &slots[&upto].accounts {
         let durable = store.get(key).unwrap().map(crate::account_from_view);
@@ -1570,6 +1769,7 @@ fn replay_init_refuses_missing_live_stake_capture_before_execution() {
             &(fixture.orphan_pubkey, fixture.orphan_stake_account.clone()),
             &fixture.payer,
         ),
+        &fixture,
     );
     // Reproduce a genuine pre-capture store, not a lost sidecar with a marker.
     std::fs::remove_file(dir.path().join("db/stake-capture.bin")).unwrap();
@@ -1612,6 +1812,7 @@ fn integrated_boundary_replay_restart_is_deterministic() {
             &(fixture.orphan_pubkey, fixture.orphan_stake_account.clone()),
             &fixture.payer,
         ),
+        &fixture,
     );
     let run_a = run_leg(dir_a.path(), &fixture, LAST_SLOT, None, 1);
     assert_eq!(run_a.slots.len() as u64, LAST_SLOT - SNAPSHOT_SLOT);
@@ -1627,6 +1828,7 @@ fn integrated_boundary_replay_restart_is_deterministic() {
             &(fixture.orphan_pubkey, fixture.orphan_stake_account.clone()),
             &fixture.payer,
         ),
+        &fixture,
     );
     let mut run_b = BTreeMap::new();
     let mut from = SNAPSHOT_SLOT;
@@ -1684,6 +1886,117 @@ fn integrated_boundary_replay_restart_is_deterministic() {
                     .any(|name| name.starts_with(&format!("{epoch}-"))),
                 "generated epoch {epoch} artifact file must exist (have {artifacts:?})"
             );
+        }
+    }
+}
+
+#[test]
+fn replay_init_requires_exact_root_status_identity_ages_and_slot_history() {
+    let fixture = build_fixture();
+    for case in 0..6 {
+        let dir = tempfile::tempdir().unwrap();
+        build_store_dir(
+            dir.path(),
+            &base_accounts(
+                &fixture.validators,
+                &(fixture.orphan_pubkey, fixture.orphan_stake_account.clone()),
+                &fixture.payer,
+            ),
+            &fixture,
+        );
+        let report = run_leg(dir.path(), &fixture, 43, None, 1);
+        let store = Arc::new(bm_snapshot::open_store(dir.path()).unwrap().unwrap());
+        let names = [
+            bm_replay::STAKES_CHECKPOINT_SECTION,
+            bm_replay::EPOCH_SOURCE_CHECKPOINT_SECTION,
+            bm_replay::INFLATION_CHECKPOINT_SECTION,
+            bm_replay::APPLIED_ROOT_CHECKPOINT_SECTION,
+            bm_replay::driver::EXECUTED_ROOT_CHECKPOINT_SECTION,
+            bm_replay::driver::BLOCKHASH_AGES_CHECKPOINT_SECTION,
+            bm_replay::status_cache::STATUS_CACHE_CHECKPOINT_SECTION,
+            "bankhash_oracle_v1",
+        ];
+        let sections: Vec<_> = names
+            .into_iter()
+            .filter_map(|name| {
+                store
+                    .checkpoint_section(name)
+                    .map(|bytes| (name.to_string(), bytes))
+            })
+            .collect();
+        let mut checkpoint = bm_store::Checkpoint {
+            lt_hash: store.lt_hash_blob().unwrap(),
+            bank_hashes: store.bank_hashes_blob().unwrap(),
+            recent_blockhashes: store.recent_blockhashes_blob().unwrap(),
+            running_state: store.running_state_blob().unwrap(),
+            sections,
+        };
+        let expected = match case {
+            0..=2 => {
+                let name = [
+                    bm_replay::status_cache::STATUS_CACHE_CHECKPOINT_SECTION,
+                    bm_replay::driver::EXECUTED_ROOT_CHECKPOINT_SECTION,
+                    bm_replay::driver::BLOCKHASH_AGES_CHECKPOINT_SECTION,
+                ][case];
+                checkpoint.sections.retain(|(key, _)| key != name);
+                name
+            }
+            3 => {
+                let bytes = &mut checkpoint
+                    .sections
+                    .iter_mut()
+                    .find(|(name, _)| name == bm_replay::driver::EXECUTED_ROOT_CHECKPOINT_SECTION)
+                    .unwrap()
+                    .1;
+                let mut root: bm_replay::driver::ExecutedRoot =
+                    bincode::deserialize(bytes).unwrap();
+                assert_eq!(root.id.block_id, report.slots[&43].protocol_block_id);
+                root.id.block_id = fixture.manifest.block_id;
+                *bytes = bincode::serialize(&root).unwrap();
+                "identity"
+            }
+            4 => {
+                checkpoint
+                    .sections
+                    .iter_mut()
+                    .find(|(name, _)| {
+                        name == bm_replay::status_cache::STATUS_CACHE_CHECKPOINT_SECTION
+                    })
+                    .unwrap()
+                    .1
+                    .push(1);
+                "status-cache"
+            }
+            _ => "SlotHistory",
+        };
+        let mut wrong_history = bm_replay::driver::SlotHistory::default();
+        for slot in 1..=42 {
+            wrong_history.add(slot);
+        }
+        let history_data = bincode::serialize(&wrong_history).unwrap();
+        let writes = if case == 5 {
+            vec![bm_store::AccountWrite {
+                pubkey: sysvar::slot_history::id(),
+                lamports: Rent::default().minimum_balance(history_data.len()),
+                rent_epoch: u64::MAX,
+                owner: sysvar::id(),
+                executable: false,
+                data: &history_data,
+            }]
+        } else {
+            vec![]
+        };
+        store
+            .commit_slot(43, &writes, &[], Some(&checkpoint))
+            .unwrap();
+        match init_replay(&store, dir.path(), &fixture.manifest, 43, 0, None) {
+            Err(error) => assert!(error.to_string().contains(expected), "case {case}: {error}"),
+            Ok(init) => {
+                drop(init.driver);
+                drop(init.overlay_store);
+                init.overlay_flush.join().unwrap();
+                panic!("accepted invalid status/root fixture {case}");
+            }
         }
     }
 }

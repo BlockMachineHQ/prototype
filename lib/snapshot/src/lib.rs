@@ -6,11 +6,14 @@ pub mod manifest;
 mod merge;
 pub mod metrics;
 mod stake_capture;
+pub mod status_cache;
+pub mod status_codec;
 mod unpack;
 
 pub use bm_store::{AccountView, AccountsStore};
 pub use manifest::ManifestSeed;
 pub use stake_capture::{CaptureWriter, CapturedStakeAccount};
+pub use status_cache::{BootstrapStatusCache, load_bootstrap_status_cache};
 
 /// The persisted manifest blob, kept alongside the extracted store so the
 /// runtime can rebuild the `ManifestSeed` after the `.tar.zst` is deleted.
@@ -238,17 +241,22 @@ pub fn unpack(archive_paths: &[PathBuf], extract_dir: &Path) -> anyhow::Result<A
     );
 
     let store = extract_attempt(extract_dir, |tx| {
-        let mut bank_slot: Option<Slot> = None;
-        let mut manifest: Option<CapturedManifest> = None;
+        let mut selected = None;
         for archive_path in archive_paths {
+            // Drop full bank inputs before retaining any incremental bytes.
+            let previous_slot = selected
+                .take()
+                .map(|out: unpack::UnpackOutput| out.bank_slot);
             tracing::info!(archive = %archive_path.display(), "extracting snapshot archive");
             let f = std::fs::File::open(archive_path)
                 .with_context(|| format!("open {}", archive_path.display()))?;
             let out = unpack::unpack_archive(f, tx, None)?;
-            bank_slot = Some(bank_slot.map_or(out.bank_slot, |s| s.max(out.bank_slot)));
-            manifest = higher_manifest(manifest, out.manifest);
+            if let Some(previous_slot) = previous_slot {
+                require_newer_archive(previous_slot, out.bank_slot)?;
+            }
+            selected = Some(out);
         }
-        Ok((bank_slot.expect("archive_paths non-empty"), manifest))
+        Ok(selected.expect("archive_paths non-empty"))
     })?;
 
     for archive_path in archive_paths {
@@ -316,6 +324,8 @@ pub fn fetch_and_unpack(
             // consumer, merge dedups max-slot across them.
             let full = fetch::open_stream(&agent, *addr, &full_filename, min_kbps, "full")?;
             let out_full = unpack::unpack_archive(full, tx, manifest_tx.as_ref())?;
+            let full_slot = out_full.bank_slot;
+            drop(out_full);
             fetch::mark_download_complete("full");
             // Now that the full is in hand, re-resolve the FRESHEST incremental
             // (base_slot == full.slot) and stream that — not the file named at
@@ -329,9 +339,8 @@ pub fn fetch_and_unpack(
                 tx,
             )?;
 
-            let bank_slot = out_full.bank_slot.max(out_incr.bank_slot);
-            let manifest = higher_manifest(out_full.manifest, out_incr.manifest);
-            Ok((bank_slot, manifest))
+            require_newer_archive(full_slot, out_incr.bank_slot)?;
+            Ok(out_incr)
         });
         match attempt {
             Ok(store) => return Ok(store),
@@ -436,7 +445,7 @@ fn extract_attempt<F>(extract_dir: &Path, feed: F) -> anyhow::Result<AccountsSto
 where
     F: FnOnce(
         &crossbeam_channel::Sender<(Slot, u64, Vec<u8>)>,
-    ) -> anyhow::Result<(Slot, Option<CapturedManifest>)>,
+    ) -> anyhow::Result<unpack::UnpackOutput>,
 {
     std::fs::create_dir_all(extract_dir)?;
     let db_dir = extract_dir.join("db");
@@ -474,7 +483,11 @@ where
         }
         Ok(Ok(ok)) => ok,
     };
-    let (bank_slot, manifest) = feed_res?;
+    let unpack::UnpackOutput {
+        bank_slot,
+        manifest,
+        status_cache,
+    } = feed_res?;
 
     bm_metrics::set_phase(bm_metrics::Phase::BaseIndex);
     bm_metrics::set_stage(bm_metrics::stage::BASE_INDEX, true);
@@ -494,9 +507,33 @@ where
     let (manifest_slot, blob) = manifest
         .ok_or_else(|| anyhow::anyhow!("no snapshots/<slot>/<slot> manifest in archive"))?;
     // Validate before persisting (mirrors the old extract_manifest_blob check).
-    manifest::parse_manifest_bytes(manifest_slot, &blob)
+    let seed = manifest::parse_manifest_bytes(manifest_slot, &blob)
         .with_context(|| format!("validate captured manifest slot {manifest_slot}"))?;
+    anyhow::ensure!(
+        bank_slot == seed.bank_slot,
+        "archive bank slot differs from selected manifest"
+    );
+    let bootstrap_status = BootstrapStatusCache {
+        root_slot: seed.bank_slot,
+        bank_hash: seed.bank_hash,
+        block_id: seed.block_id,
+        wire: status_cache.ok_or_else(|| anyhow::anyhow!(
+            "selected snapshot archive missing snapshots/status_cache; no full-snapshot fallback"))?,
+    };
+    // The base index is readable before publishing bank_slot. Validate against
+    // the selected full+incremental account image, not the full's SlotHistory.
+    {
+        let base = AccountsStore::open(&db_dir)?;
+        let history_account = base
+            .get(&solana_sdk_ids::sysvar::slot_history::id())?
+            .ok_or_else(|| anyhow::anyhow!("snapshot missing SlotHistory sysvar"))?;
+        let history: solana_slot_history::SlotHistory =
+            wincode::deserialize(&history_account.data)?;
+        status_codec::validate_wire(&bootstrap_status.wire, seed.bank_slot, &history)
+            .map_err(anyhow::Error::msg)?;
+    }
     persist_manifest_bytes(&db_dir, manifest_slot, &blob)?;
+    bootstrap_status.persist(&db_dir)?;
 
     // bank_slot is the LAST thing written: it gates reuse, so a crash before
     // here leaves bank_slot==0 → the next run rebuilds rather than half-reads.
@@ -513,31 +550,24 @@ where
     Ok(store)
 }
 
-/// Pick the higher-slot of two optional captured manifests.
-fn higher_manifest(
-    a: Option<CapturedManifest>,
-    b: Option<CapturedManifest>,
-) -> Option<CapturedManifest> {
-    match (a, b) {
-        (Some((sa, ba)), Some((sb, bb))) => {
-            if sa >= sb {
-                Some((sa, ba))
-            } else {
-                Some((sb, bb))
-            }
-        }
-        (a, None) => a,
-        (None, b) => b,
-    }
+/// Account rows merge, but all bank inputs are replaced as a unit. Never
+/// combine an incremental manifest with a full snapshot's status cache.
+fn require_newer_archive(previous_slot: Slot, next_slot: Slot) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        next_slot > previous_slot,
+        "snapshot archives must be full then newer incremental"
+    );
+    Ok(())
 }
 
 /// Write the manifest blob to `<db>/manifest.bin` as `slot (u64 LE) || blob`.
 fn persist_manifest_bytes(db_dir: &Path, slot: Slot, blob: &[u8]) -> anyhow::Result<()> {
-    let mut out = Vec::with_capacity(8 + blob.len());
-    out.extend_from_slice(&slot.to_le_bytes());
-    out.extend_from_slice(blob);
-    std::fs::write(db_dir.join(MANIFEST_FILE), out)
+    use std::io::Write;
+    let mut file = File::create(db_dir.join(MANIFEST_FILE))
         .with_context(|| format!("persist manifest to {}", db_dir.display()))?;
+    file.write_all(&slot.to_le_bytes())?;
+    file.write_all(blob)?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -562,8 +592,17 @@ pub fn load_manifest_seed(extract_dir: &Path) -> anyhow::Result<ManifestSeed> {
         path.display()
     );
     let slot = Slot::from_le_bytes(bytes[..8].try_into().expect("checked len"));
-    manifest::parse_manifest_bytes(slot, &bytes[8..])
-        .with_context(|| format!("parse persisted manifest {}", path.display()))
+    let seed = manifest::parse_manifest_bytes(slot, &bytes[8..])
+        .with_context(|| format!("parse persisted manifest {}", path.display()))?;
+    // Existing startup callers already require this API. Refuse legacy missing
+    // status input here, before they can construct a replay driver.
+    status_cache::verify_bootstrap_status_cache(
+        extract_dir,
+        seed.bank_slot,
+        seed.bank_hash,
+        seed.block_id,
+    )?;
+    Ok(seed)
 }
 
 /// Reopen a previously-built store. `None` means reuse is forbidden and the
@@ -583,6 +622,94 @@ pub fn open_store(extract_dir: &Path) -> anyhow::Result<Option<AccountsStore>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status_archive(
+        slot: Slot,
+        status: Option<&[u8]>,
+        history: &solana_slot_history::SlotHistory,
+    ) -> Vec<u8> {
+        let manifest =
+            manifest::test_manifest_bytes(slot, Some(Hash::new_from_array([slot as u8; 32])));
+        let data = wincode::serialize(history).unwrap();
+        let mut av = vec![0; 136 + data.len()];
+        av[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        av[16..48].copy_from_slice(solana_sdk_ids::sysvar::slot_history::id().as_ref());
+        av[48..56].copy_from_slice(&1u64.to_le_bytes());
+        av[64..96].copy_from_slice(solana_sdk_ids::sysvar::id().as_ref());
+        av[136..].copy_from_slice(&data);
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        {
+            let mut tar = tar::Builder::new(&mut encoder);
+            let mut entries = vec![
+                (format!("snapshots/{slot}/{slot}"), manifest.as_slice()),
+                (format!("accounts/{slot}.0"), av.as_slice()),
+            ];
+            if let Some(status) = status {
+                entries.push(("snapshots/status_cache".into(), status));
+            }
+            for (path, bytes) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, path, bytes).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn full_incremental_replaces_all_bank_inputs_before_ready_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = solana_slot_history::SlotHistory::default();
+        history.add(2);
+        let full_wire = status_codec::encode(&[(0, true, vec![]), (2, true, vec![])]).unwrap();
+        let full = status_archive(2, Some(&full_wire), &history);
+        history.add(5);
+        let incr_wire =
+            status_codec::encode(&[(0, true, vec![]), (2, true, vec![]), (5, true, vec![])])
+                .unwrap();
+        let incr = status_archive(5, Some(&incr_wire), &history);
+        let full_path = dir.path().join("full.tar.zst");
+        let incr_path = dir.path().join("incr.tar.zst");
+        std::fs::write(&full_path, &full).unwrap();
+        std::fs::write(&incr_path, incr).unwrap();
+        let extract = dir.path().join("extracted");
+        let store = unpack(&[full_path.clone(), incr_path.clone()], &extract).unwrap();
+        assert_eq!(store.bank_slot(), 5);
+        let seed = load_manifest_seed(&extract).unwrap();
+        assert_eq!(seed.bank_slot, 5);
+        assert_eq!(seed.block_id, Hash::new_from_array([5; 32]));
+        let status =
+            load_bootstrap_status_cache(&extract, 5, seed.bank_hash, seed.block_id).unwrap();
+        assert_eq!(status.wire, incr_wire);
+        status.validate(&history).unwrap();
+        drop(store);
+
+        // Missing incremental input cannot borrow the full cache. No ready stamp
+        // is published, and failure leaves the compressed source files intact.
+        let missing = status_archive(5, None, &history);
+        std::fs::write(&full_path, &full).unwrap();
+        std::fs::write(&incr_path, missing).unwrap();
+        let bad_extract = dir.path().join("missing-status");
+        assert!(unpack(&[full_path.clone(), incr_path.clone()], &bad_extract).is_err());
+        assert!(!bad_extract.join("db/meta/bank_slot").exists());
+        assert!(full_path.exists() && incr_path.exists());
+
+        // Present-but-wrong incremental roots cannot fall back either.
+        let wrong = status_archive(5, Some(&full_wire), &history);
+        std::fs::write(&incr_path, wrong).unwrap();
+        let wrong_extract = dir.path().join("wrong-status");
+        assert!(unpack(&[full_path, incr_path], &wrong_extract).is_err());
+        assert!(!wrong_extract.join("db/meta/bank_slot").exists());
+        assert!(
+            !wrong_extract
+                .join("db")
+                .join(status_cache::BOOTSTRAP_STATUS_FILE)
+                .exists()
+        );
+    }
 
     #[test]
     fn lifecycle_lock_covers_bootstrap_before_db_exists() {
@@ -608,6 +735,16 @@ mod tests {
         corrupt.extend_from_slice(b"not a manifest");
         std::fs::write(db.join(MANIFEST_FILE), corrupt).unwrap();
         assert!(load_manifest_seed(&extract).is_err());
+        // A completely parseable manifest still cannot authorize legacy replay
+        // if its pristine status-cache input is missing.
+        let blob = manifest::test_manifest_bytes(42, Some(Hash::new_from_array([3; 32])));
+        persist_manifest_bytes(&db, 42, &blob).unwrap();
+        let error = load_manifest_seed(&extract).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("mandatory pristine status input")
+        );
     }
 
     #[test]

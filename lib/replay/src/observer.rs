@@ -1,7 +1,6 @@
-//! Serial retained-bank execution above a pinned canonical anchor. Frozen
-//! account ancestry is immutable and sender-free; execution state is retired
-//! when the canonical cache anchor changes. No speculative delta is promoted.
-//! Status-cache ancestry and branch-local epoch transitions remain unsupported.
+//! Serial retained-bank execution with immutable, sender-free account ancestry
+//! and exact historical cache/context inputs. Canonical advancement need not
+//! retire execution state. No speculative delta is promoted by this registry.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -694,6 +693,73 @@ impl ObserverForks {
         }
     }
 
+    /// Canonical advancement is not root adjudication. Preserve the old exact
+    /// parent as a frozen bank before replacing the live anchor. The feed must
+    /// not call `set_root`/`retire_execution_states` for this operation.
+    pub(crate) fn advance_canonical(
+        &mut self,
+        bank: Arc<crate::driver::RetainedExecution>,
+        shared: &OverlayStore,
+    ) -> Result<(), OverlayError> {
+        if let Some(prior) = &self.canonical
+            && prior.metadata == bank.metadata
+        {
+            assert_eq!(prior.hash, bank.hash, "canonical bank hash changed");
+        }
+        if let Some(prior) = self.canonical.clone()
+            && prior.metadata != bank.metadata
+        {
+            let existing = self.banks.get(&prior.metadata.slot).and_then(|banks| {
+                banks
+                    .iter()
+                    .find(|candidate| candidate.root == prior.metadata.version_tag)
+            });
+            if let Some(existing) = existing {
+                assert_eq!(
+                    existing.metadata,
+                    Some(prior.metadata),
+                    "canonical identity conflicts with retained metadata"
+                );
+                if existing.status == BankStatus::Pending {
+                    self.mark_frozen(prior);
+                } else {
+                    assert_eq!(
+                        existing.status,
+                        BankStatus::Frozen(prior.hash),
+                        "canonical hash conflicts with retained bank"
+                    );
+                }
+            } else if self.admit_validated(prior.metadata, shared)? {
+                self.mark_frozen(prior);
+            }
+        }
+        // A previously speculated version can become canonical. Keep exactly
+        // one registry entry, or exact_parent would report a false ambiguity.
+        if let Some(versions) = self.banks.get_mut(&bank.metadata.slot)
+            && let Some(index) = versions
+                .iter()
+                .position(|candidate| candidate.root == bank.metadata.version_tag)
+        {
+            let candidate = &versions[index];
+            assert_eq!(
+                candidate.metadata,
+                Some(bank.metadata),
+                "canonical metadata changed"
+            );
+            assert!(
+                candidate.status == BankStatus::Pending
+                    || candidate.status == BankStatus::Frozen(bank.hash),
+                "canonical bank conflicts with retained execution"
+            );
+            versions.remove(index);
+            if versions.is_empty() {
+                self.banks.remove(&bank.metadata.slot);
+            }
+        }
+        self.set_canonical(bank);
+        Ok(())
+    }
+
     /// Live pending candidates (all versions across all slots).
     pub fn pending(&self) -> usize {
         self.banks
@@ -1195,6 +1261,14 @@ mod tests {
         drop(child);
         // Overlay registrations are weak and lazily reaped by staging.
         shared.stage_commit(5, vec![]).unwrap();
+        assert!(
+            shared.retained_bytes() > 0,
+            "unsealed canonical writes stay charged after account pins drop"
+        );
+        for slot in [1, 4, 5] {
+            shared.seal_slot(slot).unwrap();
+        }
+        shared.drain_for_fatal_evidence().unwrap();
         assert_eq!(shared.retained_bytes(), 0);
     }
 
