@@ -1981,8 +1981,10 @@ fn select_speculative_work(
     window: &ShredWindow,
     driver: &ReplayDriver,
     forks: &mut crate::observer::ObserverForks,
+    shadow: &crate::shadow::ShadowSelector,
     peeks: &mut usize,
     frozen: &crate::frozen_banks::FrozenBanks,
+    root_progress_only: bool,
 ) -> Result<Option<SpeculativeWork>, ReplayFeedError> {
     // One discovery peek reserves the rest for execution selection. Cursor
     // advancement also caps cheap lookups over empty/known window slots.
@@ -2062,6 +2064,24 @@ fn select_speculative_work(
             return Err(ReplayFeedError::RetainedInvariant(
                 "ambiguous protocol parent",
             ));
+        }
+        if root_progress_only {
+            // High-water root-progress admission: the supermajority root's
+            // evidence arrives through vote-account states in banks bm freezes
+            // on the cluster-selected (vendored-HSF best) chain, so at high
+            // water only children of that head may execute — one such freeze
+            // jumps the root and retires the unrooted span, collapsing the
+            // budget. Off-head branches wait below high water.
+            let best = shadow.best();
+            let extends_best = metadata.parent_slot == best.0
+                && frozen
+                    .banks
+                    .get(&best)
+                    .and_then(|bank| bank.state.as_ref())
+                    .is_some_and(|bank| bank.id.block_id == metadata.parent_block_id);
+            if !extends_best {
+                continue;
+            }
         }
         let current = driver.current_bank_id();
         let root_parent =
@@ -2143,17 +2163,21 @@ pub(crate) fn run_speculative_step(
 ) -> Result<Option<SlotOutcome>, ReplayFeedError> {
     use crate::metrics::{SPECULATIVE_EXECUTED, SPECULATIVE_FAILED, SPECULATIVE_SKIPPED};
     driver.store.check_flush_worker()?;
-    if driver.store.retained_bytes() >= retained_high_water(driver.store.retained_limit()) {
-        // Post-cutover high-water deferral: retained execution is required and
-        // root application drains this budget, so approaching the cap defers
-        // selection while `apply_cluster_roots`/retirement release charges;
-        // the feed's retention guard fails closed only on a sustained wedge.
-        counter!(SPECULATIVE_SKIPPED).increment(1);
+    // Post-cutover high-water policy: retained execution is required, and the
+    // drain valve (root application releasing the unrooted span) is fed by
+    // vote-account states in newly frozen banks. Blanket deferral at the cap
+    // closed that valve (the 2026-09-08 P1 wedge: root evidence stopped with
+    // execution, nothing retired, budget pinned). Instead, selection at high
+    // water continues restricted to children of the vendored-HSF best head —
+    // one such freeze jumps the supermajority root and retires the span. The
+    // feed's retention guard still fails closed on a sustained true wedge.
+    let root_progress_only =
+        driver.store.retained_bytes() >= retained_high_water(driver.store.retained_limit());
+    if root_progress_only {
         tracing::debug!(
             retained = driver.store.retained_bytes(),
-            "retained selection deferred at high water; roots draining"
+            "retained selection restricted to root-progress work at high water"
         );
-        return Ok(None);
     }
     if confirmed_chain.frozen.admission_full() {
         return Err(confirmed_chain
@@ -2174,8 +2198,10 @@ pub(crate) fn run_speculative_step(
         window,
         driver,
         observer_forks,
+        shadow,
         &mut peeks,
         &confirmed_chain.frozen,
+        root_progress_only,
     );
     #[cfg(test)]
     {
@@ -2187,7 +2213,12 @@ pub(crate) fn run_speculative_step(
         parent,
     } = match selection {
         Ok(Some(work)) => work,
-        Ok(None) => return Ok(None),
+        Ok(None) => {
+            if root_progress_only {
+                counter!(SPECULATIVE_SKIPPED).increment(1);
+            }
+            return Ok(None);
+        }
         Err(ReplayFeedError::Overlay(error @ OverlayError::RetentionExceeded { .. })) => {
             driver.store.check_flush_worker()?;
             // Selection refusal under pressure is recoverable deferral: evict
@@ -6366,14 +6397,18 @@ mod tests {
         window.take_slot(3).unwrap().unwrap();
         let before = driver.store.retained_bytes();
         let mut peeks = 0;
+        let shadow =
+            crate::shadow::ShadowSelector::new(1, driver.chain_head().1, driver.epoch_schedule());
         assert!(
             select_speculative_work(
                 &BTreeMap::from([(3, 2)]),
                 &window,
                 &driver,
                 &mut forks,
+                &shadow,
                 &mut peeks,
                 &crate::frozen_banks::FrozenBanks::default(),
+                false,
             )
             .unwrap()
             .is_none()

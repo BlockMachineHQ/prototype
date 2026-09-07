@@ -1666,15 +1666,14 @@ mod tests {
             "apply_root + retire must release retained charges, not ratchet: {before_root} -> {after_root}"
         );
         assert!(!chain.frozen.banks.contains_key(&(2, loser.hash)));
-        // Shrink the live budget so charged bytes sit at high water: completed
+        // Shrink the live budget to exactly the charged bytes: selection sits
+        // at high water where only root-progress (best-head child) work may be
+        // admitted, and even that refuses with zero headroom — completed
         // slot-6 work must DEFER (no fatal, no execution), then resume after
         // the pressure falls (limit restored simulates drain below high water).
         let used = writer.driver().store.retained_bytes();
         assert!(used > 1024, "rooted-state anchors keep the budget charged");
-        writer
-            .driver()
-            .store
-            .set_retained_limit(used + (used >> 5) + 1);
+        writer.driver().store.set_retained_limit(used);
         assert!(
             crate::feed::run_speculative_step(
                 &slots,
