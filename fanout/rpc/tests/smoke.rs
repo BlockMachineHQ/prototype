@@ -106,7 +106,7 @@ fn health_version_and_bridge_queries_round_trip() {
     .unwrap();
     assert_eq!(response["result"], 300);
 
-    // Committed-account read: odd-first-byte pubkeys exist in the fake reader.
+    // Pinned-bank account read: odd-first-byte pubkeys exist in the fake reader.
     let pubkey = bs58::encode([1; 32]).into_string();
     let body = format!(
         r#"{{"jsonrpc":"2.0","id":5,"method":"getBalance","params":[{{"pubkey":"{pubkey}"}}]}}"#

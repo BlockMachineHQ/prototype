@@ -4,13 +4,14 @@
 > snapshot, ingests live shreds, repairs gaps, and drives `solana-svm` without
 > JSON-RPC.**
 
-`bm` turns a Solana snapshot and a live turbine or Jito shred stream into
-persistent account state and confirmation-gated SVM replay. It uses an mmap'd
+`bm` turns a Solana snapshot and a live shred stream into retained exact-parent
+SVM replay and rooted persistent account state. It uses an mmap'd
 account store instead of a RocksDB account database, has no tokio hot path, and
 stops on a reconciled bank-hash mismatch rather than continuing past divergence.
 
 This is a substrate prototype, **not a validator**: no voting, turbine
-retransmit, shred blockstore, snapshot production, or external serving API.
+retransmit, shred blockstore, or snapshot production. Opt-in RPC and streaming
+plugins serve commitment-pinned banks and bounded subscriptions.
 
 ## Mainnet numbers
 
@@ -34,31 +35,48 @@ live-slot window, not a demonstrated sustained 5 slots/s result. `mismatched=0`
 always means among oracle-reconciled slots; coverage is bounded and explicitly
 counted ([P0-1](STATUS.md#known-problems)). Snapshot contents remain
 trusted rather than cryptographically verified ([P0-5](STATUS.md#known-problems)),
-and repair does not yet carry block identity or duplicate-version handling
-([P0-10](STATUS.md#known-problems)).
+and block identity, duplicate handling and retention still require acceptance
+evidence ([P0-10](STATUS.md#known-problems)).
 
 ## From wire to state
 
 ```text
-mainnet snapshot + turbine/Jito shreds
+mainnet snapshot + live shreds (F1 ingress)
     -> streaming extract + mmap AccountsStore
     -> prefilter -> sigverify -> FEC -> resident shred ring + UDP repair
-    -> 52% duplicate-confirmation latch -> solana-svm replay
-    -> lattice bank hash -> vote oracle -> controlled-shutdown checkpoint
+    -> complete payload -> retained exact-parent solana-svm replay + bank hash
+    -> HSF/Tower selection over retained frozen banks
+    -> selected-root ancestry -> rooted-only durability + account updates
+    -> rooted-lineage vote oracle -> controlled-shutdown checkpoint
 ```
 
 The `AccountsStore` is an immutable append-vec snapshot base plus a bounded
 slab/free-list delta. Replay uses one entry-granularity continuous-dataflow
-scheduler, and computed bank hashes are cross-checked against hashes carried in
-successfully executed vote transactions. Hashes without oracle coverage age out
-visibly at the retention bound; they are never silently called verified.
+scheduler against exact retained parent state. Frozen banks and their account
+deltas remain in RAM until selected-root ancestry authorizes durability; a freeze
+alone is neither a processed-bank selection nor a durable commit. RPC and stream
+unary queries pin one immutable bank for the requested commitment, including its
+account state and context. Account subscriptions publish rooted net slot deltas,
+not per-transaction updates.
 
-The 52% latch is bm's duplicate-confirmed classification, not Solana's
-~2/3-stake `confirmed` commitment. Fully verified gossip votes supplement the
-gate, but raw votes harvested from not-yet-executed descendant blocks remain a
-catch-up input ([P0-2](STATUS.md#known-problems)). Decode owns the
-only completion sender and main supervises the replay feed, while complete
-supervision of every remaining stage is still open under P0-9.
+HSF subtree weights use replay-observed landed votes; verified gossip supplies
+confirmation and switch-proof evidence, not subtree replay permission. There is
+no 52% subtree latch or raw-descendant vote harvest ahead of execution. The
+`confirmed` notification uses exact `(slot, bank hash)` >2/3 epoch-stake evidence;
+the served confirmed bank remains slot-selected, so the attested hash and actual
+bank pin are distinct observations.
+
+The vote oracle accounts only for the rooted selected lineage, including its
+trusted bootstrap seed. It cross-checks computed hashes against exact-hash
+**>52% epoch-stake** attestations carried by successfully executed votes in
+rooted banks. This verification threshold remains separate from both the removed
+subtree latch and Solana's `confirmed` commitment. Hashes without oracle coverage
+age out visibly at the retention bound; they are never silently called verified.
+
+The operator-approved cutover is an architecture change, not independent-reference
+parity (S6) or sustained post-cutover acceptance (S8). Decode owns the only
+completion sender and main supervises replay; remaining correctness, supervision
+and acceptance gaps are tracked in [`STATUS.md`](STATUS.md).
 
 ## Milestones
 
@@ -188,12 +206,13 @@ See [`CLAUDE.md`](CLAUDE.md) for the code source map and agent policy.
 
 ## Fidelity discipline
 
-`bm` aims to be a **bit-faithful** agave replayer after its explicitly bm-local
-chain-selection gate chooses a block. The design requires protocol-touching code
+`bm` aims to be a **bit-faithful** Agave replayer using retained exact-parent
+execution and HSF/Tower bank selection. The design requires protocol-touching code
 to be a verbatim port of agave (constants, order of operations, byte layout),
 cross-referenced to agave `file:line`. The current feed hard-halts on a bank-hash
-mismatch, an un-replayable slot, or an SVM panic, and missing real values are hard
-errors rather than guessed defaults. Current conformance gaps remain in
+mismatch or a shared execution/storage invariant failure. Invalid candidate banks
+are rejected without granting them durable state; missing required real values
+are hard errors rather than guessed defaults. Current conformance gaps remain in
 [`STATUS.md`](STATUS.md#known-problems), while
 [`CLAUDE.md`](CLAUDE.md#mvp-discipline) defines the agent's fidelity and scope
 discipline. Current mechanisms come from code.

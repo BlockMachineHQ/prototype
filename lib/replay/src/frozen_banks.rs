@@ -108,8 +108,9 @@ impl FrozenBanks {
             .map(|bank| evidence::BankIdentity::of(bank))
     }
 
-    /// Pure plan before any mutation. Canonical execution is still latched; an
-    /// attempted dump of its current lineage must fail closed, not fake rollback.
+    /// Pure plan before any mutation. The rooted workspace may never be
+    /// dumped; an attempted dump of its current lineage must fail closed,
+    /// not fake rollback.
     pub fn duplicate_subtree(
         &self,
         loser: BankKey,

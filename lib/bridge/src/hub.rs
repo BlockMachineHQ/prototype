@@ -141,7 +141,7 @@ mod tests {
 
         let events = [
             BridgeEvent::Slot(SlotEvent::new(1, SlotPhase::WindowComplete)),
-            BridgeEvent::Slot(SlotEvent::with_parent(2, 1, SlotPhase::Committed)),
+            BridgeEvent::Slot(SlotEvent::with_parent(2, 1, SlotPhase::Processed)),
             BridgeEvent::Slot(SlotEvent::new(2, SlotPhase::Rooted)),
         ];
         for event in events {
@@ -172,7 +172,7 @@ mod tests {
             1,
             SlotPhase::WindowComplete,
         )));
-        hub.publish(BridgeEvent::Slot(SlotEvent::new(2, SlotPhase::Committed)));
+        hub.publish(BridgeEvent::Slot(SlotEvent::new(2, SlotPhase::Processed)));
 
         assert_eq!(
             slow.recv_timeout(TICK).unwrap(),
@@ -199,7 +199,7 @@ mod tests {
         );
         assert_eq!(
             fast.recv_timeout(TICK),
-            Ok(BridgeEvent::Slot(SlotEvent::new(2, SlotPhase::Committed)))
+            Ok(BridgeEvent::Slot(SlotEvent::new(2, SlotPhase::Processed)))
         );
         // Further publishes still work and do not regress.
         hub.publish(BridgeEvent::Slot(SlotEvent::new(3, SlotPhase::Rooted)));
@@ -216,7 +216,7 @@ mod tests {
             let _gone = hub.subscribe_default();
         }
         assert_eq!(hub.subscriber_count(), 1, "sweep is lazy");
-        hub.publish(BridgeEvent::Slot(SlotEvent::new(1, SlotPhase::Committed)));
+        hub.publish(BridgeEvent::Slot(SlotEvent::new(1, SlotPhase::Processed)));
         assert_eq!(hub.subscriber_count(), 0);
     }
 

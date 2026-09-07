@@ -1,12 +1,11 @@
-//! # bm-parity — Phase 0 algorithm-tier differential harness
+//! # bm-parity - pinned consensus algorithms and transition evidence
 //!
 //! Implements the algorithm tier of the [Agave observer-bank parity design]
 //! (docs/design/agave-observer-bank-parity.md, "Phase 0"): vendored
 //! pinned-Agave consensus modules run their upstream unit tests where
-//! interfaces permit, and shared synthetic fixtures (sibling banks, votes
-//! with hashes and roots, duplicate hashes, root transitions) drive both the
-//! vendored modules and bm's re-implemented ports with identical inputs,
-//! asserting identical state transitions.
+//! interfaces permit. Synthetic HSF fixtures cover sibling banks, exact-hash
+//! votes and duplicate versions. Vote-tally differential tests compare bm's
+//! `SlotConfirm` with the pinned `VoteStakeTracker`.
 //!
 //! The replay shadow selector consumes the vendored HSF and Tower leaves;
 //! this crate also provides algorithm and transition-evidence harnesses.
@@ -24,21 +23,14 @@
 //!
 //! ## Differential contract
 //!
-//! bm's ports under differential test:
+//! `bm_shred::vote_tally` remains under differential test at the exact 52%
+//! duplicate and >2/3 optimistic-confirmation thresholds. It is not a custom
+//! replay-selection gate.
 //!
-//! - `bm_shred::fork_choice` — reduced `HeaviestSubtreeForkChoice` port
-//!   (slot-keyed, hash-agnostic, plus bm's 52% confirmation latch);
-//! - `bm_shred::vote_tally` — `VoteStakeTracker` reduced to one slot and
-//!   re-expressed at the 52% duplicate threshold.
-//!
-//! Fixtures in [`fixtures`](../fixtures) declare a fork topology, a stake
-//! table, and an ordered vote stream. The runner replays them through both
-//! engines and asserts per-step subtree-weight equality (when the fixture
-//! stays within bm's slot-only identity model) plus explicit final
-//! expectations for each engine. Semantic differences that are documented
-//! product decisions (bm's confirmation latch, bm's inability to represent
-//! conflicting block versions — STATUS P0-10) are asserted as expected
-//! divergences, never silently ignored.
+//! HSF fixtures declare a topology, stake table and ordered vote stream, then
+//! assert explicit vendored-algorithm expectations. There is no separate bm
+//! fork-choice implementation or BM-vs-Agave HSF baseline in this harness.
+//! These synthetic tests do not establish independent runtime parity acceptance.
 
 pub mod conflict;
 pub mod fixtures;

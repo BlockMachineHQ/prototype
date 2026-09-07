@@ -1,7 +1,7 @@
 //! bm-neutral replayer event vocabulary.
 //!
-//! These are the slot-lifecycle events the substrate emits around the replay
-//! commit sequence (`lib/replay/src/feed.rs`). Committed-account updates have
+//! These are the slot-lifecycle events the substrate emits around replay
+//! selection and root application (`lib/replay/src/feed.rs`). Rooted-account updates have
 //! their own event type and hub ([`crate::account_batch`],
 //! [`crate::Bridge::accounts_hub`]); richer updates (transactions, blocks,
 //! entries) still require replay recording/retention that bm deliberately
@@ -20,12 +20,9 @@ use std::fmt;
 /// |---|---|
 /// | [`WindowComplete`] | `SLOT_COMPLETED` |
 /// | [`Processed`] | `SLOT_PROCESSED` |
-/// | [`Committed`] / [`ConfirmedGate`] | not forwarded |
 /// | [`Confirmed`] | `SLOT_CONFIRMED` |
 /// | [`Rooted`] | `SLOT_FINALIZED` |
 ///
-/// [`ConfirmedGate`] is bm's local 52% duplicate-confirmation gate, which is
-/// explicitly **not** Solana's `confirmed` commitment (see `CLAUDE.md`).
 /// [`Confirmed`] is a cluster-confirmation notification, separate from the
 /// actual served-bank pointer. It does not assert that the slot-keyed frozen
 /// bank's hash equals the attested hash. Bank-transition capture observes
@@ -34,17 +31,13 @@ use std::fmt;
 pub enum SlotPhase {
     /// The shred window completed the slot's FEC sets (decode-complete).
     WindowComplete,
-    /// bm replayed the slot and advanced its committed frontier.
-    Committed,
     /// The actual selected processed bank changed. Emitted by `publish_bank`,
     /// including same-slot hash replacements and returns to an earlier bank.
     Processed,
-    /// The slot cleared bm's 52% duplicate-confirmation gate.
-    ConfirmedGate,
     /// The slot optimistically confirmed by exact bank hash: >2/3 of epoch
     /// stake attested `(slot, hash)` directly (agave `confirmed`).
     Confirmed,
-    /// The slot became bm's root (all its descendants' commits imply it).
+    /// The slot's selected lineage was applied at bm's durable root boundary.
     Rooted,
 }
 
@@ -86,9 +79,7 @@ impl fmt::Display for SlotPhase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             SlotPhase::WindowComplete => "window-complete",
-            SlotPhase::Committed => "committed",
             SlotPhase::Processed => "processed",
-            SlotPhase::ConfirmedGate => "confirmed-gate",
             SlotPhase::Confirmed => "confirmed",
             SlotPhase::Rooted => "rooted",
         })
@@ -101,7 +92,7 @@ mod tests {
 
     #[test]
     fn slot_event_constructors() {
-        let bare = SlotEvent::new(7, SlotPhase::Committed);
+        let bare = SlotEvent::new(7, SlotPhase::Processed);
         assert_eq!(bare.slot, 7);
         assert_eq!(bare.parent, None);
 
@@ -112,6 +103,8 @@ mod tests {
     #[test]
     fn phase_display_is_neutral() {
         assert_eq!(SlotPhase::WindowComplete.to_string(), "window-complete");
-        assert_eq!(SlotPhase::ConfirmedGate.to_string(), "confirmed-gate");
+        assert_eq!(SlotPhase::Processed.to_string(), "processed");
+        assert_eq!(SlotPhase::Confirmed.to_string(), "confirmed");
+        assert_eq!(SlotPhase::Rooted.to_string(), "rooted");
     }
 }

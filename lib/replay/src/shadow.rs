@@ -1,12 +1,11 @@
-//! Shadow HSF selector (Phase 3 groundwork, evidence mode).
+//! Shadow HSF selector — the production fork selection engine since the S7
+//! cutover removed the 52% latch.
 //!
-//! The observer-bank design (`docs/design/agave-observer-bank-parity.md`)
-//! replaces the 52% latch with Agave's heaviest-subtree + Tower selection
-//! at Phase 3. This module runs the vendored
-//! [`HeaviestSubtreeForkChoice`](bm_parity::vendored) alongside the latch,
+//! This module runs the vendored
+//! [`HeaviestSubtreeForkChoice`](bm_parity::vendored) from the
+//! observer-bank design (`docs/design/agave-observer-bank-parity.md`),
 //! fed replay-observed latest landed votes through the frozen-bank dirty set
-//! (gossip votes never enter subtree weights), and records the differential
-//! between its best-overall selection and the latch-committed frontier.
+//! (gossip votes never enter subtree weights).
 //!
 //! The shadow ALSO carries the vendored
 //! `LatestValidatorVotesForFrozenBanks` + `UnfrozenGossipVerifiedVoteHashes`
@@ -16,9 +15,9 @@
 //! dirty set feeds HSF. Replay switch evidence is the unsimulated
 //! lockout intervals captured from each bank's live vote-account cache.
 //!
-//! The 52% latch still controls canonical execution. The shadow's actual voted
-//! bank supplies processed serving and its captured bank-state root evidence;
-//! the feed separately adjudicates root ancestry before any durable write.
+//! The voted bank supplies processed serving and its captured bank-state root
+//! evidence; the feed's root coordinator adjudicates root ancestry through the
+//! observer root writer before any durable write.
 
 use std::collections::{HashMap, HashSet};
 
@@ -158,10 +157,8 @@ pub struct ShadowSelector {
     bank_vote_stats: HashMap<SlotHashKey, BankVoteStats>,
     /// Explicit duplicate dump/repair removals. HSF keeps these historical keys.
     purged_progress: HashSet<SlotHashKey>,
-    /// Cumulative differential counters (mirrored to metrics by the feed).
+    /// Cumulative best-overall transitions (mirrored to metrics by the feed).
     pub transitions: u64,
-    pub agrees: u64,
-    pub diverges: u64,
 }
 
 impl ShadowSelector {
@@ -180,8 +177,6 @@ impl ShadowSelector {
             bank_vote_stats: HashMap::new(),
             purged_progress: HashSet::new(),
             transitions: 0,
-            agrees: 0,
-            diverges: 0,
         }
     }
 
@@ -430,8 +425,8 @@ impl ShadowSelector {
 
     /// Feed one gossip-listener tick of verified votes into the vendored
     /// parking structure (the full ungated stream — agave parks votes for
-    /// unfrozen banks instead of window-dropping them; the
-    /// `HARVEST_WINDOW` gate stays a latch-input concern in the listener).
+    /// unfrozen banks instead of window-dropping them; the retired
+    /// `HARVEST_WINDOW` gate was a latch-input concern and is gone).
     /// Hash-exact frozen lookups, as `add_replayed_votes` documents.
     pub fn add_gossip_votes(&mut self, batch: &[(Pubkey, Slot, Hash)]) {
         for &(voter, slot, hash) in batch {
@@ -566,18 +561,12 @@ impl ShadowSelector {
         Some(progress)
     }
 
-    /// Record the differential sample: the shadow's best-overall vs the
-    /// latch-committed frontier, plus the transition count.
-    pub fn record_differential(&mut self, latch_frontier: Slot) -> SlotHashKey {
+    /// Record a best-overall selection sample and count identity transitions.
+    pub fn record_selection(&mut self) -> SlotHashKey {
         let best = self.hsf.best_overall_slot();
         if best != self.last_best {
             self.transitions += 1;
             self.last_best = best;
-        }
-        if best.0 == latch_frontier {
-            self.agrees += 1;
-        } else {
-            self.diverges += 1;
         }
         best
     }
@@ -644,7 +633,8 @@ pub struct ShadowVoteViews<'a> {
 /// The vote stack advances through the vendored
 /// `TowerVoteState::process_next_vote_slot` (lockout pop/push), so the
 /// shadow carries real lockouts across selections. Its voted bank supplies
-/// serving and commitment input; the 52% latch still gates canonical execution.
+/// serving and commitment input; durable state moves only through the
+/// observer root writer.
 pub struct ShadowTower {
     vote_state: TowerVoteState,
     /// The last-voted `(slot, hash)` key — hash-exact so a duplicate-slot
@@ -1007,11 +997,7 @@ mod tests {
         // (exactly why the Tower "votable" filter gates published
         // processed in the design).
         assert_eq!(shadow.best(), (3, h3));
-        shadow.record_differential(1);
-        assert_eq!(
-            shadow.diverges, 1,
-            "unvoted best sits ahead of the frontier"
-        );
+        assert_eq!(shadow.record_selection(), (3, h3));
 
         // Stake locks the choice in: voting 3 keeps (3, h3) the best.
         let best = shadow.add_replayed_votes(&[(voter, 3, h3)]);

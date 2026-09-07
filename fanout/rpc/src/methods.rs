@@ -690,7 +690,6 @@ mod tests {
     fn every_state_query_uses_commitment_and_checks_minimum_context() {
         let bridge = populated_bridge();
         // Mutating legacy watermarks must not influence any query.
-        bridge.view.set_committed_slot(999);
         bridge.view.advance_processed_slot(999);
         bridge.view.set_block_height(999);
         let pubkey = bs58::encode([1; 32]).into_string();
@@ -833,7 +832,7 @@ mod tests {
                 });
                 entered.wait();
                 publish(&bridge, level, 50, Arc::new(Fixed { account: None }));
-                bridge.view.set_committed_slot(100);
+                bridge.view.advance_processed_slot(100);
                 resume.wait();
                 let response = query.join().unwrap();
                 assert_eq!(response["context"]["slot"], 42);

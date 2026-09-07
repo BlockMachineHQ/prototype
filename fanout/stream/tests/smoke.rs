@@ -294,15 +294,6 @@ fn slot_stream_and_unary_queries_serve_the_bridge() {
                         11,
                         SlotPhase::WindowComplete,
                     )));
-                    bridge.hub.publish(BridgeEvent::Slot(SlotEvent::with_parent(
-                        12,
-                        11,
-                        SlotPhase::Committed,
-                    )));
-                    bridge.hub.publish(BridgeEvent::Slot(SlotEvent::new(
-                        12,
-                        SlotPhase::ConfirmedGate,
-                    )));
                     bridge
                         .publish_bank(Commitment::Processed, bank(12), None)
                         .unwrap();

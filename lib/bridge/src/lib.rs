@@ -6,7 +6,7 @@
 //!
 //! - an **event bus** ([`hub`]): the substrate publishes slot-lifecycle
 //!   events ([`event`]) at replay cadence; each subscriber receives them on a
-//!   private bounded crossbeam channel. Committed-account update batches
+//!   private bounded crossbeam channel. Rooted-account update batches
 //!   ([`account_batch`]) run on a second hub with their own backlog.
 //! - **immutable bank pins** ([`bank`]): accounts, context, height and recency
 //!   come from one explicitly published commitment bank per request. A short
@@ -18,9 +18,8 @@
 //! locks; it interacts with the bridge only through [`Arc<Bridge>`] reads and
 //! crossbeam channel ends. Event and view types are deliberately bm-neutral;
 //! mapping to wire vocabularies (e.g. Yellowstone `SlotStatus`) lives in the
-//! plugins. In particular bm's 52% duplicate-confirmation gate is **not**
-//! Solana's `confirmed` commitment, and [`SlotPhase::ConfirmedGate`] names the
-//! bm gate, not cluster confirmation.
+//! plugins. [`SlotPhase::Confirmed`] reports exact-hash >2/3 cluster
+//! confirmation, separately from the selected commitment bank pin.
 //!
 //! Legacy watermarks ([`view`]) and [`AccountReader`] are retained for existing
 //! substrate callers, not unary serving. Actual replay publication must use
@@ -47,7 +46,7 @@ pub use crate::view::{BlockhashEntry, BridgeView};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Per-subscriber backlog for account batches on [`Bridge::accounts_hub`].
 ///
@@ -67,18 +66,22 @@ pub const ACCOUNTS_HUB_CAPACITY: usize = 64;
 pub struct Bridge {
     /// Slot-lifecycle event bus (subscribe/publish).
     pub hub: BridgeHub<BridgeEvent>,
-    /// Committed-account update batches (subscribe/publish). Separate hub so
+    /// Rooted-account update batches (subscribe/publish). Separate hub so
     /// batch backlogs and slot-event backlogs evict independently.
     pub accounts_hub: BridgeHub<AccountBatch>,
     /// Legacy substrate diagnostics. NOT a coherent unary query source.
     pub view: BridgeView,
     banks: Mutex<bank::PublishedBanks>,
+    /// Latched by the substrate once shutdown drain (or a fatal exit) begins:
+    /// moving commitments stop serving; publication itself continues so the
+    /// drain can advance rooted state to a checkpoint-consistent frontier.
+    serving_stopped: AtomicBool,
     /// Global monotone sequence stamped onto published account updates.
     /// Yellowstone's write_version is agave's per-account storage version;
     /// bm does not track one, so this is a bridge-assigned global sequence —
     /// consistent across every subscriber, but not comparable to agave's.
     write_version: AtomicU64,
-    /// Committed-account source, installed once at startup (`OnceLock` so the
+    /// Legacy mutable account source, installed once at startup (`OnceLock` so the
     /// `Default` derive stays available for tests, which simply leave it
     /// unset and read `None`).
     accounts: OnceLock<Arc<dyn AccountReader>>,
@@ -105,9 +108,26 @@ impl Bridge {
             accounts_hub: BridgeHub::new(),
             view: BridgeView::new(),
             banks: Mutex::default(),
+            serving_stopped: AtomicBool::new(false),
             write_version: AtomicU64::new(0),
             accounts: OnceLock::new(),
         })
+    }
+
+    /// Latch the serving stop for the moving commitments. After this call,
+    /// processed and confirmed pins fail closed instead of answering with
+    /// pointers that a shutdown drain may still replace; finalized/rooted
+    /// banks stay servable because every published rooted image is immutable
+    /// and only advances toward the checkpoint-consistent frontier.
+    /// Publication itself continues so the drain can root the served
+    /// obligation. One-way: there is no serving restart.
+    pub fn stop_serving_banks(&self) {
+        self.serving_stopped.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Bridge::stop_serving_banks`] has latched.
+    pub fn serving_stopped(&self) -> bool {
+        self.serving_stopped.load(Ordering::Acquire)
     }
 
     /// Publish one rooted slot's net account delta: stamp each update with

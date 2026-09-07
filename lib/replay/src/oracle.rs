@@ -42,10 +42,8 @@ use solana_clock::{Epoch, Slot};
 #[cfg(test)]
 use solana_epoch_schedule::EpochSchedule;
 use solana_hash::Hash;
-use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_svm_transaction::svm_transaction::SVMTransaction;
-use solana_transaction::{Transaction, versioned::VersionedTransaction};
 use solana_vote::vote_parser;
 
 /// Named schema-v8 store checkpoint section carrying pending oracle state.
@@ -96,7 +94,15 @@ pub fn vote_bank_hash(tx: &impl SVMTransaction) -> Option<(Pubkey, Slot, Hash)> 
 /// v0 vote transactions do not occur in practice (validators send legacy votes),
 /// so we skip them rather than fabricate an ALT context; a missed v0 vote can
 /// only *delay* a confirmation, never corrupt one.
-pub fn vote_bank_hash_versioned(tx: &VersionedTransaction) -> Option<(Pubkey, Slot, Hash)> {
+/// Test/fixture-only vote parser (the production raw-harvest consumer was
+/// removed with the 52% latch; executed-vote collection lives in the feed's
+/// `collect_successful_votes` through the driver).
+#[cfg(test)]
+pub fn vote_bank_hash_versioned(
+    tx: &solana_transaction::versioned::VersionedTransaction,
+) -> Option<(Pubkey, Slot, Hash)> {
+    use solana_message::VersionedMessage;
+    use solana_transaction::Transaction;
     let message = &tx.message;
     // Cheap static-key pre-filter: is the first instruction to the vote program?
     let instruction = message.instructions().first()?;

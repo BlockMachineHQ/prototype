@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-# The bridge this plugin connects to: lock-free query view + the installed
-# committed-account reader. Sync-only, threads-only; this crate's async
+# The bridge this plugin connects to: immutable commitment bank pins and
+# their account readers. Sync-only, threads-only; this crate's async
 # runtime never crosses back into the substrate.
 bm-bridge = { workspace = true }
 # Base58 encoding of pubkeys and blockhashes. Already pinned in the workspace

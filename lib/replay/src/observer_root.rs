@@ -1,7 +1,6 @@
-//! Isolated observer-selected root application through the existing single
-//! OverlayFlushWorker. Production main/feed do not enable this capability.
-//! S7 must explicitly acquire it before replay and supply the selected source,
-//! complete frozen ancestry and current confirmation evidence on every apply.
+//! Observer-selected root application through the existing single flush worker.
+//! Feed acquires this capability before retained replay and supplies exact frozen
+//! ancestry and current confirmation evidence on every root application.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,7 +31,7 @@ pub enum RootWriteError {
     Failed,
 }
 
-/// One-way authority transfer, deliberately absent from production startup.
+/// One-way authority transfer acquired inside the production feed thread.
 /// Only retained execution is allowed through driver() after enable. Dropping
 /// this capability never re-enables canonical staging or repairs a failed store.
 pub struct ObserverRootWriter<'a> {
@@ -76,11 +75,15 @@ impl<'a> ObserverRootWriter<'a> {
         })
     }
 
-    pub fn driver(&self) -> &ReplayDriver {
+    pub fn driver(&self) -> &'a ReplayDriver {
         self.driver
     }
     pub fn root(&self) -> &Arc<FrozenBank> {
         &self.root
+    }
+
+    pub fn oracle(&self) -> &Oracle {
+        &self.oracle
     }
 
     /// `source` is the coordinator-selected frozen bank. `banks` must contain
@@ -385,9 +388,8 @@ impl<'a> ObserverRootWriter<'a> {
         }
     }
 
-    /// Finish this isolated root-writer session through the same FIFO checkpoint
-    /// request as canonical replay. The worker remains the sole account writer;
-    /// the final metadata fsync runs only after its checkpoint barrier succeeds.
+    /// Queue and drain the FIFO checkpoint barrier. Main owns final metadata
+    /// publication after joining mandatory workers and checking their failures.
     pub fn finish(mut self) -> Result<(), RootWriteError> {
         if self.failed {
             return Err(RootWriteError::Failed);
@@ -417,11 +419,6 @@ impl<'a> ObserverRootWriter<'a> {
                     checkpoint,
                 )?;
                 self.driver.store.drain_for_fatal_evidence()?;
-                self.driver
-                    .store
-                    .base()
-                    .persist_on_shutdown()
-                    .map_err(OverlayError::from)?;
                 Ok(())
             },
         ));
@@ -840,6 +837,19 @@ mod tests {
             result
         }
 
+        /// `writer.finish()` only queues and drains the checkpoint barrier;
+        /// the final metadata publication (production: main after joining all
+        /// mandatory workers) must run before the store may be reopened.
+        fn persist_clean_shutdown(
+            driver: ReplayDriver,
+            worker: crate::overlay::OverlayFlushWorker,
+        ) {
+            let base = driver.store.base().clone();
+            drop(driver);
+            worker.join().unwrap();
+            base.persist_on_shutdown().unwrap();
+        }
+
         fn write_base(&self) {
             let db = self.dir.join("db");
             let directory = bm_store::accounts_dir(&db).unwrap();
@@ -1189,6 +1199,277 @@ mod tests {
     }
 
     #[test]
+    fn production_coordinator_executes_no_vote_siblings_roots_winner_and_drains_served_bank() {
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let bridge = bm_bridge::Bridge::new();
+        for level in [
+            bm_bridge::Commitment::Processed,
+            bm_bridge::Commitment::Confirmed,
+            bm_bridge::Commitment::Finalized,
+        ] {
+            bridge
+                .publish_bank(level, writer.root().bank_snapshot().unwrap(), None)
+                .unwrap();
+        }
+        let account_events = bridge.accounts_hub.subscribe_default();
+        let events = bridge.hub.subscribe_default();
+        let window = bm_shred::ShredWindow::open(
+            fixture.dir.join("feed-window"),
+            bm_shred::WindowConfig {
+                ram_slots: 64,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let mut chain = crate::confirmed::ConfirmedChain::new();
+        chain.frozen.root = Some((writer.root().id.slot, writer.root().hash));
+        chain.frozen.root_id = Some(writer.root().id);
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(1, writer.root().hash, fixture.schedule.clone());
+        let mut tower = crate::shadow::ShadowTower::new(1);
+        let commitment = Mutex::new(CommitmentTracker::new(
+            1,
+            writer.driver().epoch_stake_catalog(),
+        ));
+        let mut slots = BTreeMap::new();
+        let mut execute = |writer: &ObserverRootWriter<'_>,
+                           parent: &FrozenBank,
+                           slot: Slot,
+                           transactions: Vec<solana_transaction::Transaction>,
+                           chain: &mut crate::confirmed::ConfirmedChain,
+                           shadow: &mut crate::shadow::ShadowSelector,
+                           tower: &mut crate::shadow::ShadowTower| {
+            use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+            let mut hash =
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash);
+            let mut entries = Vec::new();
+            if !transactions.is_empty() {
+                let entry = solana_entry::entry::Entry::new(&hash, 1, transactions);
+                hash = entry.hash;
+                entries.push(entry);
+            }
+            entries.extend(solana_entry::entry::create_ticks(
+                slot - parent.id.slot,
+                1,
+                hash,
+            ));
+            let (data, _) = Shredder::new(slot, parent.id.slot, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &fixture.node,
+                    &entries,
+                    true,
+                    parent.id.block_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            let id = data.last().unwrap().merkle_root().unwrap();
+            for shred in data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            slots.insert(slot, parent.id.slot);
+            for _ in 0..64 {
+                crate::feed::run_speculative_step(
+                    &slots,
+                    &window,
+                    writer.driver(),
+                    &pool,
+                    &pool,
+                    1,
+                    &mut forks,
+                    shadow,
+                    tower,
+                    &commitment,
+                    &bridge,
+                    chain,
+                )
+                .unwrap();
+                if let Some(bank) = chain
+                    .frozen
+                    .banks
+                    .values()
+                    .filter_map(|bank| bank.state.as_ref())
+                    .find(|bank| bank.id.slot == slot && bank.id.block_id == id)
+                {
+                    return bank.clone();
+                }
+            }
+            panic!("retained child did not execute");
+        };
+        let root = writer.root().clone();
+        let loser = execute(
+            &writer,
+            &root,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.loser, 2_000_000, &root)],
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+        );
+        let winner = execute(
+            &writer,
+            &root,
+            2,
+            vec![fixture.transfer(&fixture.drain, fixture.winner, 50_000_000 - 5000, &root)],
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+        );
+        assert_ne!(winner.hash, loser.hash);
+        assert_eq!(writer.driver().current_slot(), 1);
+        assert_eq!(
+            writer.oracle().stats().computed,
+            1,
+            "losing banks never enter slot-only oracle"
+        );
+        assert!(
+            account_events
+                .recv_timeout(std::time::Duration::from_millis(1))
+                .is_err()
+        );
+        let parent = execute(
+            &writer,
+            &winner,
+            4,
+            vec![],
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+        );
+        let source = execute(
+            &writer,
+            &parent,
+            5,
+            vec![fixture.vote_root(&parent, 2)],
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+        );
+        assert_eq!(
+            commitment.lock().unwrap().root_source_bank(),
+            Some((5, source.hash))
+        );
+        crate::feed::apply_cluster_roots(
+            &mut writer,
+            &bridge,
+            &commitment,
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+            None,
+        )
+        .unwrap();
+        assert_eq!(writer.root().id, winner.id);
+        assert!(Arc::ptr_eq(
+            chain.frozen.banks[&(2, winner.hash)]
+                .state
+                .as_ref()
+                .unwrap(),
+            writer.root()
+        ));
+        assert_eq!(writer.root().accounts.depth, 0);
+        assert!(!chain.frozen.banks.contains_key(&(2, loser.hash)));
+        let batch = account_events
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(batch.slot, 2);
+        assert!(
+            batch
+                .updates
+                .iter()
+                .any(|u| u.pubkey == fixture.drain.pubkey().to_bytes() && u.lamports == 0)
+        );
+        assert!(
+            !batch
+                .updates
+                .iter()
+                .any(|u| u.pubkey == fixture.loser.to_bytes())
+        );
+        let mut obligation = crate::feed::shutdown_obligation(&bridge, writer.root()).unwrap();
+        assert_eq!(obligation.key, (4, parent.hash));
+        assert!(
+            !obligation.rooted,
+            "idle rooted driver does not satisfy served confirmed obligation"
+        );
+        bridge.stop_serving_banks();
+        execute(
+            &writer,
+            &source,
+            6,
+            vec![fixture.vote_root(&source, 4)],
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+        );
+        crate::feed::apply_cluster_roots(
+            &mut writer,
+            &bridge,
+            &commitment,
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+            Some(&mut obligation),
+        )
+        .unwrap();
+        assert!(obligation.rooted);
+        assert_eq!(writer.root().id, parent.id);
+        assert_eq!(
+            bridge
+                .pin_bank(bm_bridge::Commitment::Finalized)
+                .unwrap()
+                .bank
+                .slot(),
+            4
+        );
+        assert!(bridge.pin_bank(bm_bridge::Commitment::Confirmed).is_err());
+        let roots: Vec<_> = std::iter::from_fn(|| {
+            events
+                .recv_timeout(std::time::Duration::from_millis(1))
+                .ok()
+        })
+        .filter_map(|event| match event {
+            bm_bridge::BridgeEvent::Slot(event) if event.phase == bm_bridge::SlotPhase::Rooted => {
+                Some(event.slot)
+            }
+            _ => None,
+        })
+        .collect();
+        assert_eq!(roots, [2, 4]);
+        let parent_id = parent.id;
+        let parent_hash = parent.hash;
+        let next_parent_hash = parent.hash;
+        writer.finish().unwrap();
+        let base = driver.store.base().clone();
+        // Frozen banks pin their account anchors (and through them the store):
+        // every session-1 handle must drop before the reopen takes the lock.
+        drop((root, loser, winner, parent, source));
+        drop((driver, chain, forks, bridge));
+        worker.join().unwrap();
+        base.persist_on_shutdown().unwrap();
+        drop(base);
+        let (mut resumed, worker, _) = fixture.open();
+        assert_eq!(resumed.chain_head(), (4, parent_hash));
+        assert!(resumed.store.get(&fixture.loser).unwrap().is_none());
+        let writer = ObserverRootWriter::enable(&mut resumed).unwrap();
+        assert_eq!(writer.root().id, parent_id);
+        let next = fixture.execute(writer.driver(), writer.root(), 7, vec![]);
+        assert_eq!(next.parent_hash(), Some(next_parent_hash));
+        writer.finish().unwrap();
+        drop(resumed);
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn selected_sibling_writes_and_tombstones_reach_the_only_writer_without_canonical_replay() {
         let fixture = Fixture::new(1024);
         let (mut driver, worker, _) = fixture.open();
@@ -1369,8 +1650,7 @@ mod tests {
         drop(winner);
         drop(parent);
         drop(source);
-        drop(driver);
-        worker.join().unwrap();
+        Fixture::persist_clean_shutdown(driver, worker);
         let (mut resumed, resumed_worker, _) = fixture.open();
         assert_eq!(resumed.chain_head(), (4, winning_hash));
         let next = fixture.execute(
@@ -1537,8 +1817,7 @@ mod tests {
             later_parent,
             later_source,
         ));
-        drop(driver);
-        worker.join().unwrap();
+        Fixture::persist_clean_shutdown(driver, worker);
         let (resumed, resumed_worker, _) = fixture.open();
         assert_eq!(resumed.chain_head(), (100, future_hash));
         drop(resumed);
@@ -1640,8 +1919,8 @@ mod tests {
                         .unwrap()
                         .finish()
                         .unwrap();
-                    drop(driver);
-                    worker.join().unwrap();
+
+                    Fixture::persist_clean_shutdown(driver, worker);
                 }
                 let (mut driver, worker, _) = fixture.open();
                 let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
@@ -1773,8 +2052,7 @@ mod tests {
         fixture.assert_root_accounts_hash(writer.driver());
         writer.finish().unwrap();
         drop((banks, root, source));
-        drop(driver);
-        worker.join().unwrap();
+        Fixture::persist_clean_shutdown(driver, worker);
         let reopened = AccountsStore::open(&fixture.dir.join("db")).unwrap();
         assert_eq!(reopened.checkpoint_slot(), Some(1));
     }
@@ -1790,8 +2068,8 @@ mod tests {
                         .unwrap()
                         .finish()
                         .unwrap();
-                    drop(driver);
-                    worker.join().unwrap();
+
+                    Fixture::persist_clean_shutdown(driver, worker);
                 }
                 let (mut driver, worker, _) = fixture.open();
                 let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
@@ -2048,8 +2326,7 @@ mod tests {
                 );
                 writer.finish().unwrap();
                 drop((banks, base, a2, a4, a8, first, source, loser, loser_votes));
-                drop(driver);
-                worker.join().unwrap();
+                Fixture::persist_clean_shutdown(driver, worker);
                 let (resumed, resumed_worker, _) = fixture.open();
                 if losing_slot != 2 {
                     assert_eq!(resumed.chain_head(), expected_root);
@@ -2326,8 +2603,7 @@ mod tests {
                     .unwrap()
                     .finish()
                     .unwrap();
-                drop(driver);
-                worker.join().unwrap();
+                Fixture::persist_clean_shutdown(driver, worker);
             }
             let (mut driver, worker, epoch_source) = fixture.open();
             let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
@@ -2529,8 +2805,7 @@ mod tests {
         drop(root);
         drop(middle);
         drop(source);
-        drop(driver);
-        worker.join().unwrap();
+        Fixture::persist_clean_shutdown(driver, worker);
 
         let (mut resumed, resumed_worker, resumed_source) = fixture.open();
         assert_eq!(resumed.chain_head(), (32, root_hash));

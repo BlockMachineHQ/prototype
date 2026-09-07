@@ -1,7 +1,7 @@
 //! `geyser.Geyser` service implementation over the bm bridge.
 //!
 //! Slot subscriptions stream bridge hub events; account subscriptions stream
-//! the net per-slot account-update batches from the bridge's accounts hub;
+//! the rooted net per-slot account-update batches from the bridge's accounts hub;
 //! unary queries pin an immutable commitment bank. Everything else is refused
 //! until bm has a data source for it. Phase mapping from bm-neutral bridge
 //! vocabulary:
@@ -10,7 +10,6 @@
 //! |---|---|---|
 //! | `WindowComplete` | `SLOT_COMPLETED` | shred window completed the slot |
 //! | `Processed` | `SLOT_PROCESSED` | actual selected bank changed |
-//! | `Committed` / `ConfirmedGate` | not forwarded | local latch lifecycle only |
 //! | `Confirmed` | `SLOT_CONFIRMED` | cluster exact-hash >2/3 optimistic confirmation |
 //! | `Rooted` | `SLOT_FINALIZED` | slot became bm's root |
 //!
@@ -27,7 +26,7 @@
 //! `txn_signature` (so `nonempty_txn_signature` filters match nothing), use a
 //! bridge-assigned global monotone `write_version` (not agave's per-account
 //! storage version), always set `is_startup: false`, and include sysvar and
-//! reward writes (they are part of the committed net write-set).
+//! reward writes (they are part of the rooted net write-set).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -185,19 +184,17 @@ fn validate(request: &SubscribeRequest) -> Result<FilterPlan, Status> {
     Ok(plan)
 }
 
-fn phase_status(phase: SlotPhase) -> Option<SlotStatus> {
+fn phase_status(phase: SlotPhase) -> SlotStatus {
     match phase {
-        SlotPhase::WindowComplete => Some(SlotStatus::SlotCompleted),
-        SlotPhase::Processed => Some(SlotStatus::SlotProcessed),
-        SlotPhase::Committed | SlotPhase::ConfirmedGate => None,
-        SlotPhase::Confirmed => Some(SlotStatus::SlotConfirmed),
-        SlotPhase::Rooted => Some(SlotStatus::SlotFinalized),
+        SlotPhase::WindowComplete => SlotStatus::SlotCompleted,
+        SlotPhase::Processed => SlotStatus::SlotProcessed,
+        SlotPhase::Confirmed => SlotStatus::SlotConfirmed,
+        SlotPhase::Rooted => SlotStatus::SlotFinalized,
     }
 }
 
 fn phase_forwarded(phase: SlotPhase, interslot: bool) -> bool {
-    phase_status(phase).is_some()
-        && (interslot || matches!(phase, SlotPhase::Confirmed | SlotPhase::Rooted))
+    interslot || matches!(phase, SlotPhase::Confirmed | SlotPhase::Rooted)
 }
 
 fn now_timestamp() -> prost_types::Timestamp {
@@ -236,7 +233,7 @@ fn forward_slot_events(
                     update_oneof: Some(UpdateOneof::Slot(SubscribeUpdateSlot {
                         slot: event.slot,
                         parent: event.parent,
-                        status: phase_status(event.phase).expect("forwarded phase") as i32,
+                        status: phase_status(event.phase) as i32,
                         dead_error: None,
                     })),
                 };
@@ -545,31 +542,22 @@ mod tests {
     fn phase_mapping_covers_the_observed_lifecycle() {
         assert_eq!(
             phase_status(SlotPhase::WindowComplete),
-            Some(SlotStatus::SlotCompleted)
+            SlotStatus::SlotCompleted
         );
         assert_eq!(
             phase_status(SlotPhase::Processed),
-            Some(SlotStatus::SlotProcessed)
+            SlotStatus::SlotProcessed
         );
-        assert_eq!(phase_status(SlotPhase::Committed), None);
-        assert_eq!(phase_status(SlotPhase::ConfirmedGate), None);
         assert_eq!(
             phase_status(SlotPhase::Confirmed),
-            Some(SlotStatus::SlotConfirmed)
+            SlotStatus::SlotConfirmed
         );
-        assert_eq!(
-            phase_status(SlotPhase::Rooted),
-            Some(SlotStatus::SlotFinalized)
-        );
+        assert_eq!(phase_status(SlotPhase::Rooted), SlotStatus::SlotFinalized);
     }
 
     #[test]
     fn default_subscription_forwards_only_cluster_confirmed_and_root() {
         assert!(!phase_forwarded(SlotPhase::WindowComplete, false));
-        assert!(!phase_forwarded(SlotPhase::Committed, false));
-        assert!(!phase_forwarded(SlotPhase::ConfirmedGate, false));
-        assert!(!phase_forwarded(SlotPhase::ConfirmedGate, true));
-        assert!(!phase_forwarded(SlotPhase::Committed, true));
         assert!(!phase_forwarded(SlotPhase::Processed, false));
         assert!(phase_forwarded(SlotPhase::Processed, true));
         assert!(phase_forwarded(SlotPhase::Confirmed, false));

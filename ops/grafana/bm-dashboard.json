@@ -375,7 +375,7 @@
     {
       "type": "stat",
       "title": "Ingest headroom (vs live edge)",
-      "description": "live_tip - executed_frontier: distance from sealed replay state to the bleeding-edge live shred tip. This normally floors above 0 because the 52% duplicate-confirmation latch trails unconfirmed shreds; sustained growth means replay or ingest is falling behind.",
+      "description": "live_tip - executed_frontier: distance from retained frozen execution to the live shred tip. This is not processed selection or root lag; sustained growth means replay or ingest is falling behind.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -787,7 +787,7 @@
     {
       "type": "timeseries",
       "title": "Slot markers - live, fork choice, and trust frontiers",
-      "description": "Absolute slot markers without assuming a strict ordering: live shred edge, heaviest fork, gossip-vote tip, 52% duplicate-confirmation latch, executed/sealed state, and latest exact bank-hash match. Latest exact match is not contiguous coverage; pending and age-outs are shown below. First gap and repair reach render only when nonzero.",
+      "description": "Absolute slot markers without assuming a strict ordering: live shred edge, retained HSF best, gossip-vote tip, Tower-selected processed bank, retained frozen execution, and latest rooted-lineage exact bank-hash match. Latest exact match is not contiguous coverage; pending and age-outs are shown below. Repair reach renders only when nonzero.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -872,7 +872,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "52% duplicate latch"
+              "options": "processed (Tower)"
             },
             "properties": [
               {
@@ -887,7 +887,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "executed / sealed"
+              "options": "retained frozen execution"
             },
             "properties": [
               {
@@ -910,31 +910,6 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "cyan"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "first gap"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "red"
-                }
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "fill": "dash",
-                  "dash": [
-                    8,
-                    4
-                  ]
                 }
               }
             ]
@@ -987,7 +962,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max(bm_forkchoice_heaviest_tip{instance=\"$instance\"})",
+          "expr": "max(bm_replay_shadow_hsf_best_slot{instance=\"$instance\"})",
           "legendFormat": "heaviest fork",
           "refId": "B"
         },
@@ -1007,8 +982,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max(bm_forkchoice_confirmed_tip{instance=\"$instance\"})",
-          "legendFormat": "52% duplicate latch",
+          "expr": "max(bm_replay_shadow_processed_slot{instance=\"$instance\"})",
+          "legendFormat": "processed (Tower)",
           "refId": "D"
         },
         {
@@ -1018,7 +993,7 @@
           },
           "editorMode": "code",
           "expr": "max(bm_replay_executed_frontier{instance=\"$instance\"})",
-          "legendFormat": "executed / sealed",
+          "legendFormat": "retained frozen execution",
           "refId": "E"
         },
         {
@@ -1030,16 +1005,6 @@
           "expr": "max(bm_replay_oracle_reconciled_frontier{instance=\"$instance\"})",
           "legendFormat": "latest exact match",
           "refId": "F"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "max(bm_replay_first_gap_above_frontier{instance=\"$instance\"}) > 0",
-          "legendFormat": "first gap",
-          "refId": "H"
         },
         {
           "datasource": {
@@ -1258,8 +1223,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Catch-up distances & gate",
-      "description": "Current catch-up distances and release state. The legend reports last and mean values; gate progress uses the right percentage axis.",
+      "title": "Catch-up distances & parent stall",
+      "description": "Retained-execution catch-up distances and buffered payloads. The legend reports last and mean values; the parent-stall flag uses the right axis.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1296,26 +1261,6 @@
           "unit": "none"
         },
         "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "gate progress"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "percentunit"
-              },
-              {
-                "id": "custom.axisPlacement",
-                "value": "right"
-              },
-              {
-                "id": "custom.axisLabel",
-                "value": "gate progress"
-              }
-            ]
-          },
           {
             "matcher": {
               "id": "byName",
@@ -1384,26 +1329,6 @@
           "expr": "max(bm_replay_buffered_slots{instance=\"$instance\"})",
           "legendFormat": "buffered slots",
           "refId": "C"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "clamp_min(max(bm_replay_first_gap_above_frontier{instance=\"$instance\"}) - max(bm_replay_executed_frontier{instance=\"$instance\"}), 0)",
-          "legendFormat": "first-gap distance",
-          "refId": "E"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "max(bm_forkchoice_heaviest_child_subtree_stake{instance=\"$instance\"}) / (max(bm_forkchoice_threshold_stake{instance=\"$instance\"}) > 0)",
-          "legendFormat": "gate progress",
-          "refId": "F"
         },
         {
           "datasource": {
@@ -3899,8 +3824,8 @@
         },
         {
           "type": "timeseries",
-          "title": "Repair backlog and blocking-gap distance",
-          "description": "Incomplete slots above root, distance from the executed frontier to the first missing slot in the harvest window, and buffered completion hints. Falling counts/distances mean gap closure is winning.",
+          "title": "Repair and completed-payload backlog",
+          "description": "Incomplete slots above root and buffered completion hints waiting for retained exact-parent replay. Compare with repair flow and retained-bank pressure to diagnose stalled progress.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -3951,21 +3876,6 @@
                     }
                   }
                 ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "first_gap_distance"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "red"
-                    }
-                  }
-                ]
               }
             ]
           },
@@ -3993,16 +3903,6 @@
               "expr": "max(bm_shred_window_incomplete_slots{instance=\"$instance\"})",
               "legendFormat": "incomplete_slots",
               "refId": "A"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "clamp_min(max(bm_replay_first_gap_above_frontier{instance=\"$instance\"}) - max(bm_replay_executed_frontier{instance=\"$instance\"}), 0)",
-              "legendFormat": "first_gap_distance",
-              "refId": "B"
             },
             {
               "datasource": {
@@ -5471,7 +5371,7 @@
     {
       "type": "row",
       "collapsed": true,
-      "title": "Fork choice & 52% duplicate-confirmation gate",
+      "title": "Observer selection, retention & verified votes",
       "gridPos": {
         "h": 1,
         "w": 24,
@@ -5482,8 +5382,8 @@
       "panels": [
         {
           "type": "timeseries",
-          "title": "Unknown-epoch harvested votes /s",
-          "description": "Harvested votes credited zero stake because the voted slot's epoch has no stake context (agave unknown-epoch parity; raw harvested votes can name arbitrary slots). Sustained nonzero during a confirmation stall is diagnostic input for the zero-subtree-stake stall blocker.",
+          "title": "HSF selection transitions /s",
+          "description": "Observed retained HSF best-overall identity changes per second. This is selection activity, not a latch or independent-reference differential.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -5542,16 +5442,16 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum(rate(bm_forkchoice_unknown_epoch_votes_total{instance=\"$instance\"}[$__rate_interval]))",
-              "legendFormat": "unknown_epoch_votes/s",
+              "expr": "sum(rate(bm_replay_shadow_hsf_transitions_total{instance=\"$instance\"}[$__rate_interval]))",
+              "legendFormat": "hsf_transitions/s",
               "refId": "A"
             }
           ]
         },
         {
           "type": "timeseries",
-          "title": "Fork-choice - duplicate-confirmation lead & gate",
-          "description": "Heaviest tip minus the 52% duplicate-confirmed latch tip, tracked slots, and gate-waiting. This latch is not Solana's conventional ~2/3 confirmed commitment.",
+          "title": "Retained HSF, processed & root evidence",
+          "description": "HSF best-overall and Tower-selected processed slots over retained frozen banks, alongside the selected bank's supermajority-root evidence. Root evidence is not proof that the durable flush has completed.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -5587,32 +5487,7 @@
               },
               "unit": "none"
             },
-            "overrides": [
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "gate_waiting"
-                },
-                "properties": [
-                  {
-                    "id": "custom.axisPlacement",
-                    "value": "right"
-                  },
-                  {
-                    "id": "custom.axisLabel",
-                    "value": "gate flag"
-                  },
-                  {
-                    "id": "custom.axisSoftMin",
-                    "value": 0
-                  },
-                  {
-                    "id": "custom.axisSoftMax",
-                    "value": 1
-                  }
-                ]
-              }
-            ]
+            "overrides": []
           },
           "options": {
             "legend": {
@@ -5635,8 +5510,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "max(bm_forkchoice_heaviest_tip{instance=\"$instance\"}) - max(bm_forkchoice_confirmed_tip{instance=\"$instance\"})",
-              "legendFormat": "duplicate_confirmation_lead",
+              "expr": "max(bm_replay_shadow_hsf_best_slot{instance=\"$instance\"})",
+              "legendFormat": "HSF best",
               "refId": "A"
             },
             {
@@ -5645,8 +5520,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "max(bm_forkchoice_tracked_slots{instance=\"$instance\"})",
-              "legendFormat": "tracked_slots",
+              "expr": "max(bm_replay_shadow_processed_slot{instance=\"$instance\"})",
+              "legendFormat": "processed (Tower)",
               "refId": "B"
             },
             {
@@ -5655,16 +5530,16 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "max(bm_replay_gate_waiting{instance=\"$instance\"})",
-              "legendFormat": "gate_waiting",
+              "expr": "max(bm_replay_cluster_finalized_tip{instance=\"$instance\"})",
+              "legendFormat": "supermajority-root evidence",
               "refId": "C"
             }
           ]
         },
         {
           "type": "timeseries",
-          "title": "Duplicate-confirmation gate - subtree stake vs 52%",
-          "description": "The frontier's heaviest child latches once subtree-voted stake crosses total_active_stake \u00d7 0.52. gate_progress near 1 means release is close. Stuck below 1 with gate_waiting=1 means confirming votes are not arriving; inspect the verified gossip listener and harvest gap.",
+          "title": "Retained observer candidates & confirmation chain",
+          "description": "Pending observer candidates (excluding frozen banks), bounded dead-bank evidence entries, and retained confirmed-chain entries. These are retention counts, not replay permission or memory-byte measurements.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -5700,75 +5575,7 @@
               },
               "unit": "short"
             },
-            "overrides": [
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "threshold (52%)"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "red"
-                    }
-                  },
-                  {
-                    "id": "custom.lineStyle",
-                    "value": {
-                      "fill": "dash",
-                      "dash": [
-                        8,
-                        4
-                      ]
-                    }
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "child_subtree_stake"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "blue"
-                    }
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "gate_progress"
-                },
-                "properties": [
-                  {
-                    "id": "custom.axisPlacement",
-                    "value": "right"
-                  },
-                  {
-                    "id": "unit",
-                    "value": "percentunit"
-                  },
-                  {
-                    "id": "custom.axisLabel",
-                    "value": "progress"
-                  },
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "green"
-                    }
-                  }
-                ]
-              }
-            ]
+            "overrides": []
           },
           "options": {
             "legend": {
@@ -5791,8 +5598,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "max(bm_forkchoice_heaviest_child_subtree_stake{instance=\"$instance\"})",
-              "legendFormat": "child_subtree_stake",
+              "expr": "max(bm_replay_observer_pending_banks{instance=\"$instance\"})",
+              "legendFormat": "pending candidates",
               "refId": "A"
             },
             {
@@ -5801,8 +5608,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "max(bm_forkchoice_threshold_stake{instance=\"$instance\"})",
-              "legendFormat": "threshold (52%)",
+              "expr": "max(bm_replay_observer_dead_ledger{instance=\"$instance\"})",
+              "legendFormat": "dead-bank evidence",
               "refId": "B"
             },
             {
@@ -5811,8 +5618,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "max(bm_forkchoice_heaviest_child_subtree_stake{instance=\"$instance\"}) / (max(bm_forkchoice_threshold_stake{instance=\"$instance\"}) > 0)",
-              "legendFormat": "gate_progress",
+              "expr": "max(bm_replay_confirmed_chain_len{instance=\"$instance\"})",
+              "legendFormat": "confirmed-chain entries",
               "refId": "C"
             }
           ]
@@ -5820,7 +5627,7 @@
         {
           "type": "timeseries",
           "title": "Verified gossip-vote listener - flow & rejection mix",
-          "description": "CRDS vote transactions drained and verified/authorized/in-window votes applied to fork choice, plus every rejection class. applied/drained is on the right axis. This only supplements fork choice: raw descendant-block harvest votes remain execution-unverified (P0-2).",
+          "description": "CRDS vote transactions drained and listener rejection classes. Accepted gossip supplies confirmation and switch-proof evidence, not HSF subtree weights; these counters alone do not measure downstream admission or coverage.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -5868,21 +5675,6 @@
                     "value": {
                       "mode": "fixed",
                       "fixedColor": "blue"
-                    }
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "applied/s"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "green"
                     }
                   }
                 ]
@@ -5946,44 +5738,6 @@
                     }
                   }
                 ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "out_of_window/s"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "purple"
-                    }
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "applied/drained"
-                },
-                "properties": [
-                  {
-                    "id": "custom.axisPlacement",
-                    "value": "right"
-                  },
-                  {
-                    "id": "unit",
-                    "value": "percentunit"
-                  },
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "cyan"
-                    }
-                  }
-                ]
               }
             ]
           },
@@ -6011,16 +5765,6 @@
               "expr": "sum(rate(bm_votelistener_drained_total{instance=\"$instance\"}[$__rate_interval]))",
               "legendFormat": "drained/s",
               "refId": "A"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(bm_votelistener_applied_total{instance=\"$instance\"}[$__rate_interval]))",
-              "legendFormat": "applied/s",
-              "refId": "B"
             },
             {
               "datasource": {
@@ -6061,33 +5805,13 @@
               "expr": "sum(rate(bm_votelistener_unsupported_epoch_total{instance=\"$instance\"}[$__rate_interval]))",
               "legendFormat": "unsupported_epoch/s",
               "refId": "F"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(bm_votelistener_out_of_window_total{instance=\"$instance\"}[$__rate_interval]))",
-              "legendFormat": "out_of_window/s",
-              "refId": "G"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(bm_votelistener_applied_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_votelistener_drained_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
-              "legendFormat": "applied/drained",
-              "refId": "H"
             }
           ]
         },
         {
           "type": "stat",
           "title": "Verified vote listener",
-          "description": "100 ms listener heartbeat. BOOTSTRAP before replay; red in phase 9 if the verified gossip-vote supplement stops. This does not close P0-2 while descendant harvest remains execution-unverified.",
+          "description": "100 ms listener heartbeat. BOOTSTRAP before replay; red in phase 9 if the verified gossip-vote listener stops. Liveness alone does not establish confirmation coverage or reference parity.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -6870,7 +6594,7 @@
         {
           "type": "timeseries",
           "title": "Replay worker cost per slot",
-          "description": "Elapsed milliseconds per replayed slot for retained vote-harvest and entry-DAG-stat work. Work normally runs on bounded workers and may overlap feed wall time; fallback is inline on worker failure or saturation.",
+          "description": "Elapsed milliseconds per replayed slot for entry-DAG-stat work. Work normally runs on a bounded worker and may overlap feed wall time; fallback is inline on worker failure or saturation.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -6923,16 +6647,6 @@
             }
           },
           "targets": [
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(bm_replay_harvest_votes_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e6",
-              "legendFormat": "harvest_votes",
-              "refId": "A"
-            },
             {
               "datasource": {
                 "type": "prometheus",
@@ -7187,8 +6901,8 @@
         },
         {
           "type": "timeseries",
-          "title": "Replay backlog \u2014 buffered / parent-stall / harvest gap",
-          "description": "Slots received but waiting on a parent, the parent-stall wedge flag, and confirming-vote harvest buffer depth.",
+          "title": "Replay backlog - buffered / parent stall",
+          "description": "Completed payloads buffered for retained exact-parent replay and the parent-stall flag.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -7285,16 +6999,6 @@
               "expr": "max(bm_replay_parent_stall{instance=\"$instance\"})",
               "legendFormat": "parent_stall",
               "refId": "B"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "max(bm_replay_harvest_window_buffered{instance=\"$instance\"})",
-              "legendFormat": "harvest_buffered",
-              "refId": "C"
             }
           ]
         },
@@ -7920,7 +7624,7 @@
         {
           "type": "timeseries",
           "title": "Delta flush rate - slots & accounts /s",
-          "description": "OverlayStore flush into the mutable bounded delta. slots_committed/s should track replay slots/s; accounts_written/s is canonical delta write volume.",
+          "description": "OverlayStore flush of rooted selected-lineage deltas into the mutable bounded delta. Flush cadence follows selected roots, not every retained execution; accounts_written/s is rooted account-write volume.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -8025,7 +7729,7 @@
         {
           "type": "timeseries",
           "title": "Trust frontiers - executed vs latest exact match",
-          "description": "Executed/sealed state and highest exact bank-hash match. Latest exact match can advance over unreconciled slots; use pending, oldest age, and age-out counters for coverage.",
+          "description": "Retained frozen execution and the highest rooted selected-lineage exact bank-hash match. Latest exact match can advance over unreconciled slots; use pending, oldest age, and age-out counters for rooted-lineage coverage, not all-bank execution coverage.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -8065,7 +7769,7 @@
               {
                 "matcher": {
                   "id": "byName",
-                  "options": "executed / sealed"
+                  "options": "retained frozen execution"
                 },
                 "properties": [
                   {
@@ -8116,7 +7820,7 @@
               },
               "editorMode": "code",
               "expr": "max(bm_replay_executed_frontier{instance=\"$instance\"})",
-              "legendFormat": "executed / sealed",
+              "legendFormat": "retained frozen execution",
               "refId": "A"
             },
             {
@@ -8134,7 +7838,7 @@
         {
           "type": "timeseries",
           "title": "Oracle coverage rate - computed, reconciled, and age-outs",
-          "description": "Computed bank hashes are the coverage denominator; reconciled hashes matched an exact cluster-attested hash. aged_out means no 52%-stake attestation arrived within the 8192-slot oracle window: a nonfatal verification-coverage gap, not a mismatch. mismatched is fatal; cluster_only means the cluster attested a slot bm never computed.",
+          "description": "Rooted selected-lineage computed hashes (including the trusted seed) are the coverage denominator, not all frozen banks. Reconciled hashes exactly matched >52% epoch-stake hash attestation, distinct from the removed subtree latch and >2/3 confirmed commitment. aged_out is a nonfatal coverage gap at the oracle retention bound; mismatched is fatal. cluster_only aged out without a rooted computed counterpart.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -8795,7 +8499,7 @@
     {
       "type": "timeseries",
       "title": "Cluster commitments \u2014 confirmed (exact-hash >2/3) and finalized (supermajority root) lag",
-      "description": "Distance of the cluster-confirmed (agave optimistic confirmation over exact (slot, bank hash) >2/3 votes) and cluster-finalized (supermajority vote-account roots) tips behind bm's committed frontier. Zero lag at steady tip; persistent growth means vote supply loss. Contrast with the 52% gate lag in the fork-choice panels.",
+      "description": "Distance from retained frozen execution to cluster-confirmed (exact (slot, bank hash) >2/3 votes) and cluster-finalized (selected-bank supermajority vote-account roots) evidence tips. Execution, selection and durability are distinct; persistent growth needs vote-supply, selection and retention diagnosis.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -8880,7 +8584,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "52% duplicate latch"
+              "options": "confirmed lag (slots)"
             },
             "properties": [
               {
@@ -8895,7 +8599,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "executed / sealed"
+              "options": "finalized lag (slots)"
             },
             "properties": [
               {
@@ -8918,31 +8622,6 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "cyan"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "first gap"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "red"
-                }
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "fill": "dash",
-                  "dash": [
-                    8,
-                    4
-                  ]
                 }
               }
             ]
@@ -9001,14 +8680,14 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "max(bm_replay_cluster_confirmed_pending{instance=\"$instance\"})",
-          "legendFormat": "crossings pending commit"
+          "legendFormat": "crossings pending freeze"
         }
       ]
     },
     {
       "type": "timeseries",
       "title": "Cluster commitment tips",
-      "description": "The cluster-confirmed and cluster-finalized tips against bm's committed frontier and the shred tip. Confirmed is the exact-(slot,hash) >2/3 crossing published once bm holds the slot; finalized is the >2/3 vote-account root aggregation clamped to the frontier.",
+      "description": "Cluster-confirmed and cluster-finalized evidence tips against retained frozen execution. Confirmed is an exact-(slot,hash) >2/3 crossing published once a bank freezes at the slot; finalized evidence comes from the selected bank's landed vote-account roots. Neither the execution frontier nor a confirmation notification substitutes for an immutable commitment bank pin.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -9093,7 +8772,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "52% duplicate latch"
+              "options": "cluster confirmed"
             },
             "properties": [
               {
@@ -9108,7 +8787,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "executed / sealed"
+              "options": "retained frozen execution"
             },
             "properties": [
               {
@@ -9131,31 +8810,6 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "cyan"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "first gap"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "red"
-                }
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "fill": "dash",
-                  "dash": [
-                    8,
-                    4
-                  ]
                 }
               }
             ]
@@ -9214,13 +8868,14 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "max(bm_replay_executed_frontier{instance=\"$instance\"})",
-          "legendFormat": "committed frontier"
+          "legendFormat": "retained frozen execution"
         }
       ]
     },
     {
       "id": 1092,
-      "title": "Processed / confirmed / root \u2014 commitment separation (Phase 4/5)",
+      "title": "Processed / confirmed / root evidence",
+      "description": "Tower-selected processed bank, exact-hash >2/3 confirmed notification tip, selected-bank supermajority-root evidence, and retained frozen execution. These are separate observations; root evidence is not a flush-completion watermark, and no reference parity is implied.",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
@@ -9240,13 +8895,13 @@
           "refId": "B"
         },
         {
-          "expr": "max(bm_bank_slot{instance=\"$instance\"})",
-          "legendFormat": "committed (52% latch)",
+          "expr": "max(bm_replay_cluster_finalized_tip{instance=\"$instance\"})",
+          "legendFormat": "supermajority-root evidence",
           "refId": "C"
         },
         {
           "expr": "max(bm_replay_executed_frontier{instance=\"$instance\"})",
-          "legendFormat": "executed frontier",
+          "legendFormat": "retained frozen execution",
           "refId": "D"
         }
       ],
@@ -9268,7 +8923,7 @@
     },
     {
       "id": 1093,
-      "title": "Applied root & pending-root window (Phase 5)",
+      "title": "Confirmed chain & pending-root window",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
@@ -9284,7 +8939,7 @@
         },
         {
           "expr": "max(bm_replay_confirmed_pending_root{instance=\"$instance\"})",
-          "legendFormat": "confirmed above frontier (pending-root)",
+          "legendFormat": "confirmed above applied root",
           "refId": "B"
         },
         {

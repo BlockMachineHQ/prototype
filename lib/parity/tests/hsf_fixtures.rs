@@ -1,7 +1,6 @@
-//! Algorithm-tier differential: every fixture under `fixtures/` is replayed
-//! through the vendored pinned-Agave modules and bm's ports, with per-step
-//! subtree-weight equality asserted inside [`bm_parity::fixtures::run`] and
-//! final expectations asserted here.
+//! Algorithm-tier fixtures for vendored pinned-Agave HSF, with explicit
+//! subtree-weight and selection expectations. This is not an independent
+//! runtime differential or a comparison against a custom bm fork choice.
 //!
 //! Upstream unit tests for the vendored modules (`vote_stake_tracker`,
 //! `latest_validator_votes_for_frozen_banks`) run as part of this crate's
@@ -20,7 +19,7 @@ fn load(name: &str) -> Fixture {
 fn fixture_names() -> Vec<&'static str> {
     vec![
         "linear-chain-descendant-votes",
-        "sibling-fork-defection-latch",
+        "sibling-fork-defection",
         "equal-weight-lower-slot-tiebreak",
         "vote-movement-subtract-on-change",
         "duplicate-slot-versions-hsf-only",
@@ -28,7 +27,7 @@ fn fixture_names() -> Vec<&'static str> {
 }
 
 #[test]
-fn differential_fixtures() {
+fn hsf_fixtures() {
     for name in fixture_names() {
         let fixture = load(name);
         let outcome = run(&fixture);
@@ -52,29 +51,21 @@ fn differential_fixtures() {
                 .unwrap_or_else(|| panic!("fixture {}: key {key} missing", fixture.id));
             assert_eq!(got, *expected, "fixture {}: hsf subtree {key}", fixture.id);
         }
+    }
+}
 
-        if fixture.expect.bm_skip {
-            assert!(
-                outcome.bm.is_none(),
-                "fixture {}: bm_skip must not drive bm",
-                fixture.id
-            );
-            continue;
-        }
-        let bm = outcome.bm.as_ref().unwrap();
-        assert_eq!(
-            bm.confirmed_chain_from_root(),
-            fixture.expect.bm_confirmed_chain,
-            "fixture {}: bm confirmed chain",
-            fixture.id
-        );
-        if let Some(expected_tip) = fixture.expect.bm_heaviest_tip {
-            assert_eq!(
-                bm.heaviest_tip(),
-                expected_tip,
-                "fixture {}: bm heaviest tip",
-                fixture.id
-            );
-        }
+#[test]
+fn sibling_defection_moves_stake_at_each_step() {
+    let outcome = run(&load("sibling-fork-defection"));
+    assert_eq!(outcome.hsf_steps.len(), 12);
+    for (index, step) in outcome.hsf_steps.iter().enumerate() {
+        let (old, new) = if index < 6 {
+            ((index as u64 + 1) * 10, 0)
+        } else {
+            ((11 - index as u64) * 10, (index as u64 - 5) * 10)
+        };
+        assert_eq!(step["101:1"], old);
+        assert_eq!(step["102:1"], new);
+        assert_eq!(step["100:0"], old + new);
     }
 }

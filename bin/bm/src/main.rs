@@ -29,7 +29,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bm_gossip::GossipTable;
-use bm_shred::{ForkChoice, ShredStage, ShredWindow, SlotComplete, WindowConfig};
+use bm_shred::{ShredStage, ShredWindow, SlotComplete, WindowConfig};
 use bm_snapshot::{AccountView, AccountsStore, ManifestSeed};
 use clap::Parser;
 use crossbeam_channel::Receiver;
@@ -417,8 +417,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // ---- Bridge: the API plugins' single substrate surface.
     //
     // Seed the view from the driver so queries are correct immediately on a
-    // reopen (before the first live commit): the frontier is both the
-    // committed and the rooted tip, the root is always confirmed, and the
+    // reopen (before the first live selection): the checkpoint is both the
+    // processed and the rooted tip, the root is always confirmed, and the
     // full blockhash ring is seeded from the driver's restored recency
     // window so pre-restart hashes validate exactly as replay's check stage
     // sees them. The cluster-confirmed tip seeds at the same slot: the
@@ -428,11 +428,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     {
         let slot = driver.current_slot();
         let height = driver.block_height();
-        bridge.view.set_committed_slot(slot);
-        // The tower re-selects from the checkpoint head; processed starts
-        // at the committed frontier until its first vote.
+        // The tower re-selects from the checkpoint head.
         bridge.view.advance_processed_slot(slot);
-        bridge.view.set_confirmed_slot(slot);
         bridge.view.advance_cluster_confirmed_slot(slot);
         bridge.view.advance_cluster_finalized_slot(slot);
         bridge.view.set_root_slot(slot);
@@ -645,20 +642,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let mut input_workers = vec![("tip proxy", tip_proxy)];
 
-    // Vote-driven fork choice, shared between the replay feed (which inserts
-    // completed slots, harvests confirming votes, and gates commit on
-    // confirmation) and steady-state repair (which steers requests at the
-    // confirmed chain instead of chasing skipped slots).
-    let fork_choice = Arc::new(Mutex::new(ForkChoice::new_with_catalog(
-        bank_slot,
-        epoch_stake_catalog.clone(),
-    )));
-    tracing::info!("fork choice ready");
-
     // Cluster optimistic-confirmation tracker (agave `confirmed` semantics):
     // exact-(slot, bank hash) >2/3 tallies over successfully replayed votes
-    // and verified gossip votes, published slot-keyed once bm holds the
-    // committed slot. Session-local RAM state (the observer-bank design's RAM
+    // and verified gossip votes, published slot-keyed once bm holds a frozen
+    // bank. Session-local RAM state (the observer-bank design's RAM
     // confirmed chain): a restart re-seeds visibility at the checkpoint slot
     // and re-crosses from live votes.
     let commitment = Arc::new(Mutex::new(bm_replay::commitment::CommitmentTracker::new(
@@ -667,12 +654,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )));
 
     // Agave-parity gossip vote listener: 100 ms CRDS drain, full tx
-    // sigverify, and the epoch-authorized-voter signer check before a vote may
-    // weight fork choice. It starts only in phase 5 (fork choice does not exist
-    // during bootstrap); the separate tip proxy starts earlier on the spool
-    // path and retains its own cursor/heuristic role. The full verified
-    // stream ALSO flows to the replay feed's shadow selector (switch-proof
-    // evidence; the vendored parking structure there decides what counts).
+    // sigverify, and the epoch-authorized-voter signer check before exact-hash
+    // confirmation intake. The separate tip proxy starts earlier on the spool
+    // path and retains its own cursor/heuristic role. The full verified stream
+    // also flows to the replay feed's switch-proof evidence, never HSF weights.
     let (shadow_votes_tx, shadow_votes_rx) =
         crossbeam_channel::unbounded::<bm_replay::shadow::GossipVoteBatch>();
     // Independent of global exit: retain verified gossip through feed join,
@@ -684,7 +669,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         vote_listener::spawn(
             Arc::clone(&*gossip_table),
             epoch_stake_catalog.clone(),
-            fork_choice.clone(),
             commitment.clone(),
             bridge.clone(),
             shadow_votes_tx,
@@ -727,7 +711,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             shred_window.clone(),
             stage.slot_pubkeys.clone(),
             stage.repair_insert_sender(),
-            fork_choice.clone(),
             ingress_lifetime.exit.clone(),
         )?;
         input_workers.push(("repair", repair_thread));
@@ -743,7 +726,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         stage.filter.clone(),
         seed,
         tip_slot,
-        fork_choice.clone(),
         commitment.clone(),
         bridge.clone(),
         exit.clone(),
@@ -832,9 +814,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     exit.store(true, Ordering::Relaxed);
-    // Order matters for resume determinism. A boundary-safe feed exit queues the
-    // sole checkpoint after all sealed slot requests. Dropping the final sender
-    // lets the worker drain that FIFO before state.bin is published.
+    // The observer root writer queues and drains the FIFO checkpoint barrier.
+    // Main publishes metadata only after all mandatory workers join cleanly.
     let mut shutdown_failed = flush_failed_during_run;
     while !feed_thread.is_finished() {
         if !shutdown_failed {

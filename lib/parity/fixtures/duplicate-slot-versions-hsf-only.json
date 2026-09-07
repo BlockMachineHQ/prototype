@@ -1,6 +1,6 @@
 {
   "id": "duplicate-slot-versions-hsf-only",
-  "description": "Conflicting versions of slot 101 under root 100: version h1 (hash byte 1) and version h2 (hash byte 2) as sibling banks. 40 stake votes the h1 version, 50 stake the h2 version; HSF weights each (slot, hash) version separately and selects the h2 subtree. bm's slot-only identity cannot represent two versions of one slot (STATUS P0-10), so bm is not driven: this fixture pins the upstream semantics the Phase 1 block-identity work must preserve.",
+  "description": "Conflicting versions of slot 101 under root 100: version h1 (hash byte 1) and version h2 (hash byte 2) as sibling banks. 40 stake votes the h1 version, 50 stake the h2 version; vendored HSF weights each (slot, hash) version separately and selects the h2 subtree.",
   "root": 100,
   "stakes": { "v0": 10, "v1": 10, "v2": 10, "v3": 10, "v4": 10, "v5": 10, "v6": 10, "v7": 10, "v8": 10, "v9": 10 },
   "total_stake": 100,
@@ -21,7 +21,6 @@
   ],
   "expect": {
     "hsf_best_overall_slot": 101,
-    "hsf_subtree": { "101:1": 40, "101:2": 50 },
-    "bm_skip": true
+    "hsf_subtree": { "101:1": 40, "101:2": 50 }
   }
 }

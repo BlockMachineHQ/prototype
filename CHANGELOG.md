@@ -1,5 +1,27 @@
 # bm — changelog
 
+## 2026-09-08 (S7 one-shot latch removal; observer authority is production)
+
+- Landed the big-bang cutover on branch `v0.1-observer-cutover` (base
+  `5d03552`) under an explicit operator decision that waived the
+  divergence-window and S6-capture prerequisites for this branch only. The
+  feed acquires `ObserverRootWriter` before replay; all execution is retained
+  (`with_retained_parent`); roots apply through `writer.apply_root` at
+  supermajority-root cadence with exact frozen ancestry (no clamping);
+  shutdown drains the served confirmed obligation through
+  `bridge.stop_serving_banks()` + `writer.finish()`, with main owning the
+  final metadata publication. Losing siblings never enter the slot-only
+  oracle. [Cutover report](docs/reports/2026-09-08-s7-cutover-latch-removal.md).
+- Deleted the 52% subtree latch (`bm_shred::ForkChoice`), the raw descendant
+  vote harvest, `ConfirmedGate`/`Committed` phases and their view watermarks,
+  the listener's fork-choice half, repair's fork-choice fallback, the gate
+  metric family and dashboard panels, and bm-latch parity fixtures. Verified
+  gossip now feeds only exact-hash confirmation and switch evidence (P0-2's
+  unverified-stake deviation closed). New production coordinator test drives
+  siblings → winner rooting → served-bank drain → checkpoint/reopen end to
+  end. Full local `make gate`: **693 tests**, all checks and release build
+  passed. No host has run this revision; S6/S8 remain open.
+
 ## 2026-09-07 (required confirmation headroom)
 
 - P1 passed the `dd409f6` 730-test gate and fresh bootstrap, then failed after

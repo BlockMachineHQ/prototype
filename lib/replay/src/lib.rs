@@ -72,7 +72,7 @@ pub use driver::{
 };
 pub use feed::{
     FeedExit, ReplayHarness, forward_prefilter_max, publish_cluster_confirmed,
-    publish_cluster_finalized, publish_confirmed, spawn_feed, spawn_spool_collector,
+    publish_cluster_finalized, spawn_feed, spawn_spool_collector,
 };
 pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayReader, OverlayStore};
 pub use stakes::{

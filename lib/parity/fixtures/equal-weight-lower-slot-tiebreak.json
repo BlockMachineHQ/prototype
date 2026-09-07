@@ -1,6 +1,6 @@
 {
   "id": "equal-weight-lower-slot-tiebreak",
-  "description": "Siblings 101 and 102 each hold one 10-stake vote. Both engines must select the lower slot 101 (upstream aggregate_slot tiebreak: equal subtree weight prefers the smaller (slot, hash); bm weight_cmp encodes the same ordering).",
+  "description": "Siblings 101 and 102 each hold one 10-stake vote. Vendored HSF must select the lower slot 101: upstream aggregate_slot breaks equal subtree weight ties in favor of the smaller (slot, hash).",
   "root": 100,
   "stakes": { "v0": 10, "v1": 10, "v2": 10, "v3": 10, "v4": 10, "v5": 10, "v6": 10, "v7": 10, "v8": 10, "v9": 10 },
   "total_stake": 100,
@@ -14,8 +14,6 @@
   ],
   "expect": {
     "hsf_best_overall_slot": 101,
-    "hsf_subtree": { "101:1": 10, "102:1": 10 },
-    "bm_confirmed_chain": [100],
-    "bm_heaviest_tip": 101
+    "hsf_subtree": { "101:1": 10, "102:1": 10 }
   }
 }

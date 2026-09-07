@@ -1,6 +1,6 @@
 {
   "id": "linear-chain-descendant-votes",
-  "description": "Canonical chain 101<-102<-103 under root 100. No vote ever names 101 itself: 3 voters' newest votes land on 102 and 3 on 103. Both engines must credit subtree(101)=60 through descendant aggregation; bm's 52% latch confirms 101. This is the shape whose exact-slot tally wedged on mainnet (fork_choice.rs regression note).",
+  "description": "Chain 101<-102<-103 under root 100. No vote names 101 itself: 3 voters' newest votes land on 102 and 3 on 103. Vendored HSF must credit subtree(101)=60 through descendant aggregation.",
   "root": 100,
   "stakes": { "v0": 10, "v1": 10, "v2": 10, "v3": 10, "v4": 10, "v5": 10, "v6": 10, "v7": 10, "v8": 10, "v9": 10 },
   "total_stake": 100,
@@ -19,8 +19,6 @@
   ],
   "expect": {
     "hsf_best_overall_slot": 103,
-    "hsf_subtree": { "101:1": 60, "102:1": 60, "103:1": 30 },
-    "bm_confirmed_chain": [100, 101, 102],
-    "bm_heaviest_tip": 103
+    "hsf_subtree": { "101:1": 60, "102:1": 60, "103:1": 30 }
   }
 }

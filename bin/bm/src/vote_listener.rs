@@ -1,52 +1,17 @@
-//! Gossip vote listener — bm's port of agave `ClusterInfoVoteListener`'s
+//! Gossip vote listener - bm's port of agave `ClusterInfoVoteListener`'s
 //! verified-gossip-vote path (`core/src/cluster_info_vote_listener.rs`).
 //!
-//! Every 100 ms (`GOSSIP_SLEEP_MILLIS`, the cadence agave's `recv_loop` polls
-//! `get_votes` at, `cluster_info_vote_listener.rs:492-513`) it drains new vote
-//! transactions from the in-process CRDS table, verifies them exactly as agave
-//! does — full tx sigverify (`verify_votes`, `:515-528`), then
-//! parse + the-voted-epoch's-authorized-voter-must-be-a-signer
-//! (`filter_verified_votes`, `:530-559`) — and feeds the verified
-//! `(voter, last_voted_slot)` pairs into the shared fork choice.
+//! Every 100 ms (`GOSSIP_SLEEP_MILLIS`) it drains new CRDS vote transactions,
+//! performs full tx sigverify, then parses and checks that the voted epoch's
+//! authorized voter signed (`verify_votes` / `filter_verified_votes` in the
+//! pinned source). Verified `(voter, slot, bank hash)` evidence reaches the
+//! exact-hash commitment tracker and the feed's switch-proof input.
 //!
-//! ## Why this exists
-//!
-//! Without it, fork choice's 52% commit gate is fed ONLY by `harvest_votes`
-//! peeking vote txs out of completed descendant *blocks* — so confirming the
-//! frontier's child waits on those vote-blocks arriving over turbine/repair.
-//! Gossip votes arrive ahead of the blocks that embed them; counting them
-//! matches agave, whose 52% duplicate/optimistic-confirmation tally counts
-//! verified gossip votes alongside replayed ones (`process_votes` chains both,
-//! `cluster_info_vote_listener.rs:855-859`).
-//!
-//! ## Deviation from agave (documented, deliberate)
-//!
-//! Agave feeds gossip votes to the confirmation *tally* but NOT to
-//! `HeaviestSubtreeForkChoice` subtree weights — those take replayed votes only
-//! (`latest_validator_votes_for_frozen_banks.rs:41-47`). bm's `ForkChoice`
-//! conflates both roles (subtree weight IS the gate input), so verified gossip
-//! votes here also steer repair prioritization. For a non-voting observer that
-//! is benign — repair simply chases the cluster's live preference sooner.
-//! Gossip votes are NEVER fed to the replay oracle: bank-hash reconciliation
-//! stays restricted to sig-verified, successfully *executed* replay votes.
-//!
-//! ## The window gate (catch-up safety)
-//!
-//! A verified vote is applied only when its slot has a frozen stake context and
-//! lies inside `(root, root + HARVEST_WINDOW]`; anything else is DROPPED with a
-//! counter, not buffered. `add_vote` is
-//! latest-vote-only, so feeding live-tip votes while the frontier is far behind
-//! (catch-up) would pin every voter's `latest_vote` above the frontier and turn
-//! the nearby block-harvested votes — the ones that actually confirm the next
-//! child — into no-ops, wedging the gate (see `bm_shred::fork_choice`,
-//! `HARVEST_WINDOW`). Nothing is lost by dropping: each voter re-votes every
-//! slot (~400 ms), so fresh votes flow the moment the gap closes; during
-//! catch-up the block harvest drives confirmation as before. (Agave instead
-//! buffers unfrozen-bank votes in `UnfrozenGossipVerifiedVoteHashes`; bm's
-//! "frozen" analog — a linked completed block — is already tolerated by
-//! `add_vote`'s vote-before-block parking, so only the far-ahead case needs
-//! handling, and a drop is strictly simpler than a bounded buffer that would
-//! sit unused at tip-hold.)
+//! Gossip NEVER supplies HSF subtree stake: Agave's
+//! `LatestValidatorVotesForFrozenBanks` dirties those weights for replay votes
+//! only. It also never supplies the replay oracle, whose source remains
+//! sig-verified, successfully executed replay votes. The parsed gossip root is
+//! diagnostic only, not selected-bank landed vote-account finalization evidence.
 
 use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
@@ -56,8 +21,7 @@ use ::metrics::counter;
 use bm_bridge::Bridge;
 use bm_replay::commitment::CommitmentTracker;
 use bm_replay::shadow::GossipVoteBatch;
-use bm_shred::fork_choice::HARVEST_WINDOW;
-use bm_shred::{EpochStakeCatalog, ForkChoice};
+use bm_shred::EpochStakeCatalog;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use solana_clock::Slot;
 use solana_gossip::cluster_info::ClusterInfo;
@@ -69,19 +33,16 @@ use solana_transaction::Transaction;
 use solana_vote::vote_parser;
 
 use crate::metrics::{
-    VOTELISTENER_APPLIED, VOTELISTENER_DRAINED, VOTELISTENER_HEARTBEAT, VOTELISTENER_OUT_OF_WINDOW,
-    VOTELISTENER_PARSE_FAILED, VOTELISTENER_SIGVERIFY_FAILED, VOTELISTENER_UNAUTHORIZED,
-    VOTELISTENER_UNSUPPORTED_EPOCH,
+    VOTELISTENER_DRAINED, VOTELISTENER_HEARTBEAT, VOTELISTENER_PARSE_FAILED,
+    VOTELISTENER_SIGVERIFY_FAILED, VOTELISTENER_UNAUTHORIZED, VOTELISTENER_UNSUPPORTED_EPOCH,
 };
 
 /// agave `GOSSIP_SLEEP_MILLIS` (`gossip/src/cluster_info.rs:99`).
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     cluster_info: Arc<ClusterInfo>,
     epoch_stake_catalog: EpochStakeCatalog,
-    fork_choice: Arc<Mutex<ForkChoice>>,
     commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     shadow_votes: Sender<GossipVoteBatch>,
@@ -93,7 +54,6 @@ pub fn spawn(
             run(
                 cluster_info,
                 epoch_stake_catalog,
-                fork_choice,
                 commitment,
                 bridge,
                 shadow_votes,
@@ -103,11 +63,9 @@ pub fn spawn(
         .expect("spawn gossip vote listener")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run(
     cluster_info: Arc<ClusterInfo>,
     epoch_stake_catalog: EpochStakeCatalog,
-    fork_choice: Arc<Mutex<ForkChoice>>,
     commitment: Arc<Mutex<CommitmentTracker>>,
     bridge: Arc<Bridge>,
     shadow_votes: Sender<GossipVoteBatch>,
@@ -124,8 +82,7 @@ fn run(
         poll_ms = POLL_INTERVAL.as_millis() as u64,
         ?supported_epochs,
         authorized_voters,
-        harvest_window = HARVEST_WINDOW,
-        "gossip vote listener started (verified votes → fork choice)",
+        "gossip vote listener started (exact-hash confirmation and switch evidence)",
     );
 
     // Main owns the stop sender until feed join, including its root drain.
@@ -138,13 +95,7 @@ fn run(
                 drained: votes.len() as u64,
                 ..TickStats::default()
             };
-            // Verify + parse OUTSIDE the fork-choice lock (sigverify is the
-            // expensive part — the same parse-first-lock-last rule
-            // harvest_votes follows so the repair thread's 10 Hz tick is never
-            // held behind crypto work). The verified triple carries the
-            // attested bank hash for the cluster-confirmation tracker (the
-            // observer-bank design's parsing change: gossip vote verification
-            // retains slot, hash — not slot alone).
+            // Keep crypto outside the commitment lock and retain exact hashes.
             let verified: Vec<(Pubkey, Slot, Hash, Option<Slot>)> = votes
                 .iter()
                 .filter_map(|tx| match verify_vote(tx, &epoch_stake_catalog) {
@@ -155,11 +106,10 @@ fn run(
                     }
                 })
                 .collect();
-            apply_votes(&fork_choice, &commitment, &bridge, &verified, &mut stats);
+            apply_votes(&commitment, &bridge, &verified);
             // The FULL verified stream also feeds the shadow selector's
             // switch-proof input (the design's gossip rule: latest-votes
-            // evidence only, never subtree weights — the window gate above
-            // stays a latch-input concern). The parking structure on the
+            // evidence only, never subtree weights). The parking structure on the
             // feed side decides what becomes frozen-bank evidence; a
             // closed channel only means the feed stopped first.
             let batch: GossipVoteBatch = verified
@@ -178,7 +128,7 @@ fn run(
     }
 }
 
-/// Why a drained vote tx was not fed to fork choice.
+/// Why a drained vote transaction was rejected before evidence intake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VoteReject {
     /// A transaction signature failed ed25519 verification.
@@ -193,11 +143,9 @@ enum VoteReject {
 
 /// agave-order verification of one gossip vote tx: full sigverify
 /// (`verify_votes`), then parse + authorized-voter-is-signer
-/// (`filter_verified_votes`, `cluster_info_vote_listener.rs:530-559`).
-/// Returns the `(vote_account, last_voted_slot, attested_bank_hash)` triple —
-/// the same shape the replayed-vote path extracts — so one verified source
-/// feeds both subtree weights (slot) and the exact-hash confirmation tally
-/// (slot + hash).
+/// (`filter_verified_votes` in the pinned source).
+/// Returns the vote account, last voted slot, exact attested bank hash and
+/// diagnostic root. Only the first three feed confirmation/switch evidence.
 fn verify_vote(
     tx: &Transaction,
     epoch_stake_catalog: &EpochStakeCatalog,
@@ -249,42 +197,17 @@ fn verify_vote(
     Ok((vote_pubkey, slot, hash, root))
 }
 
-/// Feed verified votes through the window gate under ONE fork-choice lock per
-/// tick. Unstaked voters are ignored inside `add_vote` (they cannot move the
-/// heaviest subtree), matching the block-harvest path. Slots whose 52% latch
-/// fires are published as `ConfirmedGate` bridge events AFTER the lock is
-/// released — this thread and the feed's harvest path are the two gate
-/// observers, which is why the view's confirmed tip advances monotonically.
-///
-/// In-window votes also feed the cluster-confirmation tracker (exact-hash
-/// two-thirds supermajority, agave `confirmed`) under its own lock; a
-/// crossing on a slot bm already committed publishes a Confirmed event
-/// immediately.
+/// Feed every verified exact hash to the commitment tracker. Its own root,
+/// frozen-bank and capacity rules govern admission; no replay-distance gate
+/// filters live-tip confirmation evidence during catch-up.
 fn apply_votes(
-    fork_choice: &Mutex<ForkChoice>,
     commitment: &Mutex<CommitmentTracker>,
     bridge: &Bridge,
     verified: &[(Pubkey, Slot, Hash, Option<Slot>)],
-    stats: &mut TickStats,
 ) {
     if verified.is_empty() {
         return;
     }
-    let mut newly_confirmed = Vec::new();
-    {
-        let mut fc = fork_choice.lock().unwrap();
-        let root = fc.root();
-        let hi = root.saturating_add(HARVEST_WINDOW);
-        for &(voter, slot, _hash, _root) in verified {
-            if slot > root && slot <= hi {
-                newly_confirmed.extend(fc.add_vote(voter, slot));
-                stats.applied += 1;
-            } else {
-                stats.out_of_window += 1;
-            }
-        }
-    }
-    bm_replay::publish_confirmed(bridge, &newly_confirmed);
     let mut cluster_visible = Vec::new();
     {
         let mut tracker = commitment.lock().unwrap();
@@ -304,8 +227,6 @@ struct TickStats {
     parse_failed: u64,
     unauthorized: u64,
     unsupported_epoch: u64,
-    applied: u64,
-    out_of_window: u64,
 }
 
 impl TickStats {
@@ -324,15 +245,12 @@ impl TickStats {
         counter!(VOTELISTENER_PARSE_FAILED).increment(self.parse_failed);
         counter!(VOTELISTENER_UNAUTHORIZED).increment(self.unauthorized);
         counter!(VOTELISTENER_UNSUPPORTED_EPOCH).increment(self.unsupported_epoch);
-        counter!(VOTELISTENER_APPLIED).increment(self.applied);
-        counter!(VOTELISTENER_OUT_OF_WINDOW).increment(self.out_of_window);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use bm_bridge::{BridgeEvent, SlotEvent, SlotPhase};
@@ -438,7 +356,6 @@ mod tests {
             let listener = spawn(
                 cluster_info,
                 catalog.clone(),
-                Arc::new(Mutex::new(ForkChoice::new_with_catalog(slot - 1, catalog))),
                 commitment.clone(),
                 Bridge::new(),
                 tx,
@@ -637,16 +554,11 @@ mod tests {
     }
 
     #[test]
-    fn window_gate_applies_near_votes_and_drops_far_ones() {
-        // 10 voters × 10 stake, threshold 52: 6 in-window votes confirm the
-        // child. The cluster-confirmation tracker (frontier = root = 100,
-        // supermajority cutoff 66) additionally needs 7 distinct voters on the
-        // same (slot, hash) to publish a `Confirmed` event.
+    fn exact_hash_confirmation_survives_far_ahead_gossip() {
+        // Seven of ten equally staked voters must attest the same hash for
+        // optimistic confirmation. A later far-ahead vote cannot erase it.
         let voters: Vec<Pubkey> = (0..10u8).map(|b| Pubkey::new_from_array([b; 32])).collect();
-        let stakes: HashMap<Pubkey, u64> = voters.iter().map(|pk| (*pk, 10)).collect();
         let root = 100;
-        let fc = Mutex::new(ForkChoice::new(root, stakes.clone(), 100));
-        fc.lock().unwrap().insert(101, 100);
 
         let catalog =
             bm_shred::EpochStakeCatalog::new(EpochSchedule::custom(Slot::MAX, Slot::MAX, false));
@@ -668,54 +580,79 @@ mod tests {
             .unwrap();
         let commitment = Mutex::new(CommitmentTracker::new(root, catalog));
 
-        let mut stats = TickStats::default();
-        // 7 voters inside the window attesting (101, H101), 2 far above it
-        // (live-tip votes during catch-up), 1 at/below root (stale).
         let hash_101 = Hash::new_from_array([101; 32]);
-        let mut votes: Vec<(Pubkey, Slot, Hash, Option<Slot>)> = voters[..7]
+        let mut votes: Vec<(Pubkey, Slot, Hash, Option<Slot>)> = voters[..6]
             .iter()
             .map(|pk| (*pk, 101, hash_101, Some(99)))
             .collect();
-        votes.push((voters[7], root + HARVEST_WINDOW + 1, hash_101, Some(99)));
-        votes.push((voters[8], root + 10_000, hash_101, Some(99)));
-        votes.push((voters[9], root, hash_101, Some(99)));
+        votes.push((voters[6], 101, Hash::new_unique(), Some(99)));
+        let far_slot = root + 1_000;
+        let far_hash = Hash::new_unique();
+        votes.extend(
+            voters[..7]
+                .iter()
+                .map(|pk| (*pk, far_slot, far_hash, Some(far_slot - 31))),
+        );
         let bridge = Bridge::new();
         // Model the startup seed (main.rs): the snapshot root is confirmed.
         bridge.view.advance_cluster_confirmed_slot(root);
         let sub = bridge.hub.subscribe_default();
-        apply_votes(&fc, &commitment, &bridge, &votes, &mut stats);
-
-        assert_eq!(stats.applied, 7);
-        assert_eq!(stats.out_of_window, 3);
-        let fc = fc.lock().unwrap();
-        assert_eq!(fc.subtree_stake(101), 70);
-        assert!(fc.is_confirmed(101));
-        // The far votes were dropped, not parked: no latest-vote poisoning —
-        // voters 7/8 can still confirm near-frontier slots via block harvest.
-        assert_eq!(fc.subtree_stake(root + 10_000), 0);
-        drop(fc);
-
-        // The 6th in-window vote crossed the 52% latch: the gate published the
-        // ConfirmedGate event and advanced the view's confirmed tip.
-        assert_eq!(bridge.view.confirmed_slot(), 101);
+        apply_votes(&commitment, &bridge, &votes);
+        assert_eq!(commitment.lock().unwrap().confirmed_hash(101), None);
         assert_eq!(
-            sub.recv_timeout(Duration::from_millis(100)).unwrap(),
-            BridgeEvent::Slot(SlotEvent::new(101, SlotPhase::ConfirmedGate))
+            commitment.lock().unwrap().confirmed_hash(far_slot),
+            Some(far_hash)
         );
-        // The 7th voter crossed the exact-hash >2/3 tally; slot 101 is not
-        // committed (tracker frontier = 100) so the crossing PENDS — no
-        // `Confirmed` event yet.
+        apply_votes(
+            &commitment,
+            &bridge,
+            &[(voters[6], 101, hash_101, Some(99))],
+        );
+
+        // Both exact-hash crossings are retained, but no bank is frozen yet.
+        assert_eq!(
+            commitment
+                .lock()
+                .unwrap()
+                .confirmed_entries()
+                .collect::<Vec<_>>(),
+            vec![(101, hash_101), (far_slot, far_hash)]
+        );
+        assert_eq!(commitment.lock().unwrap().supermajority_root(), root);
         assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
         assert_eq!(bridge.view.cluster_confirmed_slot(), 100);
-        // Committing 101 flushes the pending crossing: one `Confirmed` event,
+        // Freezing 101 flushes the pending crossing: one `Confirmed` event,
         // view advanced.
-        let visible = commitment.lock().unwrap().note_committed(101);
+        let visible = commitment.lock().unwrap().note_frozen(101);
         bm_replay::publish_cluster_confirmed(&bridge, &visible, &commitment);
         assert_eq!(bridge.view.cluster_confirmed_slot(), 101);
         assert_eq!(
             sub.recv_timeout(Duration::from_millis(100)).unwrap(),
             BridgeEvent::Slot(SlotEvent::new(101, SlotPhase::Confirmed))
         );
+        assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
+
+        // A crossing received after freeze is published immediately by intake.
+        let frozen_slot = 102;
+        assert!(
+            commitment
+                .lock()
+                .unwrap()
+                .note_frozen(frozen_slot)
+                .is_empty()
+        );
+        let frozen_hash = Hash::new_unique();
+        let votes: Vec<_> = voters[..7]
+            .iter()
+            .map(|pk| (*pk, frozen_slot, frozen_hash, Some(99)))
+            .collect();
+        apply_votes(&commitment, &bridge, &votes);
+        assert_eq!(bridge.view.cluster_confirmed_slot(), frozen_slot);
+        assert_eq!(
+            sub.recv_timeout(Duration::from_millis(100)).unwrap(),
+            BridgeEvent::Slot(SlotEvent::new(frozen_slot, SlotPhase::Confirmed))
+        );
+        apply_votes(&commitment, &bridge, &votes);
         assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
     }
 }

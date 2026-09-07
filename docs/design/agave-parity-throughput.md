@@ -558,17 +558,13 @@ changing code — the bottleneck shifts as each side is tuned.
 
 ---
 
-## Known robustness gap: fork-point resume stall
+## Resume And Parity Scope
 
-A restart resumes from the persisted checkpoint slot. If that slot is a fork
-sibling of the child later selected by bm (whose parent is an earlier slot), repair
-re-fetches the competing fork and no completed slot connects to `current_slot` →
-permanent parent-stall. Observed once at checkpoint 428104586. Vote-driven fork
-choice (`lib/shred/src/fork_choice.rs`) addresses it operationally — replay commits
-only the child admitted by bm's 52% latch and persists checkpoints along that
-irreversible bm-selected chain. This does not prove canonicality while raw,
-execution-unverified descendant-block harvest votes can weight the gate (P0-2).
-Possible hardening (not yet implemented): on a sustained parent-stall, advance
-`current_slot` to the lowest buffered slot's parent when that parent ≤ checkpoint
-and is an ancestor. Requiring oracle reconciliation before checkpoint publication
-would strengthen the P0-1 product gate, but would not close P0-2.
+The single-chain measurements above are revision-specific evidence, not an
+active BM-vs-Agave selection baseline. The custom subtree gate is removed;
+current replay/root selection lives in [`feed.rs`](../../lib/replay/src/feed.rs)
+and [`observer_root.rs`](../../lib/replay/src/observer_root.rs). The
+[source-cut contract](../../lib/parity/DEPENDENCIES.md) defines algorithm
+coverage, and [`STATUS.md`](../../STATUS.md) owns current restart and runtime
+acceptance gates. Do not infer a safe parent reanchor or checkpoint reuse policy
+from the historical throughput analysis.

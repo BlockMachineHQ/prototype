@@ -3,7 +3,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{Builder, JoinHandle},
@@ -34,7 +34,6 @@ use solana_signature::{SIGNATURE_BYTES, Signature};
 use solana_signer::Signer;
 
 use crate::{
-    fork_choice::ForkChoice,
     metrics::{
         REPAIR_CANDIDATE_PEERS, REPAIR_HEARTBEAT, REPAIR_IN_FLIGHT, REPAIR_INSERT_DEPTH,
         REPAIR_INSERT_DROPPED, REPAIR_LAST_TARGET_FIRST_SLOT, REPAIR_LAST_TARGET_LAST_SLOT,
@@ -154,7 +153,6 @@ pub fn spawn(
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
     insert_tx: Sender<Vec<u8>>,
-    fork_choice: Arc<Mutex<ForkChoice>>,
     exit: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
@@ -176,7 +174,6 @@ pub fn spawn(
                 window,
                 slot_pubkeys,
                 insert_tx,
-                fork_choice,
                 cache,
                 exit,
             )
@@ -294,7 +291,6 @@ fn run(
     window: ShredWindow,
     slot_pubkeys: SharedSlotPubkeys,
     insert_tx: Sender<Vec<u8>>,
-    fork_choice: Arc<Mutex<ForkChoice>>,
     cache: RwLock<LruCache<(Signature, Pubkey, solana_hash::Hash), ()>>,
     exit: Arc<AtomicBool>,
 ) {
@@ -377,7 +373,6 @@ fn run(
                 &cluster_info,
                 &identity,
                 &window,
-                &fork_choice,
                 &mut in_flight,
                 &mut cooldowns,
                 &verified,
@@ -613,7 +608,6 @@ fn send_repair_requests(
     cluster_info: &ClusterInfo,
     identity: &Keypair,
     window: &ShredWindow,
-    fork_choice: &Mutex<ForkChoice>,
     in_flight: &mut HashMap<Nonce, InflightRequest>,
     cooldowns: &mut HashMap<RequestKey, Instant>,
     verified: &HashMap<SocketAddr, Instant>,
@@ -621,33 +615,14 @@ fn send_repair_requests(
     stats: &mut RepairStats,
     now: Instant,
 ) {
-    // Snapshot the duplicate-confirmed popularity chain (lock fork choice
-    // briefly, clone a small Vec, release) so `repair_targets` can skip
-    // cluster-skipped gaps and anchor forward probing above the popular tip —
-    // instead of re-probing every skipped slot number forever. This is the
-    // Agave-evidence basis (live `stake_voted_subtree >= DUPLICATE_THRESHOLD`
-    // per `repair/repair_weight.rs`), NOT bm's 52% commit latch: repair
-    // exclusion keeps working through harvest outages that stall the latch.
-    // This is transitional: feed must install generation-qualified HSF/duplicate
-    // validity via set_repair_selection before removing the latch dependency.
-    // Once installed, legacy ForkChoice is not read. The two locks never nest: we
-    // drop fork choice before `repair_targets` takes the window lock.
-    // (The old heaviest_chain_from_root() walk here was dead weight: its result
-    // was ignored by repair_targets, and the walk is O(lag-depth) tree hops under
-    // the mutex the feed contends — removed by the 2026-07-09 audit.)
-    let confirmed_chain = if window.has_repair_selection() {
-        Vec::new()
-    } else {
-        fork_choice
-            .lock()
-            .unwrap()
-            .duplicate_confirmed_chain_from_root()
-    };
+    // Only the feed's generation-qualified RepairSelection authorizes gap or
+    // version exclusions. Before the first selection, an empty hint preserves
+    // conservative root-anchored discovery so bootstrap never waits on replay.
     let targets = window.repair_targets(
         config.max_target_slots,
         MAX_MISSING_PER_SLOT,
         config.frontier_probe_slots,
-        &confirmed_chain,
+        &[],
     );
     record_repair_targets(&targets, stats);
     let Some(lowest_slot) = targets.iter().map(|target| target.slot).min() else {
@@ -1050,6 +1025,71 @@ mod tests {
     use solana_signature::Signature;
 
     use super::*;
+
+    #[test]
+    fn dispatch_probes_before_selection_and_uses_only_published_exclusions() {
+        use crate::window::{RepairSelection, WindowConfig};
+        use solana_hash::Hash;
+
+        let dir = std::env::temp_dir().join(format!("bm-repair-selection-{}", Hash::new_unique()));
+        let window = ShredWindow::open(
+            &dir,
+            WindowConfig {
+                ram_slots: 128,
+                ram_bytes: 0,
+            },
+            100,
+        )
+        .unwrap();
+        let identity = Arc::new(Keypair::new());
+        let cluster_info = ClusterInfo::new(
+            ContactInfo::new(identity.pubkey(), 0, 0),
+            identity.clone(),
+            solana_net_utils::SocketAddrSpace::Unspecified,
+        );
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let config = RepairConfig {
+            port: 0,
+            validators: Vec::new(),
+            frontier_probe_slots: 4,
+            max_target_slots: 4,
+        };
+        for selected in [false, true] {
+            if selected {
+                window.set_repair_selection(RepairSelection {
+                    root: 100,
+                    confirmed_chain: vec![100, 105],
+                    ..Default::default()
+                });
+            }
+            let mut stats = RepairStats::default();
+            // No peers: inspect the real dispatch targets without sending.
+            send_repair_requests(
+                &socket,
+                &config,
+                &cluster_info,
+                &identity,
+                &window,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &HashMap::new(),
+                &mut 0,
+                &mut stats,
+                Instant::now(),
+            );
+            assert_eq!(stats.last_target_slots, 4);
+            assert_eq!(stats.last_target_unknown_slots, 4);
+            assert_eq!(
+                stats.last_target_first_slot,
+                if selected { 106 } else { 101 }
+            );
+            assert_eq!(
+                stats.last_target_last_slot,
+                if selected { 109 } else { 104 }
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn three_set_block(
         leader: &Keypair,

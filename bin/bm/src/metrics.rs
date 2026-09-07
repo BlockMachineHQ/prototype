@@ -31,12 +31,8 @@ pub const VOTELISTENER_SIGVERIFY_FAILED: &str = "bm_votelistener_sigverify_faile
 pub const VOTELISTENER_PARSE_FAILED: &str = "bm_votelistener_parse_failed_total";
 /// Verified votes rejected by the epoch-authorized-voter signer check.
 pub const VOTELISTENER_UNAUTHORIZED: &str = "bm_votelistener_unauthorized_total";
-/// Votes for an epoch other than fork choice's frozen stake epoch.
+/// Votes whose frozen epoch stake context is unavailable.
 pub const VOTELISTENER_UNSUPPORTED_EPOCH: &str = "bm_votelistener_unsupported_epoch_total";
-/// Verified, authorized, in-window votes fed to fork choice.
-pub const VOTELISTENER_APPLIED: &str = "bm_votelistener_applied_total";
-/// Verified votes dropped outside `(root, root + HARVEST_WINDOW]`.
-pub const VOTELISTENER_OUT_OF_WINDOW: &str = "bm_votelistener_out_of_window_total";
 /// Verified gossip vote listener loop heartbeat (100 ms nominal cadence).
 pub const VOTELISTENER_HEARTBEAT: &str = "bm_votelistener_heartbeat_total";
 
@@ -95,15 +91,7 @@ pub fn describe() {
     );
     describe_counter!(
         VOTELISTENER_UNSUPPORTED_EPOCH,
-        "Gossip votes rejected because their voted slot is outside fork choice's frozen stake epoch"
-    );
-    describe_counter!(
-        VOTELISTENER_APPLIED,
-        "Verified authorized in-window gossip votes fed to fork choice"
-    );
-    describe_counter!(
-        VOTELISTENER_OUT_OF_WINDOW,
-        "Verified gossip votes dropped outside the fork-choice harvest window (catch-up safety)"
+        "Gossip votes rejected because their voted slot has no frozen epoch stake context"
     );
     describe_counter!(
         VOTELISTENER_HEARTBEAT,

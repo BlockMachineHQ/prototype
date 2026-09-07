@@ -1207,12 +1207,6 @@ impl OverlayStore {
     pub fn is_empty(&self) -> bool {
         self.hot_len() == 0
     }
-
-    #[cfg(test)]
-    pub(crate) fn with_flush_handoff_blocked_for_test(&self, f: impl FnOnce()) {
-        let _hot = self.inner.writes.write().unwrap();
-        f();
-    }
 }
 
 fn overlay_location(location: AccountLocation) -> OverlayAccountLocation {

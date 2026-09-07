@@ -6256,6 +6256,10 @@ impl ReplayDriver {
         *self.canonical_block.lock().unwrap() = Some((metadata, hash));
     }
 
+    /// Test-support fixture: the live canonical anchor's identity, when the
+    /// workspace sits exactly on a frozen canonical bank. Production anchors
+    /// retained execution through the writer's adopted root.
+    #[cfg(test)]
     pub(crate) fn retained_canonical_identity(&self) -> Option<(CompletedSlotVersion, Hash)> {
         if self.is_speculative() || self.active_scratch().is_some() {
             return None;
@@ -6267,6 +6271,9 @@ impl ReplayDriver {
         })
     }
 
+    /// Test-support fixture: snapshot the live canonical bank as a retained
+    /// execution handle for descendant fixtures.
+    #[cfg(test)]
     pub(crate) fn retained_canonical_parent(
         &self,
     ) -> Result<Option<Arc<RetainedExecution>>, OverlayError> {

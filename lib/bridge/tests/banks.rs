@@ -165,7 +165,7 @@ fn legacy_watermarks_and_mutable_readers_never_create_query_banks() {
     }
     let bridge = Bridge::new();
     assert!(bridge.install_accounts(Arc::new(Mutable)).is_ok());
-    bridge.view.set_committed_slot(100);
+    bridge.view.set_root_slot(100);
     bridge.view.advance_processed_slot(200);
     bridge.view.advance_cluster_confirmed_slot(150);
     bridge.view.advance_cluster_finalized_slot(50);

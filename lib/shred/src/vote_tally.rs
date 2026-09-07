@@ -1,8 +1,10 @@
 //! Per-slot distinct-voter stake tally — agave's `VoteStakeTracker`
 //! (`core/src/consensus/vote_stake_tracker.rs`) reduced to one slot. Shared by
-//! the replay-fidelity oracle (`bm_replay::oracle`) and vote-driven fork choice
-//! (`bm_shred::fork_choice`) so the 52% duplicate-confirmation logic is defined
-//! in exactly one place, byte-identical for both.
+//! the replay-fidelity oracle (`bm_replay::oracle`), the cluster commitment
+//! tracker (`bm_replay::commitment`), and duplicate-version adjudication, so
+//! the exact-hash 52% duplicate-confirmation cutoff is defined in exactly one
+//! place. (The former subtree-weight 52% replay latch was removed with the
+//! S7 cutover; this tally was never that latch.)
 
 use std::collections::{HashMap, HashSet};
 

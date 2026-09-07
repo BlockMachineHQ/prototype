@@ -17,8 +17,8 @@
 //! report liveness. `SubscribeDeshred` and `SubscribeReplayInfo` stay refused (no
 //! data source). Slot phases map bm-neutral bridge vocabulary to Yellowstone
 //! statuses: only actual bank selection `Processed` maps to `PROCESSED`;
-//! cluster `Confirmed` maps to `CONFIRMED`. Local `Committed`/`ConfirmedGate`
-//! events are not forwarded. Missing query banks are unavailable, with no
+//! cluster `Confirmed` maps to `CONFIRMED`, `Rooted` to `FINALIZED`, and
+//! `WindowComplete` to `COMPLETED`. Missing query banks are unavailable, with no
 //! mutable-reader or watermark fallback. Accounts remain root-cadence updates.
 //!
 //! Containment contract: plugin code must never call the threads-only

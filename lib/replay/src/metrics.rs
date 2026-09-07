@@ -9,7 +9,7 @@
 
 use ::metrics::{describe_counter, describe_gauge};
 
-// ---- feed (replay frontier) ----
+// ---- feed (retained frozen execution frontier) ----
 pub const REPLAY_EXECUTED_FRONTIER: &str = "bm_replay_executed_frontier";
 pub const REPLAY_ORACLE_RECONCILED_FRONTIER: &str = "bm_replay_oracle_reconciled_frontier";
 pub const REPLAY_BUFFERED_SLOTS: &str = "bm_replay_buffered_slots";
@@ -35,17 +35,15 @@ pub const OBSERVER_EVICTED_TOTAL: &str = "bm_replay_observer_evicted_total";
 pub const OBSERVER_SUPERSEDED_TOTAL: &str = "bm_replay_observer_superseded_total";
 pub const OBSERVER_SCRATCH_BYTES: &str = "bm_replay_observer_scratch_bytes";
 pub const OBSERVER_MAX_BRANCH_DEPTH: &str = "bm_replay_observer_max_branch_depth";
-// Speculative sibling execution (Phase 2): Wait-state observer banks.
+// Retained primary/sibling execution.
 pub const SPECULATIVE_EXECUTED: &str = "bm_replay_speculative_executed_total";
 pub const SPECULATIVE_FAILED: &str = "bm_replay_speculative_failed_total";
 pub const SPECULATIVE_SKIPPED: &str = "bm_replay_speculative_skipped_total";
 pub const SPECULATIVE_HASH_AGREE: &str = "bm_replay_speculative_hash_agree_total";
 pub const SPECULATIVE_HASH_DISAGREE: &str = "bm_replay_speculative_hash_disagree_total";
-// Shadow HSF selector (Phase 3 groundwork, evidence mode).
+// Observer HSF/Tower selection (existing shadow-prefixed series names).
 pub const SHADOW_HSF_BEST_SLOT: &str = "bm_replay_shadow_hsf_best_slot";
 pub const SHADOW_HSF_TRANSITIONS: &str = "bm_replay_shadow_hsf_transitions_total";
-pub const SHADOW_HSF_AGREE: &str = "bm_replay_shadow_hsf_agree_total";
-pub const SHADOW_HSF_DIVERGE: &str = "bm_replay_shadow_hsf_diverge_total";
 pub const SHADOW_PROCESSED_SLOT: &str = "bm_replay_shadow_processed_slot";
 pub const SHADOW_PROCESSED_SELECTED: &str = "bm_replay_shadow_processed_selected_total";
 pub const SHADOW_VETO_RECENT: &str = "bm_replay_shadow_veto_recent_total";
@@ -85,10 +83,9 @@ pub const REPLAY_SVM_LOAD_NS: &str = "bm_replay_svm_load_ns_total";
 pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
 // T0: previously-untimed feed-thread-serial residue, itemized. Together with
 // the existing take/prepare/sanitize/execute/finalize counters these should
-// account for ~the whole per-slot wall; what remains is genuine idle/gate wait.
+// account for ~the whole per-slot wall; what remains is idle/input wait.
 pub const REPLAY_ENTRY_LOCKS_NS: &str = "bm_replay_entry_locks_ns_total";
 pub const REPLAY_DAG_CALC_NS: &str = "bm_replay_dag_calc_ns_total";
-pub const REPLAY_HARVEST_VOTES_NS: &str = "bm_replay_harvest_votes_ns_total";
 pub const REPLAY_ORACLE_RECONCILE_NS: &str = "bm_replay_oracle_reconcile_ns_total";
 pub const REPLAY_PROMOTE_SCRATCH_NS: &str = "bm_replay_promote_scratch_ns_total";
 pub const REPLAY_HOUSEKEEPING_NS: &str = "bm_replay_housekeeping_ns_total";
@@ -99,32 +96,16 @@ pub const REPLAY_EXEC_POOL_THREADS: &str = "bm_replay_exec_pool_threads";
 // may never run again (audit Backlog #5).
 pub const BM_FATAL: &str = "bm_fatal";
 
-// ---- vote-driven fork choice (confirmation-gated selection) ----
-pub const FORKCHOICE_CONFIRMED_TIP: &str = "bm_forkchoice_confirmed_tip";
-pub const FORKCHOICE_TRACKED_SLOTS: &str = "bm_forkchoice_tracked_slots";
-pub const REPLAY_GATE_WAITING: &str = "bm_replay_gate_waiting"; // Gate-progress diagnostics — why the frontier is (or isn't) releasing. Sampled
-// every cadence (not only on the 180s wedge warning).
-pub const FORKCHOICE_HEAVIEST_TIP: &str = "bm_forkchoice_heaviest_tip";
-pub const FORKCHOICE_THRESHOLD_STAKE: &str = "bm_forkchoice_threshold_stake";
-pub const FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE: &str =
-    "bm_forkchoice_heaviest_child_subtree_stake";
-// Votes credited zero stake because their slot's epoch has no catalog context
-// (agave heaviest_subtree_fork_choice.rs:1073-1077 parity; raw harvested votes
-// can name arbitrary slots).
-pub const FORKCHOICE_UNKNOWN_EPOCH_VOTES: &str = "bm_forkchoice_unknown_epoch_votes_total";
-pub const REPLAY_HARVEST_WINDOW_BUFFERED: &str = "bm_replay_harvest_window_buffered";
-pub const REPLAY_FIRST_GAP_ABOVE_FRONTIER: &str = "bm_replay_first_gap_above_frontier";
 pub const REPLAY_FRONTIER_STALL_SECONDS: &str = "bm_replay_frontier_stall_seconds";
 
 // ---- cluster optimistic confirmation (agave `confirmed` semantics) ----
 // Exact-`(slot, hash)` >2/3 crossings published by the commitment tracker,
-// event-driven at publication (both the feed's commit path and the gossip
+// event-driven at publication (both the feed's freeze path and the gossip
 // vote listener publish).
 pub const CLUSTER_CONFIRMED_TOTAL: &str = "bm_replay_cluster_confirmed_total";
 pub const CLUSTER_CONFIRMED_TIP: &str = "bm_replay_cluster_confirmed_tip";
 pub const CLUSTER_CONFIRMED_PENDING: &str = "bm_replay_cluster_confirmed_pending";
-/// committed frontier − cluster-confirmed tip: how far Solana's `confirmed`
-/// trails bm's own frontier (positive while votes lag; 0 when caught up).
+/// Retained frozen execution frontier minus cluster-confirmed tip.
 pub const CLUSTER_CONFIRMED_LAG_SLOTS: &str = "bm_replay_cluster_confirmed_lag_slots";
 pub const CLUSTER_FINALIZED_TIP: &str = "bm_replay_cluster_finalized_tip";
 pub const CLUSTER_FINALIZED_LAG_SLOTS: &str = "bm_replay_cluster_finalized_lag_slots";
@@ -155,7 +136,7 @@ pub const ALT_TX_NOT_PROCESSED: &str = "bm_replay_alt_tx_notprocessed_total";
 /// hard-error rule, surfaced here instead of a halt.
 pub const CORE_BPF_MIGRATION_FAILED: &str = "bm_replay_core_bpf_migration_failed_total";
 
-// ---- vote oracle (bank-hash reconciliation) ----
+// ---- vote oracle (rooted selected lineage only; exact-hash 52% evidence) ----
 pub const REPLAY_VOTE_CANDIDATES: &str = "bm_replay_vote_candidates_total";
 pub const BANKHASH_ORACLE_INTAKE: &str = "bm_bankhash_oracle_intake_total";
 pub const BANKHASH_MATCHED: &str = "bm_bankhash_matched_total";
@@ -207,15 +188,15 @@ pub const OVERLAY_BASE_CACHE_SEED: &str = "bm_overlay_base_cache_seed_total";
 pub fn describe() {
     describe_gauge!(
         REPLAY_EXECUTED_FRONTIER,
-        "Highest slot executed and sealed into the canonical-writer queue"
+        "Highest retained frozen execution slot; not the selected processed bank or durable root"
     );
     describe_gauge!(
         REPLAY_ORACLE_RECONCILED_FRONTIER,
-        "Highest slot whose exact computed bank hash matched the cluster-attested hash"
+        "Highest rooted selected-lineage slot whose computed bank hash exactly matched >52% epoch-stake hash attestation; not contiguous coverage"
     );
     describe_gauge!(
         REPLAY_BUFFERED_SLOTS,
-        "Slots received but waiting for parent-contiguous replay"
+        "Completed payloads buffered for retained exact-parent replay"
     );
     describe_gauge!(
         REPLAY_PARENT_STALL,
@@ -223,7 +204,7 @@ pub fn describe() {
     );
     describe_gauge!(
         REPLAY_LAG_SLOTS,
-        "Slots between bm's replay frontier and the gossip-vote tip proxy"
+        "Slots between bm's retained frozen execution frontier and the gossip-vote tip proxy"
     );
     describe_gauge!(
         REPLAY_SLOTS_PER_SEC,
@@ -288,7 +269,7 @@ pub fn describe() {
     );
     describe_counter!(
         SPECULATIVE_EXECUTED,
-        "Primary or sibling observer banks executed and retained frozen during Wait; never promoted"
+        "Primary or sibling observer banks executed against exact retained parents and retained frozen; durability waits for selected-root application"
     );
     describe_counter!(
         SPECULATIVE_FAILED,
@@ -308,23 +289,15 @@ pub fn describe() {
     );
     describe_gauge!(
         SHADOW_HSF_BEST_SLOT,
-        "Vendored HSF's best-overall slot, fed only successfully replayed votes (shadow; never consumed)"
+        "Vendored HSF best-overall retained frozen slot; replay-observed landed votes supply subtree weight, gossip does not"
     );
     describe_counter!(
         SHADOW_HSF_TRANSITIONS,
-        "Shadow HSF best-overall transitions (seed-root-relative)"
-    );
-    describe_counter!(
-        SHADOW_HSF_AGREE,
-        "Differential samples where the shadow HSF best equals the latch-committed frontier"
-    );
-    describe_counter!(
-        SHADOW_HSF_DIVERGE,
-        "Differential samples where the shadow HSF best differs from the latch frontier (the Tower filter's input, not a defect)"
+        "Observed HSF best-overall identity transitions (seed-root-relative; not a reference differential)"
     );
     describe_gauge!(
         SHADOW_PROCESSED_SLOT,
-        "The shadow Tower's last-voted (votable) slot — the would-be processed bank; never consumed"
+        "Session-local Tower-selected processed slot; selected from retained frozen banks, not an execution or durability frontier"
     );
     describe_counter!(
         SHADOW_PROCESSED_SELECTED,
@@ -454,31 +427,22 @@ pub fn describe() {
         "Nanoseconds computing the entry-granularity DAG critical path after execute; bmReplayStats worker time with inline fallback on spawn failure, queue saturation, or disconnect"
     );
     describe_counter!(
-        REPLAY_HARVEST_VOTES_NS,
-        "Nanoseconds harvesting confirming votes from buffered descendant blocks (second deshred + vote parse); worker time with inline fallback when the worker is unavailable"
-    );
-    describe_counter!(
         REPLAY_ORACLE_RECONCILE_NS,
-        "Nanoseconds spent reconciling computed bank hashes against the cluster oracle"
+        "Nanoseconds reconciling rooted selected-lineage bank hashes against the exact-hash 52% cluster oracle"
     );
     describe_counter!(
         REPLAY_PROMOTE_SCRATCH_NS,
-        "Nanoseconds spent promoting the slot's scratch delta into the overlay pending buffer \
-         (post-oracle; the only durable-effect point of scratch execution)"
+        "Nanoseconds promoting rooted selected-lineage retained deltas into the overlay pending buffer"
     );
     describe_counter!(
         REPLAY_HOUSEKEEPING_NS,
-        "Nanoseconds of post-commit housekeeping per slot (set_slot, flush-error check, prefilter root, window prune, fork-choice root, harvested retain)"
+        "Nanoseconds of replay/root housekeeping (flush-error checks, applied-root publication and retention pruning)"
     );
     describe_gauge!(
         REPLAY_EXEC_POOL_THREADS,
         "Configured replay execution width for dataflow handlers and the finalize pool"
     );
 
-    describe_gauge!(
-        FORKCHOICE_CONFIRMED_TIP,
-        "Highest slot the cluster has duplicate-confirmed (52% stake) on the canonical chain from the replay frontier"
-    );
     describe_counter!(
         CLUSTER_CONFIRMED_TOTAL,
         "Slots whose exact (slot, bank hash) crossed >2/3 of epoch stake (agave confirmed)"
@@ -493,15 +457,15 @@ pub fn describe() {
     );
     describe_gauge!(
         CLUSTER_CONFIRMED_LAG_SLOTS,
-        "Committed frontier minus cluster-confirmed tip"
+        "Retained frozen execution frontier minus cluster-confirmed tip"
     );
     describe_gauge!(
         CLUSTER_FINALIZED_TIP,
-        "Highest supermajority-root slot (agave finalized), clamped to the committed frontier"
+        "Highest supermajority-root evidence slot from the selected bank's landed vote-account roots; distinct from the applied durable root"
     );
     describe_gauge!(
         CLUSTER_FINALIZED_LAG_SLOTS,
-        "Committed frontier minus cluster-finalized tip"
+        "Retained frozen execution frontier minus cluster-finalized evidence tip"
     );
     describe_counter!(
         COMMITMENT_CAPACITY_REJECTED,
@@ -545,11 +509,11 @@ pub fn describe() {
     );
     describe_gauge!(
         CONFIRMED_PENDING_ROOT,
-        "RAM confirmed chain: entries above the committed frontier — confirmed banks awaiting root application"
+        "RAM confirmed chain: entries above the applied root awaiting selected-lineage root application"
     );
     describe_counter!(
         CONFIRMED_CROSS_EPOCH,
-        "Confirmed entries in an epoch ahead of the session base — the unrooted confirmed chain crossing an epoch boundary (speculation refuses boundary slots: expect a bounded processed/confirmed stall at each crossing)"
+        "Confirmed entries in an epoch ahead of the session base; unrooted confirmed-chain epoch crossings"
     );
     describe_counter!(
         CONFIRMED_VIOLATION,
@@ -561,43 +525,11 @@ pub fn describe() {
     );
     describe_gauge!(
         OVERLAY_UNSEALED_SLOTS,
-        "Slots committed above the applied root, buffered in the overlay's unsealed RAM layer (the root-lag window; grows only when commits advance while cluster roots stall)"
-    );
-    describe_gauge!(
-        FORKCHOICE_TRACKED_SLOTS,
-        "Slots tracked in the fork-choice tree (completed blocks above the frontier)"
-    );
-    describe_gauge!(
-        REPLAY_GATE_WAITING,
-        "1 when replay is holding at the frontier because no child has duplicate-confirmed yet (benign confirmation wait, not a wedge)"
-    );
-    describe_gauge!(
-        FORKCHOICE_HEAVIEST_TIP,
-        "Highest slot on the heaviest (most-voted) chain from root; heaviest_tip - confirmed_tip is the confirmation lead"
-    );
-    describe_gauge!(
-        FORKCHOICE_THRESHOLD_STAKE,
-        "Confirmation cutoff stake (total_active_stake * 0.52); a child confirms once its subtree stake exceeds this"
-    );
-    describe_gauge!(
-        FORKCHOICE_HEAVIEST_CHILD_SUBTREE_STAKE,
-        "Subtree-voted stake of the frontier's heaviest child; vs threshold_stake shows how close the gate is to releasing"
-    );
-    describe_counter!(
-        FORKCHOICE_UNKNOWN_EPOCH_VOTES,
-        "Votes credited zero stake because the voted slot's epoch has no stake context (agave unknown-epoch parity; raw harvested votes can name arbitrary slots)"
-    );
-    describe_gauge!(
-        REPLAY_HARVEST_WINDOW_BUFFERED,
-        "Completed descendant blocks buffered in (frontier, frontier+HARVEST_WINDOW] that carry the votes confirming the frontier's child"
-    );
-    describe_gauge!(
-        REPLAY_FIRST_GAP_ABOVE_FRONTIER,
-        "First missing slot above the frontier within the harvest window (what repair must land to confirm the child); 0 = no gap"
+        "Slots in the overlay's unsealed RAM buffer; retained frozen branches are accounted separately"
     );
     describe_gauge!(
         REPLAY_FRONTIER_STALL_SECONDS,
-        "Seconds since the replay frontier last advanced (benign during confirmation waits; a wedge near STALL_WEDGE_TIMEOUT=180s)"
+        "Seconds since the retained frozen execution frontier last advanced; inspect missing parents, input flow and retention pressure"
     );
 
     describe_gauge!(
@@ -609,62 +541,62 @@ pub fn describe() {
         "Simple-vote-shaped transactions reaching SVM results (not parsed oracle votes); \
          mode=canonical/speculative, verdict=successful/unprocessed/fees_only/executed_failed, \
          error=none/AccountNotFound/BlockhashNotFound/SlotHashMismatch/other. Sum verdicts for \
-         candidates; speculative outcomes do not establish canonical oracle starvation"
+         candidates; execution outcomes alone do not establish rooted-lineage oracle coverage"
     );
     describe_counter!(
         BANKHASH_ORACLE_INTAKE,
-        "Oracle vote intake calls, exactly one outcome each: below_floor, already_reconciled, \
+        "Oracle vote intake from successful transactions on the rooted selected lineage, exactly one outcome each: below_floor, already_reconciled, \
          unknown_epoch, zero_stake (first-seen voter/hash, still tallied), duplicate_voter_hash, \
-         weighted_addition (non-crossing), or duplicate_threshold_crossing (bm-local 52%, not \
-         Solana confirmed). Process-local counters, not restored from checkpoints"
+         weighted_addition (non-crossing), or duplicate_threshold_crossing (exact-hash >52% epoch stake, not \
+         a subtree replay latch or Solana confirmed). Process-local counters, not restored from checkpoints"
     );
     describe_counter!(
         BANKHASH_MATCHED,
-        "Bank hashes reconciled against cluster votes"
+        "Rooted selected-lineage bank hashes exactly matched against >52% epoch-stake hash attestation"
     );
     describe_counter!(
         BANKHASH_MISMATCHED,
-        "Bank-hash mismatches (must stay 0; fatal). Emitted AT reconciliation time on the fatal path, not only at the periodic cadence"
+        "Rooted selected-lineage bank-hash mismatches against exact-hash >52% attestation (must stay 0; fatal). Emitted at reconciliation time, not only at periodic cadence"
     );
     describe_counter!(
         BANKHASH_CLUSTER_ONLY,
-        "Slots the cluster attested but bm never computed"
+        "Cluster-attested slots aged out without a rooted selected-lineage computed counterpart (absent or already aged out)"
     );
     describe_counter!(
         BANKHASH_DISAGREEMENTS,
-        "Slots that accrued votes for more than one hash (diagnostic)"
+        "Slots accruing votes for multiple hashes in rooted selected-lineage oracle intake (diagnostic)"
     );
     describe_gauge!(
         BANKHASH_PENDING,
-        "Slots awaiting their computed/cluster counterpart. ~1 in steady state is HEALTHY: the freshest computed slot whose >=52% confirming votes (carried in later blocks) have not been replayed yet; it reconciles a beat later. Concerning only if it grows unbounded (votes never arriving) or sits at 0 during replay (oracle inert)"
+        "Oracle slots awaiting a rooted selected-lineage computed hash or exact-hash >52% attestation, including partial tallies; retention-bounded, not a health or coverage guarantee"
     );
     describe_gauge!(
         BANKHASH_COMPUTED_PENDING,
-        "Computed bank hashes awaiting a duplicate-confirmed cluster counterpart; computed side of bm_bankhash_pending"
+        "Rooted selected-lineage computed hashes awaiting exact-hash >52% cluster attestation; computed side of bm_bankhash_pending"
     );
     describe_gauge!(
         BANKHASH_CONFIRMED_CLUSTER_PENDING,
-        "Duplicate-confirmed cluster hashes awaiting a computed counterpart; cluster side of bm_bankhash_pending, excludes partial tallies"
+        "Exact-hash >52% cluster attestations awaiting a rooted selected-lineage computed counterpart; excludes partial tallies"
     );
     describe_gauge!(
         BANKHASH_ORACLE_FLOOR,
-        "Lowest slot still eligible for oracle intake and exact reconciliation"
+        "Lowest slot still eligible for rooted selected-lineage oracle intake and exact reconciliation"
     );
     describe_counter!(
         BANKHASH_COMPUTED,
-        "Computed bank hashes accepted by the oracle, including the trusted initial head seed (coverage denominator)"
+        "Rooted selected-lineage computed hashes accepted by the oracle, including the trusted initial root seed (coverage denominator; not all frozen banks)"
     );
     describe_counter!(
         BANKHASH_RECONCILED,
-        "Computed bank hashes exactly reconciled against a cluster-attested hash"
+        "Rooted selected-lineage computed hashes exactly reconciled against >52% epoch-stake hash attestation"
     );
     describe_counter!(
         BANKHASH_COMPUTED_UNRECONCILED,
-        "Computed hashes dropped only after the explicit oracle retention bound without exact reconciliation"
+        "Rooted selected-lineage computed hashes aged out at the explicit oracle retention bound without exact reconciliation"
     );
     describe_gauge!(
         BANKHASH_OLDEST_UNRECONCILED,
-        "Oldest computed slot still waiting for exact oracle reconciliation; 0 when none"
+        "Oldest rooted selected-lineage computed slot waiting for exact oracle reconciliation; 0 when none"
     );
 
     describe_gauge!(
@@ -673,7 +605,7 @@ pub fn describe() {
     );
     describe_gauge!(
         OVERLAY_FLUSH_BACKLOG,
-        "Pending slot commits in the flush queue (replay outrunning the delta flush)"
+        "Pending rooted selected-lineage slot commits in the flush queue"
     );
     describe_gauge!(
         OVERLAY_FLUSH_ERROR,
@@ -681,11 +613,11 @@ pub fn describe() {
     );
     describe_counter!(
         OVERLAY_SLOTS_COMMITTED,
-        "Slots committed to the append-delta base"
+        "Rooted selected-lineage slots committed to the durable delta base"
     );
     describe_counter!(
         OVERLAY_ACCOUNTS_WRITTEN,
-        "Account writes committed to the append-delta base"
+        "Rooted selected-lineage account writes committed to the durable delta base"
     );
     describe_gauge!(
         OVERLAY_DELTA_SEGMENTS,

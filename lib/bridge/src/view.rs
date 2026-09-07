@@ -4,16 +4,15 @@
 //! these setters/getters for diagnostics, but RPC and stream must pin a
 //! [`crate::BankSnapshot`] instead. No watermark authorizes account serving.
 //!
-//! Written by the substrate at slot cadence (the feed thread's commit
-//! sequence, once observer hooks land) and read by plugins at request
-//! cadence. Readers take no substrate lock: slot/height/capitalization state
+//! Written by the substrate at selection/root cadence for diagnostics.
+//! Readers take no substrate lock: slot/height/capitalization state
 //! is atomic, and the blockhash ring hides behind a bridge-owned `RwLock`
 //! written once per slot — deliberately not a substrate lock under the
 //! plugins' containment contract.
 //!
 //! Writers are trusted to publish in order; values are stored as observed
-//! (`Relaxed`, single-writer discipline matching the driver's atomics). Until
-//! replay hooks land, a fresh view reads as all-zero with an empty ring —
+//! (`Relaxed`, single-writer discipline matching the driver's atomics). A
+//! fresh view reads as all-zero with an empty ring —
 //! `0` is the documented "nothing observed yet" sentinel for every getter.
 
 use std::collections::VecDeque;
@@ -51,27 +50,18 @@ impl BlockhashRing {
     }
 }
 
-/// Query view shared with the plugins via `Arc<Bridge>`.
+/// Diagnostic view shared via `Arc<Bridge>`, not a query-bank source.
 #[derive(Debug, Default)]
 pub struct BridgeView {
-    /// bm's committed replay frontier (the 52%-latch commit cadence).
-    committed_slot: AtomicU64,
-    /// The Tower-votable processed tip (observer-bank Phase 3/5
-    /// publication): the shadow tower's last-voted frozen bank — agave
-    /// `processed` semantics, leading the latch frontier by the
-    /// unconfirmed window. Falls back to the committed frontier until the
-    /// first selection.
+    /// Monotone diagnostic watermark of Tower-selected frozen banks; actual
+    /// processed selection can return to an earlier bank and uses `publish_bank`.
     processed_slot: AtomicU64,
-    /// bm's 52% duplicate-confirmation gate tip (maps to `CONFIRMED`; not
-    /// Solana `confirmed`).
-    confirmed_slot: AtomicU64,
     /// The cluster-optimistically-confirmed tip: the highest slot whose exact
     /// `(slot, bank hash)` crossed >2/3 of epoch stake (agave `confirmed`
     /// semantics), published when a bm bank freezes at the slot.
     cluster_confirmed_slot: AtomicU64,
     /// The cluster supermajority-root tip (agave `finalized` evidence):
-    /// the highest vote-account root slot supported by >2/3 of stake,
-    /// clamped to bm's committed frontier.
+    /// the highest vote-account root slot supported by >2/3 of stake.
     cluster_finalized_slot: AtomicU64,
     /// bm's applied root — the verified supermajority root whose writes
     /// reached the durable store (maps to `FINALIZED`; Phase 5 root
@@ -89,30 +79,14 @@ impl BridgeView {
 
     // ── substrate-side writers (slot cadence) ─────────────────────────
 
-    pub fn set_committed_slot(&self, slot: u64) {
-        self.committed_slot.store(slot, Ordering::Relaxed);
-    }
-
     /// Legacy monotone processed watermark. This cannot represent actual bank
     /// selection (returns or same-slot replacements); use `publish_bank`.
     pub fn advance_processed_slot(&self, slot: u64) {
         self.processed_slot.fetch_max(slot, Ordering::Relaxed);
     }
 
-    pub fn set_confirmed_slot(&self, slot: u64) {
-        self.confirmed_slot.store(slot, Ordering::Relaxed);
-    }
-
-    /// Monotone confirmed-tip advance: the maximum of the current and offered
-    /// values. The gate latch fires on both the feed's harvest path and the
-    /// gossip vote-listener thread, so unlike the single-writer setters this
-    /// must be a compare-and-swap style update rather than a plain store.
-    pub fn advance_confirmed_slot(&self, slot: u64) {
-        self.confirmed_slot.fetch_max(slot, Ordering::Relaxed);
-    }
-
     /// Monotone cluster-confirmed advance. The commitment tracker publishes
-    /// from both the replay feed's commit path and the gossip vote-listener
+    /// from both the replay feed's freeze path and the gossip vote-listener
     /// thread, so this must be a compare-and-swap style update.
     pub fn advance_cluster_confirmed_slot(&self, slot: u64) {
         self.cluster_confirmed_slot
@@ -176,21 +150,10 @@ impl BridgeView {
 
     // ── plugin-side readers (request cadence, no substrate locks) ─────
 
-    /// bm's committed replay frontier. `0` until a slot commits.
-    pub fn committed_slot(&self) -> u64 {
-        self.committed_slot.load(Ordering::Relaxed)
-    }
-
-    /// The Tower-votable processed tip (agave `processed` semantics);
-    /// `0` until the tower's first selection — callers fall back to
-    /// [`Self::committed_slot`].
+    /// Monotone processed diagnostic watermark; `0` until a selection is observed.
+    /// Never a fallback for the actual processed bank pin.
     pub fn processed_slot(&self) -> u64 {
         self.processed_slot.load(Ordering::Relaxed)
-    }
-
-    /// bm's 52%-gate confirmation tip. `0` until the gate observes one.
-    pub fn confirmed_slot(&self) -> u64 {
-        self.confirmed_slot.load(Ordering::Relaxed)
     }
 
     /// The cluster-optimistically-confirmed tip (agave `confirmed`
@@ -253,8 +216,9 @@ mod tests {
     #[test]
     fn fresh_view_reads_zero_and_empty() {
         let view = BridgeView::new();
-        assert_eq!(view.committed_slot(), 0);
-        assert_eq!(view.confirmed_slot(), 0);
+        assert_eq!(view.processed_slot(), 0);
+        assert_eq!(view.cluster_confirmed_slot(), 0);
+        assert_eq!(view.cluster_finalized_slot(), 0);
         assert_eq!(view.root_slot(), 0);
         assert_eq!(view.block_height(), 0);
         assert_eq!(view.capitalization(), 0);
@@ -265,15 +229,17 @@ mod tests {
     #[test]
     fn writers_are_visible_to_readers() {
         let view = BridgeView::new();
-        view.set_committed_slot(11);
-        view.set_confirmed_slot(10);
+        view.advance_processed_slot(11);
+        view.advance_cluster_confirmed_slot(10);
+        view.advance_cluster_finalized_slot(9);
         view.set_root_slot(9);
         view.set_block_height(42);
         view.set_capitalization(1_000);
         view.push_blockhash(entry(11, 0xAB));
 
-        assert_eq!(view.committed_slot(), 11);
-        assert_eq!(view.confirmed_slot(), 10);
+        assert_eq!(view.processed_slot(), 11);
+        assert_eq!(view.cluster_confirmed_slot(), 10);
+        assert_eq!(view.cluster_finalized_slot(), 9);
         assert_eq!(view.root_slot(), 9);
         assert_eq!(view.block_height(), 42);
         assert_eq!(view.capitalization(), 1_000);

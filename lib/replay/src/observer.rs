@@ -696,6 +696,11 @@ impl ObserverForks {
         }
     }
 
+    /// Test-support fixture: register the live canonical anchor into the
+    /// registry. Production registers frozen banks through the retained
+    /// execution path (`mark_frozen` via the feed) and roots through the
+    /// observer writer; nothing advances a canonical anchor anymore.
+    #[cfg(test)]
     pub(crate) fn set_canonical(&mut self, bank: Arc<crate::driver::RetainedExecution>) {
         self.canonical = Some(bank);
         self.enforce_retention();
@@ -704,9 +709,10 @@ impl ObserverForks {
         }
     }
 
-    /// Canonical advancement is not root adjudication. Preserve the old exact
-    /// parent as a frozen bank before replacing the live anchor. The feed must
-    /// not call `set_root`/`retire_execution_states` for this operation.
+    /// Test-support fixture: advance the canonical anchor while exercising the
+    /// registry's dedupe/conflict fences. Production never advances a
+    /// canonical anchor; the writer adopts selected roots instead.
+    #[cfg(test)]
     pub(crate) fn advance_canonical(
         &mut self,
         bank: Arc<crate::driver::RetainedExecution>,
@@ -987,8 +993,10 @@ impl ObserverForks {
         }
     }
 
-    /// Match protocol parent block ID, never a bank hash or a slot-only first
-    /// version. Multiple matching retained identities are explicitly refused.
+    /// Test-support fixture: resolve a retained parent by protocol block
+    /// identity. Production resolves parents through the frozen-banks
+    /// registry handles feeding `with_retained_parent`.
+    #[cfg(test)]
     pub(crate) fn exact_parent(
         &self,
         metadata: &bm_shred::CompletedSlotVersion,

@@ -1269,6 +1269,6 @@ impl Iterator for AncestorIterator<'_> {
 // [bm-parity cut] upstream `#[cfg(test)] mod test` (lines 1418-4688)
 // excluded: it drives `core/src/vote_simulator.rs` over real `Bank`/
 // `BankForks` fixtures. Differential coverage of the pure core is provided
-// by bm-parity's fixture runner (tests/differential.rs); restoring the
+// by bm-parity's fixture runner (tests/hsf_fixtures.rs); restoring the
 // upstream test module verbatim is a gate-6 option recorded in
 // DEPENDENCIES.md.

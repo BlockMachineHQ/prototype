@@ -1,6 +1,6 @@
 {
-  "id": "sibling-fork-defection-latch",
-  "description": "Siblings 101 and 102 under root 100. Six voters confirm 101 (60 > 52), then all six defect to 102. Both engines must track identical subtree weights at every step (subtract-on-change); the asserted divergence is bm's monotone confirmation latch: bm keeps 101 confirmed while HSF best_overall flips to 102. This is the design's documented product decision, not an implementation error.",
+  "id": "sibling-fork-defection",
+  "description": "Siblings 101 and 102 under root 100. Six 10-stake voters vote 101, then all six defect to 102. Vendored HSF must subtract their old stake, aggregate the new subtree and switch best_overall to 102.",
   "root": 100,
   "stakes": { "v0": 10, "v1": 10, "v2": 10, "v3": 10, "v4": 10, "v5": 10, "v6": 10, "v7": 10, "v8": 10, "v9": 10 },
   "total_stake": 100,
@@ -24,8 +24,6 @@
   ],
   "expect": {
     "hsf_best_overall_slot": 102,
-    "hsf_subtree": { "101:1": 0, "102:1": 60 },
-    "bm_confirmed_chain": [100, 101],
-    "bm_heaviest_tip": 102
+    "hsf_subtree": { "101:1": 0, "102:1": 60 }
   }
 }

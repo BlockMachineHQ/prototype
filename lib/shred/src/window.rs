@@ -146,7 +146,7 @@ struct RepairFragment {
     payload: Vec<u8>,
 }
 
-/// Replacement for legacy slot ForkChoice repair hints. The publisher maps
+/// Observer-selected repair identities. The publisher maps
 /// HSF/duplicate-valid bank identities to WINDOW tags, and supplies only an
 /// ancestry-verified duplicate-confirmed chain rooted at `root`. Bank hashes
 /// are not shred roots. Invalid candidates must never appear in `versions`.
@@ -799,7 +799,7 @@ impl ShredWindow {
         self.inner.lock().unwrap().validate_payload(payload)
     }
 
-    /// Once installed, repair no longer consults legacy slot ForkChoice.
+    /// Publish the observer's generation-qualified repair selection.
     pub fn set_repair_selection(&self, selection: RepairSelection) {
         let mut inner = self.inner.lock().unwrap();
         let root = inner.root;
@@ -845,10 +845,6 @@ impl ShredWindow {
         ticket: DuplicateRepair,
     ) -> Result<InsertResult> {
         self.insert_payload_inner(payload, Some(None), Some(ticket))
-    }
-
-    pub fn has_repair_selection(&self) -> bool {
-        self.inner.lock().unwrap().repair_selection.is_some()
     }
 
     pub fn repair_version(&self, slot: Slot, version_tag: Hash) -> Option<RepairVersion> {
@@ -6924,10 +6920,7 @@ mod tests {
 
     #[test]
     fn snapshot_handoff_reanchors_spool_filter_and_repairs_bridging_block() {
-        use crate::{
-            fork_choice::ForkChoice,
-            prefilter::{ShredAdmissionRules, ShredFilterState},
-        };
+        use crate::prefilter::{ShredAdmissionRules, ShredFilterState};
         const SEED: Slot = 444_979_922;
         const GAP: Slot = 444_979_936;
         const LAST: Slot = GAP + 8;
@@ -6942,7 +6935,6 @@ mod tests {
             let mut chain = BTreeMap::new();
             let mut parent_id = Hash::new_unique(); // Fixture snapshot block ID.
             let mut poh = Hash::new_unique();
-            let mut fc = ForkChoice::new(SEED, HashMap::from([(leader.pubkey(), 100)]), 100);
             for slot in SEED + 1..=LAST {
                 let shredder = Shredder::new(slot, slot - 1, 0, 50_093).unwrap();
                 let sets = if slot == GAP { 3 } else { 1 };
@@ -6972,17 +6964,17 @@ mod tests {
                 {
                     assert!(s.verify(&leader.pubkey()));
                     filter.validate(s.payload()).unwrap();
-                    if let InsertResult::Completed(c) = window.insert_payload(s.payload()).unwrap()
-                    {
-                        fc.insert(c.slot, c.parent_slot);
-                    }
+                    window.insert_payload(s.payload()).unwrap();
                 }
                 chain.insert(slot, (data, entries, parent_id));
                 parent_id = chained;
             }
-            fc.add_vote(leader.pubkey(), LAST);
-            assert_eq!(fc.heaviest_tip(), GAP - 1);
-            assert_eq!(fc.subtree_stake(SEED + 1), 0);
+            assert_eq!(window.completed_slot_parent(GAP), None);
+            for slot in SEED + 1..=LAST {
+                if slot != GAP {
+                    assert_eq!(window.completed_slot_parent(slot), Some(slot - 1));
+                }
+            }
 
             // main.rs retires/joins the slider before resetting this SAME filter;
             // feed then binds it to the authoritative snapshot-rooted window.
@@ -7039,9 +7031,9 @@ mod tests {
                 .unwrap();
             assert_eq!(identity.parent_block_id, chain[&GAP].2);
             assert_eq!(entries, chain[&GAP].1);
-            fc.insert(identity.slot, identity.parent_slot);
-            assert_eq!(fc.subtree_stake(SEED + 1), 100);
-            assert_eq!(fc.confirmed_child(SEED), Some(SEED + 1));
+            assert_eq!(identity.slot, GAP);
+            assert_eq!(identity.parent_slot, GAP - 1);
+            assert_eq!(window.completed_slot_parent(GAP), Some(GAP - 1));
 
             // Filter-context replacement must NOT roll back the real window root.
             window.prune_below(GAP).unwrap();

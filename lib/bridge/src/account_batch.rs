@@ -1,12 +1,12 @@
-//! Committed-account update batches: the replay-side account-event source.
+//! Rooted-account update batches: the replay-side account-event source.
 //!
-//! One [`AccountBatch`] is the net effect of one committed slot: every
-//! distinct pubkey the slot **actually changed** (the driver's freeze-time
+//! One [`AccountBatch`] is the net effect of one slot on the rooted selected
+//! lineage: every distinct pubkey the slot **actually changed** (the driver's freeze-time
 //! net write-set — first-write-wins parent capture, last-write-wins value,
 //! byte-unchanged accounts excluded, exactly the set the accounts-lt-hash
 //! lattice mixes). Updates are therefore **per-slot net state**, not
 //! per-transaction: a client filtering by owner sees the account's final
-//! committed value once per slot, with no transaction attribution
+//! rooted value once per slot, with no transaction attribution
 //! (`txn_signature` does not exist on this surface).
 //!
 //! Field set mirrors what the driver's write path stages; anything replay
@@ -19,7 +19,7 @@
 //! independent backlog capacities keep a slow account consumer from evicting
 //! slot-event delivery (and vice versa).
 
-/// One net account update from a committed slot.
+/// One net account update from a rooted slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountUpdate {
     pub pubkey: [u8; 32],
@@ -44,17 +44,17 @@ impl AccountUpdate {
     }
 }
 
-/// The net account delta of one committed slot.
+/// The net account delta of one rooted slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountBatch {
-    /// The slot whose commit produced these updates.
+    /// The rooted slot whose retained delta produced these updates.
     pub slot: u64,
     /// Net changed accounts, sorted by pubkey for deterministic ordering.
     pub updates: std::sync::Arc<[AccountUpdate]>,
 }
 
 impl AccountBatch {
-    /// An empty batch for `slot` (a commit that changed no accounts).
+    /// An empty batch for `slot` (a rooted slot that changed no accounts).
     pub fn empty(slot: u64) -> Self {
         Self {
             slot,
@@ -67,7 +67,7 @@ impl AccountBatch {
         self.updates.len()
     }
 
-    /// Whether the commit changed no accounts.
+    /// Whether the rooted slot changed no accounts.
     pub fn is_empty(&self) -> bool {
         self.updates.is_empty()
     }

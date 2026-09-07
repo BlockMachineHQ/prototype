@@ -61,13 +61,12 @@ RPC stack.
 
 ## Why this change
 
-The current runtime executes only a child admitted by bm's custom 52% subtree
-gate, immediately applies that child to a single irreversible state, and emits
-processed and rooted together (the observed wire order is `WindowComplete` ->
-`ConfirmedGate` -> `Committed` -> `Rooted`, with the latch event frequently
-ahead of the commit). `ConfirmedGate` names that local gate, not Solana's
-`confirmed` commitment. The gate was useful while validating the SVM-direct
-replayer, but it is not Agave's bank lifecycle or commitment model.
+The removed custom 52% subtree gate was a local replay-selection rule, not
+Agave's bank lifecycle or `confirmed` commitment. It is not an active parity
+baseline. Current algorithm coverage and its limits are defined by the
+[`bm-parity` harness](../../lib/parity/src/lib.rs) and
+[source-cut contract](../../lib/parity/DEPENDENCIES.md); runtime selection and
+publication are defined by [`feed.rs`](../../lib/replay/src/feed.rs).
 
 Agave instead executes and freezes competing banks above a root. It selects one
 node-local bank for `processed`, tracks exact-hash cluster votes independently

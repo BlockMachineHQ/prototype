@@ -185,6 +185,9 @@ pub(crate) struct PublishedBanks {
 impl Bridge {
     /// No watermark, canonical-reader, root-evidence, or zero-bank fallback.
     pub fn pin_bank(&self, level: Commitment) -> Result<BankSelection, BankError> {
+        if level != Commitment::Finalized && self.serving_stopped() {
+            return Err(BankError::Unavailable(level));
+        }
         self.banks.lock().unwrap().selected[level.index()]
             .clone()
             .ok_or(BankError::Unavailable(level))

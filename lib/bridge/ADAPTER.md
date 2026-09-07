@@ -29,13 +29,13 @@ by `STATUS.md` and its linked integration report.
    mutable `OverlayAccountReader` wiring; the old watermark writes may remain
    as substrate diagnostics. Failure to obtain an exact pin must fail startup,
    not expose a fabricated or mutable bank.
-4. In `lib/replay/src/feed.rs`, replace both `advance_processed_slot` sites with
+4. In `lib/replay/src/feed.rs`, call
    `bridge.publish_bank(Commitment::Processed, selected_bank, None)?` at every
    actual resolved selection change. Resolve the exact retained `(slot, hash)`
-   selected by the processing policy, not the canonical `SlotOutcome` bank.
+   selected by the HSF/Tower processing policy, not merely the latest freeze.
    Include replacements at the same slot, returns, and explicit root fallback
    paths. `publish_bank` compares identity, not a numeric maximum, and itself
-   emits `SlotPhase::Processed` only on change. `Committed` is not processed.
+   emits `SlotPhase::Processed` only on change.
 5. Confirmed publication is a pointer change, NOT every crossing or ancestor
    notification from `publish_cluster_confirmed`. Resolve the frozen bank by
    the tracker-selected SLOT as pinned Agave's optimistic-bank tracker does.
@@ -53,9 +53,10 @@ by `STATUS.md` and its linked integration report.
    ancestry at root cadence. Bank publication never emits account batches.
 
 Confirmed/root lifecycle notifications remain separate explicit feed events.
-Stream never maps `ConfirmedGate` to cluster confirmed or `Committed` to
-processed, even with `interslot_updates`. Existing bounded loud eviction is
-unchanged. The shipped processed unary default and account encoding defaults
+With `interslot_updates`, stream additionally forwards `WindowComplete` and
+actual selected-bank `Processed` events; freezing alone is not a processed
+transition. Existing bounded loud eviction is unchanged. The shipped processed
+unary default and account encoding defaults
 remain compatibility deviations from Agave.
 
 ## Capture Producer

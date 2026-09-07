@@ -1,6 +1,6 @@
 {
   "id": "vote-movement-subtract-on-change",
-  "description": "Chain 101<-102 under root 100. One 20-stake voter votes 101, then moves its latest vote to 102: both engines must subtract the stake from 101's stake_at and re-aggregate so subtree(101) keeps carrying it through the child (20), while stake_voted_at(101) drops to 0.",
+  "description": "Chain 101<-102 under root 100. One 20-stake voter votes 101, then moves its latest vote to 102: vendored HSF must subtract the stake from 101's stake_at and re-aggregate so subtree(101) keeps carrying it through the child (20), while stake_voted_at(101) drops to 0.",
   "root": 100,
   "stakes": { "v0": 20, "v1": 20, "v2": 20, "v3": 20, "v4": 20 },
   "total_stake": 100,
@@ -14,8 +14,6 @@
   ],
   "expect": {
     "hsf_best_overall_slot": 102,
-    "hsf_subtree": { "101:1": 20, "102:1": 20 },
-    "bm_confirmed_chain": [100],
-    "bm_heaviest_tip": 102
+    "hsf_subtree": { "101:1": 20, "102:1": 20 }
   }
 }

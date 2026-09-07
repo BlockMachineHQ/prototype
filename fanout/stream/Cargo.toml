@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 # The bridge this plugin connects to: slot-lifecycle event subscriptions
-# (bounded crossbeam receiver) + lock-free query view. Sync-only, threads-only;
+# (bounded crossbeam receiver) + immutable bank pins. Sync-only, threads-only;
 # this crate's async runtime never crosses back into the substrate.
 bm-bridge = { workspace = true }
 # Base58 encoding of blockhash bytes for GetLatestBlockhash /
