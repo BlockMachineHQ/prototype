@@ -1046,6 +1046,135 @@ mod tests {
     }
 
     #[test]
+    fn spool_handoff_admission_rejection_is_not_a_bad_nonce_or_signature() {
+        use crate::{
+            decode::insert_repair_message,
+            prefilter::{ShredAdmissionRules, ShredFilterState},
+            window::{InsertResult, RepairSelection, WindowConfig},
+        };
+        use solana_hash::Hash;
+        let leader = Keypair::new();
+        let (data, _) = three_set_block(&leader, [1, 2, 3]);
+        let dir = std::env::temp_dir().join(format!("bm-repair-handoff-{}", Hash::new_unique()));
+        let window = ShredWindow::open(
+            &dir,
+            WindowConfig {
+                ram_slots: 128,
+                ram_bytes: 0,
+            },
+            19,
+        )
+        .unwrap();
+        for s in &data[..32] {
+            window.insert_payload(s.payload()).unwrap();
+        }
+        let version = window
+            .repair_version(20, data[0].merkle_root().unwrap())
+            .unwrap();
+        let filter = ShredFilterState::new(0);
+        filter.set_admission_rules(
+            0,
+            ShredAdmissionRules {
+                max_data_shreds: 28_672,
+                max_code_shreds: 28_672,
+                discard_unexpected_data_complete: true,
+            },
+        );
+        window.set_filter_state(filter.clone());
+        window.set_repair_selection(RepairSelection {
+            root: 19,
+            confirmed_chain: vec![19],
+            ..Default::default()
+        });
+        let peer: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let identity = Keypair::new();
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let leaders = SharedSlotPubkeys::default();
+        leaders.replace([(20, leader.pubkey())].into_iter().collect());
+        let cache = RwLock::new(SigverifyLru::new(128));
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let mut requests = HashMap::new();
+        let mut cooldowns = HashMap::new();
+        let mut verified = HashMap::new();
+        let mut stats = RepairStats::default();
+        for reanchor in [false, true] {
+            filter.set_root(30); // The stopped spool slider's tip-band floor.
+            if reanchor {
+                filter.set_root(19);
+            }
+            let nonce: Nonce = if reanchor { 2 } else { 1 };
+            let key = RequestKey {
+                kind: RequestKind::Highest,
+                slot: 20,
+                index: 32,
+                version: Some(version),
+            };
+            requests.insert(
+                nonce,
+                InflightRequest {
+                    key,
+                    peer,
+                    expires: Instant::now() + REQUEST_EXPIRATION,
+                },
+            );
+            let bytes = [data[95].payload().as_ref(), &nonce.to_le_bytes()].concat();
+            let packet = prepare_response(
+                &socket,
+                &identity,
+                &mut requests,
+                &mut cooldowns,
+                &mut verified,
+                &mut stats,
+                &bytes,
+                peer,
+            )
+            .expect("wire nonce/slot/index/peer match even with stale filter floor");
+            assert!(verify_shred_cpu(
+                (&packet.0).into(),
+                &leaders.snapshot(),
+                &cache
+            ));
+            verify_and_forward_batch(
+                vec![packet],
+                &pool,
+                &leaders,
+                &cache,
+                &tx,
+                &mut stats,
+                &window,
+                &mut requests,
+            );
+            assert_eq!(stats.sigverify_failed, 0);
+            assert_eq!(stats.nonce_misses, 0);
+            assert_eq!(
+                stats.nonce_mismatches, 1,
+                "only stale-floor admission rejection is counted"
+            );
+            if reanchor {
+                assert!(!requests.contains_key(&nonce));
+                assert_eq!(
+                    insert_repair_message(&window, &rx.try_recv().unwrap()).unwrap(),
+                    InsertResult::Inserted
+                );
+                assert_eq!(
+                    window.repair_version(20, version.version_tag),
+                    Some(version)
+                );
+                assert!(
+                    window.repair_targets(1, 128, 0, &[])[0]
+                        .missing
+                        .contains(&32)
+                );
+            } else {
+                assert!(requests.contains_key(&nonce));
+                assert!(rx.is_empty());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn turbine_off_highest_and_window_responses_complete_three_set_block() {
         use crate::{
             decode::insert_repair_message,

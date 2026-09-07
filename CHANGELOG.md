@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-07 (first-bank canary stall reproduced and fixed locally)
+
+- P1 and D1 passed the full 688-test gate on `83f1c93`. D1 passed fresh mainnet
+  status/bootstrap initialization and self-check, then stalled at the snapshot.
+  Its supported stop published a clean seed-only checkpoint. The temporary spool
+  filter floor could not reset to the snapshot root because `set_root` used
+  `fetch_max`, rejecting nearby repair and completed-window peeks. Restored the
+  handoff reset without weakening the window's monotone actual root. Three
+  production-path regressions and the full 691-test local gate passed. Live fix
+  acceptance is pending. [D1 report](docs/reports/2026-09-07-prelatch-d1-canary.md).
+
 ## 2026-09-07 (integrated pre-latch prerequisites; local gate)
 
 - Integrated exact snapshot block identity and status-cache bootstrap/restart,

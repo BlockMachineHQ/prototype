@@ -5902,6 +5902,216 @@ mod tests {
     }
 
     #[test]
+    fn spool_floor_reanchor_unblocks_bootstrap_execution_and_raw_harvest() {
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        use solana_vote_program::vote_state::TowerSync;
+        let (driver, worker, dir, mut poh) = replay_test_driver_with_accounts(&[], 2);
+        let seed = driver.current_slot();
+        let head = driver.chain_head();
+        let seed_id = driver.current_bank_id();
+        let gap = seed + 14; // D1: 444979936, after thirteen complete children.
+        let last = gap + 8;
+        let window = ShredWindow::open(
+            dir.join("spool-reanchor"),
+            bm_shred::WindowConfig {
+                ram_slots: 2048,
+                ram_bytes: 0,
+            },
+            seed,
+        )
+        .unwrap();
+        let filter = ShredFilterState::new(0);
+        let leader = Keypair::new_from_array([91; 32]);
+        let voter = Pubkey::new_from_array([7; 32]);
+        let signer = Keypair::new_from_array([8; 32]);
+        let mut parent_id = seed_id.block_id;
+        let mut slots = BTreeMap::new();
+        let mut gap_shreds = Vec::new();
+        for slot in seed + 1..=last {
+            let vote = (slot == last).then(|| {
+                Transaction::new_signed_with_payer(
+                    &[solana_vote_program::vote_instruction::tower_sync(
+                        &voter,
+                        &signer.pubkey(),
+                        TowerSync::new_from_slot(last - 1, Hash::new_unique()),
+                    )],
+                    Some(&signer.pubkey()),
+                    &[&signer],
+                    poh,
+                )
+            });
+            let entries = retained_entries(poh, vote);
+            poh = entries.last().unwrap().hash;
+            let (data, _) = Shredder::new(slot, slot - 1, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &leader,
+                    &entries,
+                    true,
+                    parent_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            parent_id = data.last().unwrap().merkle_root().unwrap();
+            if slot == gap {
+                gap_shreds = data;
+                continue;
+            }
+            for shred in data {
+                assert!(shred.verify(&leader.pubkey()));
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            slots.insert(slot, slot - 1);
+        }
+        seed_fork_ancestry_from_spool(&slots, &driver.fork_graph);
+        let fc = Mutex::new(ForkChoice::new_with_catalog(
+            seed,
+            driver.epoch_stake_catalog(),
+        ));
+        let commitment = Mutex::new(CommitmentTracker::new(seed, driver.epoch_stake_catalog()));
+        let bridge = Bridge::new();
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(head.0, head.1, driver.epoch_schedule());
+        let mut tower = crate::shadow::ShadowTower::new(seed);
+        let mut confirmed = crate::confirmed::ConfirmedChain::new();
+        confirmed.frozen.root = Some(head);
+        confirmed.frozen.root_id = Some(seed_id);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let mut harvest = HarvestState {
+            worker: None,
+            harvested: HashSet::new(),
+            in_flight: false,
+            retry_not_before: None,
+        };
+
+        // The saved pre-handoff D1 tip was 444980713. Its 512-slot spool band
+        // already exceeded snapshot 444979922 by 279 slots. Binding that stale
+        // floor rejects even the complete on-disk first child during a peek.
+        filter.set_root(seed + (444_980_713 - 512 - 444_979_922));
+        filter.set_max_slot(seed + 1024);
+        window.set_filter_state(filter.clone());
+        assert_eq!(window.completed_slot_parent(seed + 1), Some(seed));
+        assert!(matches!(
+            window.peek_entries(seed + 1),
+            Err(bm_shred::WindowError::InvalidShred(
+                "parent outside rooted ancestry window"
+            ))
+        ));
+        harvest.run_or_request(seed, &window, &mut slots, &fc, &driver.fork_graph, &bridge);
+        run_speculative_step(
+            &slots,
+            &window,
+            &driver,
+            &pool,
+            &pool,
+            1,
+            &mut forks,
+            &mut shadow,
+            &mut tower,
+            &commitment,
+            &bridge,
+            &mut confirmed,
+        )
+        .unwrap();
+        assert!(harvest.harvested.is_empty());
+        assert!(forks.frozen_hashes_at(seed + 1).is_empty());
+        assert_eq!(fc.lock().unwrap().subtree_stake(seed + 1), 0);
+        assert_eq!(fc.lock().unwrap().heaviest_tip(), gap - 1);
+
+        // The real handoff joins the slider, then reanchors this same filter.
+        // On 83f1c93's fetch_max setter this call leaves the denial unchanged.
+        filter.set_root(seed);
+        window.prune_below(seed).unwrap();
+        publish_repair_selection(&window, &confirmed.frozen, &mut shadow, &commitment);
+        assert_eq!(window.repair_targets(1, 128, 32, &[])[0].slot, gap);
+        harvest.run_or_request(seed, &window, &mut slots, &fc, &driver.fork_graph, &bridge);
+        assert!(harvest.harvested.contains(&last));
+        assert_eq!(fc.lock().unwrap().subtree_stake(last - 1), 11);
+        assert_eq!(
+            fc.lock().unwrap().subtree_stake(seed + 1),
+            0,
+            "missing parent edge still gates the latch"
+        );
+        // The failed first peek advanced the bounded discovery cursor. Let it
+        // revisit that payload; no scheduler reset or guessed parent is needed.
+        for _ in 0..64 {
+            run_speculative_step(
+                &slots,
+                &window,
+                &driver,
+                &pool,
+                &pool,
+                1,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                &commitment,
+                &bridge,
+                &mut confirmed,
+            )
+            .unwrap();
+            if !forks.frozen_hashes_at(seed + 1).is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            forks.frozen_hashes_at(seed + 1).len(),
+            1,
+            "exact bootstrap parent is executable without the latch"
+        );
+        assert_eq!(
+            driver.current_slot(),
+            seed,
+            "retained execution does not advance canonical state"
+        );
+        for shred in gap_shreds {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        harvest.run_or_request(seed, &window, &mut slots, &fc, &driver.fork_graph, &bridge);
+        assert_eq!(fc.lock().unwrap().subtree_stake(seed + 1), 11);
+        assert_eq!(fc.lock().unwrap().confirmed_child(seed), Some(seed + 1));
+        let mut oracle = initialize_oracle(&driver, None).unwrap();
+        let mut stats = FeedStats::new(seed, never());
+        let mut dag = DagState { worker: None };
+        replay_ready_slots(
+            &mut slots,
+            &window,
+            &driver,
+            &filter,
+            &pool,
+            &pool,
+            1,
+            &mut stats,
+            &mut oracle,
+            &fc,
+            &commitment,
+            &mut harvest,
+            &mut dag,
+            &mut forks,
+            &mut shadow,
+            &mut tower,
+            &mut confirmed,
+            &bridge,
+            &AtomicBool::new(false),
+            &AtomicU64::new(last),
+        )
+        .unwrap();
+        assert_eq!(stats.slots_replayed, 4);
+        assert_eq!(driver.current_slot(), seed + 4);
+        assert_eq!(
+            driver.applied_root(),
+            seed,
+            "neither the repair gap nor raw votes invent a root"
+        );
+        drop((forks, confirmed, driver));
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn retained_discovery_finds_spool_sibling_with_a_different_available_parent() {
         let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
         let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();

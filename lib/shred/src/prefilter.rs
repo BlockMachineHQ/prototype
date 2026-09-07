@@ -134,8 +134,10 @@ pub(crate) fn validate_shred(
     Ok(shred)
 }
 
-/// Shared rooted admission context. Root means the actual root, not a selected
-/// or executed frontier. Rules retain the shipped superset until published.
+/// Shared admission context. During spool, the lower bound follows the live tip;
+/// after the slider is joined, handoff replaces it with the actual snapshot root.
+/// Replay then publishes real roots, not selected/executed frontiers. Rules retain
+/// the shipped superset until published.
 #[derive(Clone)]
 pub struct ShredFilterState {
     inner: Arc<ShredFilterInner>,
@@ -161,7 +163,11 @@ impl ShredFilterState {
     }
 
     pub fn set_root(&self, slot: Slot) {
-        self.inner.root.fetch_max(slot, Ordering::Relaxed);
+        // The spool's temporary tip-band floor can exceed the snapshot root.
+        // fetch_max here prevents handoff from admitting near-snapshot repair and
+        // even peeking already-complete spool blocks. The window independently
+        // enforces its monotone real root through validate_at_root's minimum.
+        self.inner.root.store(slot, Ordering::Relaxed);
     }
 
     pub fn set_admission_rules(&self, first_slot: Slot, rules: ShredAdmissionRules) {
@@ -295,7 +301,14 @@ fn run(
             }
             m_receive_dropped
                 .absolute(recv_stats.num_packets_dropped.load(Ordering::Relaxed) as u64);
-            tracing::info!(live_tip_slot = max_seen_slot, "shred prefilter window");
+            let (root, max_slot, shred_version) = state.snapshot();
+            tracing::info!(
+                admission_root = root,
+                max_slot,
+                shred_version,
+                live_tip_slot = max_seen_slot,
+                "shred prefilter window"
+            );
             last_log = Instant::now();
         }
 

@@ -59,6 +59,25 @@ S6 capture; source visibility and common-window barriers remain open. The
 identity, evidence and limits. A1's dated baseline below has not been rotated by
 this session. No S6, S7, or S8 pass is claimed.
 
+Candidate `83f1c93` passed the full 688-test Linux gate on both P1 and D1.
+D1's fresh mainnet extraction/status initialization and self-check passed at
+`444979922`, but its first-bank replay stalled. The supported stop clean-closed
+that seed-only checkpoint. Diagnosis reproduced the spool admission floor being
+held above the snapshot root by `fetch_max`; resetting the filter after the
+slider joins restores harvest/repair/retained reads, while the window's true
+root remains monotone. The fix passed the full local gate (691 tests).
+[D1 evidence](docs/reports/2026-09-07-prelatch-d1-canary.md).
+
+For the narrow fix diagnostic, the session explicitly selects D1's complete
+clean seed checkpoint in
+`/home/bm/.blockmachine/canary-prelatch-83f1c93-d1/ledger`, slot `444979922`,
+state SHA-256 `d99a1ec1df4cb778964301f1a7f19a66617a94cedaeb0568655c515d965a020c`,
+for one reopen on the next gate-green filter-only fix candidate. Its checkpoint
+formats/pins are unchanged; recheck the recorded clean state and exact identity
+before opening. This is not general cross-revision reuse or permission to reopen
+a future failed leg. A new fatal terminates that diagnostic. A1 rotation remains
+held until the startup fix demonstrates actual replay progress.
+
 ### Active host handoff (2026-09-06 22:00Z)
 
 **A1 is running `cb2a9e5`** in tmux `bm-a1-soak-cb2a9e5`, pid `1840105`,

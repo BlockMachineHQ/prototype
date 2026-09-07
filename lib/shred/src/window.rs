@@ -6103,6 +6103,140 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_handoff_reanchors_spool_filter_and_repairs_bridging_block() {
+        use crate::{
+            fork_choice::ForkChoice,
+            prefilter::{ShredAdmissionRules, ShredFilterState},
+        };
+        const SEED: Slot = 444_979_922;
+        const GAP: Slot = 444_979_936;
+        const LAST: Slot = GAP + 8;
+        // Saved 05:01:42 gossip tip, with the canary's actual 512-slot spool band.
+        const SPOOL_FLOOR: Slot = 444_980_713 - 512;
+        for partial in [false, true] {
+            let dir = temp_dir();
+            let window = ShredWindow::open(&dir, ram_only(2048), 444_977_522).unwrap();
+            let filter = ShredFilterState::new(50_093);
+            filter.set_root(SEED - 512);
+            let leader = Keypair::new();
+            let mut chain = BTreeMap::new();
+            let mut parent_id = Hash::new_unique(); // Fixture snapshot block ID.
+            let mut poh = Hash::new_unique();
+            let mut fc = ForkChoice::new(SEED, HashMap::from([(leader.pubkey(), 100)]), 100);
+            for slot in SEED + 1..=LAST {
+                let shredder = Shredder::new(slot, slot - 1, 0, 50_093).unwrap();
+                let sets = if slot == GAP { 3 } else { 1 };
+                let mut data = Vec::new();
+                let mut entries = Vec::new();
+                let mut chained = parent_id;
+                for set in 0..sets {
+                    let entry = Entry::new(&poh, 1, Vec::new());
+                    poh = entry.hash;
+                    let (batch, _) = shredder.entries_to_merkle_shreds_for_tests(
+                        &leader,
+                        std::slice::from_ref(&entry),
+                        set + 1 == sets,
+                        chained,
+                        data.len() as u32,
+                        data.len() as u32,
+                        &ReedSolomonCache::default(),
+                        &mut ProcessShredsStats::default(),
+                    );
+                    chained = batch.last().unwrap().merkle_root().unwrap();
+                    data.extend(batch);
+                    entries.push(entry);
+                }
+                for s in data
+                    .iter()
+                    .filter(|s| slot != GAP || partial && s.index() < 32)
+                {
+                    assert!(s.verify(&leader.pubkey()));
+                    filter.validate(s.payload()).unwrap();
+                    if let InsertResult::Completed(c) = window.insert_payload(s.payload()).unwrap()
+                    {
+                        fc.insert(c.slot, c.parent_slot);
+                    }
+                }
+                chain.insert(slot, (data, entries, parent_id));
+                parent_id = chained;
+            }
+            fc.add_vote(leader.pubkey(), LAST);
+            assert_eq!(fc.heaviest_tip(), GAP - 1);
+            assert_eq!(fc.subtree_stake(SEED + 1), 0);
+
+            // main.rs retires/joins the slider before resetting this SAME filter;
+            // feed then binds it to the authoritative snapshot-rooted window.
+            filter.set_root(SPOOL_FLOOR);
+            filter.set_root(SEED);
+            filter.set_admission_rules(
+                0,
+                ShredAdmissionRules {
+                    max_data_shreds: 28_672,
+                    max_code_shreds: 28_672,
+                    discard_unexpected_data_complete: true,
+                },
+            );
+            window.prune_below(SEED).unwrap();
+            window.set_filter_state(filter.clone());
+            window.set_repair_selection(RepairSelection {
+                root: SEED,
+                confirmed_chain: vec![SEED],
+                ..Default::default()
+            });
+            let target = window.repair_targets(1, 128, 32, &[]).pop().unwrap();
+            assert_eq!(
+                target.slot, GAP,
+                "empty HSF selection must retain gap/probe targeting"
+            );
+            assert_eq!(target.version.is_some(), partial);
+            let gap = &chain[&GAP].0;
+            assert!(
+                window.repair_response_matches(gap[95].payload(), target.version),
+                "snapshot-valid Highest reply rejected after spool handoff: partial={partial}"
+            );
+            assert_eq!(
+                window.peek_entries(SEED + 1).unwrap().unwrap(),
+                chain[&(SEED + 1)].1
+            );
+            window
+                .insert_repair_response(gap[95].payload(), target.version)
+                .unwrap();
+            for _ in 0..4 {
+                if window.completed_slot_parent(GAP).is_some() {
+                    break;
+                }
+                let target = window.repair_targets(1, 128, 32, &[]).remove(0);
+                assert_eq!(target.slot, GAP);
+                for index in target.missing {
+                    window
+                        .insert_repair_response(gap[index as usize].payload(), target.version)
+                        .unwrap();
+                }
+            }
+            let (identity, entries) = window
+                .peek_slot_version(GAP, gap[0].merkle_root().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(identity.parent_block_id, chain[&GAP].2);
+            assert_eq!(entries, chain[&GAP].1);
+            fc.insert(identity.slot, identity.parent_slot);
+            assert_eq!(fc.subtree_stake(SEED + 1), 100);
+            assert_eq!(fc.confirmed_child(SEED), Some(SEED + 1));
+
+            // Filter-context replacement must NOT roll back the real window root.
+            window.prune_below(GAP).unwrap();
+            filter.set_root(SEED);
+            assert!(!window.repair_response_matches(gap[95].payload(), target.version));
+            assert!(
+                filter
+                    .validate_at_root(chain[&GAP].0[0].payload(), GAP)
+                    .is_err()
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn repair_targets_skip_confirmed_gaps_and_probe_above_tip() {
         let dir = temp_dir();
         // Root 100; the confirmed chain has stepped 100 → 105 (101-104 skipped).
