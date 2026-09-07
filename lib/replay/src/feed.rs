@@ -1976,6 +1976,7 @@ struct SpeculativeWork {
     parent: Arc<crate::driver::FrozenBank>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_speculative_work(
     slots: &BTreeMap<Slot, Slot>,
     window: &ShredWindow,
