@@ -1,5 +1,25 @@
 # bm — changelog
 
+## 2026-09-08 (first cutover canary: authority live, capacity fail-closed)
+
+- P1 passed the full 693-test gate on `8357d8c` and ran the first live
+  cutover canary (operator-launched, default paths, no capture). Observer
+  authority was acquired, retained execution ran with HSF-consistent
+  selection, exact-hash >2/3 confirmations published, and 151 slots were
+  writer-rooted with 152/152 oracle matches and zero mismatch. The leg then
+  halted typed-fail-closed on the 8-GiB retained-account budget — the
+  pre-cutover near-cap fatal at `feed.rs:2080` that must become high-water
+  deferral now that retained execution is the only engine. P1 retained-only
+  throughput measured 1.55 slots/s vs 2.9 tip. Failed store and logs removed
+  after evidence extraction.
+  [Canary report](docs/reports/2026-09-08-s7-cutover-p1-first-canary.md).
+- Hosts rotated for the night session: the A1 `8ac2764` leg was ended by the
+  operator and A1 is idle on the branch with `~/.blockmachine` removed (the
+  soak host); D1 reactivated on the branch (superseding its
+  historical-evidence-only status), its superseded `headroom-5d03552-d1` root
+  removed after evidence check; P1 idle with an empty `~/.blockmachine`;
+  sahil unchanged. STATUS owns the five-phase night plan.
+
 ## 2026-09-08 (S7 one-shot latch removal; observer authority is production)
 
 - Landed the big-bang cutover on branch `v0.1-observer-cutover` (base

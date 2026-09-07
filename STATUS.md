@@ -6,34 +6,78 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-08 (S7 one-shot latch removal landed locally on `v0.1-observer-cutover`).
+**Last updated:** 2026-09-08 (night handoff: cutover live-validated once, capacity fail-closed; night session selected).
 
 ## Current state
 
-### Latest handoff (2026-09-08)
+### Latest handoff (2026-09-08 night — night-agent instructions)
 
 The operator selected a big-bang cutover branch — remove the 52% latch, land
 the remaining S7 coordinator wiring, fix forward on failures — explicitly
 waiving the divergence-window and S6-capture prerequisites for this branch
-only. `v0.1-observer-cutover` (base `5d03552`) landed: the feed acquires
-`ObserverRootWriter` before replay, all execution is retained, roots apply
-through the writer at supermajority-root cadence with exact ancestry, and
-shutdown drains the served confirmed obligation. The latch, raw vote harvest,
-`ConfirmedGate`/`Committed`, listener/repair fork-choice plumbing, gate
-metrics and dashboard panels are deleted. Full local gate: **693 tests** plus
-all checks and release build. No host has run this revision; the next selected
-step is a P1 gate and fresh canary. [Cutover
-report](docs/reports/2026-09-08-s7-cutover-latch-removal.md). S6 independent
-capture, oracle coverage, STRAND payer/rent attribution, and S8 48-hour
-acceptance remain open; the cutover is an architecture change, not
-independent-reference parity.
+only. `v0.1-observer-cutover @ 8357d8c` (base `5d03552`) is landed and
+pushed: the feed acquires `ObserverRootWriter` before replay, all execution
+is retained, roots apply through the writer at supermajority-root cadence
+with exact ancestry, and shutdown drains the served confirmed obligation.
+The latch, raw vote harvest, `ConfirmedGate`/`Committed`, listener/repair
+fork-choice plumbing, gate metrics and dashboard panels are deleted.
+[Cutover report](docs/reports/2026-09-08-s7-cutover-latch-removal.md).
 
-The D1 `5d03552` headroom canary (separate lane, untracked report in its
-worktree) was still downloading its fresh snapshot at last observation; its
-lane owns that validation and its checkout. A1's `8ac2764` leg and P1 idle
-state are unchanged below.
+**P1 gated the exact tree (full 693-test gate) and ran the first live
+cutover canary.** Every new mechanism worked: authority acquired, retained
+execution with HSF-consistent selection, exact-hash >2/3 confirmations, and
+**152/152 bank hashes reconciled with 151 slots writer-rooted, zero
+mismatch**. It then halted typed-fail-closed on `retained account budget
+exceeded` (8 GiB cap) — the pre-cutover near-cap fatal at
+`lib/replay/src/feed.rs:2080`, which must become high-water deferral now that
+retained execution is the only engine and root application drains the
+budget. P1-class throughput (1.55 slots/s vs 2.9 tip) cannot close a large
+catch-up gap. [Canary report](docs/reports/2026-09-08-s7-cutover-p1-first-canary.md).
+The failed store and logs were removed after evidence extraction.
 
-### Latest handoff (2026-09-07 17:50Z)
+**Host state (all verified 2026-09-08T22:15Z):** P1 idle on the branch,
+empty `~/.blockmachine` (914 GiB free). A1's `8ac2764` leg was ended by the
+operator; A1 is idle on the branch with `~/.blockmachine` removed (1.8 TiB
+free) — the sustained-soak host for this line. D1 was reactivated by the
+operator (checkout to this branch; `~/.blockmachine` reduced to empty after
+the superseded `headroom-5d03552-d1` root was removed; 944 GiB free) — this
+supersedes D1's historical-evidence-only status for this line. Sahil
+continues unchanged: healthy pinned reference, near tip, non-strict journal,
+not an S6 source.
+
+**Night session plan (in order):**
+
+1. **Fix + regressions (local)**: replace the near-cap fatal in
+   `run_speculative_step` with high-water deferral (stop selecting retained
+   work near the cap while roots/retirement drain; resume automatically);
+   keep a typed fatal only for a sustained true wedge (at cap, no pending
+   root evidence, no retirement progress). Settle charge release: shrunken-
+   budget repro in the production coordinator test asserting `retained_bytes`
+   falls after `apply_root` + retire; fix the release path if it ratchets.
+   Verify the payload-sized per-slot reservation (observer.rs:312) matches
+   the actual retained footprint. Full `make gate` before any host work.
+2. **P1 gate + fresh canary** with bank-capture and driver/observer debug
+   logging; pass = near-tip hold with a bounded retained-bytes sawtooth
+   (roots must drain it). Catch-up closure is not expected on 12 vCPU.
+3. **A1 fresh soak** with capture: the real throughput validation. Targets:
+   zero mismatch, applied root tracking, bounded retained bytes, no OOM or
+   prefetch fault. A healthy soak may remain running into handoff.
+4. **D1 writer-checkpoint cycle**: supported clean stop → writer checkpoint
+   → reopen the same store → at least 128 new exact matches → clean stop.
+5. **Records**: update STATUS/CHANGELOG and a dated report with results.
+
+Stop conditions: any typed fatal → preserve quarantine + logs, the store
+stays closed, fix forward (operator standing call); clean-only reuse;
+`make stop` only from the unchanged checkout; no signal escalation.
+STRAND remains blocker 1. Open operator decision recorded inline: the
+retained cap may be made env-tunable (`BM_MAX_RETAINED_BYTES`, default
+unchanged) for the diagnosis/ops surface.
+
+S6 independent capture, oracle coverage, STRAND payer/rent attribution, and
+S8 48-hour acceptance remain open; the cutover is an architecture change,
+not independent-reference parity.
+
+### Host handoff (2026-09-07 17:50Z — superseded by the night handoff above)
 
 P1's `dd409f6` fresh canary passed its 730-test gate, real snapshot/status
 initialization and self-check, then failed after 887 exact matches with required
@@ -83,12 +127,15 @@ reclaimed 119.94 GB; the actual selected full/incremental pair and journal remai
 preserved. [Reference evidence](docs/reports/2026-09-07-pinned-observer-night.md).
 
 **S7 has been executed under the 2026-09-08 override; S6/S8 remain open:**
-the authority switch is landed code on `v0.1-observer-cutover` (local gate
-only, no runtime acceptance). Complete independent source-transition capture
-and common input/window provenance are unproved; oracle coverage and the
-historical payer/rent discrepancy remain open. The bounded saturated-state
-tests prove typed terminal behavior, not recovery through every indefinite
-stall. S8's 48-hour post-cutover acceptance has not begun.
+the authority switch is landed code on `v0.1-observer-cutover`, live-exercised
+once on P1 (authority, retained execution, confirmations and writer rooting
+all worked; see the canary report) but without runtime acceptance — the first
+leg halted on the retained-capacity policy defect now owned by the night
+session. Complete independent source-transition capture and common
+input/window provenance are unproved; oracle coverage and the historical
+payer/rent discrepancy remain open. The bounded saturated-state tests prove
+typed terminal behavior, not recovery through every indefinite stall. S8's
+48-hour post-cutover acceptance has not begun.
 
 ### Unattended pre-latch session (2026-09-07)
 
@@ -273,7 +320,7 @@ identity, environment, commands, samples, and stop instructions; the
 | Branch | Role | State |
 |---|---|---|
 | `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
-| `v0.1-observer-cutover` | Active cutover line (2026-09-08) | Branched from `v0.1-spec-replay @ 5d03552` under the operator's big-bang decision. The 52% latch is removed; the observer root writer is the only production store authority (retained-only execution, writer-rooted durability, obligation-draining shutdown). Local gate green (693 tests); no host run yet. [Cutover report](docs/reports/2026-09-08-s7-cutover-latch-removal.md). |
+| `v0.1-observer-cutover` | Active cutover line (2026-09-08) | Branched from `v0.1-spec-replay @ 5d03552` under the operator's big-bang decision. The 52% latch is removed; the observer root writer is the only production store authority (retained-only execution, writer-rooted durability, obligation-draining shutdown). Gates green locally and on P1 (693 tests); the first live canary validated the mechanics and exposed the retained-capacity policy defect (night session owns the fix). [Cutover report](docs/reports/2026-09-08-s7-cutover-latch-removal.md), [first canary](docs/reports/2026-09-08-s7-cutover-p1-first-canary.md). |
 | `v0.1-spec-replay` | Superseded active line (now `v0.1-observer-cutover`) | Extends the fanout implementation at `28e1532`. Phase 0 tooling and the Phase 1 block-identity core landed 2026-09-01 (`4900277`…`c97debd`); the blocker-4 feed-completion fix landed and was accepted on the P1 canary 2026-09-02 (`db3ae38`); cluster commitment parity (`df8a7c4`..`4b7e536`) validated; SIMD-0392 (`21f4570`) crossed live on P1; the oracle layout is version-bumped to v3 at `6b4e5dd`. **Session 6 (2026-09-03, [report](docs/reports/2026-09-03-phase2-slices-and-ancestry-wedge.md)):** the **A1 `1fcef18` Phase-1 soak completed its acceptance window** — 3h24m continuously at tip, 140,864 matched, zero mismatch/drop, clean stop + checkpoint (22:04Z→01:28Z). Five Phase-2/3-prep commits landed gate-green: `9f61f8a` (window multi-take + head-sharing versions: chained-root-verified head assembly, per-version routing, `take_slot_version`), `a8f878c` (exact `ForkAncestry` replacing `SingleForkGraph`), `9e9dc32` (observer-bank groundwork: `SpeculativeScratch` CoW view + live `ObserverForks` registry), `1c7db41` (per-slot block-cost admission from the pinned cost-model crate, evidence mode), `6b8384e` (Tower processing-selection leaves vendored). `a8f878c` shipped a regression: the exact-ancestry edges missed the spool seed and the heal path, so programs deployed inside a resume spool wedged `assign_program` forever — **both the P1 canary and the A1 soak (on `6b8384e`) wedged mid-slot and their SIGINT stops timed out; the wedged processes (P1 pid 1789977, A1 pid 727305) await operator clearing and the stores are dirty at their frontiers (next legs must `--fresh-snapshot`)**; the fix landed at `2ae1b4d` and was then live-validated after the operator cleared both processes and relaunched fresh: each host ran the exact repro shape (fresh snapshot → large spool seed → catch-up through the former wedge region) with ZERO `assign_program` errors, at tip (A1 lag 3 / P1 lag 0), ~7.6-7.8k matched each, zero mismatch/drop. Both hosts now soak `2ae1b4d`. Branch head `2ae1b4d`. **Session 7 (2026-09-03, [report](docs/reports/2026-09-03-phase2-speculative-execution.md))**: the **Phase 2 speculative-execution core landed** — canonical replay over a private CoW scratch promoted to the overlay only after oracle reconciliation (`16f1c2f`), speculative sibling execution over `ObserverForks` with exact snapshot/restore, dead-bank taxonomy, and frozen-hash evidence (`ce6960c`), actual-cost admission with the drop-vs-halt split plus enforced delta-union and branch-depth retention (`e2743f4`), the program-cache reroot at commit (`870a459`), and scratch net-delta deletes + observer/speculative metric catalogs (`b121f9e`). A1 soaks the full stack at tip (checkpoint-resume after its clean 8.5h `2ae1b4d` stop; 99k+ matched, zero mismatch/drop, zero ERROR lines); P1 canaried the scratch core fresh-snapshot (93.5k+ matched, zero mismatch) and rotates to the stack head once its catch-up completes (rotation-order deviation recorded: the speculation path only activates at tip). Close-out: **three incidents recorded** — (1) a NEW resume-leg oracle starvation regression (every checkpoint-resumed leg on tonight's code starves the oracle after a short restored-tally tail; fresh legs reconcile ~100%; no resume rotations until fixed), (2) blocker 3 reproduced deterministically at slot 443969459 on two hosts (both stores terminal, artifacts preserved), (3) A1 tmpfs exhaustion from leaked test stores + a stale 22 GB incident log (cleaned; sweep fix `ebf4c41`). Overnight: A1 soaks `ce6960c` fresh at tip; P1 canaries the line head `ebf4c41` fresh (launched past the fatal slot). Phase 3 groundwork also landed: the shadow HSF selector (`b8ac28c`, evidence-only) and per-era `CostTrackerLimits` (`540a7f1`). **2026-09-03/04 overnight outcome:** both legs halted at the SAME slot `444008486` (A1 after 3h03m at tip, P1 mid-catch-up) — the 3rd/4th deterministic blocker-3 reproductions; the fresh A1 leg also STARVED the oracle (~3h onset, pending 6,903), killing the resume-only theory; both stores terminal, both hosts down; twin artifacts + full findings in the [2026-09-04 report](docs/reports/2026-09-04-alt-view-hole-findings.md). Operator 2026-09-04: blocker-3/view-hole investigation DEFERRED; completing speculative replay is the active line; all hosts authorized (soaks and resumes, resumes evidence-degraded until the starvation fix). **Session 8 continuation ([report](docs/reports/2026-09-04-spec-replay-selection-stack.md)):** the Phase-3 shadow selection stack landed (`8845ff4` + two live-regression fixes `a0bc17a`/`a955412`) — sibling-fed shadow HSF, the ShadowTower votable filter, topology-aware eviction. A1 soaks the completed stack at tip with `shadow_processed_slot` leading the latch frontier (~31 slots) and zero mismatch; P1 down pending faster snapshot peers. |
 
 The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
