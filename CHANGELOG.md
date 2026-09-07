@@ -1,5 +1,24 @@
 # bm — changelog
 
+## 2026-09-07 (observer root writer and duplicate lifecycle prepared)
+
+- Prepared an explicitly inactive observer-root writer using the existing sole
+  flush worker. Tests persist a winning sibling's actual deltas, restore exact
+  root/epoch/reward/status state, preserve old pins, exclude canonical writes,
+  and poison confirmed/root contradictions and concrete oracle mismatches before
+  mutation. Malformed proposals and unresolved future evidence are distinct from
+  authenticated contradictions. The canonical latch remains active.
+- Completed separate duplicate-52% and bank-local duplicate evidence, actual
+  loser/status/progress removal, slot-keyed processed replacement/fallback,
+  unknown-winner wire repair and real-SVM hash verification. Added multi-height,
+  ambiguous-vote restoration, shared rejected-prefix, and saturation regressions.
+  Full local `make gate`: **730 tests**, all checks and release build passed.
+  [Preparation evidence](docs/reports/2026-09-07-observer-root-preparation.md).
+- A1's `8ac2764` clean reopen closed lag and passed a 20-minute near-tip diagnostic;
+  ready-step retained wall share fell 36.12% to 16.10%. Later lag and oracle
+  age-outs keep sustained acceptance open. Sahil remains healthy after the exact
+  unused-archive retirement; its journal still does not satisfy S6.
+
 ## 2026-09-07 (A1 advancing; redundant replay cadence bounded)
 
 - `b331899` passed the P1/A1 full gates and fresh A1 replay surpassed the prior

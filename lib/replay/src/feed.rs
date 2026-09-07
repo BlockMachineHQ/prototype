@@ -560,6 +560,10 @@ pub fn forward_prefilter_max(tip: Slot, frontier: Slot) -> Slot {
 
 #[derive(Debug, Error)]
 enum ReplayFeedError {
+    #[error(transparent)]
+    FrozenCapacity(#[from] crate::frozen_banks::FrozenCapacity),
+    #[error(transparent)]
+    BankEvidence(#[from] crate::frozen_banks::evidence::EvidenceError),
     #[error("bank-state integration: {0}")]
     BankState(String),
     #[error("retained bank invariant: {0}")]
@@ -1057,6 +1061,14 @@ fn run(
         .pin_current_bank()
         .expect("validated bootstrap frozen bank");
     confirmed_chain.frozen.root_id = Some(bootstrap.id);
+    confirmed_chain
+        .frozen
+        .evidence
+        .seed(
+            crate::frozen_banks::evidence::BankIdentity::of(&bootstrap),
+            &driver.store,
+        )
+        .expect("bootstrap bank evidence");
     commitment
         .lock()
         .unwrap()
@@ -1213,7 +1225,20 @@ fn run(
             fatal_halt(&exit, &fatal, fatal_reason(&error));
             return FeedExit::Fatal;
         }
-        publish_repair_selection(&window, &confirmed_chain.frozen, &mut shadow, &commitment);
+        if let Err(error) = publish_repair_selection(
+            &window,
+            &mut confirmed_chain.frozen,
+            &mut shadow,
+            &commitment,
+            driver,
+            &mut observer_forks,
+        )
+        .and_then(|()| publish_processed_bank(&bridge, &confirmed_chain.frozen, &shadow_tower))
+        {
+            tracing::error!(%error, "duplicate adjudication failed");
+            fatal_halt(&exit, &fatal, fatal_reason(&error));
+            return FeedExit::Fatal;
+        }
         let harvest_results = harvest.results();
         enum FeedEvent {
             Complete(Result<SlotComplete, crossbeam_channel::RecvError>),
@@ -1234,13 +1259,23 @@ fn run(
             // gossip-never-weights-HSF rule.
             FeedEvent::ShadowVotes(Ok(batch)) => {
                 ingest_shadow_votes(batch, driver, &mut confirmed_chain.frozen, &mut shadow);
-                if let Err(error) = select_processed_bank(
-                    &bridge,
-                    &confirmed_chain.frozen,
-                    &shadow,
-                    &mut shadow_tower,
+                if let Err(error) = publish_repair_selection(
+                    &window,
+                    &mut confirmed_chain.frozen,
+                    &mut shadow,
                     &commitment,
-                ) {
+                    driver,
+                    &mut observer_forks,
+                )
+                .and_then(|()| {
+                    select_processed_bank(
+                        &bridge,
+                        &confirmed_chain.frozen,
+                        &shadow,
+                        &mut shadow_tower,
+                        &commitment,
+                    )
+                }) {
                     tracing::error!(%error, "gossip-driven bank selection failed");
                     fatal_halt(&exit, &fatal, fatal_reason(&error));
                     return FeedExit::Fatal;
@@ -1856,6 +1891,8 @@ fn handle_completion_disconnect(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>)
 /// Stable, low-cardinality `bm_fatal{reason=…}` label for a feed error.
 fn fatal_reason(error: &ReplayFeedError) -> &'static str {
     match error {
+        ReplayFeedError::FrozenCapacity(_) => "retained_capacity_stalled",
+        ReplayFeedError::BankEvidence(_) => "bank_evidence",
         ReplayFeedError::BankState(_) => "bank_state_integration",
         ReplayFeedError::RetainedInvariant(_) => "retained_bank_invariant",
         ReplayFeedError::BankHashMismatch { .. } => "bank_hash_mismatch",
@@ -2053,7 +2090,15 @@ fn drain_roots(
         if let Some(work) = &mut work {
             retire_rooted_execution(driver, work.forks, &mut confirmed_chain.frozen)?;
             maintain_window_root(work.window, work.filter, driver, &confirmed_chain.frozen)?;
-            publish_repair_selection(work.window, &confirmed_chain.frozen, shadow, commitment);
+            publish_repair_selection(
+                work.window,
+                &mut confirmed_chain.frozen,
+                shadow,
+                commitment,
+                driver,
+                work.forks,
+            )?;
+            publish_processed_bank(bridge, &confirmed_chain.frozen, shadow_tower)?;
         }
         if driver.applied_root() >= driver.current_slot() {
             let unsealed_slots = driver.store.unsealed_slots();
@@ -2363,6 +2408,29 @@ fn publish_confirmed_bank(
     Ok(())
 }
 
+fn publish_processed_bank(
+    bridge: &Bridge,
+    frozen: &crate::frozen_banks::FrozenBanks,
+    tower: &crate::shadow::ShadowTower,
+) -> Result<(), ReplayFeedError> {
+    // rpc.rs:362-395 resolves the commitment-cache SLOT through current
+    // BankForks, falling back to root after a dump. No new vote or root aggregation.
+    let Some(root) = frozen.root else {
+        return Ok(());
+    };
+    if bridge.pin_bank(bm_bridge::Commitment::Processed).is_err() {
+        return Ok(());
+    }
+    let served = frozen.at_slot(tower.processed_slot()).unwrap_or(root);
+    publish_selected_bank(
+        bridge,
+        frozen,
+        bm_bridge::Commitment::Processed,
+        served,
+        None,
+    )
+}
+
 /// Pinned replay_stage: select_vote_and_reset_forks -> record_bank_vote ->
 /// update_commitment_cache. Never aggregate from an unselected freeze or from
 /// the canonical workspace restored after a retained execution.
@@ -2374,7 +2442,7 @@ fn select_processed_bank(
     commitment: &Mutex<CommitmentTracker>,
 ) -> Result<(), ReplayFeedError> {
     let Some(selected) = tower.select(shadow) else {
-        return Ok(());
+        return publish_processed_bank(bridge, frozen, tower);
     };
     let root = frozen.root.ok_or(ReplayFeedError::RetainedInvariant(
         "selected bank has no real root",
@@ -2534,6 +2602,26 @@ fn apply_cluster_roots(
         .ok_or(ReplayFeedError::RetainedInvariant(
             "root lacks frozen driver state",
         ))?;
+    let proof = frozen
+        .evidence
+        .root_projection(
+            crate::frozen_banks::evidence::BankIdentity::of(state),
+            frozen
+                .identity(source)
+                .ok_or(ReplayFeedError::RetainedInvariant(
+                    "root source identity missing",
+                ))?,
+            &driver.store,
+        )
+        .inspect_err(|error| {
+            if let crate::frozen_banks::evidence::EvidenceError::Mismatch { bank, attested } = error
+            {
+                record_store_mismatch(driver, bank.slot, bank.bank_hash, *attested);
+            }
+        })?;
+    proof.verify_root(state)?;
+    tracing::debug!(root = ?proof.root(), evidence_tip = ?proof.evidence_tip(), banks = proof.banks().len(),
+        "verified selected-lineage replay oracle proof");
     driver
         .advance_status_root(state)
         .map_err(ReplayFeedError::BankState)?;
@@ -2590,7 +2678,7 @@ fn apply_cluster_roots(
     {
         publish_selected_bank(bridge, frozen, bm_bridge::Commitment::Processed, key, None)?;
     }
-    confirmed_chain.frozen.retire(key);
+    confirmed_chain.frozen.retire(key)?;
     confirmed_chain.retire_below(target);
     tracker.note_applied_root(target);
     Ok(())
@@ -2751,7 +2839,22 @@ fn replay_ready_slots(
         )?;
         retire_rooted_execution(driver, observer_forks, &mut confirmed_chain.frozen)?;
         maintain_window_root(window, filter, driver, &confirmed_chain.frozen)?;
-        publish_repair_selection(window, &confirmed_chain.frozen, shadow, commitment);
+        publish_repair_selection(
+            window,
+            &mut confirmed_chain.frozen,
+            shadow,
+            commitment,
+            driver,
+            observer_forks,
+        )?;
+        // A slot-keyed legacy latch may still remember a dumped version. Do not
+        // turn that stale completion into a canonical take of removed bytes.
+        // A new completed replacement will repopulate the hint normally.
+        for &(slot, _) in confirmed_chain.frozen.rejected_versions.keys() {
+            if slots.contains_key(&slot) && window.completed_versions(slot).is_empty() {
+                slots.remove(&slot);
+            }
+        }
         select_processed_bank(
             bridge,
             &confirmed_chain.frozen,
@@ -2764,8 +2867,25 @@ fn replay_ready_slots(
         // protected canonical writes. The overlay enforces the hard byte cap.
         if driver.store.unsealed_slots() >= crate::observer::MAX_BRANCH_DEPTH
             || driver.store.retained_bytes() >= crate::overlay::MAX_RETAINED_BYTES * 3 / 4
-            || confirmed_chain.frozen.banks.len() >= crate::observer::MAX_OBSERVER_BANKS - 1
+            || confirmed_chain.frozen.admission_full()
         {
+            // Selection above may have just produced fresh bank-state roots.
+            // Apply them before declaring protected capacity unrecoverable.
+            apply_cluster_roots(
+                driver,
+                bridge,
+                commitment,
+                confirmed_chain,
+                shadow,
+                shadow_tower,
+            )?;
+            retire_rooted_execution(driver, observer_forks, &mut confirmed_chain.frozen)?;
+            if driver.store.unsealed_slots() < crate::observer::MAX_BRANCH_DEPTH
+                && driver.store.retained_bytes() < crate::overlay::MAX_RETAINED_BYTES * 3 / 4
+                && !confirmed_chain.frozen.admission_full()
+            {
+                continue;
+            }
             if stats.last_log.elapsed() >= LOG_CADENCE {
                 tracing::warn!(
                     frontier = parent,
@@ -2857,10 +2977,51 @@ fn replay_ready_slots(
         };
 
         let take_slot_start = Instant::now();
+        let duplicate_hash = confirmed_chain
+            .frozen
+            .at_slot(slot)
+            .filter(|key| shadow.hsf().is_duplicate_confirmed(key) == Some(true))
+            .map(|key| key.1)
+            .or_else(|| commitment.lock().unwrap().duplicate_hash(slot));
+        let versions = window.completed_versions(slot);
+        let winner_tag = duplicate_hash
+            .and_then(|hash| confirmed_chain.frozen.banks.get(&(slot, hash)))
+            .and_then(|bank| bank.execution.as_ref())
+            .map(|bank| bank.metadata.version_tag);
+        let known_loser = confirmed_chain
+            .frozen
+            .rejected_versions
+            .keys()
+            .any(|key| key.0 == slot)
+            || confirmed_chain
+                .frozen
+                .banks
+                .keys()
+                .any(|key| key.0 == slot && shadow.hsf().is_candidate(key) == Some(false));
+        if duplicate_hash.is_some() && winner_tag.is_none() && (versions.len() > 1 || known_loser) {
+            // Resolve genuinely competing versions without turning every normal
+            // 52% crossing into extra speculation. Preserve the one-in-16 budget.
+            run_speculative_step(
+                slots,
+                window,
+                driver,
+                pool,
+                exec_pool,
+                exec_threads,
+                observer_forks,
+                shadow,
+                shadow_tower,
+                commitment,
+                bridge,
+                confirmed_chain,
+            )?;
+            return Ok(FeedControl::Continue);
+        }
+        let selected_tag = winner_tag.or_else(|| versions.first().copied());
         // completed_versions lists the canonical take's primary first. This is
         // payload ownership, NOT parent resolution. Without validated metadata we
         // retain no anchor identity; snapshot parents are never guessed.
-        let observed = match window.completed_versions(slot).first().copied() {
+        let observed = match selected_tag {
             Some(tag) => match window.peek_slot_version(slot, tag) {
                 Ok(observed) => observed,
                 Err(error @ bm_shred::WindowError::Io(_)) => return Err(error.into()),
@@ -2904,7 +3065,7 @@ fn replay_ready_slots(
         }
         slots.remove(&slot).expect("ready slot exists");
         let (taken_parent, entries) = window
-            .take_slot(slot)?
+            .take_slot_version(slot, metadata.version_tag)?
             .ok_or(ReplayFeedError::MissingCompletedSlot { slot })?;
         let canonical_metadata = if let Some((metadata, observed_entries)) = observed {
             if metadata.parent_slot != taken_parent
@@ -3023,7 +3184,23 @@ fn replay_ready_slots(
         );
 
         let reconcile_start = Instant::now();
-        reconcile_oracle(slot, &outcome, oracle, driver, commitment, bridge)?;
+        let identity = crate::frozen_banks::evidence::BankIdentity {
+            slot,
+            bank_hash: outcome.computed_hash,
+            block_id: canonical_metadata
+                .expect("validated canonical metadata")
+                .block_id,
+        };
+        let first_observation = confirmed_chain.frozen.evidence.get(identity).is_none();
+        reconcile_oracle(
+            slot,
+            &outcome,
+            oracle,
+            driver,
+            commitment,
+            bridge,
+            first_observation,
+        )?;
         stats.profile.oracle_reconcile_ns = stats
             .profile
             .oracle_reconcile_ns
@@ -3106,6 +3283,23 @@ fn replay_ready_slots(
                 .as_ref()
                 .is_some_and(|prior| prior.id != bank.id)
             {
+                // Count the actual computed identity before refusing the
+                // ambiguous bank-hash -> block-version serving projection.
+                confirmed_chain.frozen.evidence.record(
+                    crate::frozen_banks::evidence::BankIdentity::of(&bank),
+                    crate::frozen_banks::evidence::BankIdentity {
+                        slot: canonical_parent.0,
+                        bank_hash: canonical_parent.1,
+                        block_id: metadata.parent_block_id,
+                    },
+                    true,
+                    &outcome.votes,
+                    |vote_slot| {
+                        bank.epoch_stakes(driver.epoch_schedule().get_epoch(vote_slot))
+                            .or_else(|| driver.epoch_stake_catalog().for_slot(vote_slot))
+                    },
+                    &driver.store,
+                )?;
                 return Err(ReplayFeedError::RetainedInvariant(
                     "one bank hash resolves to multiple protocol block identities",
                 ));
@@ -3126,6 +3320,21 @@ fn replay_ready_slots(
             shadow.add_replayed_votes(&[]);
             observer_forks.advance_canonical(bank, &driver.store)?;
         }
+        confirmed_chain.frozen.note_execution(
+            (slot, outcome.computed_hash),
+            true,
+            &outcome.votes,
+            &driver.epoch_stake_catalog(),
+            &driver.store,
+        )?;
+        publish_repair_selection(
+            window,
+            &mut confirmed_chain.frozen,
+            shadow,
+            commitment,
+            driver,
+            observer_forks,
+        )?;
         select_processed_bank(
             bridge,
             &confirmed_chain.frozen,
@@ -3374,6 +3583,14 @@ fn note_frozen_and_sync(
 /// committed frontier (re-keyed to the applied root when Phase 5's
 /// application retires entries), plus the unsealed RAM-layer window.
 fn emit_confirmed_chain_metrics(chain: &crate::confirmed::ConfirmedChain, driver: &ReplayDriver) {
+    let evidence = chain.frozen.evidence.stats();
+    counter!("bm_replay_identity_computed_total").absolute(evidence.computed);
+    counter!("bm_replay_identity_canonical_total").absolute(evidence.canonical);
+    counter!("bm_replay_identity_rooted_total").absolute(evidence.rooted);
+    counter!("bm_replay_identity_duplicate_dumped_total").absolute(evidence.duplicate_dumped);
+    counter!("bm_replay_identity_orphaned_total").absolute(evidence.orphaned);
+    counter!("bm_replay_identity_overcost_total").absolute(evidence.overcost);
+    gauge!("bm_replay_identity_retained").set(chain.frozen.evidence.len() as f64);
     if let Some(tip) = chain.tip() {
         gauge!(CONFIRMED_CHAIN_TIP).set(tip as f64);
     }
@@ -3404,10 +3621,12 @@ fn emit_shadow_metrics(shadow: &crate::shadow::ShadowSelector, tower: &crate::sh
 
 fn publish_repair_selection(
     window: &ShredWindow,
-    frozen: &crate::frozen_banks::FrozenBanks,
+    frozen: &mut crate::frozen_banks::FrozenBanks,
     shadow: &mut crate::shadow::ShadowSelector,
     commitment: &Mutex<CommitmentTracker>,
-) {
+    driver: &ReplayDriver,
+    forks: &mut crate::observer::ObserverForks,
+) -> Result<(), ReplayFeedError> {
     let tracker = commitment.lock().unwrap();
     let mut by_slot = BTreeMap::<Slot, Vec<(Slot, Hash)>>::new();
     for &key in frozen.banks.keys() {
@@ -3415,10 +3634,36 @@ fn publish_repair_selection(
             by_slot.entry(key.0).or_default().push(key);
         }
     }
-    for (&slot, keys) in &by_slot {
-        let winner = tracker.confirmed_hash(slot).map(|hash| (slot, hash));
-        for &key in keys {
-            if keys.len() > 1
+    for (slot, mut keys) in by_slot {
+        // An earlier height can dump this height's losing descendants.
+        keys.retain(|key| frozen.banks.contains_key(key));
+        if keys.is_empty() {
+            continue;
+        }
+        // cluster_slot_state_verifier.rs:758-787 gives an already locally
+        // duplicate-confirmed version precedence over new gossip evidence.
+        let mut local = keys
+            .iter()
+            .copied()
+            .filter(|key| shadow.hsf().is_duplicate_confirmed(key) == Some(true));
+        let local_winner = local.next();
+        if local.next().is_some() {
+            return Err(ReplayFeedError::RetainedInvariant(
+                "multiple locally duplicate-confirmed versions",
+            ));
+        }
+        let attested = tracker.duplicate_hash(slot).map(|hash| (slot, hash));
+        if local_winner.is_some() && attested.is_some() && local_winner != attested {
+            tracing::error!(
+                slot,
+                ?local_winner,
+                ?attested,
+                "conflicting duplicate confirmation; preserving pinned local confirmation"
+            );
+        }
+        let winner = local_winner.or(attested);
+        for &key in &keys {
+            if (keys.len() > 1 || winner.is_some())
                 && Some(key) != winner
                 && shadow.hsf().is_duplicate_confirmed(&key) != Some(true)
                 && shadow.hsf().latest_invalid_ancestor(&key) != Some(slot)
@@ -3426,15 +3671,90 @@ fn publish_repair_selection(
                 shadow.mark_fork_invalid_candidate(key);
             }
         }
-        if let Some(winner) = winner.filter(|key| {
-            keys.contains(key) && shadow.hsf().is_duplicate_confirmed(key) != Some(true)
-        }) {
-            shadow.mark_fork_valid_candidate(winner);
+        let Some(winner) = winner else {
+            continue;
+        };
+        let loser_roots: Vec<_> = keys.iter().copied().filter(|key| *key != winner).collect();
+        let mut plans = Vec::new();
+        for loser in loser_roots {
+            plans.push((loser, frozen.duplicate_subtree(loser)?));
+        }
+        if !plans.is_empty() && keys.contains(&winner) {
+            let metadata = frozen.banks[&winner]
+                .execution
+                .as_ref()
+                .ok_or(ReplayFeedError::RetainedInvariant(
+                    "duplicate winner lacks validated block version",
+                ))?
+                .metadata;
+            if let Some((observed, _)) = window.peek_slot_version(slot, metadata.version_tag)?
+                && observed != metadata
+            {
+                return Err(ReplayFeedError::RetainedInvariant(
+                    "duplicate repair metadata changed",
+                ));
+            }
+        }
+        // A matching local freeze becomes valid; absent replacements still
+        // require immediate dump/repair (pinned verifier:395-406).
+        if keys.contains(&winner) {
+            let winner_id = frozen
+                .identity(winner)
+                .ok_or(ReplayFeedError::RetainedInvariant(
+                    "duplicate winner lacks exact frozen identity",
+                ))?;
+            if shadow.hsf().is_duplicate_confirmed(&winner) != Some(true) {
+                shadow.mark_fork_valid_candidate(winner);
+            }
+            if frozen.evidence.get(winner_id).is_some() {
+                frozen.evidence.duplicate_confirmed(winner_id)?;
+            }
+            frozen.duplicate_repairs.remove(&slot);
+        }
+        for (loser, subtree) in plans {
+            let losing_id = frozen
+                .identity(loser)
+                .ok_or(ReplayFeedError::RetainedInvariant(
+                    "duplicate loser disappeared",
+                ))?;
+            driver
+                .discard_status_bank(crate::status_cache::StatusBankId {
+                    slot: losing_id.slot,
+                    block_id: losing_id.block_id,
+                })
+                .map_err(ReplayFeedError::BankState)?;
+            // Actual account/execution ownership is removed BEFORE progress is
+            // reported dumped. External immutable reader pins keep their leases.
+            for key in subtree.into_iter().rev() {
+                let tag = frozen.banks[&key]
+                    .execution
+                    .as_ref()
+                    .ok_or(ReplayFeedError::RetainedInvariant(
+                        "duplicate descendant lacks version metadata",
+                    ))?
+                    .metadata
+                    .version_tag;
+                window.take_slot_version(key.0, tag)?;
+                forks.mark_dead(key.0, tag, crate::observer::DeadClass::DuplicateRejected);
+                frozen.remove_duplicate(key, winner)?;
+                let target = if key.0 == winner.0 {
+                    Some(winner.1)
+                } else {
+                    tracker.duplicate_hash(key.0)
+                };
+                if let Some(hash) = target
+                    && !frozen.banks.contains_key(&(key.0, hash))
+                {
+                    frozen.duplicate_repairs.insert(key.0, hash);
+                }
+            }
+            shadow.purge_duplicate_branch_from_progress(loser);
         }
     }
     let mut selection = bm_shred::window::RepairSelection {
         root: window.root(),
         confirmed_chain: vec![window.root()],
+        duplicate_repairs: frozen.duplicate_repairs.clone(),
         ..Default::default()
     };
     for (&key, bank) in &frozen.banks {
@@ -3446,6 +3766,22 @@ fn publish_repair_selection(
         };
         if shadow.hsf().is_candidate(&key) == Some(false) {
             selection.invalid_versions.insert((key.0, version));
+        }
+    }
+    for &(slot, tag) in frozen.rejected_versions.keys() {
+        if let Some(version) = window.repair_version(slot, tag) {
+            selection.invalid_versions.insert((slot, version));
+        }
+    }
+    // Both local bank-state and direct hash confirmation select exact versions,
+    // even off HSF's best path. Local precedence also applies to repair mapping.
+    for (&(slot, hash), bank) in &frozen.banks {
+        if shadow.hsf().is_duplicate_confirmed(&(slot, hash)) == Some(true)
+            && shadow.hsf().is_candidate(&(slot, hash)) == Some(true)
+            && let Some(execution) = &bank.execution
+            && let Some(version) = window.repair_version(slot, execution.metadata.version_tag)
+        {
+            selection.versions.insert(slot, version);
         }
     }
     if let Some(root) = frozen.root
@@ -3469,6 +3805,7 @@ fn publish_repair_selection(
         }
     }
     window.set_repair_selection(selection);
+    Ok(())
 }
 
 fn install_shred_admission(
@@ -3544,6 +3881,7 @@ fn select_speculative_work(
     driver: &ReplayDriver,
     forks: &mut crate::observer::ObserverForks,
     peeks: &mut usize,
+    frozen: &crate::frozen_banks::FrozenBanks,
 ) -> Result<Option<SpeculativeWork>, ReplayFeedError> {
     // One discovery peek reserves the rest for execution selection. Cursor
     // advancement also caps cheap lookups over empty/known window slots.
@@ -3553,7 +3891,7 @@ fn select_speculative_work(
             window.completed_versions(slot)
         })
     {
-        if forks.known_candidate(slot, tag) {
+        if forks.known_candidate(slot, tag) || frozen.rejected_versions.contains_key(&(slot, tag)) {
             continue;
         }
         *peeks += 1;
@@ -3572,6 +3910,9 @@ fn select_speculative_work(
         let Some((slot, tag, cached)) = forks.next_pending(&mut selection_steps) else {
             break;
         };
+        if frozen.rejected_versions.contains_key(&(slot, tag)) {
+            continue;
+        }
         let mut payload = None;
         let metadata = if let Some(metadata) = cached {
             metadata
@@ -3594,6 +3935,16 @@ fn select_speculative_work(
         if !driver.retained_slot_supported(&metadata) {
             continue;
         }
+        if frozen
+            .rejected_blocks
+            .contains(&crate::status_cache::StatusBankId {
+                slot: metadata.parent_slot,
+                block_id: metadata.parent_block_id,
+            })
+        {
+            forks.mark_dead(slot, tag, crate::observer::DeadClass::DuplicateRejected);
+            continue;
+        }
         if metadata.parent_slot < driver.applied_root() || metadata.slot <= driver.applied_root() {
             forks.mark_dead(slot, tag, crate::observer::DeadClass::SupersededByRoot);
             continue;
@@ -3609,10 +3960,10 @@ fn select_speculative_work(
             forks.retry_evicted_parent(&metadata);
             continue;
         }
-        if parent
-            .as_ref()
-            .is_some_and(|parent| !driver.retained_parent_eligible(parent, &metadata))
-        {
+        if parent.as_ref().is_some_and(|parent| {
+            parent.accounts.depth < frozen.depth_limit
+                && !driver.retained_parent_eligible(parent, &metadata)
+        }) {
             continue;
         }
         let entries = if let Some(entries) = payload {
@@ -3656,6 +4007,9 @@ fn select_speculative_work(
                 driver.pin_current_bank()?
             }
         };
+        if parent.accounts.depth >= frozen.depth_limit {
+            return Err(frozen.capacity_error(&driver.store, "branch_depth").into());
+        }
         if !forks.admit_validated(metadata, &driver.store)? {
             continue;
         }
@@ -3688,16 +4042,29 @@ fn run_speculative_step(
     confirmed_chain: &mut crate::confirmed::ConfirmedChain,
 ) -> Result<(), ReplayFeedError> {
     use crate::metrics::{SPECULATIVE_EXECUTED, SPECULATIVE_FAILED, SPECULATIVE_SKIPPED};
-    if std::env::var_os("BM_SPECULATIVE_EXEC").is_some_and(|v| v == "0") {
-        return Ok(());
-    }
     driver.store.check_flush_worker()?;
     let frontier = driver.current_slot();
     if driver.store.retained_bytes() >= crate::overlay::MAX_RETAINED_BYTES - (1 << 20) {
-        counter!(SPECULATIVE_SKIPPED).increment(1);
-        return Ok(());
+        return Err(confirmed_chain
+            .frozen
+            .capacity_error(&driver.store, "retained_bytes")
+            .into());
     }
-    if confirmed_chain.frozen.banks.len() >= crate::observer::MAX_OBSERVER_BANKS - 1 {
+    if confirmed_chain.frozen.admission_full() {
+        return Err(confirmed_chain
+            .frozen
+            .capacity_error(&driver.store, "frozen_registry")
+            .into());
+    }
+    if std::env::var_os("BM_SPECULATIVE_EXEC").is_some_and(|v| v == "0") {
+        if driver.store.unsealed_slots() >= crate::observer::MAX_BRANCH_DEPTH
+            || driver.store.retained_bytes() >= crate::overlay::MAX_RETAINED_BYTES * 3 / 4
+        {
+            return Err(confirmed_chain
+                .frozen
+                .capacity_error(&driver.store, "root_progress_disabled")
+                .into());
+        }
         return Ok(());
     }
     observer_forks.set_protected_tips(
@@ -3708,7 +4075,14 @@ fn run_speculative_step(
             .collect(),
     );
     let mut peeks = 0;
-    let selection = select_speculative_work(slots, window, driver, observer_forks, &mut peeks);
+    let selection = select_speculative_work(
+        slots,
+        window,
+        driver,
+        observer_forks,
+        &mut peeks,
+        &confirmed_chain.frozen,
+    );
     #[cfg(test)]
     {
         observer_forks.last_visit_peeks = peeks;
@@ -3722,6 +4096,12 @@ fn run_speculative_step(
         Ok(None) => return Ok(()),
         Err(ReplayFeedError::Overlay(error @ OverlayError::RetentionExceeded { .. })) => {
             driver.store.check_flush_worker()?;
+            if driver.store.retained_bytes() >= crate::overlay::MAX_RETAINED_BYTES * 3 / 4 {
+                return Err(confirmed_chain
+                    .frozen
+                    .capacity_error(&driver.store, "retained_admission")
+                    .into());
+            }
             observer_forks.evict_for_capacity();
             counter!(SPECULATIVE_SKIPPED).increment(1);
             tracing::debug!(%error, "optional retained admission deferred by capacity");
@@ -3751,6 +4131,20 @@ fn run_speculative_step(
             // a speculative candidate dies with evidence instead of
             // freezing (the canonical chain above stays evidence-mode).
             if executed.overcost {
+                let id = crate::frozen_banks::evidence::BankIdentity {
+                    slot,
+                    bank_hash: outcome.computed_hash,
+                    block_id: metadata.block_id,
+                };
+                confirmed_chain.frozen.evidence.record(
+                    id,
+                    crate::frozen_banks::evidence::BankIdentity::of(&parent),
+                    false,
+                    &[],
+                    |_| None,
+                    &driver.store,
+                )?;
+                confirmed_chain.frozen.evidence.overcost(id)?;
                 observer_forks.mark_dead(slot, root, crate::observer::DeadClass::OverCost);
                 counter!(SPECULATIVE_FAILED).increment(1);
                 tracing::info!(
@@ -3779,6 +4173,17 @@ fn run_speculative_step(
                     .as_ref()
                     .is_some_and(|prior| prior.id != bank.id)
                 {
+                    confirmed_chain.frozen.evidence.record(
+                        crate::frozen_banks::evidence::BankIdentity::of(&bank),
+                        crate::frozen_banks::evidence::BankIdentity::of(&parent),
+                        false,
+                        &outcome.votes,
+                        |vote_slot| {
+                            bank.epoch_stakes(driver.epoch_schedule().get_epoch(vote_slot))
+                                .or_else(|| driver.epoch_stake_catalog().for_slot(vote_slot))
+                        },
+                        &driver.store,
+                    )?;
                     return Err(ReplayFeedError::RetainedInvariant(
                         "one bank hash resolves to multiple protocol block identities",
                     ));
@@ -3791,6 +4196,13 @@ fn run_speculative_step(
                 frozen.snapshot = Some(bank.bank_snapshot()?);
                 frozen.state = Some(bank.frozen_bank());
                 frozen.execution = Some(bank.clone());
+                let first_observation = confirmed_chain.frozen.note_execution(
+                    (slot, bank.hash),
+                    false,
+                    &outcome.votes,
+                    &driver.epoch_stake_catalog(),
+                    &driver.store,
+                )?;
                 ensure_frozen_epochs(
                     shadow,
                     &bank,
@@ -3816,14 +4228,6 @@ fn run_speculative_step(
                     &outcome.bank_vote_lockouts,
                 );
                 shadow.record_differential(frontier);
-                select_processed_bank(
-                    bridge,
-                    &confirmed_chain.frozen,
-                    shadow,
-                    shadow_tower,
-                    commitment,
-                )?;
-                emit_shadow_metrics(shadow, shadow_tower);
                 // Phase 4: the sibling's freeze is a freeze notification
                 // too — slot-keyed visibility publishes a crossing on bm's
                 // sibling bank even before the canonical chain reaches the
@@ -3834,6 +4238,7 @@ fn run_speculative_step(
                     outcome
                         .votes
                         .iter()
+                        .filter(|_| first_observation)
                         .filter_map(|&(voter, slot, hash)| tracker.observe_vote(voter, slot, hash))
                         .collect()
                 };
@@ -3847,6 +4252,22 @@ fn run_speculative_step(
                     driver,
                     observer_forks,
                 );
+                publish_repair_selection(
+                    window,
+                    &mut confirmed_chain.frozen,
+                    shadow,
+                    commitment,
+                    driver,
+                    observer_forks,
+                )?;
+                select_processed_bank(
+                    bridge,
+                    &confirmed_chain.frozen,
+                    shadow,
+                    shadow_tower,
+                    commitment,
+                )?;
+                emit_shadow_metrics(shadow, shadow_tower);
                 tracing::info!(
                     slot,
                     %root,
@@ -3875,6 +4296,12 @@ fn run_speculative_step(
             // partial scratch. Do not falsely kill a valid block for pressure.
             drop(parent);
             driver.store.check_flush_worker()?;
+            if driver.store.retained_bytes() >= crate::overlay::MAX_RETAINED_BYTES * 3 / 4 {
+                return Err(confirmed_chain
+                    .frozen
+                    .capacity_error(&driver.store, "retained_execution")
+                    .into());
+            }
             observer_forks.evict_for_capacity();
             counter!(SPECULATIVE_SKIPPED).increment(1);
             tracing::debug!(slot, %root, %error, "optional retained execution deferred by capacity");
@@ -3988,6 +4415,7 @@ fn harvest_votes_inline(
 /// count replayed + verified-gossip votes). A crossing on a slot bm already
 /// committed publishes immediately; the just-replayed slot's own crossing
 /// (its attestations live in LATER blocks) pends until that commit.
+#[allow(clippy::too_many_arguments)]
 fn reconcile_oracle(
     slot: Slot,
     outcome: &SlotOutcome,
@@ -3995,6 +4423,7 @@ fn reconcile_oracle(
     driver: &ReplayDriver,
     commitment: &Mutex<CommitmentTracker>,
     bridge: &Bridge,
+    observe_commitment: bool,
 ) -> Result<(), ReplayFeedError> {
     if let Some(r) = oracle.observe_computed(slot, outcome.computed_hash) {
         check_reconcile(r, oracle, |slot, computed, cluster| {
@@ -4010,7 +4439,9 @@ fn reconcile_oracle(
                     record_store_mismatch(driver, slot, computed, cluster)
                 })?;
             }
-            if let Some(visible) = tracker.observe_vote(*voter, *voted_slot, *hash) {
+            if observe_commitment
+                && let Some(visible) = tracker.observe_vote(*voter, *voted_slot, *hash)
+            {
                 newly_visible.push(visible);
             }
         }
@@ -4194,6 +4625,7 @@ impl ReplayHarness {
             driver,
             &self.commitment,
             &self.bridge,
+            true,
         )
         .map_err(|error| error.to_string())?;
         Ok(HarnessSlotOutcome {
@@ -5569,6 +6001,15 @@ mod tests {
         hashes_per_tick: u64,
         epoch_schedule: EpochSchedule,
     ) -> (ReplayDriver, OverlayFlushWorker, std::path::PathBuf, Hash) {
+        replay_test_driver_with_catalog(accounts, hashes_per_tick, epoch_schedule, None)
+    }
+
+    fn replay_test_driver_with_catalog(
+        accounts: &[(Pubkey, AccountSharedData)],
+        hashes_per_tick: u64,
+        epoch_schedule: EpochSchedule,
+        catalog_override: Option<bm_shred::EpochStakeCatalog>,
+    ) -> (ReplayDriver, OverlayFlushWorker, std::path::PathBuf, Hash) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
 
         let nanos = SystemTime::now()
@@ -5691,6 +6132,14 @@ mod tests {
                 )
                 .unwrap();
         }
+        let epoch_stake_catalog = catalog_override.unwrap_or(epoch_stake_catalog);
+        let bank_vote_stakes = epoch_stake_catalog
+            .for_slot(1)
+            .unwrap()
+            .stakes()
+            .iter()
+            .map(|(&key, &stake)| (key, (stake, ())))
+            .collect();
         let cache = crate::stakes::ReplayStakesCache::from_seed(
             crate::stakes::ReplayStakesSeed {
                 vote_accounts: HashMap::new(),
@@ -5720,7 +6169,7 @@ mod tests {
                 ns_per_slot: 400_000_000,
                 ticks_per_slot: 1,
                 hashes_per_tick: Some(hashes_per_tick),
-                epoch_stakes: HashMap::from([(bank_vote_pubkey, (11, ()))]),
+                epoch_stakes: bank_vote_stakes,
                 leaders: Arc::new(HashMap::new()),
                 capitalization,
                 block_height: 0,
@@ -5820,6 +6269,1795 @@ mod tests {
             }
             None => vec![Entry::new(&blockhash, 2, vec![])],
         }
+    }
+
+    fn voter_fixture() -> (
+        ReplayDriver,
+        OverlayFlushWorker,
+        std::path::PathBuf,
+        Keypair,
+        Keypair,
+        Vec<Pubkey>,
+    ) {
+        voter_fixture_with_schedule(EpochSchedule::default())
+    }
+
+    fn voter_fixture_with_schedule(
+        schedule: EpochSchedule,
+    ) -> (
+        ReplayDriver,
+        OverlayFlushWorker,
+        std::path::PathBuf,
+        Keypair,
+        Keypair,
+        Vec<Pubkey>,
+    ) {
+        voter_fixture_with_schedule_and_hashes(schedule, 2, &[])
+    }
+
+    fn voter_fixture_with_schedule_and_hashes(
+        schedule: EpochSchedule,
+        hashes_per_tick: u64,
+        extra_accounts: &[(Pubkey, AccountSharedData)],
+    ) -> (
+        ReplayDriver,
+        OverlayFlushWorker,
+        std::path::PathBuf,
+        Keypair,
+        Keypair,
+        Vec<Pubkey>,
+    ) {
+        use solana_stake_interface::{
+            stake_flags::StakeFlags,
+            state::{Delegation, Meta, Stake, StakeStateV2},
+        };
+        use solana_vote_program::vote_state::{
+            BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteStateV4, create_v4_account_with_authorized,
+        };
+        let payer = Keypair::new_from_array([83; 32]);
+        let signer = Keypair::new_from_array([8; 32]);
+        let voters: Vec<_> = (7..17)
+            .map(|byte| Pubkey::new_from_array([byte; 32]))
+            .collect();
+        let mut accounts = vec![(
+            payer.pubkey(),
+            AccountSharedData::new(10_000_000, 0, &solana_sdk_ids::system_program::id()),
+        )];
+        accounts.extend_from_slice(extra_accounts);
+        for index in 0..voters.len() {
+            accounts.push((
+                Keypair::new_from_array([100 + index as u8; 32]).pubkey(),
+                AccountSharedData::new(1_000_000, 0, &solana_sdk_ids::system_program::id()),
+            ));
+        }
+        for program in [
+            solana_sdk_ids::system_program::id(),
+            solana_sdk_ids::vote::id(),
+        ] {
+            accounts.push((
+                program,
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"builtin".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ));
+        }
+        for &voter in &voters {
+            accounts.push((
+                voter,
+                create_v4_account_with_authorized(
+                    &payer.pubkey(),
+                    &signer.pubkey(),
+                    [7; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+                    &payer.pubkey(),
+                    0,
+                    &voter,
+                    0,
+                    &payer.pubkey(),
+                    Rent::default().minimum_balance(VoteStateV4::size_of()) + 1_000_000,
+                ),
+            ));
+            let mut data = bincode::serialize(&StakeStateV2::Stake(
+                Meta::default(),
+                Stake {
+                    delegation: Delegation::new(&voter, 10, u64::MAX),
+                    credits_observed: 0,
+                },
+                StakeFlags::empty(),
+            ))
+            .unwrap();
+            data.resize(StakeStateV2::size_of(), 0);
+            accounts.push((
+                Pubkey::new_unique(),
+                solana_account::Account {
+                    lamports: 10_000_000,
+                    data,
+                    owner: solana_sdk_ids::stake::id(),
+                    executable: false,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ));
+        }
+        let catalog = bm_shred::EpochStakeCatalog::new(schedule.clone());
+        for epoch in [0, 1] {
+            catalog
+                .publish(
+                    bm_shred::EpochStakeContext::new(
+                        epoch,
+                        voters
+                            .iter()
+                            .map(|&voter| bm_shred::EpochStakeRecord {
+                                vote_pubkey: voter,
+                                stake: 10,
+                                authorized_voter: signer.pubkey(),
+                            })
+                            .collect(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let (driver, worker, dir, _) =
+            replay_test_driver_with_catalog(&accounts, hashes_per_tick, schedule, Some(catalog));
+        assert_eq!(driver.stakes_cache_counts(), Some((10, 10)));
+        (driver, worker, dir, payer, signer, voters)
+    }
+
+    struct AdversarialReplay {
+        driver: ReplayDriver,
+        worker: OverlayFlushWorker,
+        dir: std::path::PathBuf,
+        pool: ThreadPool,
+        window: ShredWindow,
+        chain: crate::confirmed::ConfirmedChain,
+        forks: crate::observer::ObserverForks,
+        shadow: crate::shadow::ShadowSelector,
+        tower: crate::shadow::ShadowTower,
+        commitment: Mutex<CommitmentTracker>,
+        bridge: Arc<Bridge>,
+        slots: BTreeMap<Slot, Slot>,
+        payer: Keypair,
+        signer: Keypair,
+        voters: Vec<Pubkey>,
+    }
+
+    impl AdversarialReplay {
+        fn new() -> Self {
+            Self::with_accounts_and_hashes(2, &[])
+        }
+
+        fn with_accounts_and_hashes(
+            hashes_per_tick: u64,
+            accounts: &[(Pubkey, AccountSharedData)],
+        ) -> Self {
+            let (driver, worker, dir, payer, signer, voters) =
+                voter_fixture_with_schedule_and_hashes(
+                    EpochSchedule::custom(1024, 1024, false),
+                    hashes_per_tick,
+                    accounts,
+                );
+            let window = ShredWindow::open(
+                dir.join("adversarial"),
+                bm_shred::WindowConfig {
+                    ram_slots: 64,
+                    ram_bytes: 0,
+                },
+                1,
+            )
+            .unwrap();
+            let mut chain = crate::confirmed::ConfirmedChain::new();
+            chain.frozen.root = Some(driver.chain_head());
+            chain.frozen.root_id = Some(driver.current_bank_id());
+            let bridge = Bridge::new();
+            let bootstrap = driver.pin_current_bank_snapshot().unwrap();
+            for level in [
+                bm_bridge::Commitment::Processed,
+                bm_bridge::Commitment::Confirmed,
+                bm_bridge::Commitment::Finalized,
+            ] {
+                bridge.publish_bank(level, bootstrap.clone(), None).unwrap();
+            }
+            Self {
+                shadow: crate::shadow::ShadowSelector::new(
+                    1,
+                    driver.chain_head().1,
+                    driver.epoch_schedule(),
+                ),
+                tower: crate::shadow::ShadowTower::new(1),
+                commitment: Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog())),
+                driver,
+                worker,
+                dir,
+                window,
+                chain,
+                bridge,
+                payer,
+                signer,
+                voters,
+                pool: ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                forks: crate::observer::ObserverForks::new(),
+                slots: BTreeMap::new(),
+            }
+        }
+
+        fn step(&mut self) -> Result<(), ReplayFeedError> {
+            run_speculative_step(
+                &self.slots,
+                &self.window,
+                &self.driver,
+                &self.pool,
+                &self.pool,
+                1,
+                &mut self.forks,
+                &mut self.shadow,
+                &mut self.tower,
+                &self.commitment,
+                &self.bridge,
+                &mut self.chain,
+            )
+        }
+
+        fn adjudicate(&mut self) -> Result<(), ReplayFeedError> {
+            publish_repair_selection(
+                &self.window,
+                &mut self.chain.frozen,
+                &mut self.shadow,
+                &self.commitment,
+                &self.driver,
+                &mut self.forks,
+            )?;
+            publish_processed_bank(&self.bridge, &self.chain.frozen, &self.tower)
+        }
+
+        fn ready(&mut self) -> Result<FeedControl, ReplayFeedError> {
+            let fc = Mutex::new(ForkChoice::new_with_catalog(
+                1,
+                self.driver.epoch_stake_catalog(),
+            ));
+            fc.lock().unwrap().insert(2, 1);
+            for voter in &self.voters[..6] {
+                fc.lock().unwrap().add_vote(*voter, 2);
+            }
+            let mut oracle = initialize_oracle(&self.driver, None).unwrap();
+            let mut stats = FeedStats::new(1, never());
+            let mut harvest = HarvestState {
+                worker: None,
+                harvested: HashSet::new(),
+                in_flight: false,
+                retry_not_before: None,
+            };
+            replay_ready_slots(
+                &mut self.slots,
+                &self.window,
+                &self.driver,
+                &ShredFilterState::new(0),
+                &self.pool,
+                &self.pool,
+                1,
+                &mut stats,
+                &mut oracle,
+                &fc,
+                &self.commitment,
+                &mut harvest,
+                &mut DagState { worker: None },
+                &mut self.forks,
+                &mut self.shadow,
+                &mut self.tower,
+                &mut self.chain,
+                &self.bridge,
+                &AtomicBool::new(false),
+                &AtomicU64::new(2),
+            )
+        }
+
+        fn freeze(
+            &mut self,
+            slot: Slot,
+            parent: &crate::driver::FrozenBank,
+            entries: Vec<Entry>,
+        ) -> Arc<crate::driver::FrozenBank> {
+            let metadata = insert_retained_version(
+                &self.window,
+                slot,
+                parent.id.slot,
+                &entries,
+                parent.id.block_id,
+            );
+            self.forks
+                .admit_validated(metadata, &self.driver.store)
+                .unwrap();
+            self.slots.insert(slot, parent.id.slot);
+            for _ in 0..32 {
+                self.step().unwrap();
+                if let Some((_, hash)) = self
+                    .forks
+                    .frozen_hashes_at(slot)
+                    .into_iter()
+                    .find(|(tag, _)| *tag == metadata.version_tag)
+                {
+                    return self.chain.frozen.banks[&(slot, hash)]
+                        .state
+                        .as_ref()
+                        .unwrap()
+                        .clone();
+                }
+            }
+            panic!("fixture bank did not freeze at {slot}");
+        }
+
+        fn transfer(&self, parent: &crate::driver::FrozenBank, amount: u64) -> Vec<Entry> {
+            let blockhash =
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash);
+            retained_entries(
+                blockhash,
+                Some(Transaction::new_signed_with_payer(
+                    &[solana_system_interface::instruction::transfer(
+                        &self.payer.pubkey(),
+                        &Pubkey::new_from_array([99; 32]),
+                        amount,
+                    )],
+                    Some(&self.payer.pubkey()),
+                    &[&self.payer],
+                    blockhash,
+                )),
+            )
+        }
+
+        fn votes(&self, parent: &crate::driver::FrozenBank, voters: &[Pubkey]) -> Vec<Entry> {
+            let blockhash =
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash);
+            let txs = voters
+                .iter()
+                .map(|voter| {
+                    let index = self.voters.iter().position(|key| key == voter).unwrap();
+                    let payer = Keypair::new_from_array([100 + index as u8; 32]);
+                    Transaction::new_signed_with_payer(
+                        &[solana_vote_program::vote_instruction::tower_sync(
+                            voter,
+                            &self.signer.pubkey(),
+                            solana_vote_program::vote_state::TowerSync::new_from_slot(
+                                parent.id.slot,
+                                parent.hash,
+                            ),
+                        )],
+                        Some(&payer.pubkey()),
+                        &[&payer, &self.signer],
+                        blockhash,
+                    )
+                })
+                .collect();
+            let entry = Entry::new(&blockhash, 1, txs);
+            let tick = Entry::new(&entry.hash, 1, vec![]);
+            vec![entry, tick]
+        }
+
+        fn gossip(&mut self, key: (Slot, Hash)) {
+            for voter in &self.voters[..6] {
+                let vote = Transaction::new_signed_with_payer(
+                    &[solana_vote_program::vote_instruction::tower_sync(
+                        voter,
+                        &self.signer.pubkey(),
+                        solana_vote_program::vote_state::TowerSync::new_from_slot(key.0, key.1),
+                    )],
+                    Some(&self.payer.pubkey()),
+                    &[&self.payer, &self.signer],
+                    Hash::new_unique(),
+                );
+                vote.verify().unwrap();
+                assert_eq!(
+                    self.driver
+                        .epoch_stake_catalog()
+                        .for_slot(key.0)
+                        .unwrap()
+                        .authorized_voters()
+                        .get(voter),
+                    Some(&self.signer.pubkey())
+                );
+                let parsed = oracle::vote_bank_hash_versioned(&vote.into()).unwrap();
+                self.commitment
+                    .lock()
+                    .unwrap()
+                    .observe_vote(parsed.0, parsed.1, parsed.2);
+                self.shadow.add_gossip_votes(&[parsed]);
+            }
+        }
+
+        fn preview(
+            &self,
+            slot: Slot,
+            parent: &crate::driver::FrozenBank,
+            entries: Vec<Entry>,
+        ) -> Arc<crate::driver::RetainedExecution> {
+            let window = ShredWindow::open(
+                self.dir.join(format!("preview-{slot}")),
+                bm_shred::WindowConfig {
+                    ram_slots: 64,
+                    ram_bytes: 0,
+                },
+                1,
+            )
+            .unwrap();
+            let metadata = insert_retained_version(
+                &window,
+                slot,
+                parent.id.slot,
+                &entries,
+                parent.id.block_id,
+            );
+            self.driver
+                .with_retained_parent(parent, metadata, || {
+                    replay_slot(
+                        slot,
+                        parent.id.slot,
+                        entries,
+                        &self.driver,
+                        &self.pool,
+                        &self.pool,
+                        1,
+                        0,
+                    )
+                })
+                .unwrap()
+                .unwrap()
+                .bank
+                .unwrap()
+        }
+
+        /// Exercise the production signed UDP request sender and qualify each
+        /// authenticated reply with the exact intent returned by repair_targets.
+        fn repair_from_peer(
+            &mut self,
+            parent: &crate::driver::FrozenBank,
+            entries: &[Entry],
+            old_entries: &[Entry],
+            coding_first: bool,
+        ) -> bm_shred::CompletedSlotVersion {
+            use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+            use std::net::UdpSocket;
+            let leader = Keypair::new_from_array([91; 32]);
+            let make = |entries: &[Entry]| {
+                Shredder::new(2, parent.id.slot, 0, 0)
+                    .unwrap()
+                    .entries_to_merkle_shreds_for_tests(
+                        &leader,
+                        entries,
+                        true,
+                        parent.id.block_id,
+                        0,
+                        0,
+                        &ReedSolomonCache::default(),
+                        &mut ProcessShredsStats::default(),
+                    )
+            };
+            let (data, coding) = make(entries);
+            let (old, old_coding) = make(old_entries);
+            let terminal = data.last().unwrap();
+            let code = coding
+                .iter()
+                .find(|s| s.fec_set_index() == terminal.fec_set_index())
+                .unwrap();
+            let hole = u64::from(terminal.fec_set_index()) + 5;
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let identity = Keypair::new();
+            let mut nonce = 0u32;
+            let mut highest_sent = 0;
+            let mut index_sent = 0;
+            let mut completed = false;
+            let mut coding_sent = false;
+            let recovered_before = self.window.recovered_total();
+            for round in 0..8 {
+                let target = self.window.repair_targets(1, 128, 0, &[]).remove(0);
+                assert_eq!(target.slot, 2);
+                assert!(
+                    target.version.is_none(),
+                    "replacement has no fabricated Merkle identity"
+                );
+                let intent = target.duplicate.expect("active replacement dispatch");
+                assert_eq!(
+                    self.chain.frozen.duplicate_repairs.get(&2),
+                    Some(&intent.expected_bank_hash)
+                );
+                if round == 1 && coding_first {
+                    assert!(old_coding[0].verify(&leader.pubkey()));
+                    assert_eq!(
+                        self.window
+                            .insert_duplicate_repair_payload(old_coding[0].payload(), intent)
+                            .unwrap(),
+                        bm_shred::window::InsertResult::Ignored
+                    );
+                    assert!(code.verify(&leader.pubkey()));
+                    self.window
+                        .insert_duplicate_repair_payload(code.payload(), intent)
+                        .unwrap();
+                    coding_sent = true;
+                }
+                let requests: Vec<_> = target
+                    .highest_request_index
+                    .map(|index| (true, index))
+                    .into_iter()
+                    .chain(
+                        target
+                            .missing
+                            .iter()
+                            .map(|&index| (false, u64::from(index))),
+                    )
+                    .collect();
+                for (highest, index) in requests {
+                    nonce += 1;
+                    bm_shred::repair::send_shred_request(
+                        &client,
+                        &identity,
+                        leader.pubkey(),
+                        peer.local_addr().unwrap(),
+                        2,
+                        index,
+                        nonce,
+                        highest,
+                    )
+                    .unwrap();
+                    highest_sent += usize::from(highest);
+                    index_sent += usize::from(!highest);
+                    let mut request = [0u8; 1232];
+                    let (len, from) = peer.recv_from(&mut request).unwrap();
+                    assert_eq!(len, 160);
+                    assert_eq!(
+                        u32::from_le_bytes(request[..4].try_into().unwrap()),
+                        if highest { 9 } else { 8 }
+                    );
+                    assert_eq!(u64::from_le_bytes(request[144..152].try_into().unwrap()), 2);
+                    assert_eq!(
+                        u64::from_le_bytes(request[152..160].try_into().unwrap()),
+                        index
+                    );
+                    let signature = solana_signature::Signature::from(
+                        <[u8; 64]>::try_from(&request[4..68]).unwrap(),
+                    );
+                    assert!(signature.verify(
+                        identity.pubkey().as_ref(),
+                        &[&request[..4], &request[68..len]].concat()
+                    ));
+                    // Lose one requested B data shred; its own coding must recover
+                    // it. The old primary's coding is never usable for this set.
+                    if round > 0 && !highest && index == hole {
+                        continue;
+                    }
+                    let source = if round == 0 { &old } else { &data };
+                    let shred = if highest {
+                        source.last().unwrap()
+                    } else {
+                        &source[index as usize]
+                    };
+                    let bytes = [shred.payload().as_ref(), &request[140..144]].concat();
+                    peer.send_to(&bytes, from).unwrap();
+                    let mut response = [0u8; 1232];
+                    let (len, from) = client.recv_from(&mut response).unwrap();
+                    assert_eq!(from, peer.local_addr().unwrap());
+                    assert_eq!(&response[len - 4..len], &nonce.to_le_bytes());
+                    let received = solana_ledger::shred::Shred::new_from_serialized_shred(
+                        response[..len - 4].to_vec(),
+                    )
+                    .unwrap();
+                    assert!(received.verify(&leader.pubkey()));
+                    assert_eq!(received.slot(), 2);
+                    assert!(if highest {
+                        u64::from(received.index()) >= index
+                    } else {
+                        u64::from(received.index()) == index
+                    });
+                    let result = self
+                        .window
+                        .insert_duplicate_repair_payload(received.payload(), intent)
+                        .unwrap();
+                    if round == 0 {
+                        assert_eq!(
+                            result,
+                            bm_shred::window::InsertResult::Ignored,
+                            "old A peer reply is refused"
+                        );
+                    }
+                    if let bm_shred::window::InsertResult::Completed(c) = result {
+                        self.slots.insert(c.slot, c.parent_slot);
+                        completed = true;
+                    }
+                }
+                if round >= 2 && !coding_sent {
+                    assert!(!completed);
+                    assert!(code.verify(&leader.pubkey()));
+                    if let bm_shred::window::InsertResult::Completed(c) = self
+                        .window
+                        .insert_duplicate_repair_payload(code.payload(), intent)
+                        .unwrap()
+                    {
+                        self.slots.insert(c.slot, c.parent_slot);
+                        completed = true;
+                    }
+                    coding_sent = true;
+                }
+                if completed {
+                    break;
+                }
+            }
+            assert!(completed);
+            assert!(highest_sent >= 2 && index_sent > 0);
+            assert_eq!(self.window.recovered_total() - recovered_before, 1);
+            let tags = self.window.completed_versions(2);
+            assert_eq!(tags.len(), 1);
+            let (metadata, observed) = self.window.peek_slot_version(2, tags[0]).unwrap().unwrap();
+            assert_eq!(metadata.block_id, terminal.merkle_root().unwrap());
+            assert_eq!(observed, entries);
+            assert_eq!(metadata.parent_block_id, parent.id.block_id);
+            assert!(
+                self.chain.frozen.duplicate_repairs.contains_key(&2),
+                "shred completion is NOT expected bank-hash verification"
+            );
+            eprintln!(
+                "duplicate repair UDP proof: coding_first={coding_first} highest={highest_sent} window={index_sent} recovered=1"
+            );
+            metadata
+        }
+
+        fn finish(self) {
+            drop((
+                self.chain,
+                self.forks,
+                self.bridge,
+                self.driver,
+                self.shadow,
+                self.window,
+            ));
+            self.worker.join().unwrap();
+            std::fs::remove_dir_all(self.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn duplicate_two_heights_in_one_gossip_pass_skip_already_dumped_descendants() {
+        let mut f = AdversarialReplay::new();
+        let base = f.driver.pin_current_bank().unwrap();
+        let a2 = f.freeze(2, &base, f.transfer(&base, 100));
+        let a3 = f.freeze(
+            3,
+            &a2,
+            retained_entries(
+                Hash::new_from_array(a2.bank_snapshot().unwrap().latest_blockhash().hash),
+                None,
+            ),
+        );
+        let b2 = f.freeze(2, &base, f.transfer(&base, 200));
+        let b3 = f.freeze(
+            3,
+            &b2,
+            retained_entries(
+                Hash::new_from_array(b2.bank_snapshot().unwrap().latest_blockhash().hash),
+                None,
+            ),
+        );
+        assert_eq!(f.chain.frozen.banks.len(), 4);
+        f.gossip((2, b2.hash));
+        f.gossip((3, b3.hash));
+        f.adjudicate().unwrap();
+        for bank in [&a2, &a3] {
+            assert!(
+                !f.chain
+                    .frozen
+                    .banks
+                    .contains_key(&(bank.id.slot, bank.hash))
+            );
+            assert!(
+                f.shadow.contains((bank.id.slot, bank.hash)),
+                "keep HSF history"
+            );
+        }
+        for bank in [&b2, &b3] {
+            assert!(
+                f.chain
+                    .frozen
+                    .banks
+                    .contains_key(&(bank.id.slot, bank.hash))
+            );
+            assert_eq!(
+                f.shadow
+                    .hsf()
+                    .is_duplicate_confirmed(&(bank.id.slot, bank.hash)),
+                Some(true)
+            );
+        }
+        assert_eq!(f.chain.frozen.evidence.stats().duplicate_dumped, 2);
+        f.adjudicate().unwrap();
+        assert_eq!(f.chain.frozen.evidence.stats().duplicate_dumped, 2);
+        assert_eq!(f.driver.current_slot(), 1);
+        drop((base, a2, a3, b2, b3));
+        f.finish();
+    }
+
+    #[test]
+    fn duplicate_repair_rejected_sibling_prefix_clears_only_after_real_svm_match() {
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        for coding_first in [false, true] {
+            let keys: Vec<_> = (0u64..640)
+                .map(|i| {
+                    let mut seed = [0xe0; 32];
+                    seed[24..].copy_from_slice(&i.to_le_bytes());
+                    Keypair::new_from_array(seed)
+                })
+                .collect();
+            let accounts: Vec<_> = keys
+                .iter()
+                .map(|key| {
+                    (
+                        key.pubkey(),
+                        AccountSharedData::new(2_000_000, 0, &solana_sdk_ids::system_program::id()),
+                    )
+                })
+                .collect();
+            let mut f = AdversarialReplay::with_accounts_and_hashes(3, &accounts);
+            let base = f.driver.pin_current_bank().unwrap();
+            let blockhash =
+                Hash::new_from_array(base.bank_snapshot().unwrap().latest_blockhash().hash);
+            let entries = |first_delta: u64, second_delta: u64| {
+                let txs = |start: u64, delta: u64| {
+                    (start..start + 160)
+                        .map(|i| {
+                            let payer = &keys[i as usize];
+                            let receiver = keys[i as usize + 320].pubkey();
+                            Transaction::new_signed_with_payer(
+                                &[solana_system_interface::instruction::transfer(
+                                    &payer.pubkey(),
+                                    &receiver,
+                                    i + 1 + if i == start { delta } else { 0 },
+                                )],
+                                Some(&payer.pubkey()),
+                                &[payer],
+                                blockhash,
+                            )
+                        })
+                        .collect()
+                };
+                let first = Entry::new(&blockhash, 1, txs(0, first_delta));
+                let second = Entry::new(&first.hash, 1, txs(160, second_delta));
+                let tick = Entry::new(&second.hash, 1, Vec::new());
+                vec![first, second, tick]
+            };
+            let a_entries = entries(500_000, 0);
+            let b_entries = entries(0, 0);
+            let c_entries = entries(0, 100_000);
+            let make = |entries: &[Entry]| {
+                Shredder::new(2, 1, 0, 0)
+                    .unwrap()
+                    .entries_to_merkle_shreds_for_tests(
+                        &Keypair::new_from_array([91; 32]),
+                        entries,
+                        true,
+                        base.id.block_id,
+                        0,
+                        0,
+                        &ReedSolomonCache::default(),
+                        &mut ProcessShredsStats::default(),
+                    )
+                    .0
+            };
+            let a = make(&a_entries);
+            let b = make(&b_entries);
+            let c = make(&c_entries);
+            assert_eq!(c.len(), 96, "fixture must have exactly three FEC sets");
+            assert_eq!(&b[..32], &c[..32]);
+            assert_ne!(a[0].merkle_root().unwrap(), b[0].merkle_root().unwrap());
+            assert_ne!(b[32].merkle_root().unwrap(), c[32].merkle_root().unwrap());
+            let preview = f.preview(2, &base, c_entries.clone());
+            let expected = preview.hash;
+            f.driver.discard_status_bank(preview.id).unwrap();
+            drop(preview);
+            let old_a = f.freeze(2, &base, a_entries);
+            let old_b = f.freeze(2, &base, b_entries.clone());
+            let a_tag = a[0].merkle_root().unwrap();
+            let b_tag = b[0].merkle_root().unwrap();
+            f.gossip((2, expected));
+            f.ready().unwrap();
+            assert!(f.chain.frozen.banks.is_empty());
+            assert!(f.window.completed_versions(2).is_empty());
+            let intent = f.window.duplicate_repair(2).unwrap();
+            assert_eq!(
+                f.window
+                    .insert_duplicate_repair_payload(b[0].payload(), intent)
+                    .unwrap(),
+                bm_shred::window::InsertResult::Ignored
+            );
+            let metadata = f.repair_from_peer(&base, &c_entries, &b_entries, coding_first);
+            assert_eq!(metadata.version_tag, c[95].merkle_root().unwrap());
+            assert_ne!(
+                metadata.version_tag, b_tag,
+                "shared B0 must not alias rejected B's tag"
+            );
+            assert_eq!(metadata.block_id, c[95].merkle_root().unwrap());
+            assert_eq!(f.window.duplicate_repair(2), Some(intent));
+            for _ in 0..32 {
+                f.step().unwrap();
+                if !f.chain.frozen.duplicate_repairs.contains_key(&2) {
+                    break;
+                }
+            }
+            assert!(f.chain.frozen.banks.contains_key(&(2, expected)));
+            assert!(f.window.duplicate_repair(2).is_none());
+            assert_eq!(f.shadow.hsf().is_candidate(&(2, old_a.hash)), Some(false));
+            assert_eq!(f.shadow.hsf().is_candidate(&(2, old_b.hash)), Some(false));
+            assert_eq!(
+                f.shadow.hsf().is_duplicate_confirmed(&(2, expected)),
+                Some(true)
+            );
+            assert!(f.chain.frozen.rejected_versions.contains_key(&(2, a_tag)));
+            assert!(f.chain.frozen.rejected_versions.contains_key(&(2, b_tag)));
+            assert!(f.window.peek_slot_version(2, b_tag).unwrap().is_none());
+            f.ready().unwrap();
+            assert_eq!(f.driver.chain_head(), (2, expected));
+            drop((base, old_a, old_b));
+            f.finish();
+        }
+    }
+
+    #[test]
+    fn duplicate_repair_udp_completion_replays_expected_bank_before_clearing_intent() {
+        for coding_first in [false, true] {
+            let mut f = AdversarialReplay::new();
+            let base = f.driver.pin_current_bank().unwrap();
+            let replacement = f.transfer(&base, 200);
+            let preview = f.preview(2, &base, replacement.clone());
+            let expected = preview.hash;
+            f.driver.discard_status_bank(preview.id).unwrap();
+            drop(preview);
+            let old_entries = f.transfer(&base, 100);
+            let loser = f.freeze(2, &base, old_entries.clone());
+            let old_tag = f.window.completed_versions(2)[0];
+            let old_payload_identity = f.window.repair_version(2, old_tag).unwrap();
+            f.gossip((2, expected));
+            f.ready().unwrap();
+            assert!(f.chain.frozen.banks.is_empty());
+            assert!(f.window.completed_versions(2).is_empty());
+            let metadata = f.repair_from_peer(&base, &replacement, &old_entries, coding_first);
+            assert_ne!(metadata.block_id, expected);
+            assert_ne!(metadata.version_tag, expected);
+            for _ in 0..32 {
+                f.step().unwrap();
+                if !f.chain.frozen.duplicate_repairs.contains_key(&2) {
+                    break;
+                }
+            }
+            assert!(f.chain.frozen.banks.contains_key(&(2, expected)));
+            assert!(!f.chain.frozen.duplicate_repairs.contains_key(&2));
+            assert!(f.window.duplicate_repair(2).is_none());
+            assert_eq!(f.shadow.hsf().is_candidate(&(2, expected)), Some(true));
+            assert_eq!(
+                f.shadow.hsf().is_duplicate_confirmed(&(2, expected)),
+                Some(true)
+            );
+            assert_eq!(f.shadow.hsf().is_candidate(&(2, loser.hash)), Some(false));
+            assert_eq!(
+                f.bridge
+                    .pin_bank(bm_bridge::Commitment::Processed)
+                    .unwrap()
+                    .bank
+                    .identity()
+                    .bank_hash,
+                expected.to_bytes()
+            );
+            assert_eq!(f.driver.current_slot(), 1);
+            f.ready().unwrap();
+            assert_eq!(f.driver.chain_head(), (2, expected));
+            assert_eq!(
+                f.window.repair_version(2, old_tag),
+                Some(old_payload_identity),
+                "invalid payload evidence survives replacement"
+            );
+            drop((base, loser));
+            f.finish();
+        }
+    }
+
+    #[test]
+    fn duplicate_repair_wrong_svm_hash_and_merkle_hash_claim_do_not_clear_intent() {
+        for merkle_claim in [false, true] {
+            let mut f = AdversarialReplay::new();
+            let base = f.driver.pin_current_bank().unwrap();
+            let requested = f.transfer(&base, 200);
+            let preview = f.preview(2, &base, requested.clone());
+            let expected = if merkle_claim {
+                preview.metadata.block_id
+            } else {
+                preview.hash
+            };
+            let real_hash = preview.hash;
+            assert_ne!(
+                expected,
+                if merkle_claim {
+                    real_hash
+                } else {
+                    preview.metadata.block_id
+                }
+            );
+            f.driver.discard_status_bank(preview.id).unwrap();
+            drop(preview);
+            let old_entries = f.transfer(&base, 100);
+            let loser = f.freeze(2, &base, old_entries.clone());
+            f.gossip((2, expected));
+            f.ready().unwrap();
+            let incoming = if merkle_claim {
+                requested
+            } else {
+                f.transfer(&base, 300)
+            };
+            let metadata = f.repair_from_peer(&base, &incoming, &old_entries, true);
+            for _ in 0..32 {
+                f.step().unwrap();
+                if f.chain
+                    .frozen
+                    .rejected_versions
+                    .contains_key(&(2, metadata.version_tag))
+                {
+                    break;
+                }
+            }
+            let rejected = f.chain.frozen.rejected_versions[&(2, metadata.version_tag)];
+            assert_ne!(rejected.1, expected);
+            if merkle_claim {
+                assert_eq!(rejected.1, real_hash);
+                assert_eq!(metadata.block_id, expected);
+            }
+            assert_eq!(f.chain.frozen.duplicate_repairs.get(&2), Some(&expected));
+            assert_eq!(
+                f.window.duplicate_repair(2).unwrap().expected_bank_hash,
+                expected
+            );
+            assert!(f.chain.frozen.banks.is_empty());
+            f.ready().unwrap();
+            assert_eq!(f.driver.current_slot(), 1);
+            assert_eq!(
+                f.bridge
+                    .pin_bank(bm_bridge::Commitment::Processed)
+                    .unwrap()
+                    .bank
+                    .slot(),
+                1
+            );
+            drop((base, loser));
+            f.finish();
+        }
+    }
+
+    #[test]
+    fn absent_duplicate_winner_dumps_sole_loser_and_processed_resolves_without_a_new_vote() {
+        let mut f = AdversarialReplay::new();
+        let base = f.driver.pin_current_bank().unwrap();
+        let replacement = f.transfer(&base, 200);
+        // Independently compute the later replacement, then remove every local
+        // execution/status owner before delivering its gossip evidence.
+        let preview = f.preview(2, &base, replacement.clone());
+        let expected = preview.hash;
+        f.driver.discard_status_bank(preview.id).unwrap();
+        drop(preview);
+        let loser = f.freeze(2, &base, f.transfer(&base, 100));
+        assert_eq!(f.window.completed_versions(2).len(), 1);
+        assert_eq!(f.tower.last_voted(), Some(2));
+        let old_pin = f.bridge.pin_bank(bm_bridge::Commitment::Processed).unwrap();
+        assert_eq!(old_pin.bank.identity().bank_hash, loser.hash.to_bytes());
+        let selected_count = f.tower.selected_total;
+        let source = f.commitment.lock().unwrap().root_source_bank();
+        f.gossip((2, expected));
+        f.ready().unwrap();
+        assert!(f.chain.frozen.banks.is_empty());
+        assert!(f.forks.frozen_hashes_at(2).is_empty());
+        assert!(f.window.completed_versions(2).is_empty());
+        assert_eq!(f.chain.frozen.duplicate_repairs.get(&2), Some(&expected));
+        assert!(
+            f.window
+                .repair_targets(1, 128, 0, &[])
+                .iter()
+                .any(|target| target.slot == 2),
+            "absent duplicate winner must dispatch repair despite retained taken loser metadata"
+        );
+        assert_eq!(
+            f.bridge
+                .pin_bank(bm_bridge::Commitment::Processed)
+                .unwrap()
+                .bank
+                .slot(),
+            1
+        );
+        assert_eq!(f.tower.last_voted(), Some(2));
+        assert_eq!(f.tower.processed_slot(), 2);
+        assert_eq!(f.commitment.lock().unwrap().root_source_bank(), source);
+        assert_eq!(f.driver.store.unsealed_slots(), 0);
+        let winner = f.freeze(2, &base, replacement);
+        assert_eq!(winner.hash, expected);
+        assert!(!f.chain.frozen.duplicate_repairs.contains_key(&2));
+        assert_eq!(
+            f.tower.selected_total, selected_count,
+            "no second vote at slot 2"
+        );
+        assert_eq!(
+            f.commitment.lock().unwrap().root_source_bank(),
+            source,
+            "no synthetic aggregation"
+        );
+        assert_eq!(
+            f.bridge
+                .pin_bank(bm_bridge::Commitment::Processed)
+                .unwrap()
+                .bank
+                .identity()
+                .bank_hash,
+            expected.to_bytes()
+        );
+        assert_eq!(
+            old_pin.bank.identity().bank_hash,
+            loser.hash.to_bytes(),
+            "old request pin stays immutable"
+        );
+        assert_eq!(f.driver.current_slot(), 1);
+        assert_eq!(f.driver.applied_root(), 1);
+        drop((base, loser, winner, old_pin));
+        f.finish();
+    }
+
+    #[test]
+    fn canonical_duplicate_conflict_still_refuses_dump_of_written_workspace() {
+        let mut f = AdversarialReplay::new();
+        let base = f.driver.pin_current_bank().unwrap();
+        let bank = f.freeze(2, &base, f.transfer(&base, 100));
+        f.ready().unwrap();
+        assert_eq!(f.driver.chain_head(), (2, bank.hash));
+        f.gossip((2, Hash::new_unique()));
+        assert!(matches!(
+            f.adjudicate(),
+            Err(ReplayFeedError::BankEvidence(
+                crate::frozen_banks::evidence::EvidenceError::Invalid(
+                    "duplicate dump crosses the canonical/root workspace"
+                )
+            ))
+        ));
+        assert!(f.chain.frozen.banks.contains_key(&(2, bank.hash)));
+        assert_eq!(f.chain.frozen.evidence.stats().duplicate_dumped, 0);
+        assert_eq!(f.driver.chain_head(), (2, bank.hash));
+        assert_eq!(f.driver.applied_root(), 1);
+        drop((base, bank));
+        f.finish();
+    }
+
+    #[test]
+    fn local_inherited_vote_support_confirms_ancestor_before_conflicting_gossip() {
+        let mut f = AdversarialReplay::new();
+        let base = f.driver.pin_current_bank().unwrap();
+        let a2 = f.freeze(2, &base, f.transfer(&base, 100));
+        let entries = f.votes(&a2, &f.voters[..3]);
+        let a3 = f.freeze(3, &a2, entries);
+        assert_eq!(
+            f.shadow.hsf().is_duplicate_confirmed(&(2, a2.hash)),
+            Some(false)
+        );
+        let a4 = f.freeze(4, &a3, f.votes(&a3, &f.voters[3..6]));
+        assert_eq!(f.commitment.lock().unwrap().duplicate_hash(2), None);
+        assert_eq!(f.commitment.lock().unwrap().duplicate_hash(3), None);
+        assert_eq!(
+            f.shadow.hsf().is_duplicate_confirmed(&(2, a2.hash)),
+            Some(true)
+        );
+        assert_eq!(f.shadow.hsf().stake_voted_subtree(&(2, a2.hash)), Some(60));
+        let conflicting = Hash::new_unique();
+        f.gossip((2, conflicting));
+        assert_eq!(
+            f.commitment.lock().unwrap().duplicate_hash(2),
+            Some(conflicting)
+        );
+        f.adjudicate().unwrap();
+        assert!(f.chain.frozen.banks.contains_key(&(2, a2.hash)));
+        assert_eq!(
+            f.shadow.hsf().is_duplicate_confirmed(&(2, a2.hash)),
+            Some(true)
+        );
+        assert_eq!(f.chain.frozen.evidence.stats().duplicate_dumped, 0);
+        assert_eq!(f.commitment.lock().unwrap().confirmed_hash(2), None);
+        assert_eq!(f.driver.applied_root(), 1);
+        drop((base, a2, a3, a4));
+        f.finish();
+    }
+
+    #[test]
+    fn retained_depth_blocks_real_root_carrying_child_with_zero_canonical_unsealed() {
+        let mut f = AdversarialReplay::new();
+        let mut parent = f.driver.pin_current_bank().unwrap();
+        for slot in 2..=34 {
+            let entries = retained_entries(
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash),
+                None,
+            );
+            parent = f.freeze(slot, &parent, entries);
+        }
+        assert_eq!(parent.accounts.depth, 33);
+        assert_eq!(f.driver.store.unsealed_slots(), 0);
+        let entries = f.votes(&parent, &f.voters[..7]);
+        let preview = f.preview(35, &parent, entries.clone());
+        for voter in &f.voters[..7] {
+            let account = preview.accounts.get(voter).unwrap().unwrap().account;
+            let vote = solana_vote::vote_account::VoteAccount::try_from(account).unwrap();
+            assert_eq!(vote.vote_state_view().root_slot(), Some(3));
+        }
+        f.driver.discard_status_bank(preview.id).unwrap();
+        drop(preview);
+        let metadata = insert_retained_version(&f.window, 35, 34, &entries, parent.id.block_id);
+        f.forks.admit_validated(metadata, &f.driver.store).unwrap();
+        f.slots.insert(35, 34);
+        f.chain.frozen.depth_limit = 33;
+        let bytes = f.driver.store.retained_bytes();
+        let computed = f.chain.frozen.evidence.stats().computed;
+        let mut error = None;
+        for _ in 0..32 {
+            if let Err(failure) = f.step() {
+                error = Some(failure);
+                break;
+            }
+        }
+        assert!(matches!(
+            error,
+            Some(ReplayFeedError::FrozenCapacity(
+                crate::frozen_banks::FrozenCapacity {
+                    reason: "branch_depth",
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(f.chain.frozen.evidence.stats().computed, computed);
+        assert_eq!(f.driver.store.retained_bytes(), bytes);
+        assert_eq!(f.driver.store.unsealed_slots(), 0);
+        assert_eq!(f.driver.current_slot(), 1);
+        assert_eq!(f.driver.applied_root(), 1);
+        assert!(f.driver.active_scratch().is_none());
+        drop(parent);
+        f.finish();
+    }
+
+    #[test]
+    fn duplicate_sixty_percent_dumps_real_loser_unblocks_switch_and_keeps_oracles_distinct() {
+        use crate::frozen_banks::evidence::{BankIdentity, Disposition};
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        use solana_vote_program::vote_state::TowerSync;
+        let (driver, worker, dir, payer, signer, voters) = voter_fixture();
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let window = ShredWindow::open(
+            dir.join("duplicate-60"),
+            bm_shred::WindowConfig {
+                ram_slots: 64,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let filter = ShredFilterState::new(0);
+        window.set_filter_state(filter.clone());
+        let head = driver.chain_head();
+        let mut chain = crate::confirmed::ConfirmedChain::new();
+        chain.frozen.root = Some(head);
+        chain.frozen.root_id = Some(driver.current_bank_id());
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(head.0, head.1, driver.epoch_schedule());
+        let mut tower = crate::shadow::ShadowTower::new(head.0);
+        let commitment = Mutex::new(CommitmentTracker::new(head.0, driver.epoch_stake_catalog()));
+        let bridge = Bridge::new();
+        let bootstrap = driver.pin_current_bank_snapshot().unwrap();
+        for level in [
+            bm_bridge::Commitment::Processed,
+            bm_bridge::Commitment::Confirmed,
+            bm_bridge::Commitment::Finalized,
+        ] {
+            bridge.publish_bank(level, bootstrap.clone(), None).unwrap();
+        }
+        drop(bootstrap);
+        let sink = Pubkey::new_unique();
+        let mut parents = BTreeMap::from([("base", driver.pin_current_bank().unwrap())]);
+        let mut payloads = BTreeMap::new();
+        let mut slots = BTreeMap::new();
+        for (name, slot, parent_name, amount) in [
+            ("loser", 2, "base", 100_000),
+            ("oldtip", 3, "loser", 0),
+            ("winner", 2, "base", 200_000),
+            ("tip", 8, "winner", 0),
+        ] {
+            let parent = parents[parent_name].clone();
+            let blockhash =
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash);
+            let entries = if name == "tip" {
+                let mut entries = Vec::new();
+                let mut poh = blockhash;
+                for voter in &voters[..6] {
+                    let vote = Transaction::new_signed_with_payer(
+                        &[solana_vote_program::vote_instruction::tower_sync(
+                            voter,
+                            &signer.pubkey(),
+                            TowerSync::new_from_slot(2, parent.hash),
+                        )],
+                        Some(&payer.pubkey()),
+                        &[&payer, &signer],
+                        blockhash,
+                    );
+                    let pair = retained_entries(poh, Some(vote));
+                    poh = pair.last().unwrap().hash;
+                    entries.extend(pair);
+                }
+                entries
+            } else {
+                let tx = (amount != 0).then(|| {
+                    Transaction::new_signed_with_payer(
+                        &[solana_system_interface::instruction::transfer(
+                            &payer.pubkey(),
+                            &sink,
+                            amount,
+                        )],
+                        Some(&payer.pubkey()),
+                        &[&payer],
+                        blockhash,
+                    )
+                });
+                retained_entries(blockhash, tx)
+            };
+            let (data, _) = Shredder::new(slot, parent.id.slot, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &Keypair::new_from_array([91; 32]),
+                    &entries,
+                    true,
+                    parent.id.block_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            let tag = data[0].merkle_root().unwrap();
+            payloads.insert(name, data[0].payload().to_vec());
+            for shred in data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            let metadata = window.peek_slot_version(slot, tag).unwrap().unwrap().0;
+            forks.admit_validated(metadata, &driver.store).unwrap();
+            slots.entry(slot).or_insert(parent.id.slot);
+            for _ in 0..32 {
+                run_speculative_step(
+                    &slots,
+                    &window,
+                    &driver,
+                    &pool,
+                    &pool,
+                    1,
+                    &mut forks,
+                    &mut shadow,
+                    &mut tower,
+                    &commitment,
+                    &bridge,
+                    &mut chain,
+                )
+                .unwrap();
+                if forks
+                    .frozen_hashes_at(slot)
+                    .iter()
+                    .any(|(version, _)| *version == tag)
+                {
+                    break;
+                }
+            }
+            let hash = forks
+                .frozen_hashes_at(slot)
+                .into_iter()
+                .find(|(version, _)| *version == tag)
+                .unwrap()
+                .1;
+            parents.insert(
+                name,
+                chain.frozen.banks[&(slot, hash)]
+                    .state
+                    .as_ref()
+                    .unwrap()
+                    .clone(),
+            );
+            if name == "oldtip" {
+                assert_eq!(
+                    bridge
+                        .pin_bank(bm_bridge::Commitment::Processed)
+                        .unwrap()
+                        .bank
+                        .slot(),
+                    3
+                );
+            }
+            if name == "winner" {
+                assert_eq!(commitment.lock().unwrap().duplicate_hash(2), None);
+                assert!(shadow.switch_progress().is_none());
+                assert!(chain.frozen.banks.contains_key(&(2, parents["loser"].hash)));
+            }
+        }
+        let loser = BankIdentity::of(&parents["loser"]);
+        let oldtip = BankIdentity::of(&parents["oldtip"]);
+        let winner = BankIdentity::of(&parents["winner"]);
+        let tip = BankIdentity::of(&parents["tip"]);
+        assert_eq!(
+            commitment.lock().unwrap().duplicate_hash(2),
+            Some(winner.bank_hash)
+        );
+        assert_eq!(
+            commitment.lock().unwrap().confirmed_hash(2),
+            None,
+            "60% is not cluster confirmation"
+        );
+        assert_eq!(commitment.lock().unwrap().confirmed_slot(), None);
+        assert_eq!(driver.applied_root(), 1);
+        assert_eq!(
+            bridge
+                .pin_bank(bm_bridge::Commitment::Finalized)
+                .unwrap()
+                .bank
+                .slot(),
+            1
+        );
+        assert_eq!(
+            bridge
+                .pin_bank(bm_bridge::Commitment::Processed)
+                .unwrap()
+                .bank
+                .identity()
+                .bank_hash,
+            tip.bank_hash.to_bytes()
+        );
+        assert_eq!(
+            tower.switch_proofs, 1,
+            "actual duplicate dump unblocks pinned rollback switch"
+        );
+        assert!(
+            shadow.contains((loser.slot, loser.bank_hash)),
+            "HSF rollback history survives"
+        );
+        let progress = shadow.switch_progress().unwrap();
+        assert_eq!(progress.banks[&2].hash, Some(winner.bank_hash));
+        assert!(!progress.banks.contains_key(&3));
+        assert!(
+            !chain
+                .frozen
+                .banks
+                .contains_key(&(loser.slot, loser.bank_hash))
+        );
+        assert!(forks.frozen_hashes_at(3).is_empty());
+        assert!(
+            !driver.retained_parent_eligible(
+                &parents["loser"],
+                &retained_metadata(9, 2, loser.block_id)
+            )
+        );
+        assert_eq!(
+            chain.frozen.evidence.get(loser).unwrap().disposition,
+            Disposition::DuplicateRejected {
+                winner: (winner.slot, winner.bank_hash)
+            }
+        );
+        assert_eq!(
+            chain.frozen.evidence.get(oldtip).unwrap().disposition,
+            Disposition::DuplicateRejected {
+                winner: (winner.slot, winner.bank_hash)
+            }
+        );
+        assert_eq!(chain.frozen.evidence.stats().computed, 5);
+        assert_eq!(chain.frozen.evidence.stats().duplicate_dumped, 2);
+        assert_eq!(
+            window.insert_repair_payload(&payloads["winner"]).unwrap(),
+            bm_shred::window::InsertResult::Duplicate
+        );
+        assert_eq!(
+            window.insert_repair_payload(&payloads["loser"]).unwrap(),
+            bm_shred::window::InsertResult::Ignored
+        );
+        let proof = chain
+            .frozen
+            .evidence
+            .root_projection(winner, tip, &driver.store)
+            .unwrap();
+        proof.verify_root(&parents["winner"]).unwrap();
+        assert!(proof.verify_root(&parents["loser"]).is_err());
+        assert_eq!(
+            proof.banks().last().unwrap().attested,
+            Some(winner.bank_hash)
+        );
+        // Authenticated gossip re-observation does not turn the same six voters
+        // into >2/3. The production tally still delegates dedup to SlotConfirm.
+        for voter in &voters[..6] {
+            let vote = Transaction::new_signed_with_payer(
+                &[solana_vote_program::vote_instruction::tower_sync(
+                    voter,
+                    &signer.pubkey(),
+                    TowerSync::new_from_slot(2, winner.bank_hash),
+                )],
+                Some(&payer.pubkey()),
+                &[&payer, &signer],
+                Hash::new_unique(),
+            );
+            vote.verify().unwrap();
+            let context = driver.epoch_stake_catalog().for_slot(2).unwrap();
+            assert_eq!(
+                context.authorized_voters().get(voter),
+                Some(&signer.pubkey())
+            );
+            let parsed = oracle::vote_bank_hash_versioned(&vote.into()).unwrap();
+            commitment
+                .lock()
+                .unwrap()
+                .observe_vote(parsed.0, parsed.1, parsed.2);
+        }
+        assert_eq!(commitment.lock().unwrap().confirmed_hash(2), None);
+        let fc = Mutex::new(ForkChoice::new_with_catalog(
+            1,
+            driver.epoch_stake_catalog(),
+        ));
+        {
+            let mut fc = fc.lock().unwrap();
+            fc.insert(2, 1);
+            fc.insert(8, 2);
+            for voter in &voters[..6] {
+                fc.add_vote(*voter, 8);
+            }
+        }
+        let mut oracle = initialize_oracle(&driver, None).unwrap();
+        let mut stats = FeedStats::new(1, never());
+        let mut harvest = HarvestState {
+            worker: None,
+            harvested: HashSet::new(),
+            in_flight: false,
+            retry_not_before: None,
+        };
+        let mut dag = DagState { worker: None };
+        replay_ready_slots(
+            &mut slots,
+            &window,
+            &driver,
+            &filter,
+            &pool,
+            &pool,
+            1,
+            &mut stats,
+            &mut oracle,
+            &fc,
+            &commitment,
+            &mut harvest,
+            &mut dag,
+            &mut forks,
+            &mut shadow,
+            &mut tower,
+            &mut chain,
+            &bridge,
+            &AtomicBool::new(false),
+            &AtomicU64::new(8),
+        )
+        .unwrap();
+        assert_eq!(driver.chain_head(), (8, tip.bank_hash));
+        assert_eq!(
+            oracle.stats().computed,
+            3,
+            "legacy oracle sees only canonical identities"
+        );
+        assert_eq!(
+            oracle.stats().mismatched,
+            0,
+            "valid losing banks are not replay mismatches"
+        );
+        assert_eq!(
+            chain.frozen.evidence.stats().computed,
+            5,
+            "canonical reobservation is counted once"
+        );
+        assert_eq!(chain.frozen.evidence.stats().canonical, 3);
+        assert_eq!(commitment.lock().unwrap().confirmed_slot(), None);
+        assert_eq!(driver.applied_root(), 1);
+        assert_eq!(stats.ready_batches_since_speculation, 0);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || shadow.mark_fork_invalid_candidate((2, winner.bank_hash))
+            ))
+            .is_err()
+        );
+        drop((proof, parents, chain, forks, bridge, driver));
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saturated_real_frozen_registry_with_reader_pins_fails_typed_without_spin() {
+        let (driver, worker, dir, _payer, _signer, voters) = voter_fixture();
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let window = ShredWindow::open(
+            dir.join("frozen-pressure"),
+            bm_shred::WindowConfig {
+                ram_slots: 32,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let filter = ShredFilterState::new(0);
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut chain = crate::confirmed::ConfirmedChain::new();
+        chain.frozen.root = Some(driver.chain_head());
+        chain.frozen.root_id = Some(driver.current_bank_id());
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(1, driver.chain_head().1, driver.epoch_schedule());
+        let mut tower = crate::shadow::ShadowTower::new(1);
+        let commitment = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+        let bridge = Bridge::new();
+        let mut parent = driver.pin_current_bank().unwrap();
+        let mut slots = BTreeMap::new();
+        for slot in 2..=4 {
+            let entries = retained_entries(
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash),
+                None,
+            );
+            let metadata = insert_retained_version(
+                &window,
+                slot,
+                parent.id.slot,
+                &entries,
+                parent.id.block_id,
+            );
+            forks.admit_validated(metadata, &driver.store).unwrap();
+            slots.insert(slot, parent.id.slot);
+            for _ in 0..16 {
+                run_speculative_step(
+                    &slots,
+                    &window,
+                    &driver,
+                    &pool,
+                    &pool,
+                    1,
+                    &mut forks,
+                    &mut shadow,
+                    &mut tower,
+                    &commitment,
+                    &bridge,
+                    &mut chain,
+                )
+                .unwrap();
+                if !forks.frozen_hashes_at(slot).is_empty() {
+                    break;
+                }
+            }
+            let hash = forks.frozen_hashes_at(slot)[0].1;
+            parent = chain.frozen.banks[&(slot, hash)]
+                .state
+                .as_ref()
+                .unwrap()
+                .clone();
+        }
+        let confirmed_hash = chain.frozen.at_slot(3).unwrap().1;
+        for voter in &voters[..7] {
+            commitment
+                .lock()
+                .unwrap()
+                .observe_vote(*voter, 3, confirmed_hash);
+        }
+        publish_confirmed_bank(&bridge, &chain.frozen, &commitment.lock().unwrap()).unwrap();
+        let processed_pin = bridge.pin_bank(bm_bridge::Commitment::Processed).unwrap();
+        let confirmed_pin = bridge.pin_bank(bm_bridge::Commitment::Confirmed).unwrap();
+        assert_eq!(
+            (processed_pin.bank.slot(), confirmed_pin.bank.slot()),
+            (4, 3)
+        );
+        forks.set_protected_tips(vec![4, 3]);
+        assert!(
+            !forks.evict_for_capacity(),
+            "all real frozen ancestry is protected"
+        );
+        let next = insert_retained_version(
+            &window,
+            5,
+            4,
+            &retained_entries(
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash),
+                None,
+            ),
+            parent.id.block_id,
+        );
+        assert!(
+            driver.retained_parent_eligible(&parent, &next),
+            "optional descendant is otherwise executable"
+        );
+        slots.insert(5, 4);
+        chain.frozen.bank_limit = 4; // Three frozen records, one canonical reserve.
+        let used = driver.store.retained_bytes();
+        let fc = Mutex::new(ForkChoice::new_with_catalog(
+            1,
+            driver.epoch_stake_catalog(),
+        ));
+        let mut oracle = initialize_oracle(&driver, None).unwrap();
+        let mut stats = FeedStats::new(1, never());
+        let mut harvest = HarvestState {
+            worker: None,
+            harvested: HashSet::new(),
+            in_flight: false,
+            retry_not_before: None,
+        };
+        let mut dag = DagState { worker: None };
+        let started = Instant::now();
+        let error = replay_ready_slots(
+            &mut slots,
+            &window,
+            &driver,
+            &filter,
+            &pool,
+            &pool,
+            1,
+            &mut stats,
+            &mut oracle,
+            &fc,
+            &commitment,
+            &mut harvest,
+            &mut dag,
+            &mut forks,
+            &mut shadow,
+            &mut tower,
+            &mut chain,
+            &bridge,
+            &AtomicBool::new(false),
+            &AtomicU64::new(5),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ReplayFeedError::FrozenCapacity(crate::frozen_banks::FrozenCapacity {
+                banks: 3,
+                limit: 3,
+                ..
+            })
+        ));
+        assert_eq!(fatal_reason(&error), "retained_capacity_stalled");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(driver.store.retained_bytes(), used);
+        assert_eq!(driver.current_slot(), 1);
+        assert_eq!(driver.applied_root(), 1);
+        assert_eq!(chain.frozen.banks.len(), 3);
+        assert!(forks.frozen_hashes_at(5).is_empty());
+        assert!(driver.active_scratch().is_none());
+        assert!(
+            processed_pin
+                .bank
+                .account(&sysvar::clock::id().to_bytes())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            confirmed_pin
+                .bank
+                .account(&sysvar::clock::id().to_bytes())
+                .unwrap()
+                .is_some()
+        );
+        drop((
+            parent,
+            processed_pin,
+            confirmed_pin,
+            chain,
+            forks,
+            bridge,
+            driver,
+        ));
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn equal_bank_hash_distinct_protocol_blocks_are_counted_but_not_guessed() {
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        let (driver, worker, dir, _, _, _) = voter_fixture();
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let window = ShredWindow::open(
+            dir.join("block-id-ambiguity"),
+            bm_shred::WindowConfig {
+                ram_slots: 32,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let mut chain = crate::confirmed::ConfirmedChain::new();
+        chain.frozen.root = Some(driver.chain_head());
+        chain.frozen.root_id = Some(driver.current_bank_id());
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(1, driver.chain_head().1, driver.epoch_schedule());
+        let mut tower = crate::shadow::ShadowTower::new(1);
+        let tracker = Mutex::new(CommitmentTracker::new(1, driver.epoch_stake_catalog()));
+        let bridge = Bridge::new();
+        let entries = retained_entries(driver.last_blockhash().unwrap(), None);
+        let mut first = None;
+        for reference_tick in [0, 1] {
+            // The actual signed transport headers differ; the executed entries
+            // and hence bank hash do not. Neither ID can be substituted for it.
+            let (data, _) = Shredder::new(2, 1, reference_tick, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &Keypair::new_from_array([91; 32]),
+                    &entries,
+                    true,
+                    driver.current_bank_id().block_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            let tag = data[0].merkle_root().unwrap();
+            for shred in data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            let metadata = window.peek_slot_version(2, tag).unwrap().unwrap().0;
+            forks.admit_validated(metadata, &driver.store).unwrap();
+            let mut failure = None;
+            for _ in 0..16 {
+                if let Err(error) = run_speculative_step(
+                    &BTreeMap::from([(2, 1)]),
+                    &window,
+                    &driver,
+                    &pool,
+                    &pool,
+                    1,
+                    &mut forks,
+                    &mut shadow,
+                    &mut tower,
+                    &tracker,
+                    &bridge,
+                    &mut chain,
+                ) {
+                    failure = Some(error);
+                    break;
+                }
+                if forks
+                    .frozen_hashes_at(2)
+                    .iter()
+                    .any(|(version, _)| *version == tag)
+                {
+                    break;
+                }
+            }
+            if reference_tick == 0 {
+                assert!(failure.is_none());
+                first = Some(
+                    chain
+                        .frozen
+                        .identity(chain.frozen.at_slot(2).unwrap())
+                        .unwrap(),
+                );
+            } else {
+                assert!(matches!(
+                    failure,
+                    Some(ReplayFeedError::RetainedInvariant(
+                        "one bank hash resolves to multiple protocol block identities"
+                    ))
+                ));
+                let first = first.unwrap();
+                assert_ne!(metadata.block_id, first.block_id);
+                let second = crate::frozen_banks::evidence::BankIdentity {
+                    block_id: metadata.block_id,
+                    ..first
+                };
+                assert!(chain.frozen.evidence.get(second).is_some());
+                assert_eq!(chain.frozen.evidence.stats().computed, 3);
+                assert_eq!(chain.frozen.identity((2, first.bank_hash)), Some(first));
+            }
+        }
+        assert_eq!(driver.current_slot(), 1);
+        assert_eq!(driver.applied_root(), 1);
+        assert_eq!(driver.store.unsealed_slots(), 0);
+        drop((chain, forks, bridge, driver));
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn insert_retained_version(
@@ -6059,7 +8297,15 @@ mod tests {
         // On 83f1c93's fetch_max setter this call leaves the denial unchanged.
         filter.set_root(seed);
         window.prune_below(seed).unwrap();
-        publish_repair_selection(&window, &confirmed.frozen, &mut shadow, &commitment);
+        publish_repair_selection(
+            &window,
+            &mut confirmed.frozen,
+            &mut shadow,
+            &commitment,
+            &driver,
+            &mut forks,
+        )
+        .unwrap();
         assert_eq!(window.repair_targets(1, 128, 32, &[])[0].slot, gap);
         harvest.run_or_request(seed, &window, &mut slots, &fc, &driver.fork_graph, &bridge);
         assert!(harvest.harvested.contains(&last));
@@ -6323,7 +8569,8 @@ mod tests {
                 &window,
                 &driver,
                 &mut forks,
-                &mut peeks
+                &mut peeks,
+                &crate::frozen_banks::FrozenBanks::default(),
             )
             .unwrap()
             .is_none()
@@ -6449,7 +8696,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_capacity_refusal_keeps_frozen_snapshots_and_retries_after_release() {
+    fn retained_capacity_failure_keeps_frozen_snapshots_and_restores_workspace() {
         for protection in 0..3 {
             let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
             let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
@@ -6539,7 +8786,10 @@ mod tests {
                 .unwrap();
             let candidates = BTreeMap::from([(3, 2), (4, 2)]);
             let metrics = bm_metrics::Collector::default();
-            ::metrics::with_local_recorder(&metrics, || step(&candidates, &mut forks)).unwrap();
+            assert!(matches!(
+                ::metrics::with_local_recorder(&metrics, || step(&candidates, &mut forks)),
+                Err(ReplayFeedError::FrozenCapacity(_))
+            ));
             assert_retained_checkpoint_unchanged(&driver, &before);
             assert!(forks.frozen_hashes_at(4).is_empty());
             assert_eq!(
@@ -6553,6 +8803,8 @@ mod tests {
                     .contains("bm_replay_speculative_failed_total")
             );
             drop(exhausted);
+            // Unit-level restoration check only. Production propagates the typed
+            // failure terminally; an external reservation release is not recovery proof.
             for _ in 0..4 {
                 step(&candidates, &mut forks).unwrap();
                 if !forks.frozen_hashes_at(4).is_empty() {
@@ -8320,7 +10572,7 @@ mod tests {
                 &bridge,
                 &mut confirmed
             ),
-            Ok(())
+            Err(ReplayFeedError::FrozenCapacity(_))
         ));
         assert_eq!(forks.dead_len(), 0, "budget failure is not a dead bank");
         assert_retained_checkpoint_unchanged(&driver, &before);
@@ -8834,6 +11086,7 @@ mod tests {
                 &driver,
                 &commitment,
                 &Bridge::new(),
+                true,
             )
             .unwrap();
             assert_eq!(oracle.stats().computed, 2);
@@ -9571,6 +11824,16 @@ mod tests {
         record.snapshot = Some(abandoned.bank_snapshot().unwrap());
         record.selection_charge = abandoned_outcome.selection_charge.take();
         record.execution = Some(abandoned.clone());
+        chain
+            .frozen
+            .note_execution(
+                abandoned_key,
+                false,
+                &abandoned_outcome.votes,
+                &driver.epoch_stake_catalog(),
+                &driver.store,
+            )
+            .unwrap();
         forks
             .admit_validated(abandoned_meta, &driver.store)
             .unwrap();
@@ -9917,6 +12180,10 @@ mod tests {
         record.parent_id = Some(parent_id);
         record.snapshot = Some(bank.bank_snapshot().unwrap());
         record.state = Some(bank);
+        chain
+            .frozen
+            .note_execution(key, true, &[], &driver.epoch_stake_catalog(), &driver.store)
+            .unwrap();
     }
 
     /// Blocker-4 regression: a completion evicted from the feed's map (the
@@ -10530,6 +12797,16 @@ mod tests {
                 record.state = Some(bank.frozen_bank());
                 record.snapshot = Some(bank.bank_snapshot().unwrap());
                 record.execution = Some(bank.clone());
+                chain
+                    .frozen
+                    .note_execution(
+                        key,
+                        false,
+                        &[],
+                        &driver.epoch_stake_catalog(),
+                        &driver.store,
+                    )
+                    .unwrap();
                 parent = bank.frozen_bank();
             }
             let commitment =

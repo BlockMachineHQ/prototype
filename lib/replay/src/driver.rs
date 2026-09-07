@@ -498,6 +498,8 @@ struct FrozenBranchState {
     slot: Slot,
     execution: Option<(StatusBankId, Option<Slot>)>,
     completion: Option<CompletedSlotVersion>,
+    parent_hash: Option<Hash>,
+    oracle_votes: Vec<(Pubkey, Slot, Hash)>,
     blockhash_ages: VecDeque<u64>,
     epoch: Arc<EpochContext>,
     runtime_environment: ProgramRuntimeEnvironment,
@@ -541,6 +543,7 @@ impl RetainedExecution {
 /// An exact frozen bank, including a snapshot bootstrap bank for which no shred
 /// completion/version metadata exists. Holding it never retains a flush sender.
 pub struct FrozenBank {
+    account_identity: std::sync::Weak<crate::observer::FrozenAccountView>,
     driver_id: Arc<()>,
     pub id: StatusBankId,
     pub parent_slot: Option<Slot>,
@@ -579,6 +582,18 @@ impl bm_bridge::BankAccountReader for FrozenSnapshotReader {
 }
 
 impl FrozenBank {
+    pub(crate) fn parent_hash(&self) -> Option<Hash> {
+        self.state.parent_hash
+    }
+    pub(crate) fn oracle_votes(&self) -> &[(Pubkey, Slot, Hash)] {
+        &self.state.oracle_votes
+    }
+    /// Negative fixture only: corrupt the oracle capture without changing the
+    /// executed bank identity, parent, accounts or actual vote-root state.
+    #[cfg(test)]
+    pub(crate) fn inject_oracle_vote_for_test(&mut self, voter: Pubkey, slot: Slot, hash: Hash) {
+        self.state.oracle_votes.push((voter, slot, hash));
+    }
     pub fn completion(&self) -> Option<CompletedSlotVersion> {
         self.state.completion
     }
@@ -704,6 +719,7 @@ struct BankAttempt {
     bank: StatusBankId,
     previous_execution: (StatusBankId, Option<Slot>),
     previous_completion: Option<CompletedSlotVersion>,
+    previous_parent_hash: Option<Hash>,
     prior_hash: Option<Hash>,
     token: Option<ReexecutionToken>,
     charges: Vec<RetainedCharge>,
@@ -1024,6 +1040,8 @@ pub struct ReplayDriver {
 struct BranchLocalState {
     execution: Mutex<Option<(StatusBankId, Option<Slot>)>>,
     completion: Mutex<Option<CompletedSlotVersion>>,
+    parent_hash: Mutex<Option<Hash>>,
+    oracle_votes: Mutex<Vec<(Pubkey, Slot, Hash)>>,
     blockhash_ages: Mutex<VecDeque<u64>>,
     /// Running total lamport supply — seeded from the manifest/checkpoint and
     /// maintained every slot (fee burn ↓ at freeze; reward mint ↑ at a boundary).
@@ -1151,6 +1169,7 @@ type TransactionStatusUpdate = (Hash, Hash, [u8; 64], Result<(), TransactionErro
 /// non-conflicting entries can be produced concurrently and committed afterwards
 /// — the structural basis for multicore replay.
 pub(crate) struct EntryExec {
+    oracle_votes: Vec<(Pubkey, Slot, Hash)>,
     status_bank: Option<StatusBankId>,
     status_updates: Vec<TransactionStatusUpdate>,
     /// Net writable-account post-states (success) / rollback accounts (failure),
@@ -1215,6 +1234,150 @@ impl SlotExecEnv {
 }
 
 impl ReplayDriver {
+    pub(crate) fn observer_root_ready(&self) -> Result<Arc<FrozenBank>, String> {
+        if self.is_speculative()
+            || self.active_scratch().is_some()
+            || self.current_slot() != self.applied_root()
+            || self.store.unsealed_slots() != 0
+        {
+            return Err(
+                "observer authority requires an idle, fully rooted canonical workspace".into(),
+            );
+        }
+        {
+            let status = self.status.lock().unwrap();
+            let status = status.as_ref().ok_or("status cache not initialized")?;
+            if status.attempt.is_some() || status.cache.root() != self.current_bank_id() {
+                return Err("observer authority requires the exact applied status root".into());
+            }
+        }
+        self.pin_current_bank().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn validate_observer_bank(
+        &self,
+        bank: &FrozenBank,
+        live: bool,
+    ) -> Result<(), String> {
+        if !Arc::ptr_eq(&self.identity, &bank.driver_id)
+            || !bank
+                .account_identity
+                .upgrade()
+                .is_some_and(|accounts| Arc::ptr_eq(&accounts, &bank.accounts))
+            || bank.id.slot != bank.state.slot
+            || bank.accounts.slot != bank.id.slot
+            || bank.state.bank_hashes.get(&bank.id.slot) != Some(&bank.hash)
+            || bank.state.execution != Some((bank.id, bank.parent_slot))
+        {
+            return Err("foreign or inconsistent immutable bank identity".into());
+        }
+        if let Some(metadata) = bank.state.completion
+            && (metadata.slot != bank.id.slot
+                || metadata.block_id != bank.id.block_id
+                || Some(metadata.parent_slot) != bank.parent_slot
+                || bank.state.parent_hash.is_none())
+        {
+            return Err("frozen completion/parent identity mismatch".into());
+        }
+        if live {
+            let status = self.status.lock().unwrap();
+            let status = status.as_ref().ok_or("status cache not initialized")?;
+            if status.attempt.is_some()
+                || status.banks.get(&bank.id).and_then(|b| b.frozen_hash) != Some(bank.hash)
+            {
+                return Err("root path contains an unexecuted, retired, or active bank".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observer_root_votes(
+        &self,
+        bank: &FrozenBank,
+    ) -> Result<(Vec<(Slot, u64)>, u64), String> {
+        self.validate_observer_bank(bank, true)?;
+        let votes = self
+            .ready_stakes_cache()
+            .ok_or("stake cache unavailable")?
+            .vote_accounts_at(
+                bank.stakes
+                    .as_ref()
+                    .ok_or("frozen raw stake context unavailable")?,
+            );
+        let mut total = 0u64;
+        let mut roots = Vec::new();
+        for (_, (stake, vote)) in votes {
+            total = total.checked_add(stake).ok_or("bank root stake overflow")?;
+            if stake != 0
+                && let Some(root) = vote.vote_state_view().root_slot()
+            {
+                roots.push((root, stake));
+            }
+        }
+        if total == 0 {
+            return Err("root source has zero live vote stake".into());
+        }
+        Ok((roots, total))
+    }
+
+    /// Called only by the explicit observer-root writer after its FIFO account
+    /// flush. The same live cache is adopted with sparse historical preimages;
+    /// neither final-account reconstruction nor canonical replay occurs.
+    pub(crate) fn adopt_observer_root(&self, bank: &FrozenBank) -> Result<(), String> {
+        self.validate_observer_bank(bank, true)?;
+        if self.store.require_canonical_authority().is_ok()
+            || self.is_speculative()
+            || self.active_scratch().is_some()
+        {
+            return Err("root adoption requires exclusive observer authority between banks".into());
+        }
+        if self.store.base().bank_slot() != bank.id.slot || self.store.unsealed_slots() != 0 {
+            return Err("selected root accounts have not drained through the sole writer".into());
+        }
+        self.ready_stakes_cache()
+            .ok_or("stake cache unavailable")?
+            .adopt_root(
+                bank.stakes
+                    .as_ref()
+                    .ok_or("frozen raw stake context unavailable")?,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut processor =
+            TransactionBatchProcessor::new_uninitialized(bank.id.slot, bank.state.epoch.epoch);
+        processor.program_runtime_environment = bank.state.runtime_environment.clone();
+        processor.set_execution_cost(
+            ComputeBudget::new_with_defaults(
+                bank.state
+                    .epoch
+                    .svm_feature_set
+                    .raise_cpi_nesting_limit_to_8,
+            )
+            .to_cost(),
+        );
+        {
+            let mut preparation = processor.epoch_boundary_preparation.write().unwrap();
+            preparation.upcoming_epoch = bank.state.upcoming_environment.0;
+            preparation.upcoming_environment = bank.state.upcoming_environment.1.clone();
+            preparation.reroot(bank.state.epoch.epoch);
+        }
+        *self.fork_graph.write().unwrap() = ForkAncestry::new(bank.id.slot);
+        {
+            let mut programs = processor.global_program_cache.write().unwrap();
+            programs.latest_root_slot = bank.id.slot;
+            programs.set_fork_graph(SvmArc::downgrade(&self.fork_graph));
+        }
+        register_builtins(&processor, &bank.state.epoch.feature_set);
+        self.install_branch_state(bank.state.clone());
+        *self.processor.write().unwrap() = processor;
+        self.canonical_block.lock().unwrap().take();
+        self.branch.slot_write_delta.lock().unwrap().clear();
+        self.advance_status_root(bank)?;
+        self.set_applied_root(bank.id.slot);
+        self.publish_retained_root_epoch_artifacts(bank, (bank.id.slot, bank.hash))?;
+        self.refresh_sysvar_cache(bank.id.slot);
+        Ok(())
+    }
+
     /// Mandatory startup seam. The cache was decoded from the selected snapshot
     /// or exact-root checkpoint; ages are actual queue-index differences.
     pub fn initialize_status_cache(
@@ -1320,6 +1483,11 @@ impl ReplayDriver {
     /// Call before epoch preparation/replay, including empty banks. Neither a
     /// numeric parent slot nor a bank hash can replace the protocol block ID.
     pub fn begin_bank(&self, metadata: CompletedSlotVersion) -> Result<(), String> {
+        if !self.is_speculative() {
+            self.store
+                .require_canonical_authority()
+                .map_err(|e| e.to_string())?;
+        }
         self.begin_bank_with_charge(metadata, None)
     }
 
@@ -1412,6 +1580,7 @@ impl ReplayDriver {
             bank,
             previous_execution,
             previous_completion: *self.branch.completion.lock().unwrap(),
+            previous_parent_hash: *self.branch.parent_hash.lock().unwrap(),
             prior_hash,
             token,
             charges,
@@ -1419,6 +1588,7 @@ impl ReplayDriver {
         });
         *self.branch.execution.lock().unwrap() = Some((bank, Some(parent.slot)));
         *self.branch.completion.lock().unwrap() = Some(metadata);
+        *self.branch.parent_hash.lock().unwrap() = self.bank_hash_at(parent.slot);
         Ok(())
     }
 
@@ -1468,6 +1638,7 @@ impl ReplayDriver {
         {
             *self.branch.execution.lock().unwrap() = Some(attempt.previous_execution);
             *self.branch.completion.lock().unwrap() = attempt.previous_completion;
+            *self.branch.parent_hash.lock().unwrap() = attempt.previous_parent_hash;
         }
         Ok(())
     }
@@ -1994,6 +2165,8 @@ impl ReplayDriver {
             branch: BranchLocalState {
                 execution: Mutex::new(None),
                 completion: Mutex::new(None),
+                parent_hash: Mutex::new(None),
+                oracle_votes: Mutex::new(Vec::new()),
                 blockhash_ages: Mutex::new(VecDeque::new()),
                 capitalization: AtomicU64::new(capitalization),
                 block_height: AtomicU64::new(block_height),
@@ -2659,6 +2832,11 @@ impl ReplayDriver {
     /// and missing inherited contexts return false; invalid prepared inputs are
     /// hard errors. Root integration must call `publish_rooted_epoch_artifacts`.
     pub fn advance_epoch(&self, boundary_slot: Slot) -> Result<bool, String> {
+        if !self.is_speculative() {
+            self.store
+                .require_canonical_authority()
+                .map_err(|e| e.to_string())?;
+        }
         let result = self.advance_epoch_inner(boundary_slot);
         if matches!(result, Ok(false) | Err(_)) && !self.is_speculative() {
             self.abort_bank()?;
@@ -3201,6 +3379,9 @@ impl ReplayDriver {
     /// BEFORE the slot's transactions execute (mirrors agave's
     /// `prepare_for_block_execution` / sysvar updates in `new_from_parent`).
     pub fn prepare_slot(&self, slot: Slot, parent_slot: Slot) -> Result<(), OverlayError> {
+        if !self.is_speculative() {
+            self.store.require_canonical_authority()?;
+        }
         let (id, parent) = self
             .branch
             .execution
@@ -3376,6 +3557,7 @@ impl ReplayDriver {
     }
 
     fn begin_slot(&self) {
+        self.branch.oracle_votes.lock().unwrap().clear();
         let mut bh = lock_recover(&self.branch.bankhash);
         bh.fee_collector.reset();
         bh.signature_count = 0;
@@ -5040,6 +5222,7 @@ impl ReplayDriver {
         let mut prioritization_fee: u64 = 0;
         let mut writes: HashMap<Pubkey, solana_account::AccountSharedData> = HashMap::new();
         let mut successful_tx_indices = Vec::new();
+        let mut oracle_votes = Vec::new();
         let mut stake_cache_updates = Vec::new();
         let mut program_updates = Vec::new();
         let mut status_updates = Vec::new();
@@ -5162,6 +5345,9 @@ impl ReplayDriver {
                 ProcessedTransaction::Executed(executed) => {
                     if executed.was_successful() {
                         successful_tx_indices.push(tx_index);
+                        if let Some(vote) = crate::oracle::vote_bank_hash(tx) {
+                            oracle_votes.push(vote);
+                        }
                         if !executed.programs_modified_by_tx.is_empty() {
                             program_updates.push(executed.programs_modified_by_tx.clone());
                         }
@@ -5221,6 +5407,7 @@ impl ReplayDriver {
         let collect_ns = elapsed_ns(collect_start);
 
         Ok(EntryExec {
+            oracle_votes,
             status_bank: Some(status_bank),
             status_updates,
             writes: writes.into_iter().collect(),
@@ -5266,6 +5453,11 @@ impl ReplayDriver {
         let mut profile = ApplyWritesProfile::default();
         for entry in group {
             let applied = self.apply_writes(slot, entry.writes, Some(&entry.initial_states))?;
+            self.branch
+                .oracle_votes
+                .lock()
+                .unwrap()
+                .extend(entry.oracle_votes);
             if let Some(cache) = stakes_cache {
                 for (pubkey, account) in entry.stake_cache_updates {
                     cache.try_check_and_store(
@@ -5857,6 +6049,8 @@ impl ReplayDriver {
             slot,
             execution: *self.branch.execution.lock().unwrap(),
             completion: *self.branch.completion.lock().unwrap(),
+            parent_hash: *self.branch.parent_hash.lock().unwrap(),
+            oracle_votes: self.branch.oracle_votes.lock().unwrap().clone(),
             blockhash_ages: self.branch.blockhash_ages.lock().unwrap().clone(),
             epoch: self.epoch_ctx(),
             runtime_environment: self
@@ -5891,6 +6085,8 @@ impl ReplayDriver {
     fn install_branch_state(&self, state: FrozenBranchState) {
         *lock_recover(&self.branch.execution) = state.execution;
         *lock_recover(&self.branch.completion) = state.completion;
+        *lock_recover(&self.branch.parent_hash) = state.parent_hash;
+        *lock_recover(&self.branch.oracle_votes) = state.oracle_votes;
         *lock_recover(&self.branch.blockhash_ages) = state.blockhash_ages;
         *self
             .epoch
@@ -6120,6 +6316,7 @@ impl ReplayDriver {
             .anchor
             .reserve_retained_bytes(self.retained_state_bytes(&state, None, 0))?;
         Ok(Arc::new(FrozenBank {
+            account_identity: Arc::downgrade(&accounts),
             driver_id: self.identity.clone(),
             id,
             parent_slot,
@@ -6146,6 +6343,7 @@ impl ReplayDriver {
             .saturating_add((state.bank_hashes.capacity() as u64).saturating_mul(128))
             .saturating_add((state.vote_timestamps.capacity() as u64).saturating_mul(128))
             .saturating_add((state.epoch_stakes.capacity() as u64).saturating_mul(128))
+            .saturating_add((state.oracle_votes.capacity() as u64).saturating_mul(128))
             .saturating_add(stakes.map_or(0, |delta| delta.retained_bytes() as u64))
             .saturating_add((depth as u64).saturating_mul(64))
     }
@@ -6197,17 +6395,14 @@ impl ReplayDriver {
         parent: &FrozenBank,
         metadata: &CompletedSlotVersion,
     ) -> bool {
-        Arc::ptr_eq(&self.identity, &parent.driver_id)
+        self.validate_observer_bank(parent, false).is_ok()
             && self.status.lock().unwrap().as_ref().and_then(|status| {
                 status
                     .banks
                     .get(&parent.id)
                     .and_then(|bank| bank.frozen_hash)
             }) == Some(parent.hash)
-            && parent.id.slot == parent.state.slot
-            && parent.accounts.slot == parent.state.slot
             && parent.state.epoch.epoch == self.epoch_schedule.get_epoch(parent.state.slot)
-            && parent.state.bank_hashes.get(&parent.state.slot) == Some(&parent.hash)
             && self.ready_stakes_cache().is_some_and(|cache| {
                 parent
                     .stakes
@@ -6300,6 +6495,7 @@ impl ReplayDriver {
                     Some(Arc::new(RetainedExecution {
                         metadata,
                         bank: Arc::new(FrozenBank {
+                            account_identity: Arc::downgrade(&accounts),
                             driver_id: self.identity.clone(),
                             id: StatusBankId {
                                 slot: metadata.slot,
@@ -6418,6 +6614,7 @@ impl ReplayDriver {
     /// (a canonical slot's SVM closes already arrive as zero-lamport writes, so the
     /// explicit-delete arm is the promote path's completeness guarantee).
     pub fn promote_scratch(&self, slot: Slot) -> Result<(), OverlayError> {
+        self.store.require_canonical_authority()?;
         assert!(
             !self.is_speculative(),
             "cannot promote a speculative execution"
@@ -9477,6 +9674,7 @@ mod tests {
                     .commit_group(
                         slot,
                         vec![EntryExec {
+                            oracle_votes: Vec::new(),
                             status_bank: None,
                             status_updates: Vec::new(),
                             writes: vec![(untouched, system.clone()), (voter, system.clone())],
@@ -10841,6 +11039,7 @@ mod tests {
                     .commit_group(
                         2,
                         vec![EntryExec {
+                            oracle_votes: Vec::new(),
                             status_bank: None,
                             status_updates: Vec::new(),
                             writes: vec![(voter, system.clone())],
@@ -10941,6 +11140,7 @@ mod tests {
             .commit_group(
                 1,
                 vec![EntryExec {
+                    oracle_votes: Vec::new(),
                     status_bank: None,
                     status_updates: Vec::new(),
                     writes: vec![(rollback_pubkey, test_stake_account(Pubkey::new_unique()))],

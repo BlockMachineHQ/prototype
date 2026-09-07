@@ -92,6 +92,8 @@ pub struct CommitmentTracker {
     /// Latched `(slot -> crossing hash)`, ascending. Also suppresses repeated
     /// votes after the tally is dropped; live-window latches must not evict.
     confirmed: BTreeMap<Slot, Hash>,
+    /// Independent exact-hash 52% evidence. Never a confirmed pointer or root.
+    duplicate_confirmed: BTreeMap<Slot, Hash>,
     /// Crossed but not yet frozen-at-slot; published (removed) when bm
     /// freezes a bank at the slot ([`Self::note_frozen`]) or commits that
     /// exact slot ([`Self::note_committed`]). Kept separately from
@@ -115,6 +117,9 @@ pub struct CommitmentTracker {
     stats: CommitmentStats,
     budget: Option<Arc<crate::overlay::RetainedBudget>>,
     tally_charges: HashMap<Slot, crate::overlay::RetainedCharge>,
+    tracked_slots: BTreeSet<Slot>,
+    vote_intake: HashMap<Slot, HashMap<(Hash, Pubkey), Option<crate::overlay::RetainedCharge>>>,
+    intake_len: usize,
     metadata_charge: Option<crate::overlay::RetainedCharge>,
     evidence_failed: bool,
 }
@@ -124,6 +129,7 @@ impl CommitmentTracker {
         Self {
             tallies: HashMap::new(),
             confirmed: BTreeMap::new(),
+            duplicate_confirmed: BTreeMap::new(),
             pending: BTreeSet::new(),
             // Only the bootstrap/checkpoint bank is known frozen on startup;
             // a snapshot does not establish banks for every earlier slot.
@@ -146,6 +152,9 @@ impl CommitmentTracker {
             stats: CommitmentStats::default(),
             budget: None,
             tally_charges: HashMap::new(),
+            tracked_slots: BTreeSet::new(),
+            vote_intake: HashMap::new(),
+            intake_len: 0,
             metadata_charge: None,
             evidence_failed: false,
         }
@@ -172,6 +181,18 @@ impl CommitmentTracker {
         }
         self.metadata_charge = Some(metadata);
         self.tally_charges = charges;
+        let mut intake_charges = Vec::new();
+        for (&slot, votes) in &self.vote_intake {
+            for &key in votes.keys() {
+                intake_charges.push((slot, key, budget.reserve(512)?));
+            }
+        }
+        for (slot, key, charge) in intake_charges {
+            self.vote_intake
+                .get_mut(&slot)
+                .unwrap()
+                .insert(key, Some(charge));
+        }
         self.budget = Some(budget);
         Ok(())
     }
@@ -201,7 +222,7 @@ impl CommitmentTracker {
         }
         if !self.frozen.contains(&slot)
             && !self.tallies.contains_key(&slot)
-            && self.tallies.len() + self.confirmed.len() >= CONFIRMED_RETENTION
+            && self.tracked_slots.len() >= CONFIRMED_RETENTION
         {
             self.stats.capacity_votes += 1;
             return None;
@@ -220,6 +241,29 @@ impl CommitmentTracker {
         let total = context.total_stake().get();
         let duplicate_threshold = bm_shred::vote_tally::threshold_stake(total);
         let supermajority_threshold = bm_shred::vote_tally::supermajority_stake(total);
+        let new_intake = !self
+            .vote_intake
+            .get(&slot)
+            .is_some_and(|votes| votes.contains_key(&(hash, voter)));
+        if new_intake && self.intake_len >= 1 << 19 {
+            self.stats.capacity_votes += 1;
+            self.evidence_failed |= self.frozen.contains(&slot);
+            return None;
+        }
+        let intake_charge = match self
+            .budget
+            .as_ref()
+            .filter(|_| new_intake)
+            .map(|budget| budget.reserve(512))
+            .transpose()
+        {
+            Ok(charge) => charge,
+            Err(_) => {
+                self.stats.capacity_votes += 1;
+                self.evidence_failed |= self.frozen.contains(&slot);
+                return None;
+            }
+        };
         if !self.tallies.contains_key(&slot)
             && let Some(budget) = &self.budget
         {
@@ -235,6 +279,14 @@ impl CommitmentTracker {
             }
         }
         let tally = self.tallies.entry(slot).or_default();
+        if new_intake {
+            self.vote_intake
+                .entry(slot)
+                .or_default()
+                .insert((hash, voter), intake_charge);
+            self.intake_len += 1;
+        }
+        self.tracked_slots.insert(slot);
         let outcome = tally.add(
             voter,
             hash,
@@ -242,6 +294,10 @@ impl CommitmentTracker {
             duplicate_threshold,
             supermajority_threshold,
         );
+        if outcome.newly_confirmed {
+            self.duplicate_confirmed
+                .insert(slot, tally.confirmed().expect("52% crossing"));
+        }
         if !outcome.newly_supermajority_confirmed {
             return None;
         }
@@ -254,6 +310,10 @@ impl CommitmentTracker {
         // duplicate crossing fired first or in this same vote.
         self.tallies.remove(&slot);
         self.tally_charges.remove(&slot);
+        self.intake_len -= self
+            .vote_intake
+            .remove(&slot)
+            .map_or(0, |votes| votes.len());
         if self.frozen.contains(&slot) {
             // This includes speculative siblings above the committed frontier.
             self.visible_tip = self.visible_tip.max(Some(slot));
@@ -358,8 +418,15 @@ impl CommitmentTracker {
         self.tally_charges
             .retain(|slot, _| *slot >= self.applied_floor);
         self.confirmed.retain(|slot, _| *slot >= self.applied_floor);
+        self.duplicate_confirmed
+            .retain(|slot, _| *slot >= self.applied_floor);
         self.pending.retain(|slot| *slot >= self.applied_floor);
         self.frozen.retain(|slot| *slot >= self.applied_floor);
+        self.tracked_slots
+            .retain(|slot| *slot >= self.applied_floor);
+        self.vote_intake
+            .retain(|slot, _| *slot >= self.applied_floor);
+        self.intake_len = self.vote_intake.values().map(HashMap::len).sum();
         self.visible_tip = self.visible_tip.max(Some(root));
     }
 
@@ -383,6 +450,10 @@ impl CommitmentTracker {
         self.confirmed.get(&slot).copied()
     }
 
+    pub(crate) fn duplicate_hash(&self, slot: Slot) -> Option<Hash> {
+        self.duplicate_confirmed.get(&slot).copied()
+    }
+
     /// Crossings awaiting an exact-slot freeze (observability).
     pub fn pending_len(&self) -> usize {
         self.pending.len()
@@ -394,10 +465,21 @@ impl CommitmentTracker {
 
     fn prune(&mut self) {
         let stale_through = self.committed_frontier.saturating_sub(VOTE_RETENTION_SLOTS);
-        self.tallies
-            .retain(|&slot, _| slot > stale_through || self.frozen.contains(&slot));
+        self.tallies.retain(|&slot, _| {
+            slot > stale_through
+                || self.frozen.contains(&slot)
+                || self.duplicate_confirmed.contains_key(&slot)
+        });
         self.tally_charges
             .retain(|&slot, _| self.tallies.contains_key(&slot));
+        self.vote_intake
+            .retain(|slot, _| self.tallies.contains_key(slot));
+        self.intake_len = self.vote_intake.values().map(HashMap::len).sum();
+        self.tracked_slots.retain(|slot| {
+            self.tallies.contains_key(slot)
+                || self.confirmed.contains_key(slot)
+                || self.duplicate_confirmed.contains_key(slot)
+        });
         // Crossings above the applied floor are root-adjudication evidence,
         // even when their votes have aged out. Only root application retires it.
     }
@@ -443,6 +525,12 @@ mod tests {
             assert_eq!(tracker.observe_vote(pk(i), 101, h(7)), None);
         }
         assert_eq!(tracker.pending_len(), 0);
+        assert_eq!(
+            tracker.duplicate_hash(101),
+            Some(h(7)),
+            "60% is exact duplicate evidence only"
+        );
+        assert_eq!(tracker.supermajority_root(), 0);
         // 7th voter = 70 > 66: the >2/3 crossing latches — but slot 101 is
         // not committed, so it pends rather than publishing.
         assert_eq!(tracker.observe_vote(pk(6), 101, h(7)), None);
@@ -451,6 +539,34 @@ mod tests {
         assert_eq!(tracker.confirmed_hash(101), Some(h(7)));
         assert_eq!(tracker.note_committed(101), vec![101]);
         assert_eq!(tracker.confirmed_slot(), Some(101));
+    }
+
+    #[test]
+    fn duplicate_latch_survives_stale_partial_tally_and_retires_only_at_root() {
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        for voter in 0..6 {
+            tracker.observe_vote(pk(voter), 101, h(1));
+        }
+        assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
+        assert_eq!(tracker.confirmed_hash(101), None);
+        tracker.note_committed(20_000);
+        tracker.note_frozen(101);
+        for voter in 0..6 {
+            tracker.observe_vote(pk(voter), 101, h(2));
+        }
+        assert_eq!(
+            tracker.duplicate_hash(101),
+            Some(h(1)),
+            "never reconstruct a new 52% winner"
+        );
+        assert_eq!(tracker.confirmed_hash(101), None);
+        assert_eq!(tracker.observe_vote(pk(6), 101, h(1)), Some(101));
+        tracker.note_applied_root(102);
+        assert_eq!(tracker.duplicate_hash(101), None);
+        for voter in 0..10 {
+            tracker.observe_vote(pk(voter), 101, h(2));
+        }
+        assert_eq!(tracker.duplicate_hash(101), None);
     }
 
     #[test]

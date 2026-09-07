@@ -25,6 +25,7 @@ mod features;
 mod fees;
 mod locks;
 pub mod observer;
+pub mod observer_root;
 
 /// Test-support: remove `prefix`-matching temp dirs older than an hour —
 /// leaked fixture stores from crashed/unfinished test runs (each opens a

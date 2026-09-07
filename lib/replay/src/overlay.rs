@@ -26,6 +26,8 @@ pub const MAX_RETAINED_BYTES: u64 = 8 << 30;
 
 #[derive(Debug, Error)]
 pub enum OverlayError {
+    #[error("write authority violation: {0}")]
+    Authority(&'static str),
     #[error(transparent)]
     Store(#[from] bm_store::StoreError),
     #[error("flush worker stopped")]
@@ -159,6 +161,10 @@ pub struct OverlayFlushWorker {
 }
 
 struct OverlayInner {
+    #[cfg(test)]
+    fail_next_flush: AtomicBool,
+    authority: Mutex<WriteAuthority>,
+    checkpointed: AtomicBool,
     base: Arc<AccountsStore>,
     writes: RwLock<HotState>,
     retained: Arc<RetainedBudget>,
@@ -189,6 +195,14 @@ struct OverlayInner {
     /// feed's metrics cadence — no per-flush facade emit on the write path.
     flush_commit_ns: AtomicU64,
 }
+
+enum WriteAuthority {
+    Canonical,
+    Observer(Arc<()>),
+}
+
+/// Private capability for the existing writer, never another store writer.
+pub(crate) struct ObserverStoreAuthority(Arc<()>);
 
 #[derive(Default)]
 struct ReadStats {
@@ -475,6 +489,10 @@ impl OverlayStore {
         let (stopped_tx, flush_stopped) = crossbeam_channel::bounded(0);
         let read_cache = (read_cache_bytes > 0).then(|| ReadCache::new(read_cache_bytes));
         let inner = Arc::new(OverlayInner {
+            #[cfg(test)]
+            fail_next_flush: AtomicBool::new(false),
+            authority: Mutex::new(WriteAuthority::Canonical),
+            checkpointed: AtomicBool::new(false),
             base,
             writes: RwLock::new(HotState::default()),
             retained: Arc::new(RetainedBudget::default()),
@@ -569,11 +587,29 @@ impl OverlayStore {
         self.inner.retained.clone()
     }
 
+    pub(crate) fn require_canonical_authority(&self) -> Result<()> {
+        if matches!(
+            *self.inner.authority.lock().unwrap(),
+            WriteAuthority::Canonical
+        ) {
+            Ok(())
+        } else {
+            Err(OverlayError::Authority(
+                "canonical execution is disabled for observer-root authority",
+            ))
+        }
+    }
+
     /// Charged retained bytes, including dead weak registrations until reaped.
     /// Includes protected hot/pending writes and their flush-queue ownership.
     /// Excludes W2 and transient SVM/read buffers.
     pub fn retained_bytes(&self) -> u64 {
         self.inner.retained.used.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_flush(&self) {
+        self.inner.fail_next_flush.store(true, Ordering::Release);
     }
 
     /// One account's full view state through every tier (blocker-3
@@ -701,6 +737,25 @@ impl OverlayStore {
     /// staging generation unchanged; the caller remains responsible for fatal
     /// handling rather than retrying a consumed canonical scratch.
     pub fn stage_commit(&self, slot: Slot, writes: Vec<(Pubkey, AccountSharedData)>) -> Result<()> {
+        let authority = self.inner.authority.lock().unwrap();
+        if !matches!(*authority, WriteAuthority::Canonical) {
+            return Err(OverlayError::Authority(
+                "canonical staging is disabled for observer-root authority",
+            ));
+        }
+        self.stage_commit_inner(slot, writes)
+    }
+
+    fn stage_commit_inner(
+        &self,
+        slot: Slot,
+        writes: Vec<(Pubkey, AccountSharedData)>,
+    ) -> Result<()> {
+        if self.inner.checkpointed.load(Ordering::Acquire) {
+            return Err(OverlayError::Authority(
+                "account writes after checkpoint submission",
+            ));
+        }
         self.check_flush_error()?;
 
         // Slot-granular durability is the resume-safety boundary — staging a
@@ -847,6 +902,16 @@ impl OverlayStore {
     /// ascending order (the pending map above the sealed floor is the unrooted
     /// RAM layer); the caller guarantees the slot's root evidence.
     pub fn seal_slot(&self, slot: Slot) -> Result<()> {
+        let authority = self.inner.authority.lock().unwrap();
+        if !matches!(*authority, WriteAuthority::Canonical) {
+            return Err(OverlayError::Authority(
+                "canonical sealing is disabled for observer-root authority",
+            ));
+        }
+        self.seal_slot_inner(slot)
+    }
+
+    fn seal_slot_inner(&self, slot: Slot) -> Result<()> {
         self.check_flush_error()?;
 
         let mut pending = self.inner.pending.lock().unwrap();
@@ -884,7 +949,20 @@ impl OverlayStore {
     /// Queue the one reusable checkpoint after every sealed slot write. FIFO
     /// ordering makes the checkpoint and account image describe the same slot.
     pub fn checkpoint_on_shutdown(&self, slot: Slot, checkpoint: Checkpoint) -> Result<()> {
+        let authority = self.inner.authority.lock().unwrap();
+        if !matches!(*authority, WriteAuthority::Canonical) {
+            return Err(OverlayError::Authority(
+                "checkpoint requires observer-root capability",
+            ));
+        }
+        self.checkpoint_inner(slot, checkpoint)
+    }
+
+    fn checkpoint_inner(&self, slot: Slot, checkpoint: Checkpoint) -> Result<()> {
         self.check_flush_error()?;
+        if self.inner.checkpointed.swap(true, Ordering::AcqRel) {
+            return Err(OverlayError::Authority("checkpoint already submitted"));
+        }
         self.flush_tx
             .send(FlushRequest {
                 slot,
@@ -895,6 +973,75 @@ impl OverlayStore {
                 barrier: None,
             })
             .map_err(|_| OverlayError::FlushStopped)
+    }
+
+    pub(crate) fn enable_observer_authority(&self, root: Slot) -> Result<ObserverStoreAuthority> {
+        self.check_flush_worker()?;
+        let mut authority = self.inner.authority.lock().unwrap();
+        if !matches!(*authority, WriteAuthority::Canonical) {
+            return Err(OverlayError::Authority(
+                "observer authority already enabled",
+            ));
+        }
+        if self.inner.checkpointed.load(Ordering::Acquire) {
+            return Err(OverlayError::Authority(
+                "cannot enable authority on a closed checkpoint",
+            ));
+        }
+        if !self.inner.pending.lock().unwrap().is_empty() {
+            return Err(OverlayError::Authority(
+                "unrooted canonical pending writes remain",
+            ));
+        }
+        self.drain_for_fatal_evidence()?;
+        if self.inner.base.bank_slot() != root
+            || !self.inner.writes.read().unwrap().entries.is_empty()
+        {
+            return Err(OverlayError::Authority(
+                "observer authority requires the drained exact store root",
+            ));
+        }
+        let id = Arc::new(());
+        *authority = WriteAuthority::Observer(id.clone());
+        self.inner.sealed_floor.store(root, Ordering::Release);
+        Ok(ObserverStoreAuthority(id))
+    }
+
+    pub(crate) fn commit_observer_bank(
+        &self,
+        token: &ObserverStoreAuthority,
+        slot: Slot,
+        writes: Vec<(Pubkey, AccountSharedData)>,
+    ) -> Result<()> {
+        let authority = self.inner.authority.lock().unwrap();
+        if !matches!(&*authority, WriteAuthority::Observer(id) if Arc::ptr_eq(id, &token.0)) {
+            return Err(OverlayError::Authority("foreign observer-root writer"));
+        }
+        if !self.inner.pending.lock().unwrap().is_empty() {
+            return Err(OverlayError::Authority(
+                "observer root mixed with pending writes",
+            ));
+        }
+        self.stage_commit_inner(slot, writes)?;
+        self.seal_slot_inner(slot)
+    }
+
+    pub(crate) fn checkpoint_observer(
+        &self,
+        token: &ObserverStoreAuthority,
+        slot: Slot,
+        checkpoint: Checkpoint,
+    ) -> Result<()> {
+        let authority = self.inner.authority.lock().unwrap();
+        if !matches!(&*authority, WriteAuthority::Observer(id) if Arc::ptr_eq(id, &token.0)) {
+            return Err(OverlayError::Authority("foreign observer-root checkpoint"));
+        }
+        if !self.inner.pending.lock().unwrap().is_empty() || self.inner.base.bank_slot() != slot {
+            return Err(OverlayError::Authority(
+                "observer checkpoint is not at the drained root",
+            ));
+        }
+        self.checkpoint_inner(slot, checkpoint)
     }
 
     /// Drain all sealed-slot writes before reading the durable delta for a
@@ -1102,6 +1249,12 @@ fn run_flush_worker(inner: Arc<OverlayInner>, rx: Receiver<FlushRequest>) {
 }
 
 fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
+    #[cfg(test)]
+    if inner.fail_next_flush.swap(false, Ordering::AcqRel) {
+        return Err(OverlayError::FlushFailed(
+            "injected sole-writer storage failure".into(),
+        ));
+    }
     let writes: Vec<AccountWrite<'_>> = request
         .writes
         .iter()
@@ -2158,6 +2311,9 @@ mod tests {
         // A successful flush hands the value directly to the read cache.
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
         let inner = Arc::new(OverlayInner {
+            fail_next_flush: AtomicBool::new(false),
+            authority: Mutex::new(WriteAuthority::Canonical),
+            checkpointed: AtomicBool::new(false),
             base: base.clone(),
             writes: RwLock::new(HotState::default()),
             retained: Arc::new(RetainedBudget::default()),
@@ -2252,6 +2408,9 @@ mod tests {
     fn overlay_without_worker(base: Arc<AccountsStore>) -> (OverlayStore, Receiver<FlushRequest>) {
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
         let inner = Arc::new(OverlayInner {
+            fail_next_flush: AtomicBool::new(false),
+            authority: Mutex::new(WriteAuthority::Canonical),
+            checkpointed: AtomicBool::new(false),
             base,
             writes: RwLock::new(HotState::default()),
             retained: Arc::new(RetainedBudget::default()),

@@ -6,11 +6,48 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-07 (unattended pre-latch execution authorized).
+**Last updated:** 2026-09-07 (15:30Z pre-cutover preparation and running diagnostics).
 
 ## Current state
 
+### Latest handoff (2026-09-07 15:30Z)
+
+The observer-selected root writer, identity-qualified evidence, duplicate-52%
+dump/repair lifecycle and bounded frozen-capacity failure are now implemented
+and passed the full local gate (730 tests). The root-writer capability is
+deliberately not acquired by production main/feed; the latch is still enabled.
+The [preparation report](docs/reports/2026-09-07-observer-root-preparation.md)
+owns exact scope, review fixes, tests and the remaining S7 coordinator wiring.
+The next validation lane is P1; do not replace the running A1 checkout for this
+local landing.
+
+A1 remains on exact `8ac2764`, pid `3814712`, tmux `bm-a1-cadence-8ac2764`,
+using `/home/bm/.blockmachine/prelatch-b331899-a1/ledger`. Its named clean reopen
+passed the bounded catch-up/near-tip diagnostic, not sustained acceptance. At
+15:29:53Z: `74,700 = 74,594 matched + 98 age-outs + 8 pending`, zero mismatch,
+prefetch fault or flush error; lag had grown to 1,499. The
+[benchmark report](docs/reports/2026-09-07-ready-replay-a1-benchmark.md) owns
+the earlier measured windows and exact stop command. Leave this advancing run
+intact pending a specifically selected replacement; never pull/build while live.
+
+P1 is idle on `8ac2764` after its 694-test gate. D1 is idle on `f3240d7` with the
+clean diagnostic checkpoint at `444982387`, not selected for another reopen.
+Sahil's minimal pinned reference remains running and passed native health checks
+without a new OOM. Authorized retirement of the unused first full archive
+reclaimed 119.94 GB; the actual selected full/incremental pair and journal remain
+preserved. [Reference evidence](docs/reports/2026-09-07-pinned-observer-night.md).
+
+**S6/S7 remain blocked:** complete independent source-transition capture and
+common input/window provenance are unproved; oracle coverage and the historical
+payer/rent discrepancy remain open. The bounded saturated-state tests prove
+typed terminal behavior, not recovery through every indefinite stall. S8's
+48-hour post-cutover acceptance has not begun.
+
 ### Unattended pre-latch session (2026-09-07)
+
+The following is the session's authorization and chronological decision record.
+Completed or superseded operation selections are not instructions to repeat them;
+the latest handoff above owns present state.
 
 The operator authorized executing the all-night prerequisite plan, including
 previously deferred branch-local RAM epoch/reward execution, snapshot protocol
@@ -150,7 +187,19 @@ vote evidence; it does not prove persistence of a winning speculative sibling.
 Independent strict capture remains a separate S6 blocker. Do not label S7 a
 mere flag deletion while these contracts remain open.
 
-### Active host handoff (2026-09-06 22:00Z)
+Reference capacity decision under the session's cleanup authority: after
+rechecking its unused status, loader provenance, exact inode/link count and open
+references, remove only the two names of unused full snapshot `444855671`
+listed in the [reference report](docs/reports/2026-09-07-pinned-observer-night.md).
+Preserve its SHA manifest/logs and the actual selected full `444955709` and
+incremental `444996926`, all active stores and the source journal. If still live,
+the exact owned input-preserver process may be ended with one direct SIGTERM
+after identity verification, before unlinking; never signal the validator or
+its launcher for this cleanup. Record actual reclaimed space and stop on any
+path/process discrepancy. This retires only the unused first archive as a future
+input, not any active account state or matched-input evidence.
+
+### Historical host handoff (2026-09-06 22:00Z)
 
 **A1 is running `cb2a9e5`** in tmux `bm-a1-soak-cb2a9e5`, pid `1840105`,
 from the clean `/home/bm/prototype` checkout. The fresh run root is

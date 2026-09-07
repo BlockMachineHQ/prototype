@@ -446,6 +446,72 @@ impl ReplayStakesCache {
             .is_some_and(|history| Arc::ptr_eq(&history.identity, &self.identity))
     }
 
+    /// Reconstruct just the small vote map for root evidence. No live cache
+    /// installation and no account-store read or full stake-catalog copy.
+    pub(crate) fn vote_accounts_at(&self, bank: &BranchStakesDelta) -> ReplayVoteAccounts {
+        assert!(self.owns_history(bank), "foreign frozen stake cache");
+        let state = self.read();
+        assert!(
+            state.speculative_undo.is_none(),
+            "root evidence during execution"
+        );
+        let mut votes = state.vote_accounts.clone();
+        for (pubkey, before) in bank
+            .historical
+            .as_ref()
+            .unwrap()
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+        {
+            restore_entry(&mut votes, *pubkey, before.vote.clone());
+        }
+        for (pubkey, vote) in &bank.vote_accounts {
+            restore_entry(&mut votes, *pubkey, vote.clone());
+        }
+        votes
+    }
+
+    /// Commit the selected root's exact raw images. Preserve every older cache
+    /// pin before installation; final account writes cannot reproduce owner
+    /// history or indirect vote-weight mutations.
+    pub(crate) fn adopt_root(&self, bank: &BranchStakesDelta) -> Result<(), OverlayError> {
+        assert!(self.owns_history(bank), "foreign frozen stake cache");
+        {
+            let mut state = self.write();
+            assert!(
+                state.speculative_undo.is_none(),
+                "root adoption during execution"
+            );
+            let mut keys: HashSet<_> = bank
+                .historical
+                .as_ref()
+                .unwrap()
+                .entries
+                .lock()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect();
+            keys.extend(
+                bank.vote_accounts
+                    .keys()
+                    .chain(bank.stake_accounts.keys())
+                    .chain(bank.delegated_stakes.keys())
+                    .chain(bank.exception_candidates.keys())
+                    .copied(),
+            );
+            state.preserve_history(&keys.into_iter().collect::<Vec<_>>())?;
+        }
+        self.begin_speculative_from(bank);
+        self.write()
+            .speculative_undo
+            .take()
+            .expect("root adoption journal");
+        Ok(())
+    }
+
     pub(crate) fn begin_speculative(&self) {
         let mut state = self.write();
         assert!(
@@ -1616,6 +1682,98 @@ mod tests {
         assert_eq!(actual.stake_history, expected_state.stake_history);
         assert_eq!(actual.unused, expected_state.unused);
         assert_eq!(cache.manifest_fingerprint, expected.manifest_fingerprint);
+    }
+
+    #[test]
+    fn selected_root_adopts_raw_owner_history_and_preserves_old_cache_pins() {
+        let (seed, accounts, voter, stake_key, _) = one_stake_fixture(42);
+        let cache = load_cache(seed.clone(), &accounts).unwrap();
+        let original = load_cache(seed.clone(), &accounts).unwrap();
+        let expected = load_cache(seed.clone(), &accounts).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "bm-stakes-root-{}-{}",
+            std::process::id(),
+            Pubkey::new_unique()
+        ));
+        let (overlay, worker) = crate::overlay::OverlayStore::spawn(
+            Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+            0,
+        );
+        let old = cache.pin_history(overlay.pin_current().unwrap()).unwrap();
+        let other = Pubkey::new_unique();
+        let added_stake = Pubkey::new_unique();
+        let other_vote = vote_account(other, 100);
+        let delegated = stake_account(bootstrap_delegation(other, 84), 85);
+        let system = AccountSharedData::new(5, 0, &solana_system_program::id());
+        let writes = [
+            (other, other_vote.clone()),
+            (added_stake, delegated.clone()),
+            (added_stake, system.clone()),
+            (stake_key, AccountSharedData::default()),
+            (stake_key, system.clone()),
+            (
+                voter,
+                AccountSharedData::new(1, 0, &solana_vote_program::id()),
+            ),
+            (voter, system.clone()),
+        ];
+        cache.begin_speculative_from(&old);
+        for target in [&cache, &expected] {
+            for (key, account) in &writes {
+                target.check_and_store(key, account, None, false);
+            }
+            let (history, votes, delegated) = target.calculate_activated_stake(5, None, false);
+            target.activate_epoch(5, history, votes, delegated);
+        }
+        let selected = cache.capture_speculative();
+        cache.end_speculative();
+        assert_cache_matches(&cache, &original);
+        cache.adopt_root(&selected).unwrap();
+        assert_cache_matches(&cache, &expected);
+        assert_eq!(cache.vote_accounts_at(&old), original.vote_accounts());
+        assert_eq!(cache.vote_accounts_at(&selected), expected.vote_accounts());
+        assert_eq!(cache.stake_account(&added_stake), Some(delegated));
+        let adopted = cache.pin_history(overlay.pin_current().unwrap()).unwrap();
+        let checkpoint = cache.checkpoint_blob(99);
+        cache.begin_speculative_from(&old);
+        assert_cache_matches(&cache, &original);
+        cache.end_speculative();
+        assert_cache_matches(&cache, &expected);
+
+        // Final unrelated-owner images cannot reconstruct retained membership.
+        let restored = load_cache(seed, &accounts).unwrap();
+        for (key, account) in [
+            (other, other_vote),
+            (added_stake, system.clone()),
+            (stake_key, system.clone()),
+            (voter, system),
+        ] {
+            restored.check_and_store(&key, &account, None, false);
+        }
+        assert_ne!(restored.stake_accounts(), expected.stake_accounts());
+        restored
+            .restore_checkpoint(&checkpoint, 99, 5, &cache.history(), None, false)
+            .unwrap();
+        assert_cache_matches(&restored, &expected);
+
+        cache.check_and_store(&other, &AccountSharedData::default(), None, false);
+        cache.check_and_store(&added_stake, &AccountSharedData::default(), None, false);
+        cache.adopt_root(&selected).unwrap();
+        assert_cache_matches(&cache, &expected);
+        cache.begin_speculative_from(&adopted);
+        assert_cache_matches(&cache, &expected);
+        cache.end_speculative();
+        cache.begin_speculative_from(&old);
+        assert_cache_matches(&cache, &original);
+        cache.end_speculative();
+        assert_cache_matches(&cache, &expected);
+        drop(old);
+        drop(selected);
+        drop(adopted);
+        drop(cache);
+        drop(overlay);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

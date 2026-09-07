@@ -33,6 +33,14 @@ pub struct FrozenAccountView {
 }
 
 impl FrozenAccountView {
+    pub(crate) fn parent_view(&self) -> Option<&Arc<Self>> {
+        self.parent.as_ref()
+    }
+
+    pub(crate) fn root_delta(&self) -> &HashMap<Pubkey, ScratchDelta> {
+        &self.writes
+    }
+
     pub(crate) fn anchor(
         slot: Slot,
         anchor: PinnedOverlayReader,
@@ -448,6 +456,9 @@ pub enum DeadClass {
     /// Retention eviction under [`MAX_OBSERVER_BANKS`] (liveness-affecting
     /// by design, never safety-affecting).
     Evicted,
+    /// A verified duplicate winner replaced this version. This is not pressure
+    /// eviction or an SVM failure, and the losing version must not be retried.
+    DuplicateRejected,
     /// Candidate protocol validation failed. Infrastructure/invariant faults
     /// and panics are supervised fatal exits, not this dead-bank class.
     ExecutionFailed,

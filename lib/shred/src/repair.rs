@@ -47,7 +47,7 @@ use crate::{
         REPAIR_UNVERIFIED_PEERS, REPAIR_VERIFIED_PEERS,
     },
     sigverify::SharedSlotPubkeys,
-    window::{RepairTarget, RepairVersion, ShredWindow},
+    window::{DuplicateRepair, RepairTarget, RepairVersion, ShredWindow},
 };
 
 const REPAIR_TICK: Duration = Duration::from_millis(100);
@@ -247,6 +247,7 @@ struct RequestKey {
     /// Internal only: legacy WindowIndex/HighestWindowIndex wire bytes have no
     /// FEC hash. Match the selected version locally after authenticating replies.
     version: Option<RepairVersion>,
+    duplicate: Option<DuplicateRepair>,
 }
 
 struct InflightRequest {
@@ -560,7 +561,10 @@ fn verify_and_forward_batch(
             .par_iter()
             .map(|(packet, _, key)| {
                 layout::get_shred(packet)
-                    .filter(|shred| window.repair_response_matches(shred, key.version))
+                    .filter(|shred| match key.duplicate {
+                        Some(ticket) => window.duplicate_response_matches(shred, ticket),
+                        None => window.repair_response_matches(shred, key.version),
+                    })
                     .map(|_| verify_shred_cpu(packet.into(), &leaders, cache))
             })
             .collect()
@@ -589,6 +593,7 @@ fn verify_and_forward_batch(
         // Ownership moves with the message (the payload borrows the packet).
         let message = bincode::serialize(&crate::decode::RepairPayload {
             version: key.version,
+            duplicate: key.duplicate,
             payload: shred.to_vec(),
         })
         .expect("serialize local repair envelope");
@@ -645,7 +650,7 @@ fn send_repair_requests(
         &confirmed_chain,
     );
     record_repair_targets(&targets, stats);
-    let Some(first) = targets.first() else {
+    let Some(lowest_slot) = targets.iter().map(|target| target.slot).min() else {
         return;
     };
 
@@ -653,9 +658,9 @@ fn send_repair_requests(
     // and clones every matching contact-info; doing that per request (up to
     // REQUESTS_PER_TICK times) was the single-thread send ceiling. Its only
     // slot-dependence is `lowest_slot <= slot`, which is monotonic — so peers
-    // returned for the *lowest* target slot also serve every higher target slot,
-    // making one query for `first.slot` conservatively correct for the whole tick.
-    let pools = build_peer_pools(cluster_info, &config.validators, first.slot, verified);
+    // returned for the *lowest* target slot also serve every higher target slot.
+    // Duplicate intents dispatch first, so the first target need not be the lowest.
+    let pools = build_peer_pools(cluster_info, &config.validators, lowest_slot, verified);
     if pools.is_empty() {
         stats.no_peers += 1;
         return;
@@ -685,6 +690,7 @@ fn send_repair_requests(
                 slot: target.slot,
                 index,
                 version: target.version,
+                duplicate: target.duplicate,
             };
             sent += try_send_request(
                 socket,
@@ -715,6 +721,7 @@ fn send_repair_requests(
                 slot: target.slot,
                 index: u64::from(index),
                 version: target.version,
+                duplicate: target.duplicate,
             };
             sent += try_send_request(
                 socket,
@@ -774,16 +781,16 @@ fn try_send_request(
             break;
         };
         let nonce = fresh_nonce(in_flight, rand::random);
-        let request = repair_request(key, identity, peer_id, nonce);
-        let bytes = match repair_proto_to_bytes(&request, identity) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                stats.request_errors += 1;
-                tracing::debug!(%e, "repair request serialize failed");
-                continue;
-            }
-        };
-        match socket.send_to(&bytes, addr) {
+        match send_shred_request(
+            socket,
+            identity,
+            peer_id,
+            addr,
+            key.slot,
+            key.index,
+            nonce,
+            key.kind == RequestKind::Highest,
+        ) {
             Ok(_) => {
                 in_flight.insert(
                     nonce,
@@ -964,6 +971,40 @@ fn repair_proto_to_bytes(request: &RepairProtocol, keypair: &Keypair) -> bincode
     Ok(payload)
 }
 
+/// Send the pinned legacy data/Highest request. Local version/duplicate tickets
+/// deliberately are not arguments: neither bank hashes nor Merkle roots occur
+/// in these wire variants. The caller retains its exact nonce/request context.
+#[allow(clippy::too_many_arguments)]
+pub fn send_shred_request(
+    socket: &UdpSocket,
+    identity: &Keypair,
+    recipient: Pubkey,
+    addr: SocketAddr,
+    slot: Slot,
+    index: u64,
+    nonce: Nonce,
+    highest: bool,
+) -> std::io::Result<usize> {
+    let request = repair_request(
+        RequestKey {
+            kind: if highest {
+                RequestKind::Highest
+            } else {
+                RequestKind::Window
+            },
+            slot,
+            index,
+            version: None,
+            duplicate: None,
+        },
+        identity,
+        recipient,
+        nonce,
+    );
+    let bytes = repair_proto_to_bytes(&request, identity).map_err(std::io::Error::other)?;
+    socket.send_to(&bytes, addr)
+}
+
 fn fresh_nonce(
     in_flight: &HashMap<Nonce, InflightRequest>,
     mut next_nonce: impl FnMut() -> Nonce,
@@ -1109,6 +1150,7 @@ mod tests {
                 slot: 20,
                 index: 32,
                 version: Some(version),
+                duplicate: None,
             };
             requests.insert(
                 nonce,
@@ -1233,6 +1275,7 @@ mod tests {
                             slot: target.slot,
                             index,
                             version: target.version,
+                            duplicate: target.duplicate,
                         })
                         .into_iter()
                         .chain(target.missing.iter().map(|&index| RequestKey {
@@ -1240,6 +1283,7 @@ mod tests {
                             slot: target.slot,
                             index: index as u64,
                             version: target.version,
+                            duplicate: target.duplicate,
                         }));
                     for key in keys {
                         // Pinned repair_handler: Highest returns received-1, not
@@ -1349,6 +1393,7 @@ mod tests {
             let old = window.repair_version(20, tag).unwrap();
             let message = bincode::serialize(&RepairPayload {
                 version: Some(old),
+                duplicate: None,
                 payload: data[95].payload().to_vec(),
             })
             .unwrap();
@@ -1378,6 +1423,155 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_repair_dispatch_and_queued_reply_are_fenced_by_intent_and_root() {
+        use crate::{
+            decode::insert_repair_message,
+            window::{InsertResult, RepairSelection, WindowConfig},
+        };
+        use solana_hash::Hash;
+        let leader = Keypair::new();
+        let (a, _) = three_set_block(&leader, [1, 2, 3]);
+        let (b, _) = three_set_block(&leader, [4, 5, 6]);
+        for change in ["hash", "root", "cancel"] {
+            let dir =
+                std::env::temp_dir().join(format!("bm-duplicate-queue-{}", Hash::new_unique()));
+            let window = ShredWindow::open(
+                &dir,
+                WindowConfig {
+                    ram_slots: 128,
+                    ram_bytes: 0,
+                },
+                1,
+            )
+            .unwrap();
+            for shred in &a {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            let old = window
+                .repair_version(20, a[0].merkle_root().unwrap())
+                .unwrap();
+            window.take_slot(20).unwrap().unwrap();
+            let mut selection = RepairSelection {
+                root: 1,
+                confirmed_chain: vec![1],
+                invalid_versions: [(20, old)].into_iter().collect(),
+                duplicate_repairs: [(20, Hash::new_unique())].into_iter().collect(),
+                ..Default::default()
+            };
+            window.set_repair_selection(selection.clone());
+            let target = window.repair_targets(1, 16, 32, &[]).remove(0);
+            assert_eq!(target.slot, 20);
+            let key = RequestKey {
+                kind: RequestKind::Highest,
+                slot: target.slot,
+                index: target.highest_request_index.unwrap(),
+                version: target.version,
+                duplicate: target.duplicate,
+            };
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let addr = peer.local_addr().unwrap();
+            let pools = PeerPools {
+                verified: vec![(leader.pubkey(), addr)],
+                unverified: Vec::new(),
+            };
+            let identity = Keypair::new();
+            let mut requests = HashMap::new();
+            let mut cooldowns = HashMap::new();
+            let mut stats = RepairStats::default();
+            assert_eq!(
+                try_send_request(
+                    &socket,
+                    &identity,
+                    &mut requests,
+                    &mut cooldowns,
+                    &pools,
+                    &mut 0,
+                    &mut stats,
+                    Instant::now(),
+                    key,
+                    NonZeroUsize::MIN
+                ),
+                1
+            );
+            let mut wire = [0u8; 1232];
+            let (len, _) = peer.recv_from(&mut wire).unwrap();
+            assert_eq!(len, 160);
+            let RepairProtocol::HighestWindowIndex {
+                header,
+                slot,
+                shred_index,
+            } = bincode::deserialize(&wire[..len]).unwrap()
+            else {
+                panic!("wrong request variant")
+            };
+            assert_eq!((slot, shred_index), (20, 0));
+            let nonce = header.nonce;
+            let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let leaders = SharedSlotPubkeys::default();
+            leaders.replace([(20, leader.pubkey())].into_iter().collect());
+            let cache = RwLock::new(SigverifyLru::new(16));
+            let mut verified = HashMap::new();
+            let (tx, rx) = crossbeam_channel::bounded(4);
+            // Same real outstanding nonce: the old invalid version is rejected,
+            // but a subsequent authenticated new-version reply can satisfy it.
+            for (shred, valid) in [(&a[95], false), (&b[95], true)] {
+                let reply = [shred.payload().as_ref(), &nonce.to_le_bytes()].concat();
+                let packet = prepare_response(
+                    &socket,
+                    &identity,
+                    &mut requests,
+                    &mut cooldowns,
+                    &mut verified,
+                    &mut stats,
+                    &reply,
+                    addr,
+                )
+                .unwrap();
+                verify_and_forward_batch(
+                    vec![packet],
+                    &pool,
+                    &leaders,
+                    &cache,
+                    &tx,
+                    &mut stats,
+                    &window,
+                    &mut requests,
+                );
+                assert_eq!(rx.is_empty(), !valid);
+            }
+            let message = rx.try_recv().unwrap();
+            match change {
+                "hash" => {
+                    selection.duplicate_repairs.insert(20, Hash::new_unique());
+                }
+                "root" => {
+                    window.prune_below(2).unwrap();
+                    selection.root = 2;
+                    selection.confirmed_chain = vec![2];
+                }
+                "cancel" => selection.duplicate_repairs.clear(),
+                _ => unreachable!(),
+            }
+            window.set_repair_selection(selection);
+            let before = window.sibling_stats();
+            assert_eq!(
+                insert_repair_message(&window, &message).unwrap(),
+                InsertResult::Ignored,
+                "{change}"
+            );
+            assert_eq!(window.sibling_stats(), before);
+            assert_eq!(
+                window.repair_version(20, old.version_tag),
+                Some(old),
+                "do not erase old evidence"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn selected_version_changes_cooldown_identity_not_wire_bytes() {
         let identity = Keypair::new();
         let peer = Pubkey::new_unique();
@@ -1388,6 +1582,12 @@ mod tests {
                 kind: RequestKind::Window,
                 slot: 20,
                 index: 5,
+                duplicate: Some(DuplicateRepair {
+                    slot: 20,
+                    root: 19,
+                    expected_bank_hash: solana_hash::Hash::new_unique(),
+                    generation,
+                }),
                 version: Some(RepairVersion {
                     version_tag: solana_hash::Hash::new_unique(),
                     generation,
@@ -1444,6 +1644,7 @@ mod tests {
             slot: 20,
             index: 5,
             version,
+            duplicate: None,
         };
         let nonce: Nonce = 7;
         let peer: SocketAddr = "127.0.0.1:45001".parse().unwrap();
@@ -1555,6 +1756,7 @@ mod tests {
                     slot: 1,
                     index: 0,
                     version: None,
+                    duplicate: None,
                 },
                 peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 expires: Instant::now(),
@@ -1581,6 +1783,7 @@ mod tests {
                 slot: 42,
                 index: 7,
                 version: None,
+                duplicate: None,
             },
             &keypair,
             recipient,
@@ -1609,6 +1812,7 @@ mod tests {
                 slot: 42,
                 index: 7,
                 version: None,
+                duplicate: None,
             },
             &keypair,
             Pubkey::new_unique(),
@@ -1636,6 +1840,7 @@ mod tests {
                 slot: 10,
                 index: 4,
                 version: None,
+                duplicate: None,
             },
             peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             expires: Instant::now(),

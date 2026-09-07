@@ -1,0 +1,2615 @@
+//! Isolated observer-selected root application through the existing single
+//! OverlayFlushWorker. Production main/feed do not enable this capability.
+//! S7 must explicitly acquire it before replay and supply the selected source,
+//! complete frozen ancestry and current confirmation evidence on every apply.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use thiserror::Error;
+
+use crate::commitment::CommitmentTracker;
+use crate::driver::{FrozenBank, ReplayDriver};
+use crate::frozen_banks::evidence::{BankEvidenceLedger, BankIdentity, EvidenceError};
+use crate::observer::MAX_OBSERVER_BANKS;
+use crate::oracle::{Oracle, Reconcile};
+use crate::overlay::{ObserverStoreAuthority, OverlayError};
+use crate::status_cache::StatusBankId;
+
+#[derive(Debug, Error)]
+pub enum RootWriteError {
+    #[error("observer root validation: {0}")]
+    Invalid(String),
+    #[error("authenticated root/confirmed contradiction: {0}")]
+    Contradiction(String),
+    #[error("observer selected-root oracle mismatch: {0}")]
+    OracleMismatch(String),
+    #[error(transparent)]
+    Storage(#[from] OverlayError),
+    #[error("observer root publication/adoption: {0}")]
+    State(String),
+    #[error("observer root writer is terminal after a failed application")]
+    Failed,
+}
+
+/// One-way authority transfer, deliberately absent from production startup.
+/// Only retained execution is allowed through driver() after enable. Dropping
+/// this capability never re-enables canonical staging or repairs a failed store.
+pub struct ObserverRootWriter<'a> {
+    driver: &'a ReplayDriver,
+    authority: ObserverStoreAuthority,
+    root: Arc<FrozenBank>,
+    oracle: Oracle,
+    failed: bool,
+}
+
+impl<'a> ObserverRootWriter<'a> {
+    pub fn enable(driver: &'a mut ReplayDriver) -> Result<Self, RootWriteError> {
+        let root = driver
+            .observer_root_ready()
+            .map_err(RootWriteError::Invalid)?;
+        let catalog = driver.epoch_stake_catalog();
+        let oracle = if let Some(blob) = driver
+            .store
+            .base()
+            .checkpoint_section(crate::oracle::CHECKPOINT_SECTION)
+        {
+            Oracle::restore_with_catalog(&blob, root.id.slot, catalog, None)
+                .map_err(RootWriteError::Invalid)?
+        } else {
+            if driver.store.base().checkpoint_slot().is_some() {
+                return Err(RootWriteError::Invalid(
+                    "resume lacks the required rooted oracle checkpoint".into(),
+                ));
+            }
+            let mut oracle = Oracle::new_with_catalog(root.id.slot, catalog);
+            oracle.observe_computed(root.id.slot, root.hash);
+            oracle
+        };
+        let authority = driver.store.enable_observer_authority(root.id.slot)?;
+        Ok(Self {
+            driver,
+            authority,
+            root,
+            oracle,
+            failed: false,
+        })
+    }
+
+    pub fn driver(&self) -> &ReplayDriver {
+        self.driver
+    }
+    pub fn root(&self) -> &Arc<FrozenBank> {
+        &self.root
+    }
+
+    /// `source` is the coordinator-selected frozen bank. `banks` must contain
+    /// every intermediate ancestor needed by root and source. Known future
+    /// confirmations are checked when their frozen ancestry is available;
+    /// pending future evidence is retained by the caller, not a root prerequisite.
+    /// Irrelevant siblings may be present; they are never staged.
+    /// Evidence is independently checked against the source's unsimulated live
+    /// vote accounts with the existing pinned root aggregation implementation.
+    pub fn apply_root(
+        &mut self,
+        root: &Arc<FrozenBank>,
+        source: &Arc<FrozenBank>,
+        banks: &[Arc<FrozenBank>],
+        evidence: &CommitmentTracker,
+    ) -> Result<bool, RootWriteError> {
+        if self.failed {
+            return Err(RootWriteError::Failed);
+        }
+        if let Err(error) = self.driver.store.check_flush_worker() {
+            self.poison();
+            return Err(error.into());
+        }
+        if self.driver.current_bank_id() != self.root.id
+            || self.driver.chain_head() != (self.root.id.slot, self.root.hash)
+            || self.driver.current_slot() != self.root.id.slot
+            || self.driver.applied_root() != self.root.id.slot
+            || self.driver.active_scratch().is_some()
+            || self.driver.is_speculative()
+        {
+            return Err(RootWriteError::Invalid(
+                "rooted execution workspace changed outside its authority".into(),
+            ));
+        }
+        if banks.len() > MAX_OBSERVER_BANKS {
+            return Err(RootWriteError::Invalid(
+                "root inventory exceeds retention bound".into(),
+            ));
+        }
+        if evidence.evidence_failed() {
+            return Err(RootWriteError::Invalid(
+                "confirmation evidence was lost".into(),
+            ));
+        }
+        let prior = self.root.clone();
+        let mut inventory = HashMap::new();
+        for bank in std::iter::once(&prior).chain(banks).chain([root, source]) {
+            self.driver
+                .validate_observer_bank(bank, false)
+                .map_err(RootWriteError::Invalid)?;
+            if let Some(prior) = inventory.insert(bank.id, bank.as_ref())
+                && prior.hash != bank.hash
+            {
+                return Err(RootWriteError::Invalid(
+                    "one protocol bank has conflicting frozen hashes".into(),
+                ));
+            }
+        }
+        let root_path = path_to(root, &self.root, &inventory)?;
+        path_to(source, root, &inventory)?;
+        let source_path = path_to(source, &self.root, &inventory)?;
+        for bank in root_path.iter().chain(&source_path) {
+            self.driver
+                .validate_observer_bank(bank, true)
+                .map_err(RootWriteError::Invalid)?;
+        }
+        let repeated = root.id == self.root.id && root.hash == self.root.hash;
+        // A repeated root already has durable authority. A new proposal must
+        // prove its source's actual vote roots before evidence can be contradictory.
+        if !repeated {
+            if evidence.supermajority_root() != root.id.slot
+                || evidence.root_source_bank() != Some((source.id.slot, source.hash))
+            {
+                return Err(RootWriteError::Invalid(
+                    "root decision does not bind the selected source and target".into(),
+                ));
+            }
+            let (roots, total) = self
+                .driver
+                .observer_root_votes(source)
+                .map_err(RootWriteError::Invalid)?;
+            let mut actual =
+                CommitmentTracker::new(self.root.id.slot, self.driver.epoch_stake_catalog());
+            actual.observe_bank_roots((source.id.slot, source.hash), roots, total);
+            if actual.supermajority_root() != root.id.slot
+                || actual.root_source_bank() != Some((source.id.slot, source.hash))
+            {
+                return Err(RootWriteError::Invalid(
+                    "selected bank's live vote state does not prove this root".into(),
+                ));
+            }
+        }
+        // The complete root path proves both hashes and skipped slots in the
+        // unadjudicated interval. No losing-bank object is needed. Do this first
+        // so unresolved future evidence cannot mask a definitive contradiction.
+        for (slot, hash) in evidence.confirmed_entries() {
+            if slot < prior.id.slot || slot > root.id.slot {
+                continue;
+            }
+            if !std::iter::once(prior.as_ref())
+                .chain(root_path.iter().copied())
+                .any(|bank| bank.id.slot == slot && bank.hash == hash)
+            {
+                self.poison();
+                return Err(RootWriteError::Contradiction(format!(
+                    "root {}/{}, confirmed {slot}/{hash}",
+                    root.id.slot, root.hash
+                )));
+            }
+        }
+        // Future crossings can precede local freeze or ancestry availability.
+        // Defer only unresolved cases; never consume or invent their evidence.
+        'future_confirmation: for (slot, hash) in evidence.confirmed_entries() {
+            if slot <= root.id.slot {
+                continue;
+            }
+            let mut matching = inventory
+                .values()
+                .filter(|bank| bank.id.slot == slot && bank.hash == hash);
+            let Some(confirmed) = matching.next() else {
+                continue;
+            };
+            if matching.next().is_some() {
+                continue;
+            }
+            let mut cursor = *confirmed;
+            while cursor.id.slot > root.id.slot {
+                let Some(metadata) = cursor.completion() else {
+                    continue 'future_confirmation;
+                };
+                let parent_id = StatusBankId {
+                    slot: metadata.parent_slot,
+                    block_id: metadata.parent_block_id,
+                };
+                let Some(parent) = inventory.get(&parent_id) else {
+                    continue 'future_confirmation;
+                };
+                if parent_id.slot >= cursor.id.slot || cursor.parent_hash() != Some(parent.hash) {
+                    continue 'future_confirmation;
+                }
+                cursor = parent;
+            }
+            if (cursor.id, cursor.hash) != (root.id, root.hash) {
+                self.poison();
+                return Err(RootWriteError::Contradiction(format!(
+                    "root {}/{}, confirmed {slot}/{hash}",
+                    root.id.slot, root.hash
+                )));
+            }
+        }
+        // Agave's duplicate verifier adjudicates versions at the SAME slot.
+        // An unrelated duplicate-only fork can expire/orphan, even below the new
+        // root; its bank need not be retained just to validate this proposal.
+        for bank in std::iter::once(prior.as_ref()).chain(source_path.iter().copied()) {
+            if evidence
+                .duplicate_hash(bank.id.slot)
+                .is_some_and(|hash| hash != bank.hash)
+            {
+                return Err(RootWriteError::Invalid(
+                    "selected lineage contains a rejected same-slot version".into(),
+                ));
+            }
+        }
+        for bank in &root_path {
+            if bank.accounts.parent_view().is_none() {
+                return Err(RootWriteError::Invalid(
+                    "unrooted bank has no frozen account delta".into(),
+                ));
+            }
+        }
+        // Reuse the identity-qualified oracle verifier on this exact source
+        // lineage. No global slot-only computed map or losing votes authorize
+        // the writes below, and every mismatch is rejected before submission.
+        let mut ledger = BankEvidenceLedger::default();
+        let mut parent = BankIdentity::of(&self.root);
+        ledger
+            .seed(parent, &self.driver.store)
+            .map_err(|e| RootWriteError::Invalid(e.to_string()))?;
+        let schedule = self.driver.epoch_schedule();
+        for bank in &source_path {
+            let identity = BankIdentity::of(bank);
+            ledger
+                .record(
+                    identity,
+                    parent,
+                    false,
+                    bank.oracle_votes(),
+                    |slot| bank.epoch_stakes(schedule.get_epoch(slot)),
+                    &self.driver.store,
+                )
+                .map_err(|e| RootWriteError::Invalid(e.to_string()))?;
+            parent = identity;
+        }
+        let proof = match ledger.root_projection(
+            BankIdentity::of(root),
+            BankIdentity::of(source),
+            &self.driver.store,
+        ) {
+            Ok(proof) => proof,
+            Err(error @ EvidenceError::Mismatch { .. }) => {
+                self.poison();
+                return Err(RootWriteError::OracleMismatch(error.to_string()));
+            }
+            Err(error) => return Err(RootWriteError::Invalid(error.to_string())),
+        };
+        proof
+            .verify_root(root)
+            .map_err(|e| RootWriteError::Invalid(e.to_string()))?;
+        if proof.root() != BankIdentity::of(root)
+            || proof.evidence_tip() != BankIdentity::of(source)
+            || !proof
+                .banks()
+                .iter()
+                .map(|bank| bank.identity)
+                .eq(std::iter::once(BankIdentity::of(&prior))
+                    .chain(root_path.iter().map(|bank| BankIdentity::of(bank))))
+        {
+            return Err(RootWriteError::Invalid(
+                "oracle proof differs from the account root path".into(),
+            ));
+        }
+        if repeated {
+            return Ok(false);
+        }
+        // No mutation above. From the first submission onward, any failure is
+        // terminal: a durable prefix must never acquire a reusable checkpoint.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<(), RootWriteError> {
+                for bank in &root_path {
+                    let mut writes: Vec<_> = bank
+                        .accounts
+                        .root_delta()
+                        .iter()
+                        .map(|(key, delta)| {
+                            (
+                                *key,
+                                match delta {
+                                    crate::observer::ScratchDelta::Write(account) => {
+                                        account.clone()
+                                    }
+                                    crate::observer::ScratchDelta::Delete => {
+                                        solana_account::AccountSharedData::default()
+                                    }
+                                },
+                            )
+                        })
+                        .collect();
+                    writes.sort_unstable_by_key(|(key, _)| *key);
+                    self.driver.store.commit_observer_bank(
+                        &self.authority,
+                        bank.id.slot,
+                        writes,
+                    )?;
+                }
+                self.driver.store.drain_for_fatal_evidence()?;
+                self.driver
+                    .adopt_observer_root(root)
+                    .map_err(RootWriteError::State)?;
+                // Computed hashes stop at the root. Successfully executed source
+                // votes are projected onto that rooted interval, matching the
+                // verified proof above; losing branches never enter the checkpoint.
+                for bank in &root_path {
+                    if matches!(
+                        self.oracle.observe_computed(bank.id.slot, bank.hash),
+                        Some(Reconcile::Mismatch { .. })
+                    ) {
+                        return Err(RootWriteError::State(
+                            "rooted oracle bank hash mismatch".into(),
+                        ));
+                    }
+                }
+                for bank in &source_path {
+                    for &(voter, slot, hash) in bank.oracle_votes() {
+                        if slot >= prior.id.slot
+                            && slot <= root.id.slot
+                            && matches!(
+                                self.oracle.observe_cluster_vote(voter, slot, hash),
+                                Some(Reconcile::Mismatch { .. })
+                            )
+                        {
+                            return Err(RootWriteError::State(
+                                "rooted oracle vote mismatch".into(),
+                            ));
+                        }
+                    }
+                }
+                // Re-anchor the accepted root, bounding future account/cache depth.
+                self.root = self.driver.pin_current_bank()?;
+                Ok(())
+            },
+        ));
+        match result {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(error)) => {
+                self.poison();
+                Err(error)
+            }
+            Err(panic) => {
+                self.poison();
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    /// Finish this isolated root-writer session through the same FIFO checkpoint
+    /// request as canonical replay. The worker remains the sole account writer;
+    /// the final metadata fsync runs only after its checkpoint barrier succeeds.
+    pub fn finish(mut self) -> Result<(), RootWriteError> {
+        if self.failed {
+            return Err(RootWriteError::Failed);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<(), RootWriteError> {
+                self.driver.store.drain_for_fatal_evidence()?;
+                if self.driver.current_bank_id() != self.root.id
+                    || self.driver.chain_head() != (self.root.id.slot, self.root.hash)
+                    || self.driver.current_slot() != self.root.id.slot
+                    || self.driver.applied_root() != self.root.id.slot
+                    || self.driver.active_scratch().is_some()
+                    || self.driver.is_speculative()
+                {
+                    return Err(RootWriteError::State(
+                        "checkpoint workspace no longer matches selected root".into(),
+                    ));
+                }
+                let mut checkpoint = self.driver.shutdown_checkpoint(self.root.id.slot);
+                checkpoint.sections.push((
+                    crate::oracle::CHECKPOINT_SECTION.into(),
+                    self.oracle.checkpoint_blob(),
+                ));
+                self.driver.store.checkpoint_observer(
+                    &self.authority,
+                    self.root.id.slot,
+                    checkpoint,
+                )?;
+                self.driver.store.drain_for_fatal_evidence()?;
+                self.driver
+                    .store
+                    .base()
+                    .persist_on_shutdown()
+                    .map_err(OverlayError::from)?;
+                Ok(())
+            },
+        ));
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                self.poison();
+                Err(error)
+            }
+            Err(panic) => {
+                self.poison();
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    fn poison(&mut self) {
+        self.failed = true;
+        if let Err(error) = self.driver.store.base().record_fatal_exit() {
+            tracing::error!(%error, "failed to mark observer root writer terminal");
+        }
+    }
+}
+
+fn path_to<'a>(
+    leaf: &'a FrozenBank,
+    root: &FrozenBank,
+    banks: &HashMap<StatusBankId, &'a FrozenBank>,
+) -> Result<Vec<&'a FrozenBank>, RootWriteError> {
+    let mut cursor = leaf;
+    let mut path = Vec::new();
+    while (cursor.id, cursor.hash) != (root.id, root.hash) {
+        if cursor.id.slot <= root.id.slot {
+            return Err(RootWriteError::Invalid(
+                "bank is outside the exact root ancestry".into(),
+            ));
+        }
+        let metadata = cursor
+            .completion()
+            .ok_or_else(|| RootWriteError::Invalid("missing executed parent metadata".into()))?;
+        let parent_id = StatusBankId {
+            slot: metadata.parent_slot,
+            block_id: metadata.parent_block_id,
+        };
+        let parent = banks
+            .get(&parent_id)
+            .ok_or_else(|| RootWriteError::Invalid("incomplete executed ancestry".into()))?;
+        if parent_id.slot >= cursor.id.slot || cursor.parent_hash() != Some(parent.hash) {
+            return Err(RootWriteError::Invalid(
+                "executed parent hash or slot mismatch".into(),
+            ));
+        }
+        if let Some(view) = cursor.accounts.parent_view()
+            && view.slot != parent_id.slot
+        {
+            return Err(RootWriteError::Invalid(
+                "frozen account parent mismatch".into(),
+            ));
+        }
+        path.push(cursor);
+        cursor = parent;
+    }
+    path.reverse();
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::{
+        BankHashSeed, DriverSeed, EpochSource, EpochStakes, ResumeSeed, SlotHistory,
+    };
+    use crate::stakes::{ReplayStakesCache, ReplayStakesSeed};
+    use crate::status_cache::BranchStatusCache;
+    use bm_store::{AccountsStore, IndexEntry};
+    use solana_account::{Account, AccountSharedData, ReadableAccount, WritableAccount};
+    use solana_clock::{Clock, Epoch, Slot};
+    use solana_epoch_schedule::EpochSchedule;
+    use solana_hash::Hash;
+    use solana_keypair::Keypair;
+    use solana_pubkey::Pubkey;
+    use solana_sdk_ids::sysvar;
+    use solana_signer::Signer;
+    use solana_stake_interface::{
+        stake_flags::StakeFlags,
+        stake_history::StakeHistory,
+        state::{Delegation, Meta, Stake, StakeStateV2},
+    };
+    use solana_vote_program::vote_state::{
+        Lockout, TowerSync, VoteInit, VoteStateV3, VoteStateVersions,
+    };
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+
+    type VoteRows = HashMap<Pubkey, (u64, AccountSharedData)>;
+
+    struct Source {
+        rows: Mutex<BTreeMap<Epoch, VoteRows>>,
+        schedule: EpochSchedule,
+        catalog: bm_shred::EpochStakeCatalog,
+        fail: AtomicBool,
+    }
+
+    impl EpochSource for Source {
+        fn epoch_stakes(&self, epoch: Epoch) -> Option<EpochStakes> {
+            self.prepare_epoch(epoch, self.rows.lock().unwrap().get(&epoch)?)
+                .ok()
+                .map(|(stakes, _)| stakes)
+        }
+        fn epoch_vote_accounts(&self, epoch: Epoch) -> Option<HashMap<Pubkey, AccountSharedData>> {
+            Some(
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .get(&epoch)?
+                    .iter()
+                    .map(|(key, (_, account))| (*key, account.clone()))
+                    .collect(),
+            )
+        }
+        fn prepare_epoch(
+            &self,
+            epoch: Epoch,
+            rows: &VoteRows,
+        ) -> Result<(EpochStakes, Arc<bm_shred::EpochStakeContext>), String> {
+            let records = rows
+                .iter()
+                .filter(|(_, (stake, _))| *stake != 0)
+                .map(|(key, (stake, account))| {
+                    let vote =
+                        solana_vote::vote_account::VoteAccount::try_from(account.clone()).unwrap();
+                    bm_shred::EpochStakeRecord {
+                        vote_pubkey: *key,
+                        stake: *stake,
+                        authorized_voter: *vote
+                            .vote_state_view()
+                            .get_authorized_voter(epoch)
+                            .unwrap(),
+                    }
+                })
+                .collect();
+            let context =
+                bm_shred::EpochStakeContext::new(epoch, records).map_err(|e| e.to_string())?;
+            let (key, (_, account)) = rows.iter().find(|(_, (stake, _))| *stake > 0).unwrap();
+            let vote = solana_vote::vote_account::VoteAccount::try_from(account.clone()).unwrap();
+            let node = *vote.vote_state_view().node_pubkey();
+            let start = self.schedule.get_first_slot_in_epoch(epoch);
+            Ok((
+                EpochStakes {
+                    vote_stakes: rows
+                        .iter()
+                        .map(|(key, (stake, _))| (*key, (*stake, ())))
+                        .collect(),
+                    total_stake: context.total_stake().get(),
+                    leaders: (start..start + self.schedule.get_slots_in_epoch(epoch))
+                        .map(|slot| {
+                            (
+                                slot,
+                                solana_leader_schedule::SlotLeader {
+                                    id: node,
+                                    vote_address: *key,
+                                },
+                            )
+                        })
+                        .collect(),
+                },
+                Arc::new(context),
+            ))
+        }
+        fn publish_epoch(&self, epoch: Epoch, rows: VoteRows) -> Result<(), String> {
+            if self.fail.load(Ordering::Acquire) {
+                return Err("injected rooted artifact publication failure".into());
+            }
+            let (_, context) = self.prepare_epoch(epoch, &rows)?;
+            self.catalog
+                .publish((*context).clone())
+                .map_err(|e| e.to_string())?;
+            self.rows.lock().unwrap().insert(epoch, rows);
+            Ok(())
+        }
+        fn checkpoint_blob(&self) -> Vec<u8> {
+            bincode::serialize(&*self.rows.lock().unwrap()).unwrap()
+        }
+        fn extend_sigverify(&self, _epoch: Epoch) {}
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        accounts: HashMap<Pubkey, AccountSharedData>,
+        stakes: ReplayStakesSeed,
+        schedule: EpochSchedule,
+        node: Keypair,
+        voter: Keypair,
+        vote: Keypair,
+        other_vote: Option<Keypair>,
+        payer: Keypair,
+        drain: Keypair,
+        winner: Pubkey,
+        winner_signer: Keypair,
+        sink: Pubkey,
+        loser: Pubkey,
+        root_id: StatusBankId,
+        root_hash: Hash,
+        parent_hash: Hash,
+        genesis_hash: Hash,
+        last_hash: Hash,
+        lt_hash: [u16; 1024],
+    }
+
+    impl Fixture {
+        fn new(slots_per_epoch: u64) -> Self {
+            Self::with_split_stake(slots_per_epoch, false)
+        }
+
+        fn with_split_stake(slots_per_epoch: u64, split: bool) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "bm-observer-root-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let (node, voter, vote, payer, drain) = (
+                Keypair::new(),
+                Keypair::new(),
+                Keypair::new(),
+                Keypair::new(),
+                Keypair::new(),
+            );
+            let schedule = EpochSchedule::custom(slots_per_epoch, slots_per_epoch, false);
+            let rent = solana_rent::Rent::default();
+            let sysvar_account = |data: Vec<u8>| {
+                AccountSharedData::from(Account {
+                    lamports: rent.minimum_balance(data.len()),
+                    data,
+                    owner: sysvar::id(),
+                    executable: false,
+                    rent_epoch: 0,
+                })
+            };
+            let genesis_hash = Hash::new_unique();
+            let last_hash = solana_entry::entry::create_ticks(1, 1, genesis_hash)[0].hash;
+            let parent_hash = Hash::new_unique();
+            let clock = Clock {
+                slot: 1,
+                epoch: 0,
+                leader_schedule_epoch: 1,
+                unix_timestamp: 1_600_000_000,
+                epoch_start_timestamp: 1_600_000_000,
+            };
+            let mut history = SlotHistory::default();
+            history.add(1);
+            let mut slot_hashes =
+                bincode::serialize(&solana_slot_hashes::SlotHashes::new(&[(0, parent_hash)]))
+                    .unwrap();
+            slot_hashes.resize(solana_slot_hashes::SIZE, 0);
+            let mut stake_history = bincode::serialize(&StakeHistory::default()).unwrap();
+            stake_history.resize(solana_stake_interface::stake_history::SIZE, 0);
+            let mut recent = vec![0; 6008];
+            recent[..8].copy_from_slice(&2u64.to_le_bytes());
+            for (index, hash) in [last_hash, genesis_hash].iter().enumerate() {
+                recent[8 + index * 40..40 + index * 40].copy_from_slice(hash.as_ref());
+                recent[40 + index * 40..48 + index * 40].copy_from_slice(&5000u64.to_le_bytes());
+            }
+            let mut accounts = HashMap::from([
+                (
+                    sysvar::clock::id(),
+                    sysvar_account(bincode::serialize(&clock).unwrap()),
+                ),
+                (
+                    sysvar::rent::id(),
+                    sysvar_account(bincode::serialize(&rent).unwrap()),
+                ),
+                (
+                    sysvar::epoch_schedule::id(),
+                    sysvar_account(bincode::serialize(&schedule).unwrap()),
+                ),
+                (
+                    sysvar::slot_history::id(),
+                    sysvar_account(bincode::serialize(&history).unwrap()),
+                ),
+                (sysvar::slot_hashes::id(), sysvar_account(slot_hashes)),
+                (sysvar::stake_history::id(), sysvar_account(stake_history)),
+                (sysvar::recent_blockhashes::id(), sysvar_account(recent)),
+            ]);
+            for key in [node.pubkey(), payer.pubkey(), drain.pubkey()] {
+                accounts.insert(
+                    key,
+                    AccountSharedData::new(50_000_000, 0, &solana_sdk_ids::system_program::id()),
+                );
+            }
+            accounts.insert(
+                Pubkey::new_unique(),
+                AccountSharedData::new(
+                    1_000_000_000_000_000,
+                    0,
+                    &solana_sdk_ids::system_program::id(),
+                ),
+            );
+            for program in [
+                solana_sdk_ids::system_program::id(),
+                solana_sdk_ids::vote::id(),
+            ] {
+                let mut account =
+                    AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
+                account.set_executable(true);
+                accounts.insert(program, account);
+            }
+            let mut vote_state = VoteStateV3::new(
+                &VoteInit {
+                    node_pubkey: node.pubkey(),
+                    authorized_voter: voter.pubkey(),
+                    authorized_withdrawer: voter.pubkey(),
+                    commission: 0,
+                },
+                &clock,
+            );
+            vote_state.epoch_credits = vec![(0, 10, 0)];
+            let mut vote_account = AccountSharedData::new(
+                50_000_000,
+                VoteStateV3::size_of(),
+                &solana_sdk_ids::vote::id(),
+            );
+            VoteStateV3::serialize(
+                &VoteStateVersions::new_v3(vote_state),
+                vote_account.data_as_mut_slice(),
+            )
+            .unwrap();
+            let other_vote = split.then(Keypair::new);
+            let mut stakes = ReplayStakesSeed {
+                vote_accounts: HashMap::new(),
+                stake_delegations: Vec::new(),
+                unused: 0,
+                epoch: 0,
+                stake_history: StakeHistory::default(),
+            };
+            for (index, vote) in std::iter::once(&vote).chain(other_vote.iter()).enumerate() {
+                let amount = if split {
+                    [60_000_000, 40_000_000][index]
+                } else {
+                    100_000_000
+                };
+                accounts.insert(vote.pubkey(), vote_account.clone());
+                stakes
+                    .vote_accounts
+                    .insert(vote.pubkey(), (amount, vote_account.clone()));
+                let stake_key = Pubkey::new_unique();
+                let delegation = Delegation::new(&vote.pubkey(), amount, Epoch::MAX);
+                let mut stake = AccountSharedData::new(
+                    amount + 3_000_000,
+                    StakeStateV2::size_of(),
+                    &solana_sdk_ids::stake::id(),
+                );
+                bincode::serialize_into(
+                    stake.data_as_mut_slice(),
+                    &StakeStateV2::Stake(
+                        Meta::default(),
+                        Stake {
+                            delegation,
+                            credits_observed: 0,
+                        },
+                        StakeFlags::empty(),
+                    ),
+                )
+                .unwrap();
+                accounts.insert(stake_key, stake);
+                stakes.stake_delegations.push((stake_key, delegation));
+            }
+            let mut lt = crate::bankhash::AccountsLtHash::from_seed([0; 1024]);
+            for (key, account) in &accounts {
+                lt.apply(key, None, Some(account));
+            }
+            let mut lt_hash = [0; 1024];
+            for (word, bytes) in lt_hash.iter_mut().zip(lt.to_bytes().as_chunks::<2>().0) {
+                *word = u16::from_le_bytes(*bytes);
+            }
+            let root_hash = crate::bankhash::bank_hash(
+                &parent_hash,
+                0,
+                &last_hash,
+                &lt,
+                &solana_hard_forks::HardForks::default(),
+                1,
+                0,
+            );
+            let winner_signer = Keypair::new();
+            let result = Self {
+                dir,
+                accounts,
+                stakes,
+                schedule,
+                node,
+                voter,
+                vote,
+                other_vote,
+                payer,
+                drain,
+                winner: winner_signer.pubkey(),
+                winner_signer,
+                sink: Pubkey::new_unique(),
+                loser: Pubkey::new_unique(),
+                root_id: StatusBankId {
+                    slot: 1,
+                    block_id: Hash::new_unique(),
+                },
+                root_hash,
+                parent_hash,
+                genesis_hash,
+                last_hash,
+                lt_hash,
+            };
+            result.write_base();
+            result
+        }
+
+        fn write_base(&self) {
+            let db = self.dir.join("db");
+            let directory = bm_store::accounts_dir(&db).unwrap();
+            let mut bytes = Vec::new();
+            let mut shards: BTreeMap<u8, Vec<IndexEntry>> = BTreeMap::new();
+            for (key, account) in &self.accounts {
+                let offset = bytes.len() as u64;
+                bytes.extend(0u64.to_le_bytes());
+                bytes.extend((account.data().len() as u64).to_le_bytes());
+                bytes.extend(key.as_ref());
+                bytes.extend(account.lamports().to_le_bytes());
+                bytes.extend(account.rent_epoch().to_le_bytes());
+                bytes.extend(account.owner().as_ref());
+                bytes.push(account.executable() as u8);
+                bytes.extend([0; 7]);
+                bytes.extend([0; 32]);
+                bytes.extend(account.data());
+                bytes.resize(bytes.len().next_multiple_of(8), 0);
+                shards.entry(key.as_ref()[0]).or_default().push(IndexEntry {
+                    pubkey: key.to_bytes(),
+                    av_index: 0,
+                    _pad: 0,
+                    offset,
+                });
+            }
+            std::fs::write(directory.join("1.0"), bytes).unwrap();
+            for (shard, mut entries) in shards {
+                entries.sort_unstable_by_key(|entry| entry.pubkey);
+                bm_store::write_base_shard_index(&db, shard, &entries).unwrap();
+            }
+            bm_store::write_base_registry(&db, &["1.0".into()]).unwrap();
+            bm_store::write_bootstrap_meta(&db, 1).unwrap();
+        }
+
+        fn open(
+            &self,
+        ) -> (
+            ReplayDriver,
+            crate::overlay::OverlayFlushWorker,
+            Arc<Source>,
+        ) {
+            let store = Arc::new(AccountsStore::open(&self.dir.join("db")).unwrap());
+            let slot = store.bank_slot();
+            let clock: Clock =
+                bincode::deserialize(&store.get(&sysvar::clock::id()).unwrap().unwrap().data)
+                    .unwrap();
+            let initial = self.stakes.vote_accounts.clone();
+            let rows = store
+                .checkpoint_section(crate::driver::EPOCH_SOURCE_CHECKPOINT_SECTION)
+                .map(|blob| bincode::deserialize(&blob).unwrap())
+                .unwrap_or_else(|| BTreeMap::from([(0, initial.clone()), (1, initial)]));
+            let catalog = bm_shred::EpochStakeCatalog::new(self.schedule.clone());
+            let source = Arc::new(Source {
+                rows: Mutex::new(rows),
+                schedule: self.schedule.clone(),
+                catalog: catalog.clone(),
+                fail: AtomicBool::new(false),
+            });
+            let mut leaders = HashMap::new();
+            for (&epoch, rows) in source.rows.lock().unwrap().iter() {
+                let (stakes, context) = source.prepare_epoch(epoch, rows).unwrap();
+                catalog.publish((*context).clone()).unwrap();
+                leaders.extend(stakes.leaders);
+            }
+            let cache = Arc::new(
+                ReplayStakesCache::from_seed(self.stakes.clone(), false, |key| {
+                    self.accounts.get(key).cloned()
+                })
+                .unwrap(),
+            );
+            let epoch_stakes = source.epoch_stakes(clock.epoch).unwrap().vote_stakes;
+            let seed = if store.checkpoint_slot().is_some() {
+                DriverSeed::Resume(Box::new(ResumeSeed {
+                    resume_slot: slot,
+                    accounts_lt_hash_bytes: store.lt_hash_blob().unwrap(),
+                    bank_hashes_bytes: store.bank_hashes_blob().unwrap(),
+                    recent_blockhashes_bytes: store.recent_blockhashes_blob().unwrap(),
+                    ns_per_slot: 400_000_000,
+                    ticks_per_slot: 1,
+                    hashes_per_tick: None,
+                    epoch_stakes,
+                    leaders: Arc::new(leaders),
+                    running_state: bincode::deserialize(&store.running_state_blob().unwrap())
+                        .unwrap(),
+                    inflation: bincode::deserialize(
+                        &store
+                            .checkpoint_section(crate::driver::INFLATION_CHECKPOINT_SECTION)
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                    slots_per_year: 78_892_314.984,
+                    hard_forks: vec![],
+                }))
+            } else {
+                DriverSeed::Manifest(Box::new(BankHashSeed {
+                    snapshot_slot: 1,
+                    accounts_lt_hash: self.lt_hash,
+                    bank_hash: self.root_hash,
+                    parent_hash: self.parent_hash,
+                    parent_slot: 0,
+                    signature_count: 0,
+                    last_blockhash: self.last_hash,
+                    ns_per_slot: 400_000_000,
+                    ticks_per_slot: 1,
+                    hashes_per_tick: None,
+                    epoch_stakes,
+                    leaders: Arc::new(leaders),
+                    capitalization: self.accounts.values().map(|a| a.lamports()).sum(),
+                    block_height: 1,
+                    inflation: solana_inflation::Inflation::default(),
+                    slots_per_year: 78_892_314.984,
+                    recent_blockhashes: vec![self.last_hash, self.genesis_hash],
+                    hard_forks: vec![],
+                }))
+            };
+            let (overlay, worker) = crate::overlay::OverlayStore::spawn(store.clone(), 1 << 20);
+            let mut driver = ReplayDriver::new(
+                Arc::new(overlay),
+                clock,
+                self.schedule.clone(),
+                catalog,
+                Some(cache),
+                seed,
+            );
+            let delta = store.delta_accounts().unwrap();
+            driver
+                .initialize_stakes_cache_from_durable_delta(
+                    delta.live.into_iter().map(|(key, a)| {
+                        (
+                            key,
+                            AccountSharedData::from(Account {
+                                lamports: a.lamports,
+                                data: a.data.to_vec(),
+                                owner: a.owner,
+                                executable: a.executable,
+                                rent_epoch: a.rent_epoch,
+                            }),
+                        )
+                    }),
+                    delta.tombstones,
+                    store
+                        .checkpoint_section(crate::stakes::CHECKPOINT_SECTION)
+                        .as_deref(),
+                )
+                .unwrap();
+            let history: SlotHistory = bincode::deserialize(
+                &store
+                    .get(&sysvar::slot_history::id())
+                    .unwrap()
+                    .unwrap()
+                    .data,
+            )
+            .unwrap();
+            let (status, parent_slot, ages) = if let Some(blob) =
+                store.checkpoint_section(crate::status_cache::STATUS_CACHE_CHECKPOINT_SECTION)
+            {
+                let root: crate::driver::ExecutedRoot = bincode::deserialize(
+                    &store
+                        .checkpoint_section(crate::driver::EXECUTED_ROOT_CHECKPOINT_SECTION)
+                        .unwrap(),
+                )
+                .unwrap();
+                (
+                    BranchStatusCache::from_checkpoint(&blob, root.id, root.bank_hash, &history)
+                        .unwrap(),
+                    root.parent_slot,
+                    bincode::deserialize(
+                        &store
+                            .checkpoint_section(crate::driver::BLOCKHASH_AGES_CHECKPOINT_SECTION)
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                )
+            } else {
+                let empty = BTreeMap::<Hash, (usize, Vec<([u8; 20], Result<(), ()>)>)>::new();
+                let wire =
+                    bincode::serialize(&vec![(0u64, true, empty.clone()), (1u64, true, empty)])
+                        .unwrap();
+                (
+                    BranchStatusCache::from_snapshot(self.root_id, self.root_hash, &wire, &history)
+                        .unwrap(),
+                    Some(0),
+                    vec![0, 1],
+                )
+            };
+            driver
+                .initialize_status_cache(status, parent_slot, ages)
+                .unwrap();
+            driver.set_epoch_source(source.clone());
+            driver.restore_partitioned_rewards_if_active().unwrap();
+            (driver, worker, source)
+        }
+
+        fn execute(
+            &self,
+            driver: &ReplayDriver,
+            parent: &FrozenBank,
+            slot: Slot,
+            transactions: Vec<solana_transaction::Transaction>,
+        ) -> Arc<FrozenBank> {
+            use solana_entry::entry::Entry;
+            use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+            let start = parent.bank_snapshot().unwrap().latest_blockhash().hash;
+            let mut entries = Vec::new();
+            let mut hash = Hash::new_from_array(start);
+            if !transactions.is_empty() {
+                let entry = Entry::new(&hash, 1, transactions);
+                hash = entry.hash;
+                entries.push(entry);
+            }
+            entries.extend(solana_entry::entry::create_ticks(
+                slot - parent.id.slot,
+                1,
+                hash,
+            ));
+            let (data, _) = Shredder::new(slot, parent.id.slot, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &self.node,
+                    &entries,
+                    true,
+                    parent.id.block_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            let metadata = bm_shred::CompletedSlotVersion {
+                slot,
+                parent_slot: parent.id.slot,
+                parent_block_id: parent.id.block_id,
+                version_tag: data[0].merkle_root().unwrap(),
+                block_id: data.last().unwrap().merkle_root().unwrap(),
+            };
+            let mut harness = crate::feed::ReplayHarness::new(driver, 2).unwrap();
+            driver
+                .with_frozen_parent(
+                    parent,
+                    metadata,
+                    || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+                        Ok(harness
+                            .replay(slot, parent.id.slot, entries, driver)?
+                            .computed_hash)
+                    },
+                )
+                .unwrap()
+                .unwrap()
+                .bank
+                .unwrap()
+                .frozen_bank()
+        }
+
+        fn transfer(
+            &self,
+            from: &Keypair,
+            to: Pubkey,
+            amount: u64,
+            parent: &FrozenBank,
+        ) -> solana_transaction::Transaction {
+            solana_system_transaction::transfer(
+                from,
+                &to,
+                amount,
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash),
+            )
+        }
+
+        fn vote_root(&self, parent: &FrozenBank, root: Slot) -> solana_transaction::Transaction {
+            self.vote_root_for(&self.vote, parent, root)
+        }
+
+        fn vote_root_for(
+            &self,
+            vote: &Keypair,
+            parent: &FrozenBank,
+            root: Slot,
+        ) -> solana_transaction::Transaction {
+            let mut tower = TowerSync::new_from_slot(parent.id.slot, parent.hash);
+            tower.root = Some(root);
+            tower.lockouts = std::collections::VecDeque::from([Lockout::new(parent.id.slot)]);
+            solana_vote::vote_transaction::new_tower_sync_transaction(
+                tower,
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash),
+                &self.node,
+                vote,
+                &self.voter,
+                None,
+            )
+        }
+
+        fn evidence(
+            &self,
+            driver: &ReplayDriver,
+            source: &FrozenBank,
+            root: Slot,
+        ) -> CommitmentTracker {
+            let (roots, total) = driver.observer_root_votes(source).unwrap();
+            assert!(
+                roots.iter().any(|(slot, _)| *slot == root),
+                "real vote transaction must install the root"
+            );
+            let mut evidence = CommitmentTracker::new(1, driver.epoch_stake_catalog());
+            evidence.observe_bank_roots((source.id.slot, source.hash), roots, total);
+            evidence
+        }
+
+        fn assert_root_accounts_hash(&self, driver: &ReplayDriver) {
+            let mut accounts = self.accounts.clone();
+            let delta = driver.store.base().delta_accounts().unwrap();
+            for key in delta.tombstones {
+                accounts.remove(&key);
+            }
+            for (key, account) in delta.live {
+                accounts.insert(
+                    key,
+                    AccountSharedData::from(Account {
+                        lamports: account.lamports,
+                        data: account.data.to_vec(),
+                        owner: account.owner,
+                        executable: account.executable,
+                        rent_epoch: account.rent_epoch,
+                    }),
+                );
+            }
+            let mut hash = crate::bankhash::AccountsLtHash::from_seed([0; 1024]);
+            for (key, account) in &accounts {
+                hash.apply(key, None, Some(account));
+            }
+            assert_eq!(
+                hash.to_bytes().as_slice(),
+                driver.shutdown_checkpoint(driver.current_slot()).lt_hash
+            );
+            assert_eq!(
+                accounts
+                    .values()
+                    .map(|account| account.lamports())
+                    .sum::<u64>(),
+                driver.capitalization()
+            );
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn selected_sibling_writes_and_tombstones_reach_the_only_writer_without_canonical_replay() {
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        assert!(base.completion().is_none());
+        assert!(
+            !fixture.dir.join("db/delta/dirty").exists(),
+            "pristine fixture is clean before selected-root application"
+        );
+        let loser = fixture.execute(
+            writer.driver(),
+            &base,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.loser, 2_000_000, &base)],
+        );
+        let winner = fixture.execute(
+            writer.driver(),
+            &base,
+            2,
+            vec![fixture.transfer(&fixture.drain, fixture.winner, 50_000_000 - 5000, &base)],
+        );
+        assert_ne!(loser.hash, winner.hash);
+        let spend = fixture.transfer(&fixture.winner_signer, fixture.sink, 1_000_000, &winner);
+        let parent = fixture.execute(writer.driver(), &winner, 4, vec![spend.clone()]);
+        let source = fixture.execute(
+            writer.driver(),
+            &parent,
+            5,
+            vec![fixture.vote_root(&parent, 2)],
+        );
+        let evidence = fixture.evidence(writer.driver(), &source, 2);
+        let banks = vec![
+            base.clone(),
+            loser.clone(),
+            winner.clone(),
+            parent.clone(),
+            source.clone(),
+        ];
+        let old = base.bank_snapshot().unwrap();
+        assert!(
+            writer
+                .apply_root(&winner, &source, &banks, &evidence)
+                .unwrap()
+        );
+        assert_eq!(writer.driver().store.base().bank_slot(), 2);
+        assert!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.drain.pubkey())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.winner)
+                .unwrap()
+                .unwrap()
+                .lamports,
+            50_000_000 - 5000
+        );
+        assert!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.loser)
+                .unwrap()
+                .is_none()
+        );
+        fixture.assert_root_accounts_hash(writer.driver());
+        assert!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.sink)
+                .unwrap()
+                .is_none(),
+            "future winning descendant is not rooted yet"
+        );
+        assert!(old.account(&fixture.winner.to_bytes()).unwrap().is_none());
+        assert_eq!(
+            old.account(&fixture.drain.pubkey().to_bytes())
+                .unwrap()
+                .unwrap()
+                .lamports,
+            50_000_000
+        );
+        assert!(
+            !writer
+                .apply_root(&winner, &source, &banks, &evidence)
+                .unwrap()
+        );
+        assert_eq!(writer.root().hash, winner.hash);
+        assert!(writer.driver().store.stage_commit(9, vec![]).is_err());
+        assert!(writer.driver().store.seal_slot(9).is_err());
+        assert!(writer.driver().promote_scratch(9).is_err());
+        let later_source = fixture.execute(
+            writer.driver(),
+            &source,
+            6,
+            vec![fixture.vote_root(&source, 4)],
+        );
+        let later_evidence = fixture.evidence(writer.driver(), &later_source, 4);
+        let later_banks = vec![parent.clone(), source.clone(), later_source.clone()];
+        assert!(
+            writer
+                .apply_root(&parent, &later_source, &later_banks, &later_evidence)
+                .unwrap()
+        );
+        assert_eq!(
+            writer.driver().store.base().bank_slot(),
+            4,
+            "sparse ancestry applies bank 4, never an invented bank 3"
+        );
+        assert_eq!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.sink)
+                .unwrap()
+                .unwrap()
+                .lamports,
+            1_000_000
+        );
+        assert!(
+            !writer
+                .apply_root(&parent, &later_source, &later_banks, &later_evidence)
+                .unwrap()
+        );
+        assert!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.loser)
+                .unwrap()
+                .is_none()
+        );
+        fixture.assert_root_accounts_hash(writer.driver());
+        let expected = fixture.execute(writer.driver(), &parent, 7, vec![spend.clone()]);
+        let winning_hash = parent.hash;
+        let continued_hash = expected.hash;
+        let winning_balance = parent
+            .accounts
+            .get(&fixture.winner)
+            .unwrap()
+            .unwrap()
+            .account
+            .lamports();
+        assert_eq!(winning_balance, 50_000_000 - 5000 - 1_000_000 - 5000);
+        assert_eq!(
+            expected
+                .accounts
+                .get(&fixture.winner)
+                .unwrap()
+                .unwrap()
+                .account
+                .lamports(),
+            winning_balance,
+            "duplicate status is not charged again"
+        );
+        writer.finish().unwrap();
+        drop(expected);
+        drop(later_banks);
+        drop(later_source);
+        drop(old);
+        drop(banks);
+        drop(base);
+        drop(loser);
+        drop(winner);
+        drop(parent);
+        drop(source);
+        drop(driver);
+        worker.join().unwrap();
+        let (mut resumed, resumed_worker, _) = fixture.open();
+        assert_eq!(resumed.chain_head(), (4, winning_hash));
+        let next = fixture.execute(
+            &resumed,
+            &resumed.pin_current_bank().unwrap(),
+            7,
+            vec![spend],
+        );
+        assert_eq!(
+            next.hash, continued_hash,
+            "reopened winner continues with the same bank hash and fees"
+        );
+        assert_eq!(
+            next.accounts
+                .get(&fixture.winner)
+                .unwrap()
+                .unwrap()
+                .account
+                .lamports(),
+            winning_balance,
+            "restored status suppresses the exact prior transaction"
+        );
+        let resumed_writer = ObserverRootWriter::enable(&mut resumed).unwrap();
+        resumed_writer.finish().unwrap();
+        drop(next);
+        drop(resumed);
+        resumed_worker.join().unwrap();
+    }
+
+    #[test]
+    fn pending_future_confirmation_allows_lower_root_then_delayed_adjudication() {
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        let root = fixture.execute(
+            writer.driver(),
+            &base,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+        );
+        let middle = fixture.execute(writer.driver(), &root, 3, vec![]);
+        let source = fixture.execute(
+            writer.driver(),
+            &middle,
+            4,
+            vec![fixture.vote_root(&middle, 2)],
+        );
+        let future_parent = fixture.execute(writer.driver(), &root, 50, vec![]);
+        let spend = fixture.transfer(
+            &fixture.winner_signer,
+            fixture.sink,
+            1_000_000,
+            &future_parent,
+        );
+        // Compute the peer's expected attestation, then remove the local preview
+        // completely before delivering the pre-freeze gossip crossing.
+        let preview = fixture.execute(writer.driver(), &future_parent, 100, vec![spend.clone()]);
+        let future_hash = preview.hash;
+        writer.driver().discard_status_bank(preview.id).unwrap();
+        drop(preview);
+        let mut evidence = fixture.evidence(writer.driver(), &source, 2);
+        assert_eq!(
+            evidence.observe_vote(fixture.vote.pubkey(), 100, future_hash),
+            None
+        );
+        assert_eq!(evidence.confirmed_hash(100), Some(future_hash));
+        assert_eq!(evidence.pending_len(), 1);
+        assert!(
+            writer
+                .apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
+                .unwrap()
+        );
+        assert_eq!(writer.driver().store.base().bank_slot(), 2);
+        assert!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.sink)
+                .unwrap()
+                .is_none()
+        );
+        evidence.note_applied_root(2);
+        assert_eq!(evidence.confirmed_hash(100), Some(future_hash));
+        assert_eq!(
+            evidence.pending_len(),
+            1,
+            "root application cannot discard pending future evidence"
+        );
+
+        let future = fixture.execute(writer.driver(), &future_parent, 100, vec![spend]);
+        assert_eq!(future.hash, future_hash);
+        assert_eq!(evidence.note_frozen(100), vec![100]);
+        let applied = writer.root().clone();
+        // Even an actual frozen future bank is not an ancestry proof when its
+        // intermediate parent is absent from this application inventory.
+        assert!(
+            !writer
+                .apply_root(
+                    &applied,
+                    &source,
+                    &[middle.clone(), future.clone()],
+                    &evidence
+                )
+                .unwrap()
+        );
+        assert!(
+            !writer
+                .apply_root(
+                    &applied,
+                    &source,
+                    &[middle.clone(), future_parent.clone(), future.clone()],
+                    &evidence
+                )
+                .unwrap()
+        );
+        assert_eq!(evidence.confirmed_hash(100), Some(future_hash));
+
+        let later_parent = fixture.execute(writer.driver(), &future, 101, vec![]);
+        let later_source = fixture.execute(
+            writer.driver(),
+            &later_parent,
+            102,
+            vec![fixture.vote_root(&later_parent, 100)],
+        );
+        let (roots, total) = writer.driver().observer_root_votes(&later_source).unwrap();
+        assert_eq!(
+            evidence.observe_bank_roots((later_source.id.slot, later_source.hash), roots, total),
+            Some(100)
+        );
+        assert!(
+            writer
+                .apply_root(
+                    &future,
+                    &later_source,
+                    &[future_parent.clone(), later_parent.clone()],
+                    &evidence
+                )
+                .unwrap()
+        );
+        assert_eq!(writer.driver().chain_head(), (100, future_hash));
+        assert_eq!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.sink)
+                .unwrap()
+                .unwrap()
+                .lamports,
+            1_000_000
+        );
+        fixture.assert_root_accounts_hash(writer.driver());
+        writer.finish().unwrap();
+        drop((
+            base,
+            root,
+            middle,
+            source,
+            applied,
+            future_parent,
+            future,
+            later_parent,
+            later_source,
+        ));
+        drop(driver);
+        worker.join().unwrap();
+        let (resumed, resumed_worker, _) = fixture.open();
+        assert_eq!(resumed.chain_head(), (100, future_hash));
+        drop(resumed);
+        resumed_worker.join().unwrap();
+    }
+
+    #[test]
+    fn confirmed_root_conflict_dominates_unresolved_future_confirmation() {
+        for (root_slot, conflict_slot, include_loser, include_future) in [
+            (2, 2, false, false),
+            (2, 2, true, false),
+            (2, 2, true, true),
+            (4, 3, false, false),
+        ] {
+            let fixture = Fixture::new(1024);
+            let (mut driver, worker, _) = fixture.open();
+            let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+            let base = writer.root().clone();
+            let a2 = fixture.execute(writer.driver(), &base, 2, vec![]);
+            let a4 = fixture.execute(writer.driver(), &a2, 4, vec![]);
+            let a6 = fixture.execute(writer.driver(), &a4, 6, vec![]);
+            let source = fixture.execute(
+                writer.driver(),
+                &a6,
+                8,
+                vec![fixture.vote_root(&a6, root_slot)],
+            );
+            let loser = fixture.execute(
+                writer.driver(),
+                &base,
+                conflict_slot,
+                vec![fixture.transfer(&fixture.payer, fixture.loser, 1_000_000, &base)],
+            );
+            let loser_votes = fixture.execute(
+                writer.driver(),
+                &loser,
+                conflict_slot + 1,
+                vec![fixture.vote_root(&loser, 1)],
+            );
+            let mut evidence = fixture.evidence(writer.driver(), &source, root_slot);
+            for &(voter, slot, hash) in loser_votes.oracle_votes() {
+                evidence.observe_vote(voter, slot, hash);
+            }
+            let future = include_future.then(|| {
+                let parent = fixture.execute(writer.driver(), &a2, 50, vec![]);
+                let bank = fixture.execute(writer.driver(), &parent, 100, vec![]);
+                (parent, bank)
+            });
+            let future_hash = future
+                .as_ref()
+                .map(|(_, bank)| bank.hash)
+                .unwrap_or_else(Hash::new_unique);
+            evidence.observe_vote(fixture.vote.pubkey(), 100, future_hash);
+            assert_eq!(evidence.confirmed_hash(conflict_slot), Some(loser.hash));
+            assert_eq!(evidence.pending_len(), 2);
+            let root = if root_slot == 2 { &a2 } else { &a4 };
+            // A losing object is unnecessary. Unknown future banks and known
+            // future banks with an omitted parent cannot override root-path proof.
+            let mut banks = vec![a2.clone(), a4.clone(), a6.clone()];
+            if include_loser {
+                banks.push(loser.clone());
+            }
+            if let Some((_, bank)) = &future {
+                banks.push(bank.clone());
+            }
+            assert!(matches!(
+                writer.apply_root(root, &source, &banks, &evidence),
+                Err(RootWriteError::Contradiction(_))
+            ));
+            assert!(
+                fixture.dir.join("db/delta/dirty").exists(),
+                "pending future input cannot mask an authenticated violation on the complete root path"
+            );
+            assert_eq!(writer.driver().store.base().bank_slot(), 1);
+            assert_eq!(writer.driver().store.unsealed_slots(), 0);
+            assert!(matches!(
+                writer.apply_root(root, &source, &banks, &evidence),
+                Err(RootWriteError::Failed)
+            ));
+            assert!(matches!(writer.finish(), Err(RootWriteError::Failed)));
+            drop((base, a2, a4, a6, source, loser, loser_votes, banks, future));
+            drop(driver);
+            worker.join().unwrap();
+            assert!(matches!(
+                AccountsStore::open(&fixture.dir.join("db")),
+                Err(bm_store::StoreError::FreshSnapshotRequired { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn injected_oracle_capture_mismatch_is_terminal_before_writes_or_checkpoint() {
+        for resume in [false, true] {
+            for repeated in [false, true] {
+                let fixture = Fixture::new(1024);
+                if resume {
+                    let (mut driver, worker, _) = fixture.open();
+                    ObserverRootWriter::enable(&mut driver)
+                        .unwrap()
+                        .finish()
+                        .unwrap();
+                    drop(driver);
+                    worker.join().unwrap();
+                }
+                let (mut driver, worker, _) = fixture.open();
+                let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+                let base = writer.root().clone();
+                let root = fixture.execute(
+                    writer.driver(),
+                    &base,
+                    2,
+                    vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+                );
+                let middle = fixture.execute(writer.driver(), &root, 3, vec![]);
+                let mut source = fixture.execute(
+                    writer.driver(),
+                    &middle,
+                    4,
+                    vec![fixture.vote_root(&middle, 2)],
+                );
+                let evidence = fixture.evidence(writer.driver(), &source, 2);
+                if repeated {
+                    writer
+                        .apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
+                        .unwrap();
+                }
+                let before_slot = writer.driver().store.base().bank_slot();
+                let before_checkpoint = writer
+                    .driver()
+                    .store
+                    .base()
+                    .checkpoint_section(crate::driver::EXECUTED_ROOT_CHECKPOINT_SECTION);
+                assert_eq!(before_checkpoint.is_some(), resume);
+                let before_votes = writer.driver().observer_root_votes(&source).unwrap();
+                // Negative capture fixture, NOT a successfully executed bad-hash
+                // vote: SVM rejects such a transaction. Only the capture is corrupted;
+                // all bank identities, account images, ancestry and root votes are real.
+                Arc::get_mut(&mut source)
+                    .unwrap()
+                    .inject_oracle_vote_for_test(
+                        fixture.vote.pubkey(),
+                        root.id.slot,
+                        Hash::new_unique(),
+                    );
+                assert_eq!(
+                    writer.driver().observer_root_votes(&source).unwrap(),
+                    before_votes
+                );
+                assert!(matches!(
+                    writer.apply_root(&root, &source, std::slice::from_ref(&middle), &evidence),
+                    Err(RootWriteError::OracleMismatch(_))
+                ));
+                assert!(
+                    matches!(
+                        writer.apply_root(&root, &source, std::slice::from_ref(&middle), &evidence),
+                        Err(RootWriteError::Failed)
+                    ),
+                    "concrete oracle divergence cannot remain retryable"
+                );
+                assert_eq!(writer.driver().store.base().bank_slot(), before_slot);
+                assert_eq!(writer.driver().store.unsealed_slots(), 0);
+                fixture.assert_root_accounts_hash(writer.driver());
+                assert!(fixture.dir.join("db/delta/dirty").exists());
+                assert_eq!(
+                    writer
+                        .driver()
+                        .store
+                        .base()
+                        .checkpoint_section(crate::driver::EXECUTED_ROOT_CHECKPOINT_SECTION),
+                    before_checkpoint
+                );
+                assert!(writer.driver().store.base().persist_on_shutdown().is_err());
+                assert!(matches!(writer.finish(), Err(RootWriteError::Failed)));
+                drop((base, root, middle, source));
+                drop(driver);
+                worker.join().unwrap();
+                assert!(matches!(
+                    AccountsStore::open(&fixture.dir.join("db")),
+                    Err(bm_store::StoreError::FreshSnapshotRequired { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn missing_oracle_epoch_context_is_recoverable_not_a_concrete_mismatch() {
+        let fixture = Fixture::new(32);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let mut banks = vec![writer.root().clone()];
+        for epoch in 1..=8 {
+            let boundary =
+                fixture.execute(writer.driver(), banks.last().unwrap(), epoch * 32, vec![]);
+            banks.push(boundary);
+            if epoch != 8 {
+                let distributed = fixture.execute(
+                    writer.driver(),
+                    banks.last().unwrap(),
+                    epoch * 32 + 1,
+                    vec![],
+                );
+                banks.push(distributed);
+            }
+        }
+        let root = banks.last().unwrap().clone();
+        let middle = fixture.execute(writer.driver(), &root, 257, vec![]);
+        let mut source = fixture.execute(
+            writer.driver(),
+            &middle,
+            258,
+            vec![fixture.vote_root(&middle, 256)],
+        );
+        let evidence = fixture.evidence(writer.driver(), &source, 256);
+        assert!(
+            source.epoch_stakes(0).is_none(),
+            "old epoch context is genuinely outside this frozen source's retention"
+        );
+        // Negative capture fixture: the old-slot attestation lacks a context;
+        // its hash alone cannot be classified as a concrete oracle mismatch.
+        Arc::get_mut(&mut source)
+            .unwrap()
+            .inject_oracle_vote_for_test(fixture.vote.pubkey(), 2, Hash::new_unique());
+        banks.push(middle);
+        let result = writer.apply_root(&root, &source, &banks, &evidence);
+        assert!(
+            matches!(result, Err(RootWriteError::Invalid(ref reason)) if reason.contains("lacks epoch stake context")),
+            "{result:?}"
+        );
+        assert_eq!(writer.driver().store.base().bank_slot(), 1);
+        assert_eq!(writer.driver().store.unsealed_slots(), 0);
+        assert!(!fixture.dir.join("db/delta/dirty").exists());
+        fixture.assert_root_accounts_hash(writer.driver());
+        writer.finish().unwrap();
+        drop((banks, root, source));
+        drop(driver);
+        worker.join().unwrap();
+        let reopened = AccountsStore::open(&fixture.dir.join("db")).unwrap();
+        assert_eq!(reopened.checkpoint_slot(), Some(1));
+    }
+
+    #[test]
+    fn adversarial_confirmed_conflict_is_terminal_before_writes() {
+        for resume in [false, true] {
+            for (root_slot, confirmed_slot) in [(2, 2), (4, 3), (2, 6)] {
+                let fixture = Fixture::new(1024);
+                if resume {
+                    let (mut driver, worker, _) = fixture.open();
+                    ObserverRootWriter::enable(&mut driver)
+                        .unwrap()
+                        .finish()
+                        .unwrap();
+                    drop(driver);
+                    worker.join().unwrap();
+                }
+                let (mut driver, worker, _) = fixture.open();
+                let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+                let old_checkpoint = writer
+                    .driver()
+                    .store
+                    .base()
+                    .checkpoint_section(crate::driver::EXECUTED_ROOT_CHECKPOINT_SECTION);
+                assert_eq!(old_checkpoint.is_some(), resume);
+                let base = writer.root().clone();
+                let a2 = fixture.execute(
+                    writer.driver(),
+                    &base,
+                    2,
+                    vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+                );
+                let a4 = fixture.execute(writer.driver(), &a2, 4, vec![]);
+                let a6 = fixture.execute(writer.driver(), &a4, 6, vec![]);
+                let source = fixture.execute(
+                    writer.driver(),
+                    &a6,
+                    8,
+                    vec![fixture.vote_root(&a6, root_slot)],
+                );
+                let losing_parent = if confirmed_slot == 6 {
+                    fixture.execute(writer.driver(), &base, 3, vec![])
+                } else {
+                    base.clone()
+                };
+                let loser = fixture.execute(
+                    writer.driver(),
+                    &losing_parent,
+                    confirmed_slot,
+                    vec![fixture.transfer(
+                        &fixture.payer,
+                        fixture.loser,
+                        3_000_000,
+                        &losing_parent,
+                    )],
+                );
+                let loser_votes = fixture.execute(
+                    writer.driver(),
+                    &loser,
+                    confirmed_slot + 1,
+                    vec![fixture.vote_root(&loser, 1)],
+                );
+                assert_eq!(
+                    loser_votes.oracle_votes(),
+                    &[(fixture.vote.pubkey(), confirmed_slot, loser.hash)]
+                );
+                let mut evidence = fixture.evidence(writer.driver(), &source, root_slot);
+                for &(voter, slot, hash) in loser_votes.oracle_votes() {
+                    evidence.observe_vote(voter, slot, hash);
+                }
+                assert_eq!(evidence.confirmed_hash(confirmed_slot), Some(loser.hash));
+                let root = if root_slot == 2 { &a2 } else { &a4 };
+                let mut banks = vec![a2.clone(), a4.clone(), a6.clone()];
+                if confirmed_slot > root_slot {
+                    banks.extend([loser.clone(), losing_parent.clone()]);
+                }
+
+                // Neither an incomplete proposal nor fabricated caller root weights
+                // may turn genuine confirmation evidence into a terminal incident.
+                assert!(matches!(
+                    writer.apply_root(root, &source, &[], &evidence),
+                    Err(RootWriteError::Invalid(_))
+                ));
+                let unrooted = fixture.execute(writer.driver(), &a6, 9, vec![]);
+                let mut fabricated =
+                    CommitmentTracker::new(1, writer.driver().epoch_stake_catalog());
+                fabricated.observe_bank_roots(
+                    (unrooted.id.slot, unrooted.hash),
+                    vec![(root_slot, 100_000_000)],
+                    100_000_000,
+                );
+                for &(voter, slot, hash) in loser_votes.oracle_votes() {
+                    fabricated.observe_vote(voter, slot, hash);
+                }
+                assert!(matches!(
+                    writer.apply_root(root, &unrooted, &banks, &fabricated),
+                    Err(RootWriteError::Invalid(_))
+                ));
+                assert!(!fixture.dir.join("db/delta/dirty").exists());
+
+                assert!(matches!(
+                    writer.apply_root(root, &source, &banks, &evidence),
+                    Err(RootWriteError::Contradiction(_))
+                ));
+                assert_eq!(writer.driver().store.base().bank_slot(), 1);
+                assert_eq!(writer.driver().chain_head(), (base.id.slot, base.hash));
+                assert_eq!(writer.driver().store.unsealed_slots(), 0);
+                fixture.assert_root_accounts_hash(writer.driver());
+                assert!(
+                    writer
+                        .driver()
+                        .store
+                        .base()
+                        .get(&fixture.winner)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    writer
+                        .driver()
+                        .store
+                        .base()
+                        .get(&fixture.loser)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    fixture.dir.join("db/delta/dirty").exists(),
+                    "authenticated root/confirmed contradiction is terminal even before account writes"
+                );
+                assert!(matches!(
+                    writer.apply_root(root, &source, &banks, &evidence),
+                    Err(RootWriteError::Failed)
+                ));
+                assert_eq!(
+                    writer
+                        .driver()
+                        .store
+                        .base()
+                        .checkpoint_section(crate::driver::EXECUTED_ROOT_CHECKPOINT_SECTION),
+                    old_checkpoint
+                );
+                assert!(writer.driver().store.base().persist_on_shutdown().is_err());
+                assert!(matches!(writer.finish(), Err(RootWriteError::Failed)));
+                drop((
+                    banks,
+                    base,
+                    a2,
+                    a4,
+                    a6,
+                    source,
+                    loser,
+                    losing_parent,
+                    loser_votes,
+                    unrooted,
+                ));
+                drop(driver);
+                worker.join().unwrap();
+                assert!(matches!(
+                    AccountsStore::open(&fixture.dir.join("db")),
+                    Err(bm_store::StoreError::FreshSnapshotRequired { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_duplicate_only_fork_can_orphan_but_same_slot_version_cannot_root() {
+        for (root_slot, losing_slot) in [(2, 3), (4, 3), (2, 2)] {
+            for include_loser in [false, true] {
+                let fixture = Fixture::with_split_stake(1024, true);
+                let (mut driver, worker, _) = fixture.open();
+                let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+                let base = writer.root().clone();
+                let loser = fixture.execute(
+                    writer.driver(),
+                    &base,
+                    losing_slot,
+                    vec![fixture.transfer(&fixture.payer, fixture.loser, 3_000_000, &base)],
+                );
+                let loser_votes = fixture.execute(
+                    writer.driver(),
+                    &loser,
+                    losing_slot + 1,
+                    vec![fixture.vote_root(&loser, 1)],
+                );
+                assert_eq!(
+                    loser_votes.oracle_votes(),
+                    &[(fixture.vote.pubkey(), losing_slot, loser.hash)]
+                );
+                let a2 = fixture.execute(
+                    writer.driver(),
+                    &base,
+                    2,
+                    vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+                );
+                let a4 = fixture.execute(
+                    writer.driver(),
+                    &a2,
+                    4,
+                    vec![fixture.transfer(&fixture.winner_signer, fixture.sink, 1_000_000, &a2)],
+                );
+                let a8 = fixture.execute(writer.driver(), &a4, 8, vec![]);
+                // Both vote accounts now attest A after the earlier B vote's lockout.
+                // Stake accounts, epoch contexts and executed source roots all use
+                // the same 60/40 split; no caller-supplied replacement weights.
+                let first = fixture.execute(
+                    writer.driver(),
+                    &a8,
+                    9,
+                    vec![fixture.vote_root(&a8, root_slot)],
+                );
+                let second_vote = fixture.other_vote.as_ref().unwrap();
+                let source = fixture.execute(
+                    writer.driver(),
+                    &first,
+                    10,
+                    vec![fixture.vote_root_for(second_vote, &a8, root_slot)],
+                );
+                let (roots, total) = writer.driver().observer_root_votes(&source).unwrap();
+                assert_eq!(total, 100_000_000);
+                assert_eq!(
+                    roots
+                        .iter()
+                        .filter(|(slot, _)| *slot == root_slot)
+                        .map(|(_, stake)| stake)
+                        .sum::<u64>(),
+                    total
+                );
+                let mut evidence = fixture.evidence(writer.driver(), &source, root_slot);
+                for &(voter, slot, hash) in loser_votes.oracle_votes() {
+                    evidence.observe_vote(voter, slot, hash);
+                }
+                assert_eq!(evidence.duplicate_hash(losing_slot), Some(loser.hash));
+                assert_eq!(evidence.confirmed_hash(losing_slot), None);
+                for &(voter, slot, hash) in first.oracle_votes().iter().chain(source.oracle_votes())
+                {
+                    evidence.observe_vote(voter, slot, hash);
+                }
+                assert_eq!(evidence.confirmed_hash(8), Some(a8.hash));
+                let mut banks = vec![a2.clone(), a4.clone(), a8.clone(), first.clone()];
+                if include_loser {
+                    banks.push(loser.clone());
+                }
+                let root = if root_slot == 2 { &a2 } else { &a4 };
+                let expected_root = (root.id.slot, root.hash);
+                if losing_slot == 2 {
+                    assert!(matches!(
+                        writer.apply_root(root, &source, &banks, &evidence),
+                        Err(RootWriteError::Invalid(_))
+                    ));
+                    assert_eq!(writer.driver().store.base().bank_slot(), 1);
+                    assert!(!fixture.dir.join("db/delta/dirty").exists());
+                } else {
+                    assert!(
+                        writer.apply_root(root, &source, &banks, &evidence).unwrap(),
+                        "duplicate-only fork must not block another root above or below it"
+                    );
+                    assert_eq!(writer.driver().chain_head(), expected_root);
+                    fixture.assert_root_accounts_hash(writer.driver());
+                }
+                assert!(
+                    writer
+                        .driver()
+                        .store
+                        .base()
+                        .get(&fixture.loser)
+                        .unwrap()
+                        .is_none()
+                );
+                writer.finish().unwrap();
+                drop((banks, base, a2, a4, a8, first, source, loser, loser_votes));
+                drop(driver);
+                worker.join().unwrap();
+                let (resumed, resumed_worker, _) = fixture.open();
+                if losing_slot != 2 {
+                    assert_eq!(resumed.chain_head(), expected_root);
+                }
+                assert!(resumed.store.base().get(&fixture.loser).unwrap().is_none());
+                drop(resumed);
+                resumed_worker.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_swapped_parent_is_refused_before_execution_and_reanchors_still_work() {
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        let mut a = fixture.execute(
+            writer.driver(),
+            &base,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+        );
+        let b = fixture.execute(
+            writer.driver(),
+            &base,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.winner, 3_000_000, &base)],
+        );
+        let old = a.bank_snapshot().unwrap();
+        let spend = fixture.transfer(&fixture.winner_signer, fixture.sink, 1_000_000, &a);
+        let child = fixture.execute(writer.driver(), &a, 4, vec![spend.clone()]);
+        let metadata = child.completion().unwrap();
+        let before = writer.driver().shutdown_checkpoint(1);
+        let bytes = writer.driver().store.retained_bytes();
+        let original = std::mem::replace(
+            &mut Arc::get_mut(&mut a).unwrap().accounts,
+            b.accounts.clone(),
+        );
+        let mut callback_ran = false;
+        let result =
+            writer
+                .driver()
+                .with_frozen_parent(&a, metadata, || -> Result<(), OverlayError> {
+                    callback_ran = true;
+                    Err(OverlayError::Authority("swapped parent reached execution"))
+                });
+        Arc::get_mut(&mut a).unwrap().accounts = original;
+        assert!(
+            !callback_ran,
+            "the immutable account seal must be checked before parent consumption"
+        );
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(writer.driver().store.retained_bytes(), bytes);
+        assert_eq!(
+            writer.driver().shutdown_checkpoint(1).lt_hash,
+            before.lt_hash
+        );
+        assert_eq!(
+            writer.driver().shutdown_checkpoint(1).sections,
+            before.sections
+        );
+        assert!(!fixture.dir.join("db/delta/dirty").exists());
+        assert!(writer.driver().frozen_parent_eligible(&a, &metadata));
+        let source = fixture.execute(
+            writer.driver(),
+            &child,
+            5,
+            vec![fixture.vote_root(&child, 2)],
+        );
+        let evidence = fixture.evidence(writer.driver(), &source, 2);
+        writer
+            .apply_root(&a, &source, std::slice::from_ref(&child), &evidence)
+            .unwrap();
+        fixture.assert_root_accounts_hash(writer.driver());
+        let from_old = fixture.execute(writer.driver(), &a, 4, vec![spend.clone()]);
+        let reanchored = fixture.execute(writer.driver(), writer.root(), 4, vec![spend]);
+        assert_eq!(from_old.hash, child.hash);
+        assert_eq!(reanchored.hash, child.hash);
+        assert_eq!(
+            old.account(&fixture.winner.to_bytes())
+                .unwrap()
+                .unwrap()
+                .lamports,
+            2_000_000
+        );
+        assert_eq!(
+            b.accounts
+                .get(&fixture.winner)
+                .unwrap()
+                .unwrap()
+                .account
+                .lamports(),
+            3_000_000
+        );
+        writer.finish().unwrap();
+        drop((base, a, b, child, old, source, from_old, reanchored));
+        drop(driver);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn malformed_root_proposals_refuse_without_poisoning_the_store() {
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        let winner = fixture.execute(
+            writer.driver(),
+            &base,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+        );
+        let loser = fixture.execute(
+            writer.driver(),
+            &base,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.loser, 3_000_000, &base)],
+        );
+        let middle = fixture.execute(writer.driver(), &winner, 4, vec![]);
+        let source = fixture.execute(
+            writer.driver(),
+            &middle,
+            5,
+            vec![fixture.vote_root(&middle, 2)],
+        );
+        let evidence = fixture.evidence(writer.driver(), &source, 2);
+        assert!(
+            writer.apply_root(&winner, &source, &[], &evidence).is_err(),
+            "missing intermediate bank must refuse"
+        );
+        let inventory = vec![
+            winner.clone(),
+            loser.clone(),
+            middle.clone(),
+            source.clone(),
+        ];
+        assert!(
+            writer
+                .apply_root(&loser, &source, &inventory, &evidence)
+                .is_err(),
+            "source from the other branch cannot authorize loser"
+        );
+        let unrooted_source = fixture.execute(writer.driver(), &middle, 6, vec![]);
+        let mut fabricated = CommitmentTracker::new(1, writer.driver().epoch_stake_catalog());
+        fabricated.observe_bank_roots(
+            (unrooted_source.id.slot, unrooted_source.hash),
+            vec![(2, 100_000_000)],
+            100_000_000,
+        );
+        assert!(
+            writer
+                .apply_root(&winner, &unrooted_source, &inventory, &fabricated)
+                .is_err(),
+            "caller weights cannot replace actual vote state"
+        );
+        let foreign_fixture = Fixture::new(1024);
+        let (foreign, foreign_worker, _) = foreign_fixture.open();
+        let foreign_bank = foreign.pin_current_bank().unwrap();
+        assert!(
+            writer
+                .apply_root(&winner, &foreign_bank, &inventory, &evidence)
+                .is_err()
+        );
+        let mut changed = fixture.execute(writer.driver(), &base, 3, vec![]);
+        Arc::get_mut(&mut changed).unwrap().hash = Hash::new_unique();
+        assert!(
+            writer
+                .apply_root(&changed, &source, &inventory, &evidence)
+                .is_err(),
+            "mutable public labels cannot change a frozen hash"
+        );
+        let mut swapped = fixture.execute(writer.driver(), &base, 2, vec![]);
+        Arc::get_mut(&mut swapped).unwrap().accounts = loser.accounts.clone();
+        assert!(
+            writer
+                .apply_root(&swapped, &source, &inventory, &evidence)
+                .is_err(),
+            "account views cannot be substituted behind a frozen identity"
+        );
+        assert_eq!(writer.driver().store.base().bank_slot(), 1);
+        assert_eq!(writer.driver().chain_head(), (base.id.slot, base.hash));
+        assert!(!fixture.dir.join("db/delta/dirty").exists());
+        assert!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.winner)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.loser)
+                .unwrap()
+                .is_none()
+        );
+        writer.finish().unwrap();
+        drop(swapped);
+        drop(changed);
+        drop(unrooted_source);
+        drop(inventory);
+        drop(base);
+        drop(winner);
+        drop(loser);
+        drop(middle);
+        drop(source);
+        drop(driver);
+        worker.join().unwrap();
+        drop(foreign_bank);
+        drop(foreign);
+        foreign_worker.join().unwrap();
+    }
+
+    #[test]
+    fn authority_cannot_mix_with_canonical_pending_or_promotion() {
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        driver
+            .store
+            .stage_commit(
+                2,
+                vec![(
+                    fixture.winner,
+                    AccountSharedData::new(1_000_000, 0, &solana_sdk_ids::system_program::id()),
+                )],
+            )
+            .unwrap();
+        assert!(ObserverRootWriter::enable(&mut driver).is_err());
+        assert_eq!(driver.store.unsealed_slots(), 1);
+        assert_eq!(driver.store.base().bank_slot(), 1);
+        drop(driver);
+        worker.join().unwrap();
+
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        let writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let id = writer.root().id;
+        let metadata = bm_shred::CompletedSlotVersion {
+            slot: 2,
+            parent_slot: id.slot,
+            parent_block_id: id.block_id,
+            block_id: Hash::new_unique(),
+            version_tag: Hash::new_unique(),
+        };
+        assert!(writer.driver().begin_bank(metadata).is_err());
+        assert!(writer.driver().prepare_slot(2, 1).is_err());
+        assert!(writer.driver().promote_scratch(2).is_err());
+        assert!(writer.driver().store.stage_commit(2, vec![]).is_err());
+        assert!(writer.driver().seal_slot(1).is_err());
+        assert!(
+            writer
+                .driver()
+                .checkpoint_on_shutdown(1, writer.driver().shutdown_checkpoint(1))
+                .is_err()
+        );
+        assert_eq!(writer.driver().current_bank_id(), id);
+        writer.finish().unwrap();
+        drop(driver);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn selected_root_storage_and_epoch_publication_failures_are_terminal() {
+        for (publish_failure, resume) in [(false, false), (true, false), (false, true)] {
+            let fixture = Fixture::new(32);
+            if resume {
+                let (mut driver, worker, _) = fixture.open();
+                ObserverRootWriter::enable(&mut driver)
+                    .unwrap()
+                    .finish()
+                    .unwrap();
+                drop(driver);
+                worker.join().unwrap();
+            }
+            let (mut driver, worker, epoch_source) = fixture.open();
+            let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+            let old_checkpoint = writer
+                .driver()
+                .store
+                .base()
+                .checkpoint_section(crate::driver::EXECUTED_ROOT_CHECKPOINT_SECTION);
+            assert_eq!(old_checkpoint.is_some(), resume);
+            let base = writer.root().clone();
+            let root_slot = if publish_failure { 32 } else { 2 };
+            let root = fixture.execute(
+                writer.driver(),
+                &base,
+                root_slot,
+                vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+            );
+            let middle = fixture.execute(writer.driver(), &root, root_slot + 1, vec![]);
+            let source = fixture.execute(
+                writer.driver(),
+                &middle,
+                root_slot + 2,
+                vec![fixture.vote_root(&middle, root_slot)],
+            );
+            let evidence = fixture.evidence(writer.driver(), &source, root_slot);
+            if publish_failure {
+                epoch_source.fail.store(true, Ordering::Release);
+            } else {
+                writer.driver().store.fail_next_flush();
+            }
+            let result =
+                writer.apply_root(&root, &source, std::slice::from_ref(&middle), &evidence);
+            assert!(result.is_err());
+            assert!(fixture.dir.join("db/delta/dirty").exists());
+            assert_eq!(
+                writer
+                    .driver()
+                    .store
+                    .base()
+                    .checkpoint_section(crate::driver::EXECUTED_ROOT_CHECKPOINT_SECTION),
+                old_checkpoint,
+                "failure cannot replace the prior checkpoint with a reusable selected-root checkpoint"
+            );
+            assert!(writer.driver().store.base().persist_on_shutdown().is_err());
+            assert!(matches!(writer.finish(), Err(RootWriteError::Failed)));
+            drop(base);
+            drop(root);
+            drop(middle);
+            drop(source);
+            drop(driver);
+            let joined = worker.join();
+            assert_eq!(joined.is_err(), !publish_failure);
+            assert!(
+                matches!(
+                    AccountsStore::open(&fixture.dir.join("db")),
+                    Err(bm_store::StoreError::FreshSnapshotRequired { .. })
+                ),
+                "failed store must refuse reopen"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_epoch_root_reopens_with_active_rewards_and_exact_continuation() {
+        let fixture = Fixture::new(32);
+        let (mut driver, worker, epoch_source) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        let loser = fixture.execute(
+            writer.driver(),
+            &base,
+            31,
+            vec![fixture.transfer(&fixture.payer, fixture.loser, 3_000_000, &base)],
+        );
+        let parent = fixture.execute(
+            writer.driver(),
+            &base,
+            31,
+            vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+        );
+        let root = fixture.execute(
+            writer.driver(),
+            &parent,
+            32,
+            vec![fixture.transfer(&fixture.winner_signer, fixture.sink, 1_000_000, &parent)],
+        );
+        let middle = fixture.execute(writer.driver(), &root, 33, vec![]);
+        let source = fixture.execute(
+            writer.driver(),
+            &middle,
+            34,
+            vec![fixture.vote_root(&middle, 32)],
+        );
+        let evidence = fixture.evidence(writer.driver(), &source, 32);
+        let rewards_key = sysvar::epoch_rewards::id();
+        let rewards_account = root.accounts.get(&rewards_key).unwrap().unwrap().account;
+        let rewards: solana_epoch_rewards::EpochRewards =
+            bincode::deserialize(rewards_account.data()).unwrap();
+        assert!(rewards.active);
+        assert!(rewards.total_rewards > 0);
+        assert!(rewards.total_points > 0);
+        let stake_key = fixture.stakes.stake_delegations[0].0;
+        let expected_stake = middle.accounts.get(&stake_key).unwrap().unwrap().account;
+        assert!(expected_stake.lamports() > fixture.accounts[&stake_key].lamports());
+        let expected_rewards = middle.accounts.get(&rewards_key).unwrap().unwrap().account;
+        assert!(
+            !bincode::deserialize::<solana_epoch_rewards::EpochRewards>(expected_rewards.data())
+                .unwrap()
+                .active
+        );
+        assert!(
+            epoch_source.catalog.get(2).is_none(),
+            "unrooted epoch artifacts are private"
+        );
+        assert!(
+            writer
+                .apply_root(
+                    &root,
+                    &source,
+                    &[loser.clone(), parent.clone(), middle.clone()],
+                    &evidence
+                )
+                .unwrap()
+        );
+        fixture.assert_root_accounts_hash(writer.driver());
+        assert_eq!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.payer.pubkey())
+                .unwrap()
+                .unwrap()
+                .modification_slot,
+            31
+        );
+        assert_eq!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.winner)
+                .unwrap()
+                .unwrap()
+                .lamports,
+            995_000,
+            "ancestor funding must be written before descendant spending"
+        );
+        let context = epoch_source
+            .catalog
+            .get(2)
+            .unwrap()
+            .fingerprint()
+            .to_bytes();
+        assert_eq!(
+            context,
+            root.epoch_stakes(2).unwrap().fingerprint().to_bytes()
+        );
+        assert_eq!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&rewards_key)
+                .unwrap()
+                .unwrap()
+                .data,
+            rewards_account.data()
+        );
+        assert_eq!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&stake_key)
+                .unwrap()
+                .unwrap()
+                .lamports,
+            fixture.accounts[&stake_key].lamports(),
+            "future reward distribution must not leak into root"
+        );
+        assert!(
+            writer
+                .driver()
+                .store
+                .base()
+                .get(&fixture.loser)
+                .unwrap()
+                .is_none()
+        );
+        assert!(base.accounts.get(&rewards_key).unwrap().is_none());
+        let expected_hash = middle.hash;
+        let root_hash = root.hash;
+        let capitalization = writer.driver().capitalization();
+        writer.finish().unwrap();
+        drop(base);
+        drop(loser);
+        drop(parent);
+        drop(root);
+        drop(middle);
+        drop(source);
+        drop(driver);
+        worker.join().unwrap();
+
+        let (mut resumed, resumed_worker, resumed_source) = fixture.open();
+        assert_eq!(resumed.chain_head(), (32, root_hash));
+        assert_eq!(resumed.capitalization(), capitalization);
+        assert_eq!(
+            resumed_source
+                .catalog
+                .get(2)
+                .unwrap()
+                .fingerprint()
+                .to_bytes(),
+            context
+        );
+        fixture.assert_root_accounts_hash(&resumed);
+        let continued = fixture.execute(&resumed, &resumed.pin_current_bank().unwrap(), 33, vec![]);
+        assert_eq!(
+            continued.hash, expected_hash,
+            "restored active reward plan must produce the exact next bank"
+        );
+        assert_eq!(
+            continued.accounts.get(&stake_key).unwrap().unwrap().account,
+            expected_stake
+        );
+        assert_eq!(
+            continued
+                .accounts
+                .get(&rewards_key)
+                .unwrap()
+                .unwrap()
+                .account,
+            expected_rewards
+        );
+        ObserverRootWriter::enable(&mut resumed)
+            .unwrap()
+            .finish()
+            .unwrap();
+        drop(continued);
+        drop(resumed);
+        resumed_worker.join().unwrap();
+    }
+
+    #[test]
+    fn checkpoint_failure_after_selected_writes_never_cleans_the_store() {
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        let root = fixture.execute(
+            writer.driver(),
+            &base,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+        );
+        let middle = fixture.execute(writer.driver(), &root, 3, vec![]);
+        let source = fixture.execute(
+            writer.driver(),
+            &middle,
+            4,
+            vec![fixture.vote_root(&middle, 2)],
+        );
+        let evidence = fixture.evidence(writer.driver(), &source, 2);
+        writer
+            .apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
+            .unwrap();
+        assert_eq!(writer.driver().store.base().bank_slot(), 2);
+        writer.driver().store.fail_next_flush();
+        assert!(writer.finish().is_err());
+        assert!(driver.store.base().checkpoint_slot().is_none());
+        assert!(driver.store.base().persist_on_shutdown().is_err());
+        assert!(fixture.dir.join("db/delta/dirty").exists());
+        drop(base);
+        drop(root);
+        drop(middle);
+        drop(source);
+        drop(driver);
+        assert!(worker.join().is_err());
+        assert!(matches!(
+            AccountsStore::open(&fixture.dir.join("db")),
+            Err(bm_store::StoreError::FreshSnapshotRequired { .. })
+        ));
+    }
+}

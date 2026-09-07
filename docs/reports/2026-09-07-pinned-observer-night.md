@@ -2,17 +2,19 @@
 
 ## Status
 
-In progress, last bounded resource/RPC sample **07:26:51 UTC**. The original
-validator **completed accounts-index construction and snapshot bootstrap without
-a new OOM**, passed its initial zero-stake/no-voting profile, and is replaying
-frozen banks with advancing roots and responsive localhost RPC. The latest
-reported catch-up deficit is **3,342 slots**, so tip readiness is not yet proved.
-The lifetime RSS high-water mark is **54.32 GiB** on this 62.80-GiB physical host;
-this proves survival of this particular bootstrap, not the sustained/worst-case
-memory envelope. Both selected archives remain retained with SHA-256 manifests.
-The original leg was kept; no stop, restart or local-full leg was needed.
-Its active producer remains an **incomplete resolver source journal**, not a
-strict trace. **No matched A1 window, strict parity or S6/S7/S8 pass is claimed.**
+In progress, last bounded post-cleanup resource/RPC sample **13:02:52 UTC**.
+The explicitly selected capacity cleanup completed: **only the two hard-link
+names of unused full 444855671 were removed**, with a measured free-space gain
+of **119,940,648,960 bytes**. Its SHA manifest/logs and all names/data/manifests
+of the actual selected full/incremental pair remain preserved. The input
+preserver alone received its authorized SIGTERM and exited 143; the validator
+and its launcher were not signalled, stopped or restarted.
+The original validator remains healthy within native RPC tolerance, in epoch
+1030 with 32-slot processed/finalized separation and no new OOM. Post-check disk
+availability is **186.68 GB, 92% used**; current RSS is about **33.64 GiB** and
+available RAM about **42.66 GiB**. Lifetime peak RSS remains **54.32 GiB**.
+Disk growth still needs observation. The journal remains semantically incomplete;
+**no matched A1 window, strict parity or S6/S7/S8 pass is claimed**.
 
 ## Scope And Isolation
 
@@ -846,3 +848,293 @@ A1 initial window**. No A1 access or S6/S7/S8 acceptance occurred.
 milestones, the initial journal/profile, resources and final RPC response. This
 continuation edited only this report and created bounded evidence under the
 owned capture directory; all staged local-full helpers remain unused.
+
+## 10:05Z Read-Only Tip Health And Disk Runway
+
+The same original PID **198241**, launcher **198212**, exact executable digest
+`4b8db0b5526ec19262303273544a849f742843a47784fa69507171eacd7eb0eb`, and minimal
+index/cache/no-voting/50M-ledger argv were reverified at **09:54:09Z**. SSH calls
+remained capped at 45 seconds. Only localhost RPC, owned-root directory sizes,
+selected metadata, bounded log suffixes and process/resource counters were read;
+there was no home-wide scan or other-host access. Only this report and new owned
+capture evidence were written. No source, dependency, configuration, process,
+archive or runtime-store modification occurred.
+
+### Tip And Observer Profile
+
+| UTC | Processed | Confirmed | Finalized | Native Health |
+|---|---|---|---|---|
+| 09:54:09 | 445036117 | 445036116 | 445036085 | `ok` |
+| 10:00:29 | 445037310 | 445037310 | 445037278 | `ok` |
+| 10:05:15 | 445038209 | 445038208 | 445038177 | `ok` |
+
+Finalized advanced **2,092 slots in 666 seconds**, approximately **3.14 slots/s**.
+Processed minus finalized was **32 slots** throughout these samples. The pin's
+default health tolerance is **128 slots** against locally observed optimistic
+confirmation, so `ok` means caught up within that tolerance, **not an independently
+measured zero-slot deficit**. These are three bounded observations, not a dense
+continuous tip-hold acceptance window.
+
+Epoch remained **1030**, the epoch covered by the recorded initial stake/schedule
+assertions. At **09:56:11Z**, the live `getLeaderSchedule` query filtered to the
+actual identity returned `{}`; `getVoteAccounts` filtered to the synthetic vote
+key returned `{"current":[],"delinquent":[]}`. `getIdentity` still matched
+`TRoVPcwgGaXT8PeuN2KT6t1YFH3nKQEssd7RGgKCgXx`, and the owned Tower directory was
+empty. These corroborate the zero-stake/no-leader profile in the same epoch.
+The attempted narrow `getAccountInfo` probe returned method-not-found on the
+minimal RPC profile: generic account absence was **not freshly reverified**,
+and no API was enabled to obtain it. The original epoch-stake/profile assertions
+remain evidence for epoch 1030, not future epochs or packet-level propagation.
+
+At **10:05:15Z**, `/proc` reported RSS **35,904,060 KiB / 34.24 GiB**, anonymous
+RSS **17,229,512 KiB / 16.43 GiB**, and file-backed RSS **18,674,548 KiB**.
+Available RAM was **45,842,558,976 bytes / 42.69 GiB**. `VmHWM` remained
+**56,963,464 KiB / 54.32 GiB**. Host OOM count remained **6**, user-slice OOM
+counters **0**. Memory PSI was zero in the 09:54 and 10:00 samples. This extends
+observed runtime survival, not the worst-case/stalled memory-envelope proof.
+
+### Owned Disk Attribution
+
+Each directory scan used `timeout 30s du -x -B1 --max-depth=1` on **only**
+`/home/aniket/observer/pre-latch-20260907`. Scans completed in about 1-2 seconds.
+The first and third scans encountered account-file paths that vanished during traversal;
+the third returned status 1 for one vanished file, while the middle scan returned
+0. Therefore these are non-atomic live allocated-size samples, not exact frozen
+filesystem accounting. No ledger/account file contents were read.
+
+| Owned Child | 09:56:11 Allocated Bytes | 10:05:14 Allocated Bytes | Approximate 543-Second Change |
+|---|---|---|---|
+| `ledger` | 65,478,201,344 | 68,942,647,296 | **+3.464 GB**, 22.97 GB/h |
+| `index` | 110,772,510,720 | 111,057,854,464 | +0.285 GB, 1.89 GB/h |
+| `accounts` | 506,260,729,856 | 506,278,432,768 | approximately +17.7 MB, subject to live-unlink noise |
+| `capture` | 240,522,506,240 | 240,524,906,496 | +2.4 MB |
+| `logs` | 161,669,120 | 169,304,064 | +7.6 MB |
+| Whole owned root | 925,893,324,800 | 929,670,852,608 | **+3.778 GB**, 25.04 GB/h |
+
+The other children were stable: build 2,656,772,096 bytes, source 40,914,944,
+Tower 4,096, and snapshots 12,288 in this `du` accounting. **Hard links are counted
+once:** the three retained archive inodes were charged to `capture`, so the small
+`snapshots` row does not mean the actual snapshot files are absent. Do not add
+independent per-path sizes and double-count the same archive allocation.
+
+The ledger accounts for approximately **92%** of the sampled owned-root growth;
+the account store is approximately flat in this interval. This attribution does
+not assign every byte of the earlier multi-hour filesystem decline, for which
+matching per-child baselines were not captured.
+
+The source journal grew from **54,755,255 to 57,691,119 bytes** over 666 seconds,
+about **15.87 MB/h**, and retained its original run ID and incomplete semantics.
+The validator log was **169,252,656 bytes** at the last sample. Neither explains
+multi-GB/hour disk consumption; most `capture` space is immutable snapshot input.
+
+### Why The Ledger Still Grows
+
+Startup logged `BlockstoreCleanupService has started with max shred limit 50000000`.
+At **10:00:47.219Z**, the active service reported **27,899,232 alive data shreds**
+in slots `[444996927, 445037365]`, only **55.8%** of that threshold. At 09:57:57Z
+it had reported 27,470,048. The configured threshold had not yet required a purge;
+the recent bounded log suffix showed no terminal cleanup/space failure.
+
+Pinned `ledger/src/blockstore_cleanup_service.rs` counts entries in live
+`ShredData` SST files. It considers automatic cleanup after more than 512 roots
+of advancement, with a ten-second check interval, and uses asynchronous
+compaction-filter reclamation. **50M data shreds is not a 50-GB or hard-byte cap**
+on the whole ledger, and it does not cap accounts, the disk index, snapshots or
+the journal. Physical space reclamation can lag. No flag or cleanup command was
+changed or invoked to alter this behavior.
+
+### Conditional Runway And Cleanup Proposal
+
+At **10:05:14Z**, filesystem available space was **125,140,504,576 bytes**, **94%
+used**. It had been 191,674,228,736 bytes at 07:26:51Z: a net decline of **66.53 GB
+over 9,503 seconds**, approximately **25.20 GB/h**. At that sustained rate the
+remaining space would last about **5.0 hours**, to approximately **15:03Z**.
+The latest 10:00:28-10:05:14 interval consumed 3.376 GB at **42.49 GB/h**, giving
+about **2.95 hours**, approximately **13:02Z**, if that burst persisted. The
+preceding shorter window had slowed to 5.52 GB/h. Thus these are **conditional
+linear projections**, not a reliable exhaustion timestamp; ledger retention and
+compaction may change the trajectory. There was no observed ENOSPC or immediate
+failure, but the headroom risk is actionable on an unattended run.
+
+**Proposal only, for primary/operator selection:** retire the first, unused full
+archive **444855671**, not the actual bootstrap inputs. Both existing names have
+device/inode **65028 / 4050339**, link count **2**, payload size **119,940,923,745
+bytes**, and **234,259,672 allocated 512-byte blocks**. Removing both links could
+reclaim approximately **119,940,952,064 bytes**, once no open reference retains
+the inode. Removing only one hard link will not reclaim that space.
+
+The exact proposed removal set is **only**:
+
+```text
+/home/aniket/observer/pre-latch-20260907/snapshots/remote/snapshot-444855671-5xN4RoFm5Zr4WZNcjKBBidz1rmLWJbEZturhintLYFS3.tar.zst
+/home/aniket/observer/pre-latch-20260907/capture/inputs/snapshot-444855671-5xN4RoFm5Zr4WZNcjKBBidz1rmLWJbEZturhintLYFS3.tar.zst
+```
+
+Preserve its adjacent `.json` manifest, original download/selection logs and
+recorded SHA-256 **`b22245ed42e3117069ec82058aa9e288cd4b816df3a9af2888904d3b56d42328`**.
+This would retire that first attempt as a future reusable input, retaining its
+provenance only. **The selected full 444955709, incremental 444996926, both their
+original and retained names/manifests, every active runtime-store path, and the
+source journal MUST remain untouched.** Recheck exact identities/link counts,
+current loader provenance and any open references before an approved deletion;
+any discrepancy stops that cleanup. Verify actual reclaimed space afterward,
+without deleting additional paths to force a target.
+
+The existing input preserver was reidentified as Python PID **205091**, launcher
+**205077**, running the original 12-hour command started at 01:21Z, with natural
+horizon approximately **13:21Z**. It was neither stopped nor duplicated. An
+approved cleanup must first coordinate with this helper: wait for its natural
+exit **only if measured runway permits**, or obtain explicit approval to end
+only that exact preserver before removing the two links. Otherwise it can race
+with unlinking/relink the retained path or fail a scan. The aggressive runway
+projection precedes 13:21Z, so waiting for that clock time is not automatically
+safe. **Do not stop/signal the healthy validator or its launcher for this cleanup.**
+
+No deletion, process stop, helper change or configuration change was executed
+under this read-only task. Samples are retained as
+`capture/disk-health-20260907T100028.*.txt` and
+`capture/disk-health-20260907T100514.*.txt`. Native health readiness and the
+corroborated same-epoch profile do not close the independent source-visibility
+contract or matched-input/window barriers; **no S6/S7/S8 pass** is claimed.
+
+## 13:00Z Authorized Unused-Full Retirement
+
+The operator explicitly selected execution of the two-name capacity decision,
+also recorded in `STATUS.md`'s reference-capacity paragraph before this action.
+Scope was ONLY the unused first full **444855671** at the two exact paths listed
+in the proposal above. Its SHA manifest/logs, the actual selected full **444955709**
+and incremental **444996926** with all original/retained names and manifests,
+all active stores, and the live source journal were excluded from deletion.
+If the verified preserver was still running, one direct SIGTERM to its Python
+PID was authorized, without signalling its launcher, tmux or the validator and
+without escalation. Primary owns STATUS/CHANGELOG/commit updates.
+
+### Preflight And Execution
+
+At **12:44:38Z**, the original validator PID **198241**, executable digest and
+argv still matched. The exact preserver remained live as Python PID **205091**,
+parent **205077**, executable **`/usr/bin/python3.13`**, cwd the owned run root,
+and argv `python3 -B .../capture/preserve-inputs-v2.py --watch-seconds 43200`.
+Its script and launcher digests still matched the recorded v2 identities.
+
+Formal preflight began **12:59:19.944Z**. It verified canonical non-symlink owned
+directories, regular file types and uid/gid **1001/1001**. Both target names had
+device/inode **65028 / 4050339**, link count **2**, size **119,940,923,745 bytes**,
+mtime_ns **1788752356522191545**, and **234,259,672 allocated 512-byte blocks**.
+These agreed with the existing manifest's size, inode, nanosecond mtime and
+payload SHA-256 **`b22245ed42e3117069ec82058aa9e288cd4b816df3a9af2888904d3b56d42328`**.
+The original completed preserver hash was trusted because metadata was unchanged;
+no 119-GB rehash, validator write pause or global filesystem sync was performed.
+
+The bounded startup-log prefix contained one actual full-archive loader line,
+selecting **444955709 + 444996926**, not the first full. File-descriptor access
+and memory-map metadata were checked for the validator and live helper. Exact-path
+`fuser -v` checks found **no open references** (exit 1, empty stdout/stderr);
+no matching inode appeared in their maps. No account-store directory traversal
+or account/ledger content scan was performed. Open-reference and full protected
+inventory checks were repeated after the helper exited, before unlinking.
+
+**12:59:35.915Z:** the helper's PID, PPID, uid, executable, cwd, argv and process
+start ticks were rechecked against preflight. A Linux pidfd bound the signal to
+that exact Python process: **one `SIGTERM` to PID 205091 only**. It exited without
+escalation; its unchanged shell wrapper wrote **143** to
+`capture/input-watch-v2.exit` and **12:59:35Z** to
+`capture/input-watch-v2-finished.txt`, then exited naturally. The retained
+`observer-inputs-20260907` pane is dead with status 143. No launcher or tmux
+pipeline was signalled. The 2,065-byte preserver log remains unchanged, and no
+temporary `.manifest-*` files existed before or after. The preserver was not
+restarted and will not resume at its former 13:21 horizon.
+
+**13:00:07.965Z:** the final unlink intent/inventory was persisted after confirming
+no remaining preserver/launcher or replacement preserver, acquiring the original
+preserver's advisory lock, and repeating open-reference, path, manifest and
+validator-health checks. Both targets were rechecked immediately before mutation.
+**13:00:08Z:** only these two literal operations executed, with no wildcard:
+
+```python
+os.unlink('/home/aniket/observer/pre-latch-20260907/snapshots/remote/snapshot-444855671-5xN4RoFm5Zr4WZNcjKBBidz1rmLWJbEZturhintLYFS3.tar.zst')
+os.unlink('/home/aniket/observer/pre-latch-20260907/capture/inputs/snapshot-444855671-5xN4RoFm5Zr4WZNcjKBBidz1rmLWJbEZturhintLYFS3.tar.zst')
+```
+
+Between them, the remaining target was verified to have the same inode and link
+count **1**. Afterward, both names were absent, and the helper remained absent.
+No other archive or directory was removed.
+
+### Measured Outcome And Preservation
+
+| Measurement | Bytes |
+|---|---:|
+| Available immediately before the two unlinks | 67,054,985,216 |
+| Available immediately afterward | 186,995,634,176 |
+| **Measured net free-space gain** | **119,940,648,960** |
+| Target inode allocation from `stat` | 119,940,952,064 |
+| Difference, measured gain below inode allocation | **303,104** |
+
+This is net free-space change on a live writing filesystem, not isolated byte
+accounting. The small difference was recorded; **no additional path was deleted
+to make the numbers match**. At the later **13:02:50Z** sample, available space
+was **186,682,933,248 bytes**, filesystem **92% used**, while normal runtime
+writes continued.
+
+The four protected selected-archive names retained exactly their before-inventory
+metadata: full inode **4050395**, incremental inode **4050417**, device **65028**,
+each with two links, original size/blocks/mtime/ownership/mode. Their recorded
+payload hashes remain respectively **`0c8f8c3672442ca6e99646f9d7713c1c314ea5489ef79888fdc3d0a90bed17b8`**
+and **`fe2faddd7deda126d73fc36d7defee3a4c28def4b056cc6efc14298e1562ef74`**.
+No protected archive payload was rewritten or rehashed during this operation.
+All three JSON manifests were small-file rehashed and matched byte-for-byte
+before/after, including the retired input's preserved provenance:
+
+| Manifest | SHA-256 Of Manifest File, Before = After |
+|---|---|
+| Retired full 444855671 | `91290dadd4a55571f170fdb05f7e8a46ede16cea0ab07277459a459143aa8c4a` |
+| Selected full 444955709 | `2770a5e7632e678299109ecd63e0512ee9d8b0e225d210f84b199775460affa7` |
+| Selected incremental 444996926 | `5726c67f79c94fccaceec6139e794de36a7cd7837b2a10caac070b946a45bf27` |
+
+The retired full is no longer an available future input; its manifest is retained
+historical provenance, not a claim that its `retained` file still exists. The
+actual bootstrap pair remains available. The journal retained inode **4033016**,
+ownership/mode, initial-header hash and run ID; its size advanced from
+**103,941,509 to 104,156,758 bytes** across the formal inventory checks. Validator
+and launcher log identities were preserved with nondecreasing sizes.
+
+### Healthy Reference And Command Evidence
+
+At **13:02:52Z**, the original PID **198241** and launcher **198212** remained
+alive in `observer-reference-20260907`, with the unchanged exact binary and argv.
+Localhost RPC returned **`getHealth: ok`**, processed/confirmed **445071862**,
+finalized **445071830**, depth **32**, epoch **1030**. Health was also `ok` before
+and immediately after unlinking. This remains native 128-slot health tolerance,
+not a separately measured zero-slot deficit.
+
+The post-cleanup sample showed RSS approximately **35,272,724 KiB / 33.64 GiB**,
+anonymous RSS **16,882,660 KiB**, available RAM **45,805,572,096 bytes**, unchanged
+RSS high-water mark **56,963,464 KiB**, zero current memory PSI, host OOM count
+still **6**, and user-slice OOM counters **0**. Replay and root advancement
+continued. No validator signal/stop/restart, active ledger/accounts/index cleanup,
+runtime configuration, package, dependency, source or executable change occurred.
+
+A one-off command artifact was prepared in approved local scratch with
+`apply_patch`, syntax-checked, transferred into the owned capture directory and
+digest-verified; it is not a validator-source change or installed restart loop:
+`capture/retire-unused-full-20260907.py`, SHA-256
+**`81a86d25703b028b2384ed35456d17543b263d6851cff9a89ce0569a92f4b763`**.
+Actual execution on sahil used these separate bounded calls:
+
+```sh
+timeout 35s python3 -B /home/aniket/observer/pre-latch-20260907/capture/retire-unused-full-20260907.py preflight
+timeout 35s python3 -B /home/aniket/observer/pre-latch-20260907/capture/retire-unused-full-20260907.py stop-helper
+timeout 35s python3 -B /home/aniket/observer/pre-latch-20260907/capture/retire-unused-full-20260907.py unlink
+```
+
+Every SSH call used the existing 10-second connect/keepalive options and a
+45-second tool cap; no operation timed out. These are executed-command evidence,
+**not instructions to rerun the retired action**. Full inventories, process
+fingerprints, open-reference checks, health responses, intent and results are in
+`capture/unused-full-retirement-20260907.{preflight,stop-requested,stop-helper,unlink-intent,unlink}.json`.
+The post-cleanup resource/log sample is
+`capture/sample-20260907T130250.959362722.txt`; helper terminal files and tmux pane
+remain retained. No path/process discrepancy occurred. No further cleanup,
+other-host action, STATUS/CHANGELOG edit or commit was performed by this lane.
+Strict source visibility and matched-window semantics remain incomplete;
+**no S6/S7/S8 pass** is implied by capacity recovery.

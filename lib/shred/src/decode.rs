@@ -22,13 +22,16 @@ use crate::metrics::{
     WINDOW_RESIDENT_SLOTS, WINDOW_SIBLING_BYTES, WINDOW_SIBLING_COMPLETIONS, WINDOW_SIBLING_DROPS,
     WINDOW_SIBLING_PROMOTIONS, WINDOW_SIBLING_SHREDS, WINDOW_SIBLING_SLOTS, WINDOW_SPAN_SLOTS,
 };
-use crate::window::{InsertResult, RepairVersion, ShredWindow, SlotComplete, WindowError};
+use crate::window::{
+    DuplicateRepair, InsertResult, RepairVersion, ShredWindow, SlotComplete, WindowError,
+};
 
 /// Local channel envelope, never a Solana repair wire message. Preserve the
 /// request generation until the single inserter checks it under the window lock.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct RepairPayload {
     pub version: Option<RepairVersion>,
+    pub duplicate: Option<DuplicateRepair>,
     pub payload: Vec<u8>,
 }
 
@@ -42,7 +45,11 @@ pub(crate) fn insert_repair_message(
         .reject_trailing_bytes()
         .deserialize(message)
         .map_err(|_| WindowError::InvalidShred("invalid local repair envelope"))?;
-    window.insert_repair_response(&repair.payload, repair.version)
+    if let Some(ticket) = repair.duplicate {
+        window.insert_duplicate_repair_payload(&repair.payload, ticket)
+    } else {
+        window.insert_repair_response(&repair.payload, repair.version)
+    }
 }
 
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);

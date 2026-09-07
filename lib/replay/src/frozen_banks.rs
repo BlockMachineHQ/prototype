@@ -7,7 +7,7 @@
 //! status attempt, never subtree deletion. Bootstrap parents need no invented
 //! shred metadata, and retained readers keep their own charged immutable pins.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bm_bridge::BankSnapshot;
@@ -17,6 +17,9 @@ use solana_pubkey::Pubkey;
 
 use crate::driver::RetainedExecution;
 use crate::overlay::{OverlayError, OverlayStore, RetainedCharge};
+
+#[path = "bank_evidence.rs"]
+pub(crate) mod evidence;
 
 pub(crate) type BankKey = (Slot, Hash);
 
@@ -30,7 +33,6 @@ pub(crate) struct FrozenBank {
     _charge: RetainedCharge,
 }
 
-#[derive(Default)]
 pub(crate) struct FrozenBanks {
     pub banks: BTreeMap<BankKey, FrozenBank>,
     pub canonical: BTreeMap<Slot, BankKey>,
@@ -39,9 +41,176 @@ pub(crate) struct FrozenBanks {
     pub retired_versions: Vec<(crate::status_cache::StatusBankId, Option<Hash>)>,
     gossip: BTreeMap<(Slot, Hash, Pubkey), RetainedCharge>,
     pub gossip_capacity_dropped: u64,
+    pub evidence: evidence::BankEvidenceLedger,
+    /// Window tags retired by actual duplicate dumps; never re-admit them while
+    /// the root stalls, even if the window still owns shared-head payload bytes.
+    pub rejected_versions: BTreeMap<(Slot, Hash), BankKey>,
+    pub rejected_blocks: BTreeSet<crate::status_cache::StatusBankId>,
+    /// Exact bank-hash repair intents; never substitute these for protocol block IDs.
+    pub duplicate_repairs: BTreeMap<Slot, Hash>,
+    pub bank_limit: usize,
+    pub depth_limit: usize,
+}
+
+impl Default for FrozenBanks {
+    fn default() -> Self {
+        Self {
+            banks: BTreeMap::new(),
+            canonical: BTreeMap::new(),
+            root: None,
+            root_id: None,
+            retired_versions: Vec::new(),
+            gossip: BTreeMap::new(),
+            gossip_capacity_dropped: 0,
+            evidence: Default::default(),
+            rejected_versions: BTreeMap::new(),
+            rejected_blocks: BTreeSet::new(),
+            duplicate_repairs: BTreeMap::new(),
+            bank_limit: crate::observer::MAX_OBSERVER_BANKS,
+            depth_limit: crate::observer::MAX_BRANCH_DEPTH,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "frozen retention cannot admit root-progress work ({reason}): banks {banks}/{limit}, retained bytes {bytes}, root {root:?}"
+)]
+pub(crate) struct FrozenCapacity {
+    pub reason: &'static str,
+    pub banks: usize,
+    pub limit: usize,
+    pub bytes: u64,
+    pub root: Option<BankKey>,
 }
 
 impl FrozenBanks {
+    pub fn capacity_error(&self, store: &OverlayStore, reason: &'static str) -> FrozenCapacity {
+        FrozenCapacity {
+            reason,
+            banks: self.banks.len(),
+            limit: self.bank_limit.saturating_sub(1),
+            bytes: store.retained_bytes(),
+            root: self.root,
+        }
+    }
+
+    pub fn admission_full(&self) -> bool {
+        self.banks.len() >= self.bank_limit.saturating_sub(1)
+            || self.evidence.len() >= crate::observer::MAX_OBSERVER_BANKS - 1
+    }
+
+    pub fn identity(&self, key: BankKey) -> Option<evidence::BankIdentity> {
+        self.banks
+            .get(&key)?
+            .state
+            .as_ref()
+            .map(|bank| evidence::BankIdentity::of(bank))
+    }
+
+    /// Pure plan before any mutation. Canonical execution is still latched; an
+    /// attempted dump of its current lineage must fail closed, not fake rollback.
+    pub fn duplicate_subtree(
+        &self,
+        loser: BankKey,
+    ) -> Result<Vec<BankKey>, evidence::EvidenceError> {
+        if self.root == Some(loser)
+            || self
+                .canonical
+                .values()
+                .any(|key| self.contains_ancestor(*key, loser))
+        {
+            return Err(evidence::EvidenceError::Invalid(
+                "duplicate dump crosses the canonical/root workspace",
+            ));
+        }
+        Ok(self
+            .banks
+            .keys()
+            .copied()
+            .filter(|key| self.contains_ancestor(*key, loser))
+            .collect())
+    }
+
+    pub fn remove_duplicate(
+        &mut self,
+        key: BankKey,
+        winner: BankKey,
+    ) -> Result<(), evidence::EvidenceError> {
+        let bank = self
+            .banks
+            .get(&key)
+            .ok_or(evidence::EvidenceError::Invalid(
+                "duplicate bank vanished before dump",
+            ))?;
+        let state = bank.state.as_ref().ok_or(evidence::EvidenceError::Invalid(
+            "duplicate dump lacks frozen identity",
+        ))?;
+        let metadata = bank
+            .execution
+            .as_ref()
+            .ok_or(evidence::EvidenceError::Invalid(
+                "duplicate dump lacks block version",
+            ))?
+            .metadata;
+        self.evidence
+            .duplicate_dumped(evidence::BankIdentity::of(state), winner)?;
+        self.rejected_blocks.insert(state.id);
+        self.rejected_versions
+            .insert((key.0, metadata.version_tag), key);
+        self.banks.remove(&key);
+        Ok(())
+    }
+    pub fn note_execution(
+        &mut self,
+        key: BankKey,
+        canonical: bool,
+        votes: &[(Pubkey, Slot, Hash)],
+        catalog: &bm_shred::EpochStakeCatalog,
+        store: &OverlayStore,
+    ) -> Result<bool, evidence::EvidenceError> {
+        if !self.evidence.initialized()
+            && let (Some(root), Some(id)) = (self.root, self.root_id)
+        {
+            self.evidence.seed(
+                evidence::BankIdentity {
+                    slot: root.0,
+                    bank_hash: root.1,
+                    block_id: id.block_id,
+                },
+                store,
+            )?;
+        }
+        let bank = self
+            .banks
+            .get(&key)
+            .ok_or(evidence::EvidenceError::Invalid(
+                "missing frozen registry bank",
+            ))?;
+        let state = bank
+            .state
+            .as_ref()
+            .ok_or(evidence::EvidenceError::Invalid("missing frozen state"))?;
+        let parent_id = bank
+            .parent_id
+            .ok_or(evidence::EvidenceError::Invalid("missing protocol parent"))?;
+        self.evidence.record(
+            evidence::BankIdentity::of(state),
+            evidence::BankIdentity {
+                slot: bank.parent.0,
+                bank_hash: bank.parent.1,
+                block_id: parent_id.block_id,
+            },
+            canonical,
+            votes,
+            |slot| {
+                state
+                    .epoch_stakes(catalog.epoch_schedule().get_epoch(slot))
+                    .or_else(|| catalog.for_slot(slot))
+            },
+            store,
+        )
+    }
     /// The vendored parking vector does not deduplicate repeat observations.
     /// Bound and charge unique input before handing it to the pinned selector.
     pub fn admit_gossip(
@@ -157,7 +326,13 @@ impl FrozenBanks {
         })
     }
 
-    pub fn retire(&mut self, root: BankKey) {
+    pub fn retire(&mut self, root: BankKey) -> Result<(), evidence::EvidenceError> {
+        if self.evidence.initialized() {
+            self.evidence.advance_root(
+                self.identity(root)
+                    .ok_or(evidence::EvidenceError::Invalid("root identity missing"))?,
+            )?;
+        }
         let retained: Vec<_> = self
             .banks
             .keys()
@@ -176,13 +351,17 @@ impl FrozenBanks {
                 ));
             }
         }
-        self.canonical.retain(|slot, _| *slot >= root.0);
+        self.canonical.retain(|_, key| self.banks.contains_key(key));
         self.gossip.retain(|(slot, _, _), _| *slot >= root.0);
+        self.rejected_versions.retain(|(slot, _), _| *slot > root.0);
+        self.rejected_blocks.retain(|id| id.slot > root.0);
+        self.duplicate_repairs.retain(|slot, _| *slot > root.0);
         self.root = Some(root);
         self.root_id = self
             .banks
             .get(&root)
             .and_then(|bank| bank.state.as_ref())
             .map(|bank| bank.id);
+        Ok(())
     }
 }

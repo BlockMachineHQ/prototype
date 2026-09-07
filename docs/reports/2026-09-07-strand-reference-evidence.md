@@ -9,6 +9,12 @@ preserved A1 log explicitly records the exact six-address extension as
 It is neither an unobserved transaction nor a demonstrated successful extension
 whose write was subsequently stranded.
 
+**Final collection: primary five HTTP requests / six JSON-RPC calls; this
+agent zero external RPC requests.** The final bounded pass below adds the
+successful cluster ALT extension at `444595044` and closes this forensic lane
+after one widening to a 16-MiB region of the same historical A1 log. It did not
+locate an earlier bm discrepancy or the payer's exact losing boundary.
+
 Evidence has two distinct producers:
 
 - **Primary's initial RPC collection:** the primary assistant supplied results from actual credential-authorized requests: three HTTP requests carrying four JSON-RPC calls, one `getSignaturesForAddress` and three `getTransaction` calls. History returned exactly three records; all three transactions had `meta.err == null` at finalized commitment. The normalized facts below came through the primary's handoff, not a raw-response file independently inspected by this agent. HTTP statuses, exact collection times, and raw-response hashes were not supplied. The payer follow-up below adds a fourth HTTP request/fifth RPC call and indexed balances from the existing transaction responses.
@@ -375,12 +381,120 @@ changed the value, then the inferred pre-fee payer balance would be
 bounded log, so this is not a measured prestate or proof of where balance was
 lost. No further pre-creation balance is inferred from it.
 
-The useful next reference anchor is primary's separate transaction-body lookup
-for the known `444595044` signature, including indexed payer pre/post balances
-and instructions. It can constrain the earlier cluster history, but locating the
-bm loss still requires an actual earlier bm payer value/load/write receipt or
-other explicitly authorized preserved evidence. No additional endpoint request,
-larger remote scan, source change, or diagnostic fixture was made here.
+At this handoff the next reference anchor requested was primary's transaction
+body for the known `444595044` signature. Primary subsequently supplied it, as
+recorded in the final pass below; this is no longer an outstanding RPC request.
+Locating the bm loss still requires an actual earlier bm payer value/load/write
+receipt or other explicitly authorized preserved evidence. No additional endpoint
+request, larger remote scan, source change, or diagnostic fixture was made in
+the 08:26Z follow-up.
 
 Local arithmetic checks verified both RPC debits and the bounded byte offset.
 No runtime tests or fixtures were run; this follow-up changes only this report.
+
+## Final Bounded Pass
+
+### Earlier Cluster Operation
+
+Primary supplied the actual `getTransaction` result for the preceding payer
+interaction. This was primary's **fifth HTTP request / sixth JSON-RPC call**;
+the total is two address-history calls and four transaction-body calls. The
+repeated handoff of this result after an interruption is not another collection
+event. No new credential access or external request was made by this agent.
+As with the prior RPC evidence, the normalized fields below are primary-supplied;
+no raw response file, response hash, or exact RPC collection time was provided.
+
+| Field | Primary-Supplied Value |
+|---|---|
+| Signature | `63Zh15nXRfkHBZy5d5T3AzihEGAof7zUsUk8o41EDRQD2c8JEyxj7UeNa7VasS3ncvRzMbzW4dV1AFF1qH78z2N4` |
+| Slot / reported transaction index | `444595044` / `696` |
+| Result | Finalized, `meta.err == null` |
+| Payer, account index 0 | `3Kwunm5Sv6Ha6aQocy2qT2ve3M2Kqd4dAF1FcrNLY9mi` |
+| Indexed payer balance | `501,270,461 -> 501,062,805` lamports |
+| Fee | `5,000` lamports |
+| Target ALT | `Bw3AqAu7Yytg6XmHuvFy5BmGqRjZM2YD4h7fGpitxrEZ` |
+| Indexed table balance | `6,636,984 -> 6,839,640` lamports |
+| Transfer to ALT | `202,656` lamports |
+| ALT instruction | One `extendLookupTable` |
+| Ordered `newAddresses` | `["yPqMpwCmDuWPw6pB46uALEwwQjCvZ8Ft7g8f6FoLPo9"]` |
+| Compute units | `6,100` |
+
+**This is a payer debit for an earlier ALT extension, not wallet funding or
+birth.** The payer debit is exactly `207,656 = 202,656 + 5,000`, and the table
+increase is exactly `202,656`. Its payer post-balance `501,062,805` equals the
+next creation transaction's pre-balance at `444595924`. Together with the
+already supplied creation and extension balances, this establishes the following
+cluster-side balance chain without inventing an intervening transaction:
+
+```text
+444595044: 501270461 -> 501062805  (earlier ALT top-up + fee)
+444595924: 501062805 -> 495839413  (new ALT funding + fee)
+444595926: 495839413 -> 494618477  (six-address top-up + fee)
+```
+
+It does not supply any bm payer balance or historical account-data image at
+those execution boundaries. The transaction index is primary-reported metadata,
+not a bm entry or batch index.
+
+### Final Log Region
+
+The permitted widening searched exactly the final **16,777,216 bytes** of
+`/home/bm/.blockmachine/logs/bm-20260905T111425Z.log` at
+`2026-09-07T09:44:58Z`, before the interruption. Search terms were the full
+`444595044` signature, its `Bw3Aq...` table, the exact payer pubkey, and the
+known creation/extension signatures. The search returned only the two existing
+ALT audit records, at 16-MiB-tail line `68591` for creation success and `68696`
+for the extension rent failure. The 60-match cap was not reached; output lines
+were bounded to 3,500 bytes, terminal color removed, and URLs redacted.
+
+At `2026-09-07T13:21:48Z`, after the handoff resumed, the **same region** was
+read once for its raw SHA-256 and replay-marker bounds. This was not a second
+widening or a new search region. Final-step log input was two 16-MiB passes
+(32 MiB total read), not the full 2.7-GB file. Both SSH calls had a 45-second
+tool ceiling and a remote 35-second timeout. No other log, artifact, current
+runtime, checkout, ledger store, or new A1 run root was accessed in this step.
+
+| Region Fact | Value |
+|---|---|
+| File size / modification time | `2746785138` bytes / `2026-09-05T19:11:36.264459868Z`, unchanged at both reads |
+| Region, zero-based inclusive | `2730007922..2746785137` |
+| SHA-256 of raw 16-MiB tail | `c13e9fb8865cb4dbc6b87e7767177b3092824044020a2e90531c353c45fe06a7` |
+| First complete `slot replayed` marker | Tail line `186`, `2026-09-05T19:07:00.814644Z`, slot `444595131`, 1,179 entries / 1,147 transactions |
+| Last `slot replayed` marker | Tail line `72009`, `2026-09-05T19:11:22.335798Z`, slot `444595963`, 1,028 entries / 975 transactions |
+| Matching `slot replayed` markers | `833` |
+
+The first complete replay marker is still **87 slots after `444595044`**.
+There was no replay marker for `444595044`, no match for its signature/table,
+and no payer balance, stage-write, stage-commit, or SVM-load-provenance record
+in the selected region. The hash covers the raw selected bytes, not the entire
+file. Replay-marker bounds do not establish complete transaction-log coverage.
+
+### Closed-Lane Conclusion
+
+**The earliest directly observed cluster-versus-bm execution discrepancy in
+this evidence remains slot `444595926`, at `19:11:10.511149Z`:** the exact
+extension succeeded on the cluster but bm recorded
+`InsufficientFundsForRent { account_index: 0 }`. The `444595924` creation has
+matching successful table-funding evidence, but no measured bm payer value;
+that is not proof that its payer state matched the cluster. No bm outcome for
+the preceding `444595044` transaction was recovered within the permitted region.
+
+The only directly observed low bm payer value remains the fatal artifact's
+`1,401,120` lamports at Delta modification slot `444595926`, captured later.
+It is not promoted here into an execution prestate. The earlier conditional
+`1,406,120` pre-fee calculation remains conditional; the final pass did not
+establish its assumptions. Neither the source of a payer discrepancy nor a
+scratch/promotion/cache loss is attributed from missing lines.
+
+The missing input is a **revision-qualified bm payer account/rent-state value
+at or before the failed extension**, with the relevant load/write provenance,
+or an equivalent preserved execution receipt. The newly supplied earlier RPC
+operation strengthens the cluster balance chain but cannot supply that bm-side
+boundary. No further RPC or broader historical-log search is requested by this
+report. **This forensic lane is stopped after the authorized 16-MiB widening.**
+
+Local completion HEAD was `8ac2764a49527eb54076184dd96b2acd271ca85b`;
+concurrent changes were left untouched. Arithmetic checks validated the earlier
+RPC debit/table increase and selected byte offset. Only this evidence report
+was edited; no source, fixture, runtime, store, `STATUS.md`, `CHANGELOG.md`, or
+other report was changed, and no commit was made by this agent.
