@@ -6,11 +6,33 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-07 (15:30Z pre-cutover preparation and running diagnostics).
+**Last updated:** 2026-09-07 (17:50Z confirmation-capacity fix selected for fresh validation).
 
 ## Current state
 
-### Latest handoff (2026-09-07 15:30Z)
+### Latest handoff (2026-09-07 17:50Z)
+
+P1's `dd409f6` fresh canary passed its 730-test gate, real snapshot/status
+initialization and self-check, then failed after 887 exact matches with required
+confirmation evidence at capacity. Its store is terminal/dirty and its valid
+1,767-transition bm capture prefix correctly has no `end`. Do not reopen it.
+[P1 evidence](docs/reports/2026-09-07-observer-root-p1-canary.md).
+
+The priority failure is reproduced: optional future votes could exhaust the
+524,288-entry quota before required frozen-bank evidence arrived. The next
+candidate reserves entry and atomic byte headroom without raising either hard
+cap or discarding accepted tallies; full local gate passed 735 tests. New
+discriminators distinguish entry/soft-byte/hard-byte failures. The saved P1
+samples do not uniquely identify its historical capacity branch.
+[Fix evidence](docs/reports/2026-09-07-confirmation-headroom.md).
+
+Fresh validation is selected on D1, preserving P1's failed store and A1's running
+`8ac2764` leg. For capacity, remove only D1's obsolete clean-closed
+`/home/bm/.blockmachine/canary-prelatch-83f1c93-d1/{ledger,snapshots}` after
+preserving the `f3240d7` checkpoint/manifest metadata and all logs/artifacts.
+Verify the recorded clean checkpoint at `444982387`, no live process and exact
+owned paths first. Use a new candidate-qualified fresh run root; neither that
+old checkpoint nor P1's failed state is selected for reuse.
 
 The observer-selected root writer, identity-qualified evidence, duplicate-52%
 dump/repair lifecycle and bounded frozen-capacity failure are now implemented
@@ -18,8 +40,8 @@ and passed the full local gate (730 tests). The root-writer capability is
 deliberately not acquired by production main/feed; the latch is still enabled.
 The [preparation report](docs/reports/2026-09-07-observer-root-preparation.md)
 owns exact scope, review fixes, tests and the remaining S7 coordinator wiring.
-The next validation lane is P1; do not replace the running A1 checkout for this
-local landing.
+The initial P1 validation and follow-on capacity correction are recorded above;
+do not replace the running A1 checkout for this local landing.
 
 A1 remains on exact `8ac2764`, pid `3814712`, tmux `bm-a1-cadence-8ac2764`,
 using `/home/bm/.blockmachine/prelatch-b331899-a1/ledger`. Its named clean reopen
@@ -30,7 +52,7 @@ prefetch fault or flush error; lag had grown to 1,499. The
 the earlier measured windows and exact stop command. Leave this advancing run
 intact pending a specifically selected replacement; never pull/build while live.
 
-P1 is idle on `8ac2764` after its 694-test gate. D1 is idle on `f3240d7` with the
+P1 is idle on `dd409f6` after its failed fresh canary. D1 is idle on `f3240d7` with the
 clean diagnostic checkpoint at `444982387`, not selected for another reopen.
 Sahil's minimal pinned reference remains running and passed native health checks
 without a new OOM. Authorized retirement of the unused first full archive

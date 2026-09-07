@@ -129,6 +129,16 @@ pub const CLUSTER_CONFIRMED_LAG_SLOTS: &str = "bm_replay_cluster_confirmed_lag_s
 pub const CLUSTER_FINALIZED_TIP: &str = "bm_replay_cluster_finalized_tip";
 pub const CLUSTER_FINALIZED_LAG_SLOTS: &str = "bm_replay_cluster_finalized_lag_slots";
 
+// ---- retained confirmation evidence admission ----
+pub const COMMITMENT_CAPACITY_REJECTED: &str = "bm_replay_commitment_capacity_rejected_total";
+pub const COMMITMENT_RETAINED_ENTRIES: &str = "bm_replay_commitment_retained_entries";
+pub const COMMITMENT_INTAKE_ENTRIES: &str = "bm_replay_commitment_intake_entries";
+pub const COMMITMENT_RESERVED_BYTES: &str = "bm_replay_commitment_reserved_bytes";
+pub const RETAINED_BYTES: &str = "bm_replay_retained_bytes";
+pub const GOSSIP_RETAINED_ENTRIES: &str = "bm_replay_gossip_retained_entries";
+pub const GOSSIP_CAPACITY_DROPPED: &str = "bm_replay_gossip_capacity_dropped_total";
+pub const GOSSIP_ADMISSION_REJECTED: &str = "bm_replay_gossip_admission_rejected_total";
+
 // ---- RAM confirmed chain (observer-bank Phase 4) ----
 pub const CONFIRMED_CHAIN_TIP: &str = "bm_replay_confirmed_chain_tip";
 pub const CONFIRMED_CHAIN_LEN: &str = "bm_replay_confirmed_chain_len";
@@ -492,6 +502,38 @@ pub fn describe() {
     describe_gauge!(
         CLUSTER_FINALIZED_LAG_SLOTS,
         "Committed frontier minus cluster-finalized tip"
+    );
+    describe_counter!(
+        COMMITMENT_CAPACITY_REJECTED,
+        "Confirmation votes refused by reason (slot_cap, intake_cap, optional_intake_headroom, intake_budget, tally_budget), required (true/false), and ceiling (entries/soft/hard); required loss is terminal"
+    );
+    describe_gauge!(
+        COMMITMENT_RETAINED_ENTRIES,
+        "Retained confirmation map entries by map (tallies, tracked_slots, frozen_slots, pending, confirmed, duplicate_confirmed)"
+    );
+    describe_gauge!(
+        COMMITMENT_INTAKE_ENTRIES,
+        "Retained distinct (slot, hash, voter) intake entries by required (true for frozen slots, false for unknown slots)"
+    );
+    describe_gauge!(
+        COMMITMENT_RESERVED_BYTES,
+        "Actual shared-budget reservations owned by confirmation evidence by kind (metadata, tallies, intake); included in bm_replay_retained_bytes"
+    );
+    describe_gauge!(
+        RETAINED_BYTES,
+        "Global conservative retained-byte reservations, including confirmation, gossip, account and execution owners; not RSS"
+    );
+    describe_gauge!(
+        GOSSIP_RETAINED_ENTRIES,
+        "Distinct verified gossip records retained by the feed's frozen-bank vote parking admission guard"
+    );
+    describe_counter!(
+        GOSSIP_CAPACITY_DROPPED,
+        "Optional gossip parking admissions refused by entry capacity or the shared-byte soft ceiling"
+    );
+    describe_counter!(
+        GOSSIP_ADMISSION_REJECTED,
+        "Optional gossip parking admissions refused by reason (entry_cap or soft_budget)"
     );
     describe_gauge!(
         CONFIRMED_CHAIN_TIP,

@@ -1,5 +1,19 @@
 # bm — changelog
 
+## 2026-09-07 (required confirmation headroom)
+
+- P1 passed the `dd409f6` 730-test gate and fresh bootstrap, then failed after
+  887 exact matches on required confirmation-evidence capacity. Its capture
+  retained 1,767 valid contiguous transitions but omitted `end` after abort;
+  store and quarantine remain closed. [P1 report](docs/reports/2026-09-07-observer-root-p1-canary.md).
+- Reproduced optional intake exhausting the hard quota before a frozen-bank
+  vote. Reserved entry and atomically enforced byte headroom for required work,
+  preserved accepted tallies, added capacity discriminators and refund/binding/
+  concurrency regressions. Hard caps and vote thresholds are unchanged. Full
+  local gate: **735 tests**, all checks and release build passed. A fresh D1
+  diagnostic is selected; the original P1 branch is not uniquely attributed.
+  [Fix report](docs/reports/2026-09-07-confirmation-headroom.md).
+
 ## 2026-09-07 (observer root writer and duplicate lifecycle prepared)
 
 - Prepared an explicitly inactive observer-root writer using the existing sole

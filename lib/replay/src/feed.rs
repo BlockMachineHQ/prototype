@@ -1736,6 +1736,9 @@ fn run(
             driver.current_slot(),
         ));
 
+        if stats.last_log.elapsed() >= LOG_CADENCE {
+            commitment.lock().unwrap().emit_retention_metrics();
+        }
         maybe_log(&mut stats, &slots, driver, &oracle, &fork_choice, &tip);
         observer_forks.emit_metrics(driver.store.retained_bytes());
         emit_confirmed_chain_metrics(&confirmed_chain, driver);
@@ -2503,10 +2506,16 @@ fn apply_cluster_roots(
     // This lock serializes fresh crossings, root evidence and authorization.
     // Wait and shutdown use exactly this path, not a cached chain-only check.
     let mut tracker = commitment.lock().unwrap();
-    if tracker.evidence_failed() {
-        return Err(ReplayFeedError::BankState(
-            "required frozen-bank confirmation evidence exceeded capacity".into(),
-        ));
+    if let Some(reason) = tracker.evidence_failure_reason() {
+        tracker.emit_retention_metrics();
+        tracing::error!(
+            reason,
+            retained_bytes = driver.store.retained_bytes(),
+            "required confirmation evidence failure reached root application"
+        );
+        return Err(ReplayFeedError::BankState(format!(
+            "required frozen-bank confirmation evidence exceeded capacity ({reason})"
+        )));
     }
     publish_confirmed_bank(bridge, &confirmed_chain.frozen, &tracker)?;
     let from = driver.applied_root();
@@ -3418,6 +3427,9 @@ fn replay_ready_slots(
         // to LOG_CADENCE, so calling it per slot is cheap (an early return) yet
         // keeps the dashboard live throughout catch-up.
         counter!(REPLAY_HEARTBEAT).increment(1);
+        if stats.last_log.elapsed() >= LOG_CADENCE {
+            commitment.lock().unwrap().emit_retention_metrics();
+        }
         maybe_log(stats, slots, driver, oracle, fork_choice, tip);
         observer_forks.emit_metrics(driver.store.retained_bytes());
         emit_confirmed_chain_metrics(confirmed_chain, driver);
@@ -3493,7 +3505,7 @@ fn ingest_shadow_votes(
                 .is_some_and(|context| context.stakes().get(voter).is_some_and(|stake| *stake != 0))
     });
     batch.retain(|&(voter, slot, hash)| frozen.admit_gossip(voter, slot, hash, &driver.store));
-    counter!("bm_replay_gossip_capacity_dropped_total").absolute(frozen.gossip_capacity_dropped);
+    counter!(crate::metrics::GOSSIP_CAPACITY_DROPPED).absolute(frozen.gossip_capacity_dropped);
     shadow.add_gossip_votes(&batch);
 }
 
@@ -3583,6 +3595,8 @@ fn note_frozen_and_sync(
 /// committed frontier (re-keyed to the applied root when Phase 5's
 /// application retires entries), plus the unsealed RAM-layer window.
 fn emit_confirmed_chain_metrics(chain: &crate::confirmed::ConfirmedChain, driver: &ReplayDriver) {
+    gauge!(crate::metrics::RETAINED_BYTES).set(driver.store.retained_bytes() as f64);
+    gauge!(crate::metrics::GOSSIP_RETAINED_ENTRIES).set(chain.frozen.gossip_len() as f64);
     let evidence = chain.frozen.evidence.stats();
     counter!("bm_replay_identity_computed_total").absolute(evidence.computed);
     counter!("bm_replay_identity_canonical_total").absolute(evidence.canonical);

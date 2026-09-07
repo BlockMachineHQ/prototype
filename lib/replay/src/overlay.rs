@@ -60,15 +60,34 @@ impl Default for RetainedBudget {
 }
 
 impl RetainedBudget {
+    pub(crate) fn used(&self) -> u64 {
+        self.used.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn limit(&self) -> u64 {
+        self.limit
+    }
+
     pub(crate) fn reserve(self: &Arc<Self>, bytes: u64) -> Result<RetainedCharge> {
+        self.reserve_below(bytes, self.limit)
+    }
+
+    /// Reserve atomically against a soft ceiling without letting concurrent
+    /// optional callers consume the headroom intended for required state.
+    pub(crate) fn reserve_below(
+        self: &Arc<Self>,
+        bytes: u64,
+        ceiling: u64,
+    ) -> Result<RetainedCharge> {
+        let limit = ceiling.min(self.limit);
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|&next| next <= self.limit)
+                used.checked_add(bytes).filter(|&next| next <= limit)
             })
             .map_err(|used| OverlayError::RetentionExceeded {
                 requested: bytes,
                 used,
-                limit: self.limit,
+                limit,
             })?;
         Ok(RetainedCharge(Arc::new(RetainedReservation {
             budget: self.clone(),
@@ -1353,6 +1372,51 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn concurrent_optional_reservations_preserve_required_byte_headroom() {
+        let budget = Arc::new(RetainedBudget {
+            used: AtomicU64::new(0),
+            limit: 100,
+        });
+        let start = Arc::new(std::sync::Barrier::new(9));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let budget = budget.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    budget.reserve_below(10, 60)
+                })
+            })
+            .collect();
+        start.wait();
+        let optional: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert_eq!(optional.iter().filter(|charge| charge.is_ok()).count(), 6);
+        assert_eq!(budget.used(), 60);
+        let required = budget.reserve(40).unwrap();
+        assert_eq!(budget.used(), budget.limit());
+        assert!(matches!(
+            budget.reserve_below(1, u64::MAX),
+            Err(OverlayError::RetentionExceeded { limit: 100, .. })
+        ));
+        assert!(budget.reserve_below(u64::MAX, u64::MAX).is_err());
+        assert_eq!(budget.used(), 100);
+        drop(required);
+        drop(optional);
+        assert_eq!(budget.used(), 0);
+        assert!(matches!(
+            budget.reserve_below(61, 60),
+            Err(OverlayError::RetentionExceeded {
+                used: 0,
+                limit: 60,
+                ..
+            })
+        ));
+    }
 
     thread_local! {
         pub(super) static BEFORE_CACHE_FILL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =

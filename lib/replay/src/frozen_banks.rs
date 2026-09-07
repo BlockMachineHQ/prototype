@@ -211,6 +211,10 @@ impl FrozenBanks {
             store,
         )
     }
+    pub fn gossip_len(&self) -> usize {
+        self.gossip.len()
+    }
+
     /// The vendored parking vector does not deduplicate repeat observations.
     /// Bound and charge unique input before handing it to the pinned selector.
     pub fn admit_gossip(
@@ -226,15 +230,31 @@ impl FrozenBanks {
         }
         if self.gossip.len() >= 1 << 19 {
             self.gossip_capacity_dropped += 1;
+            ::metrics::counter!(crate::metrics::GOSSIP_ADMISSION_REJECTED, "reason" => "entry_cap")
+                .increment(1);
             return false;
         }
-        match store.reserve_retained_bytes(512) {
+        let budget = store.retention_budget();
+        let ceiling = budget.limit() * 3 / 4;
+        match budget.reserve_below(512, ceiling) {
             Ok(charge) => {
                 self.gossip.insert(key, charge);
                 true
             }
-            Err(_) => {
+            Err(error) => {
                 self.gossip_capacity_dropped += 1;
+                ::metrics::counter!(crate::metrics::GOSSIP_ADMISSION_REJECTED, "reason" => "soft_budget").increment(1);
+                if self.gossip_capacity_dropped == 1 {
+                    tracing::warn!(
+                        reason = "soft_budget",
+                        ?error,
+                        optional_ceiling = ceiling,
+                        global_used_now = budget.used(),
+                        global_limit = budget.limit(),
+                        gossip_entries = self.gossip.len(),
+                        "optional gossip parking admission refused"
+                    );
+                }
                 false
             }
         }

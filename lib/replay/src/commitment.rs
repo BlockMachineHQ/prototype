@@ -42,6 +42,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bm_shred::EpochStakeCatalog;
 use bm_shred::vote_tally::SlotConfirm;
@@ -49,8 +50,18 @@ use solana_clock::Slot;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
+use crate::metrics::{
+    COMMITMENT_CAPACITY_REJECTED, COMMITMENT_INTAKE_ENTRIES, COMMITMENT_RESERVED_BYTES,
+    COMMITMENT_RETAINED_ENTRIES,
+};
+
 /// Unknown future votes are bounded even while execution/root admission pauses.
 const CONFIRMED_RETENTION: usize = 8192;
+const MAX_VOTE_INTAKE: usize = 1 << 19;
+const VOTE_INTAKE_BYTES: u64 = 512;
+// Unknown-bank growth must stop before the shared hard cap. Frozen-bank
+// confirmations release retained state and have priority over optional gossip.
+const OPTIONAL_VOTE_INTAKE: usize = MAX_VOTE_INTAKE * 3 / 4;
 
 /// How far behind bm's committed frontier a vote's slot may lie and still
 /// count. During catch-up the votes attesting slot S execute inside blocks bm
@@ -72,7 +83,7 @@ pub struct CommitmentStats {
     pub unknown_epoch_votes: u64,
     /// Crossings that latched before an exact-slot freeze was recorded.
     pub pending_publications: u64,
-    /// Optional unknown-bank votes refused under retained-evidence pressure.
+    /// Votes refused under retained-evidence pressure; frozen-bank loss is fatal.
     pub capacity_votes: u64,
 }
 
@@ -121,7 +132,8 @@ pub struct CommitmentTracker {
     vote_intake: HashMap<Slot, HashMap<(Hash, Pubkey), Option<crate::overlay::RetainedCharge>>>,
     intake_len: usize,
     metadata_charge: Option<crate::overlay::RetainedCharge>,
-    evidence_failed: bool,
+    evidence_failed: Option<&'static str>,
+    last_capacity_log: Option<Instant>,
 }
 
 impl CommitmentTracker {
@@ -156,7 +168,8 @@ impl CommitmentTracker {
             vote_intake: HashMap::new(),
             intake_len: 0,
             metadata_charge: None,
-            evidence_failed: false,
+            evidence_failed: None,
+            last_capacity_log: None,
         }
     }
 
@@ -168,37 +181,187 @@ impl CommitmentTracker {
     ) -> Result<(), crate::overlay::OverlayError> {
         assert!(self.budget.is_none(), "commitment budget already attached");
         let budget = store.retention_budget();
-        let metadata = budget.reserve(3 * crate::observer::MAX_OBSERVER_BANKS as u64 * 1024)?;
-        let mut charges = HashMap::new();
-        for &slot in self.tallies.keys() {
-            let voters = self
-                .stake_catalog
-                .for_slot(slot)
-                .expect("retained tally epoch")
-                .records()
-                .len();
-            charges.insert(slot, budget.reserve(voters as u64 * 512)?);
-        }
-        self.metadata_charge = Some(metadata);
-        self.tally_charges = charges;
-        let mut intake_charges = Vec::new();
-        for (&slot, votes) in &self.vote_intake {
-            for &key in votes.keys() {
-                intake_charges.push((slot, key, budget.reserve(512)?));
+        let result = (|| {
+            let metadata = budget.reserve(3 * crate::observer::MAX_OBSERVER_BANKS as u64 * 1024)?;
+            let mut charges = HashMap::new();
+            let mut intake_charges = Vec::new();
+            assert!(
+                self.vote_intake
+                    .keys()
+                    .all(|slot| self.tallies.contains_key(slot)),
+                "accepted intake lacks its tally"
+            );
+            let mut slots: Vec<_> = self.tallies.keys().copied().collect();
+            // Bind optional state first, then let required state use headroom.
+            // Nothing is installed until EVERY accepted record is charged.
+            slots.sort_unstable_by_key(|slot| (self.frozen.contains(slot), *slot));
+            for slot in slots {
+                let voters = self
+                    .stake_catalog
+                    .for_slot(slot)
+                    .expect("retained tally epoch")
+                    .records()
+                    .len();
+                charges.insert(
+                    slot,
+                    self.reserve_vote_bytes(&budget, slot, voters as u64 * 512)?,
+                );
+                if let Some(votes) = self.vote_intake.get(&slot) {
+                    for &key in votes.keys() {
+                        intake_charges.push((
+                            slot,
+                            key,
+                            self.reserve_vote_bytes(&budget, slot, VOTE_INTAKE_BYTES)?,
+                        ));
+                    }
+                }
             }
+            self.metadata_charge = Some(metadata);
+            self.tally_charges = charges;
+            for (slot, key, charge) in intake_charges {
+                self.vote_intake
+                    .get_mut(&slot)
+                    .unwrap()
+                    .insert(key, Some(charge));
+            }
+            self.budget = Some(budget.clone());
+            Ok(())
+        })();
+        result.inspect_err(|error| {
+            let ceiling = match error {
+                crate::overlay::OverlayError::RetentionExceeded { limit, .. }
+                    if *limit == budget.limit() =>
+                {
+                    "hard"
+                }
+                crate::overlay::OverlayError::RetentionExceeded { .. } => "soft",
+                _ => "none",
+            };
+            tracing::error!(
+                reason = "bind_budget",
+                ceiling,
+                ?error,
+                global_used_now = budget.used(),
+                global_limit = budget.limit(),
+                optional_ceiling = budget.limit() * 3 / 4,
+                tallies = self.tallies.len(),
+                intake_entries = self.intake_len,
+                "cannot bind accepted confirmation evidence; no evidence discarded"
+            );
+        })
+    }
+
+    fn reserve_vote_bytes(
+        &self,
+        budget: &Arc<crate::overlay::RetainedBudget>,
+        slot: Slot,
+        bytes: u64,
+    ) -> Result<crate::overlay::RetainedCharge, crate::overlay::OverlayError> {
+        if self.frozen.contains(&slot) {
+            budget.reserve(bytes)
+        } else {
+            budget.reserve_below(bytes, budget.limit() * 3 / 4)
         }
-        for (slot, key, charge) in intake_charges {
-            self.vote_intake
-                .get_mut(&slot)
-                .unwrap()
-                .insert(key, Some(charge));
-        }
-        self.budget = Some(budget);
-        Ok(())
     }
 
     pub(crate) fn evidence_failed(&self) -> bool {
+        self.evidence_failed.is_some()
+    }
+
+    pub(crate) fn evidence_failure_reason(&self) -> Option<&'static str> {
         self.evidence_failed
+    }
+
+    fn reject_capacity(
+        &mut self,
+        slot: Slot,
+        reason: &'static str,
+        epoch_voters: Option<usize>,
+        budget_error: Option<&crate::overlay::OverlayError>,
+    ) {
+        self.stats.capacity_votes += 1;
+        let required = self.frozen.contains(&slot);
+        let ceiling = if budget_error.is_none() {
+            "entries"
+        } else if required {
+            "hard"
+        } else {
+            "soft"
+        };
+        ::metrics::counter!(COMMITMENT_CAPACITY_REJECTED,
+            "reason" => reason, "required" => if required { "true" } else { "false" }, "ceiling" => ceiling)
+        .increment(1);
+        let first_required_failure = required && self.evidence_failed.is_none();
+        if first_required_failure {
+            self.evidence_failed = Some(reason);
+        }
+        if first_required_failure
+            || (budget_error.is_some()
+                && self
+                    .last_capacity_log
+                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(10)))
+        {
+            self.last_capacity_log = Some(Instant::now());
+            let required_intake: usize = self
+                .vote_intake
+                .iter()
+                .filter(|(slot, _)| self.frozen.contains(slot))
+                .map(|(_, votes)| votes.len())
+                .sum();
+            tracing::warn!(reason, required, ceiling, slot, ?epoch_voters, ?budget_error,
+                global_used_now = ?self.budget.as_ref().map(|budget| budget.used()),
+                global_limit = ?self.budget.as_ref().map(|budget| budget.limit()),
+                optional_ceiling = ?self.budget.as_ref().map(|budget| budget.limit() * 3 / 4),
+                intake_entries = self.intake_len, intake_limit = MAX_VOTE_INTAKE,
+                optional_intake_entries = self.intake_len - required_intake,
+                required_intake_entries = required_intake,
+                tallies = self.tallies.len(), tracked_slots = self.tracked_slots.len(),
+                oldest_tally_slot = ?self.tallies.keys().min(), newest_tally_slot = ?self.tallies.keys().max(),
+                frozen_slots = self.frozen.len(), pending = self.pending.len(),
+                confirmed = self.confirmed.len(), duplicate_confirmed = self.duplicate_confirmed.len(),
+                metadata_bytes = self.metadata_charge.as_ref().map_or(0, |charge| charge.bytes()),
+                tally_bytes = self.tally_charges.values().map(|charge| charge.bytes()).sum::<u64>(),
+                applied_floor = self.applied_floor, committed_frontier = self.committed_frontier,
+                "confirmation evidence admission refused");
+        }
+    }
+
+    pub(crate) fn emit_retention_metrics(&self) {
+        for (map, len) in [
+            ("tallies", self.tallies.len()),
+            ("tracked_slots", self.tracked_slots.len()),
+            ("frozen_slots", self.frozen.len()),
+            ("pending", self.pending.len()),
+            ("confirmed", self.confirmed.len()),
+            ("duplicate_confirmed", self.duplicate_confirmed.len()),
+        ] {
+            ::metrics::gauge!(COMMITMENT_RETAINED_ENTRIES, "map" => map).set(len as f64);
+        }
+        let required: usize = self
+            .vote_intake
+            .iter()
+            .filter(|(slot, _)| self.frozen.contains(slot))
+            .map(|(_, votes)| votes.len())
+            .sum();
+        ::metrics::gauge!(COMMITMENT_INTAKE_ENTRIES, "required" => "true").set(required as f64);
+        ::metrics::gauge!(COMMITMENT_INTAKE_ENTRIES, "required" => "false")
+            .set((self.intake_len - required) as f64);
+        ::metrics::gauge!(COMMITMENT_RESERVED_BYTES, "kind" => "metadata").set(
+            self.metadata_charge
+                .as_ref()
+                .map_or(0, |charge| charge.bytes()) as f64,
+        );
+        ::metrics::gauge!(COMMITMENT_RESERVED_BYTES, "kind" => "tallies").set(
+            self.tally_charges
+                .values()
+                .map(|charge| charge.bytes())
+                .sum::<u64>() as f64,
+        );
+        let intake_bytes = self
+            .budget
+            .as_ref()
+            .map_or(0, |_| self.intake_len as u64 * VOTE_INTAKE_BYTES);
+        ::metrics::gauge!(COMMITMENT_RESERVED_BYTES, "kind" => "intake").set(intake_bytes as f64);
     }
 
     /// Fold one attested `(voter, voted_slot, bank_hash)` vote into the exact
@@ -224,7 +387,7 @@ impl CommitmentTracker {
             && !self.tallies.contains_key(&slot)
             && self.tracked_slots.len() >= CONFIRMED_RETENTION
         {
-            self.stats.capacity_votes += 1;
+            self.reject_capacity(slot, "slot_cap", None, None);
             return None;
         }
         let context = match self.stake_catalog.for_slot(slot) {
@@ -245,35 +408,51 @@ impl CommitmentTracker {
             .vote_intake
             .get(&slot)
             .is_some_and(|votes| votes.contains_key(&(hash, voter)));
-        if new_intake && self.intake_len >= 1 << 19 {
-            self.stats.capacity_votes += 1;
-            self.evidence_failed |= self.frozen.contains(&slot);
+        if new_intake && self.intake_len >= MAX_VOTE_INTAKE {
+            self.reject_capacity(slot, "intake_cap", Some(context.records().len()), None);
+            return None;
+        }
+        if new_intake && !self.frozen.contains(&slot) && self.intake_len >= OPTIONAL_VOTE_INTAKE {
+            self.reject_capacity(
+                slot,
+                "optional_intake_headroom",
+                Some(context.records().len()),
+                None,
+            );
             return None;
         }
         let intake_charge = match self
             .budget
             .as_ref()
             .filter(|_| new_intake)
-            .map(|budget| budget.reserve(512))
+            .map(|budget| self.reserve_vote_bytes(budget, slot, VOTE_INTAKE_BYTES))
             .transpose()
         {
             Ok(charge) => charge,
-            Err(_) => {
-                self.stats.capacity_votes += 1;
-                self.evidence_failed |= self.frozen.contains(&slot);
+            Err(error) => {
+                self.reject_capacity(
+                    slot,
+                    "intake_budget",
+                    Some(context.records().len()),
+                    Some(&error),
+                );
                 return None;
             }
         };
         if !self.tallies.contains_key(&slot)
             && let Some(budget) = &self.budget
         {
-            match budget.reserve(context.records().len() as u64 * 512) {
+            match self.reserve_vote_bytes(budget, slot, context.records().len() as u64 * 512) {
                 Ok(charge) => {
                     self.tally_charges.insert(slot, charge);
                 }
-                Err(_) => {
-                    self.stats.capacity_votes += 1;
-                    self.evidence_failed |= self.frozen.contains(&slot);
+                Err(error) => {
+                    self.reject_capacity(
+                        slot,
+                        "tally_budget",
+                        Some(context.records().len()),
+                        Some(&error),
+                    );
                     return None;
                 }
             }
@@ -515,6 +694,330 @@ mod tests {
             .publish(EpochStakeContext::new(0, records).unwrap())
             .unwrap();
         catalog
+    }
+
+    #[test]
+    fn required_intake_survives_canary_shaped_future_votes_and_advancing_roots() {
+        // P1 dd409f6: epoch 1030 had 686 voting records (not the 6,853 live
+        // vote accounts or 1,414,712 delegations). Synthetic equal stakes make
+        // the allocation/retirement reproduction independent of validator identity.
+        let seed = 445_108_670;
+        let catalog = EpochStakeCatalog::new(EpochSchedule::custom(432_000, 432_000, false));
+        let voters: Vec<_> = (0u64..686)
+            .map(|index| {
+                let mut bytes = [0; 32];
+                bytes[..8].copy_from_slice(&index.to_le_bytes());
+                Pubkey::new_from_array(bytes)
+            })
+            .collect();
+        catalog
+            .publish(
+                EpochStakeContext::new(
+                    1030,
+                    voters
+                        .iter()
+                        .map(|&voter| EpochStakeRecord {
+                            vote_pubkey: voter,
+                            stake: 1,
+                            authorized_voter: voter,
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "bm-commitment-canary-{}-{}",
+            std::process::id(),
+            Hash::new_unique()
+        ));
+        let (store, worker) = crate::overlay::OverlayStore::spawn(
+            Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+            0,
+        );
+        let mut tracker = CommitmentTracker::new(seed, catalog);
+        tracker.bind_retention_budget(&store).unwrap();
+        let metadata_bytes = store.retained_bytes();
+        for step in 0..1_800 {
+            let future = seed + 900 + step;
+            for &voter in &voters[..300] {
+                tracker.observe_vote(voter, future, h(1));
+            }
+            if step % 2 == 1 {
+                let current = seed + step.div_ceil(2);
+                tracker.note_committed(current);
+                tracker.observe_vote(voters[0], current, h(2));
+                assert!(
+                    !tracker.evidence_failed(),
+                    "future work starved frozen slot {current}: intake={}, tallies={}, shared_bytes={}",
+                    tracker.intake_len,
+                    tracker.tallies.len(),
+                    store.retained_bytes()
+                );
+                if current > seed + 32 {
+                    tracker.note_applied_root(current - 32);
+                }
+                assert!(tracker.frozen.len() <= 33);
+            }
+        }
+        assert!(
+            tracker.stats.capacity_votes > 0,
+            "optional intake must be bounded first"
+        );
+        assert!(store.retained_bytes() < crate::overlay::MAX_RETAINED_BYTES * 3 / 4);
+        // Existing optional votes are preserved, not evicted/reset. Once their
+        // actual slot freezes, new voters may complete the same tally at pressure.
+        let promoted = seed + 901;
+        tracker.note_frozen(promoted);
+        for &voter in &voters[..458] {
+            tracker.observe_vote(voter, promoted, h(1));
+        }
+        assert_eq!(tracker.confirmed_hash(promoted), Some(h(1)));
+        assert!(!tracker.evidence_failed());
+
+        // Negative control: if protected evidence itself exhausts the unchanged
+        // hard quota, the exact refusal remains terminal, even after retirement.
+        let mut slots: Vec<_> = tracker.tallies.keys().copied().collect();
+        slots.sort_unstable();
+        for slot in slots {
+            tracker.note_frozen(slot);
+            for &voter in &voters[300..456] {
+                tracker.observe_vote(voter, slot, h(1));
+                if tracker.evidence_failed() {
+                    break;
+                }
+            }
+            if tracker.evidence_failed() {
+                break;
+            }
+        }
+        assert_eq!(tracker.evidence_failure_reason(), Some("intake_cap"));
+        assert_eq!(tracker.intake_len, MAX_VOTE_INTAKE);
+        assert!(store.retained_bytes() < crate::overlay::MAX_RETAINED_BYTES * 3 / 4);
+        tracker.note_applied_root(seed + 2_700);
+        assert!(tracker.tallies.is_empty());
+        assert!(tracker.tally_charges.is_empty());
+        assert!(tracker.vote_intake.is_empty());
+        assert!(tracker.tracked_slots.is_empty());
+        assert_eq!(tracker.intake_len, 0);
+        assert!(
+            tracker.evidence_failed(),
+            "root progress cannot forgive lost required evidence"
+        );
+        assert_eq!(
+            store.retained_bytes(),
+            metadata_bytes,
+            "root retirement releases every dynamic charge"
+        );
+        drop((tracker, store));
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn optional_byte_ceiling_preserves_votes_and_required_progress_without_pressure_release() {
+        for spare in [0, VOTE_INTAKE_BYTES] {
+            let dir = std::env::temp_dir().join(format!(
+                "bm-commitment-soft-{}-{}",
+                std::process::id(),
+                Hash::new_unique()
+            ));
+            let (store, worker) = crate::overlay::OverlayStore::spawn(
+                Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+                0,
+            );
+            let mut tracker = CommitmentTracker::new(100, catalog_10());
+            tracker.bind_retention_budget(&store).unwrap();
+            let metadata_bytes = store.retained_bytes();
+            for voter in 0..6 {
+                tracker.observe_vote(pk(voter), 101, h(1));
+            }
+            tracker.observe_vote(pk(0), 102, h(2));
+            assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
+            let budget = store.retention_budget();
+            let ceiling = budget.limit() * 3 / 4;
+            // Hold other owners' usage steady. Only real tracker retirement
+            // below releases headroom; dropping this pressure is not recovery.
+            let pressure = budget.reserve(ceiling - budget.used() - spare).unwrap();
+            let before = budget.used();
+            let metrics = bm_metrics::Collector::default();
+            ::metrics::with_local_recorder(&metrics, || tracker.observe_vote(pk(0), 103, h(3)));
+            assert!(!tracker.tallies.contains_key(&103));
+            assert!(!tracker.vote_intake.contains_key(&103));
+            assert_eq!(tracker.intake_len, 7);
+            assert_eq!(
+                budget.used(),
+                before,
+                "failed second allocation refunds its intake reservation"
+            );
+            let reason = if spare == 0 {
+                "intake_budget"
+            } else {
+                "tally_budget"
+            };
+            assert!(metrics.render().contains(&format!("reason=\"{reason}\"")));
+            assert!(metrics.render().contains("ceiling=\"soft\""));
+            assert!(!tracker.evidence_failed());
+            if spare == 0 {
+                tracker.observe_vote(pk(6), 101, h(1));
+                assert_eq!(tracker.confirmed_hash(101), None);
+                assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
+                assert_eq!(
+                    tracker.intake_len, 7,
+                    "no accepted evidence was discarded or reset"
+                );
+            }
+            let dropped = tracker.stats.capacity_votes;
+            tracker.observe_vote(pk(0), 101, h(1));
+            assert_eq!(
+                tracker.stats.capacity_votes, dropped,
+                "duplicates need no reservation"
+            );
+            assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
+
+            // Both allocations for a NEW frozen tally can use the hard pool.
+            tracker.note_frozen(104);
+            tracker.observe_vote(pk(0), 104, h(4));
+            assert!(tracker.tallies.contains_key(&104));
+            assert!(budget.used() > ceiling);
+            assert!(!tracker.evidence_failed());
+            let mut gossip = crate::frozen_banks::FrozenBanks::default();
+            let before_gossip = budget.used();
+            assert!(!gossip.admit_gossip(pk(9), 200, h(8), &store));
+            assert_eq!(gossip.gossip_len(), 0);
+            assert_eq!(budget.used(), before_gossip);
+            tracker.note_frozen(101);
+            assert_eq!(tracker.observe_vote(pk(6), 101, h(1)), Some(101));
+            assert_eq!(tracker.confirmed_hash(101), Some(h(1)));
+            assert!(!tracker.tally_charges.contains_key(&101));
+            assert!(!tracker.vote_intake.contains_key(&101));
+            assert!(!tracker.evidence_failed());
+
+            tracker.note_applied_root(105);
+            assert_eq!(budget.used(), pressure.bytes() + metadata_bytes);
+            assert!(tracker.tallies.is_empty());
+            assert_eq!(tracker.intake_len, 0);
+            assert!(gossip.admit_gossip(pk(9), 200, h(8), &store));
+            drop(gossip);
+            assert_eq!(budget.used(), pressure.bytes() + metadata_bytes);
+            tracker.observe_vote(pk(0), 106, h(6));
+            assert!(
+                tracker.tallies.contains_key(&106),
+                "actual root retirement reopened optional headroom"
+            );
+            tracker.note_applied_root(107);
+            assert_eq!(budget.used(), pressure.bytes() + metadata_bytes);
+            drop((pressure, tracker, store));
+            assert_eq!(budget.used(), 0);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn binding_preserves_accepted_evidence_or_refunds_every_reservation_on_failure() {
+        for (frozen, spare) in [(false, 0), (true, 0), (false, VOTE_INTAKE_BYTES)] {
+            let dir = std::env::temp_dir().join(format!(
+                "bm-commitment-bind-{}-{}",
+                std::process::id(),
+                Hash::new_unique()
+            ));
+            let (store, worker) = crate::overlay::OverlayStore::spawn(
+                Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+                0,
+            );
+            let mut tracker = CommitmentTracker::new(100, catalog_10());
+            if frozen {
+                tracker.note_frozen(101);
+            }
+            for voter in 0..6 {
+                tracker.observe_vote(pk(voter), 101, h(1));
+            }
+            let budget = store.retention_budget();
+            let ceiling = budget.limit() * 3 / 4;
+            let metadata_bytes = 3 * crate::observer::MAX_OBSERVER_BANKS as u64 * 1024;
+            let tally_bytes = 10 * 512;
+            let pressure = budget
+                .reserve(ceiling - metadata_bytes - tally_bytes - 5 * VOTE_INTAKE_BYTES - spare)
+                .unwrap();
+            let result = tracker.bind_retention_budget(&store);
+            if frozen || spare > 0 {
+                result.unwrap();
+                assert_eq!(budget.used(), ceiling + VOTE_INTAKE_BYTES - spare);
+                assert!(tracker.budget.is_some());
+                assert!(tracker.vote_intake[&101].values().all(Option::is_some));
+                assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
+                tracker.note_frozen(101);
+                assert_eq!(tracker.observe_vote(pk(6), 101, h(1)), Some(101));
+                assert_eq!(budget.used(), pressure.bytes() + metadata_bytes);
+            } else {
+                assert!(
+                    matches!(result, Err(crate::overlay::OverlayError::RetentionExceeded {
+                    requested: VOTE_INTAKE_BYTES, used, limit,
+                }) if used == ceiling && limit == ceiling)
+                );
+                assert_eq!(
+                    budget.used(),
+                    pressure.bytes(),
+                    "partial bind never leaves charges installed"
+                );
+                assert!(tracker.budget.is_none());
+                assert!(tracker.metadata_charge.is_none());
+                assert!(tracker.tally_charges.is_empty());
+                assert!(tracker.vote_intake[&101].values().all(Option::is_none));
+                assert_eq!(tracker.tallies.len(), 1);
+                assert_eq!(tracker.intake_len, 6);
+                assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
+                assert_eq!(tracker.confirmed_hash(101), None);
+            }
+            drop((pressure, tracker, store));
+            assert_eq!(budget.used(), 0);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn required_byte_failures_distinguish_intake_from_tally_and_stay_terminal() {
+        for (reason, spare) in [("intake_budget", 0), ("tally_budget", 512)] {
+            let dir = std::env::temp_dir().join(format!(
+                "bm-commitment-failure-{}-{}",
+                std::process::id(),
+                Hash::new_unique()
+            ));
+            let (store, worker) = crate::overlay::OverlayStore::spawn(
+                Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+                0,
+            );
+            let mut tracker = CommitmentTracker::new(100, catalog_10());
+            tracker.bind_retention_budget(&store).unwrap();
+            tracker.note_frozen(101);
+            // Fault injection for branch discrimination only, not recovery evidence.
+            let pressure = store
+                .reserve_retained_bytes(
+                    crate::overlay::MAX_RETAINED_BYTES - store.retained_bytes() - spare,
+                )
+                .unwrap();
+            let before = store.retained_bytes();
+            let metrics = bm_metrics::Collector::default();
+            ::metrics::with_local_recorder(&metrics, || tracker.observe_vote(pk(0), 101, h(1)));
+            assert_eq!(tracker.evidence_failure_reason(), Some(reason));
+            assert_eq!(
+                store.retained_bytes(),
+                before,
+                "failed tally reservation rolls back its intake charge"
+            );
+            assert!(tracker.tallies.is_empty());
+            assert!(tracker.vote_intake.is_empty());
+            assert!(metrics.render().contains(&format!("reason=\"{reason}\"")));
+            assert!(metrics.render().contains("required=\"true\""));
+            assert!(metrics.render().contains("ceiling=\"hard\""));
+            tracker.note_applied_root(102);
+            assert_eq!(tracker.evidence_failure_reason(), Some(reason));
+            drop((pressure, tracker, store));
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
