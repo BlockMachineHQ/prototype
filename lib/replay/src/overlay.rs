@@ -24,6 +24,26 @@ const FLUSH_QUEUE_CAPACITY: usize = 64;
 /// Shared, conservative retained-account budget, not a full-process RSS bound.
 pub const MAX_RETAINED_BYTES: u64 = 8 << 30;
 
+/// Regression floor for an explicit override: smaller diagnosis budgets are
+/// refused in favor of the default so a malformed value cannot wedge startup.
+const MIN_RETAINED_BYTES: u64 = 32 << 20;
+
+/// Effective retained-budget limit (diagnosis/ops surface): defaults to
+/// [`MAX_RETAINED_BYTES`]; `BM_MAX_RETAINED_BYTES` (parsed once, u64 bytes,
+/// floored at [`MIN_RETAINED_BYTES`]) overrides it. Callers must compare
+/// against the live budget limit, not the const, wherever the cap drives
+/// behavior.
+pub fn max_retained_bytes() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("BM_MAX_RETAINED_BYTES")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|bytes| *bytes >= MIN_RETAINED_BYTES)
+            .unwrap_or(MAX_RETAINED_BYTES)
+    })
+}
+
 #[derive(Debug, Error)]
 pub enum OverlayError {
     #[error("write authority violation: {0}")]
@@ -47,14 +67,14 @@ type Result<T> = std::result::Result<T, OverlayError>;
 #[derive(Debug)]
 pub(crate) struct RetainedBudget {
     used: AtomicU64,
-    limit: u64,
+    limit: AtomicU64,
 }
 
 impl Default for RetainedBudget {
     fn default() -> Self {
         Self {
             used: AtomicU64::new(0),
-            limit: MAX_RETAINED_BYTES,
+            limit: AtomicU64::new(max_retained_bytes()),
         }
     }
 }
@@ -65,11 +85,18 @@ impl RetainedBudget {
     }
 
     pub(crate) fn limit(&self) -> u64 {
-        self.limit
+        self.limit.load(Ordering::Acquire)
+    }
+
+    /// Rebind the ceiling without touching outstanding charges. Test seam;
+    /// production derives the limit once at startup (`BM_MAX_RETAINED_BYTES`).
+    #[cfg(test)]
+    pub(crate) fn set_limit(&self, limit: u64) {
+        self.limit.store(limit, Ordering::Release);
     }
 
     pub(crate) fn reserve(self: &Arc<Self>, bytes: u64) -> Result<RetainedCharge> {
-        self.reserve_below(bytes, self.limit)
+        self.reserve_below(bytes, self.limit())
     }
 
     /// Reserve atomically against a soft ceiling without letting concurrent
@@ -79,7 +106,7 @@ impl RetainedBudget {
         bytes: u64,
         ceiling: u64,
     ) -> Result<RetainedCharge> {
-        let limit = ceiling.min(self.limit);
+        let limit = ceiling.min(self.limit());
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|&next| next <= limit)
@@ -624,6 +651,18 @@ impl OverlayStore {
     /// Excludes W2 and transient SVM/read buffers.
     pub fn retained_bytes(&self) -> u64 {
         self.inner.retained.used.load(Ordering::Acquire)
+    }
+
+    /// Live shared-budget ceiling ([`max_retained_bytes`] unless rebinding).
+    pub fn retained_limit(&self) -> u64 {
+        self.inner.retained.limit()
+    }
+
+    /// Rebind the shared retained-budget ceiling without touching charges.
+    /// Test seam for high-water deferral and release regressions.
+    #[cfg(test)]
+    pub(crate) fn set_retained_limit(&self, limit: u64) {
+        self.inner.retained.set_limit(limit);
     }
 
     #[cfg(test)]
@@ -1371,7 +1410,7 @@ mod tests {
     fn concurrent_optional_reservations_preserve_required_byte_headroom() {
         let budget = Arc::new(RetainedBudget {
             used: AtomicU64::new(0),
-            limit: 100,
+            limit: AtomicU64::new(100),
         });
         let start = Arc::new(std::sync::Barrier::new(9));
         let workers: Vec<_> = (0..8)
@@ -1817,7 +1856,7 @@ mod tests {
             let inner = Arc::get_mut(&mut overlay.inner).unwrap();
             inner.retained = Arc::new(RetainedBudget {
                 used: AtomicU64::new(0),
-                limit: 4096,
+                limit: AtomicU64::new(4096),
             });
             inner.read_cache = (cache_bytes != 0).then(|| ReadCache::new(cache_bytes));
             let pin = overlay.pin_current().unwrap();
@@ -1993,7 +2032,7 @@ mod tests {
         let per_slot = retained_account_bytes(Some(&account));
         Arc::get_mut(&mut overlay.inner).unwrap().retained = Arc::new(RetainedBudget {
             used: AtomicU64::new(0),
-            limit: per_slot * 512,
+            limit: AtomicU64::new(per_slot * 512),
         });
         let key = Pubkey::new_unique();
         for slot in 1..=512 {

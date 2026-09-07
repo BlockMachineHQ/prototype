@@ -116,6 +116,7 @@ pub const COMMITMENT_RETAINED_ENTRIES: &str = "bm_replay_commitment_retained_ent
 pub const COMMITMENT_INTAKE_ENTRIES: &str = "bm_replay_commitment_intake_entries";
 pub const COMMITMENT_RESERVED_BYTES: &str = "bm_replay_commitment_reserved_bytes";
 pub const RETAINED_BYTES: &str = "bm_replay_retained_bytes";
+pub const RETAINED_LIMIT: &str = "bm_replay_retained_limit";
 pub const GOSSIP_RETAINED_ENTRIES: &str = "bm_replay_gossip_retained_entries";
 pub const GOSSIP_CAPACITY_DROPPED: &str = "bm_replay_gossip_capacity_dropped_total";
 pub const GOSSIP_ADMISSION_REJECTED: &str = "bm_replay_gossip_admission_rejected_total";
@@ -486,6 +487,10 @@ pub fn describe() {
     describe_gauge!(
         RETAINED_BYTES,
         "Global conservative retained-byte reservations, including confirmation, gossip, account and execution owners; not RSS"
+    );
+    describe_gauge!(
+        RETAINED_LIMIT,
+        "Effective shared retained-byte ceiling (BM_MAX_RETAINED_BYTES override included); high-water deferral engages at 15/16 of this value"
     );
     describe_gauge!(
         GOSSIP_RETAINED_ENTRIES,

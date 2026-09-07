@@ -1470,6 +1470,285 @@ mod tests {
     }
 
     #[test]
+    fn production_coordinator_defers_at_high_water_and_root_drain_releases_charges() {
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let bridge = bm_bridge::Bridge::new();
+        for level in [
+            bm_bridge::Commitment::Processed,
+            bm_bridge::Commitment::Confirmed,
+            bm_bridge::Commitment::Finalized,
+        ] {
+            bridge
+                .publish_bank(level, writer.root().bank_snapshot().unwrap(), None)
+                .unwrap();
+        }
+        let window = bm_shred::ShredWindow::open(
+            fixture.dir.join("high-water-window"),
+            bm_shred::WindowConfig {
+                ram_slots: 64,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let mut chain = crate::confirmed::ConfirmedChain::new();
+        chain.frozen.root = Some((writer.root().id.slot, writer.root().hash));
+        chain.frozen.root_id = Some(writer.root().id);
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(1, writer.root().hash, fixture.schedule.clone());
+        let mut tower = crate::shadow::ShadowTower::new(1);
+        let commitment = Mutex::new(CommitmentTracker::new(
+            1,
+            writer.driver().epoch_stake_catalog(),
+        ));
+        let mut slots = BTreeMap::new();
+        let mut execute = |writer: &ObserverRootWriter<'_>,
+                           parent: &Arc<FrozenBank>,
+                           slot: Slot,
+                           transactions: Vec<solana_transaction::Transaction>,
+                           chain: &mut crate::confirmed::ConfirmedChain,
+                           shadow: &mut crate::shadow::ShadowSelector,
+                           tower: &mut crate::shadow::ShadowTower|
+         -> Arc<FrozenBank> {
+            use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+            let mut hash =
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash);
+            let mut entries = Vec::new();
+            if !transactions.is_empty() {
+                let entry = solana_entry::entry::Entry::new(&hash, 1, transactions);
+                hash = entry.hash;
+                entries.push(entry);
+            }
+            entries.extend(solana_entry::entry::create_ticks(
+                slot - parent.id.slot,
+                1,
+                hash,
+            ));
+            let (data, _) = Shredder::new(slot, parent.id.slot, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &fixture.node,
+                    &entries,
+                    true,
+                    parent.id.block_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            let id = data.last().unwrap().merkle_root().unwrap();
+            for shred in data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            slots.insert(slot, parent.id.slot);
+            for _ in 0..64 {
+                crate::feed::run_speculative_step(
+                    &slots,
+                    &window,
+                    writer.driver(),
+                    &pool,
+                    &pool,
+                    1,
+                    &mut forks,
+                    shadow,
+                    tower,
+                    &commitment,
+                    &bridge,
+                    chain,
+                )
+                .unwrap();
+                if let Some(bank) = chain
+                    .frozen
+                    .banks
+                    .values()
+                    .filter_map(|bank| bank.state.as_ref())
+                    .find(|bank| bank.id.slot == slot && bank.id.block_id == id)
+                {
+                    return bank.clone();
+                }
+            }
+            panic!("retained child did not execute");
+        };
+        let root = writer.root().clone();
+        let loser = execute(
+            &writer,
+            &root,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.loser, 2_000_000, &root)],
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+        );
+        let winner = execute(
+            &writer,
+            &root,
+            2,
+            vec![fixture.transfer(&fixture.drain, fixture.winner, 50_000_000 - 5000, &root)],
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+        );
+        let parent = execute(
+            &writer,
+            &winner,
+            4,
+            vec![],
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+        );
+        let source = execute(
+            &writer,
+            &parent,
+            5,
+            vec![fixture.vote_root(&parent, 2)],
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+        );
+        assert_eq!(
+            commitment.lock().unwrap().root_source_bank(),
+            Some((5, source.hash))
+        );
+        // Completed slot-6 work ready for selection with the exact source parent.
+        {
+            use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+            let hash =
+                Hash::new_from_array(source.bank_snapshot().unwrap().latest_blockhash().hash);
+            let entries = solana_entry::entry::create_ticks(1, 1, hash);
+            let (data, _) = Shredder::new(6, 5, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &fixture.node,
+                    &entries,
+                    true,
+                    source.id.block_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            for shred in data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            slots.insert(6, 5);
+        }
+        // Root application through the writer plus retirement must RELEASE
+        // retained charges (the ratchet regression from the 2026-09-08 canary).
+        let before_root = writer.driver().store.retained_bytes();
+        assert!(
+            before_root > 1024,
+            "unrooted frozen banks and evidence hold retained charges"
+        );
+        crate::feed::apply_cluster_roots(
+            &mut writer,
+            &bridge,
+            &commitment,
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+            None,
+        )
+        .unwrap();
+        assert_eq!(writer.root().id, winner.id);
+        crate::feed::retire_rooted_execution(writer.driver(), &mut forks, &mut chain.frozen)
+            .unwrap();
+        let after_root = writer.driver().store.retained_bytes();
+        assert!(
+            after_root < before_root,
+            "apply_root + retire must release retained charges, not ratchet: {before_root} -> {after_root}"
+        );
+        assert!(!chain.frozen.banks.contains_key(&(2, loser.hash)));
+        // Shrink the live budget so charged bytes sit at high water: completed
+        // slot-6 work must DEFER (no fatal, no execution), then resume after
+        // the pressure falls (limit restored simulates drain below high water).
+        let used = writer.driver().store.retained_bytes();
+        assert!(used > 1024, "rooted-state anchors keep the budget charged");
+        writer
+            .driver()
+            .store
+            .set_retained_limit(used + (used >> 5) + 1);
+        assert!(
+            crate::feed::run_speculative_step(
+                &slots,
+                &window,
+                writer.driver(),
+                &pool,
+                &pool,
+                1,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                &commitment,
+                &bridge,
+                &mut chain,
+            )
+            .unwrap()
+            .is_none(),
+            "completed retained work defers at high water instead of executing or failing"
+        );
+        assert!(
+            chain
+                .frozen
+                .banks
+                .values()
+                .filter_map(|bank| bank.state.as_ref())
+                .all(|bank| bank.id.slot != 6),
+            "no slot-6 bank froze under high-water deferral"
+        );
+        writer
+            .driver()
+            .store
+            .set_retained_limit(crate::overlay::MAX_RETAINED_BYTES);
+        let mut resumed = false;
+        for _ in 0..64 {
+            crate::feed::run_speculative_step(
+                &slots,
+                &window,
+                writer.driver(),
+                &pool,
+                &pool,
+                1,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                &commitment,
+                &bridge,
+                &mut chain,
+            )
+            .unwrap();
+            if chain
+                .frozen
+                .banks
+                .values()
+                .filter_map(|bank| bank.state.as_ref())
+                .any(|bank| bank.id.slot == 6)
+            {
+                resumed = true;
+                break;
+            }
+        }
+        assert!(
+            resumed,
+            "execution resumes once pressure falls below high water"
+        );
+        writer.finish().unwrap();
+        let base = driver.store.base().clone();
+        drop((root, loser, winner, parent, source));
+        drop((driver, chain, forks, bridge));
+        worker.join().unwrap();
+        base.persist_on_shutdown().unwrap();
+        drop(base);
+    }
+
+    #[test]
     fn selected_sibling_writes_and_tombstones_reach_the_only_writer_without_canonical_replay() {
         let fixture = Fixture::new(1024);
         let (mut driver, worker, _) = fixture.open();

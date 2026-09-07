@@ -93,6 +93,53 @@ const REPLAY_VERIFY_THREADS: usize = 4;
 const REPLAY_EXEC_RESERVE_THREADS: usize = 2;
 const RATE_EMA_ALPHA: f64 = 0.3;
 const CAUGHT_UP_LAG_SLOTS: Slot = 50;
+/// Retained-budget high water (15/16 of the live limit): at or above it the
+/// feed stops selecting new retained work while root application and
+/// retirement drain the budget, resuming automatically below it.
+fn retained_high_water(limit: u64) -> u64 {
+    limit - (limit >> 4)
+}
+/// A sustained true retained-budget wedge — at high water with the applied
+/// root static and charged bytes not falling — fails closed after this long.
+/// Healthy drain shows root or byte progress within seconds; the timeout only
+/// brands genuine wedges (no rootable evidence, retirement stalled).
+const RETAINED_WEDGE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// High-water deferral supervision for the shared retained budget. The
+/// pre-cutover near-cap fatal assumed speculation was optional and a full
+/// budget wedged the only sealing engine; post-cutover retained execution is
+/// the only engine AND root application drains the budget, so approaching the
+/// cap defers selection while draining. Fail-closed survives as the sustained
+/// wedge: at high water, applied root unchanged, retained bytes not falling.
+#[derive(Default)]
+struct RetentionGuard {
+    since: Option<Instant>,
+    root: Slot,
+    bytes: u64,
+}
+
+impl RetentionGuard {
+    /// Observe post-drain state. Returns true when the sustained-wedge
+    /// timeout elapsed without root or retirement progress at high water.
+    fn observe(&mut self, at_high_water: bool, root: Slot, bytes: u64, now: Instant) -> bool {
+        if !at_high_water {
+            self.since = None;
+            return false;
+        }
+        let progressed = match self.since {
+            None => true,
+            Some(_) => root != self.root || bytes < self.bytes,
+        };
+        if progressed {
+            self.since = Some(now);
+            self.root = root;
+            self.bytes = bytes;
+            return false;
+        }
+        self.since
+            .is_some_and(|since| now.duration_since(since) >= RETAINED_WEDGE_TIMEOUT)
+    }
+}
 /// Slots of forward prefilter headroom beyond the observed tip. The tip estimate
 /// (gossip votes) LAGS the true shred tip by a few slots, so admit turbine a
 /// little past it; nothing valid exists further ahead (no leader has produced it)
@@ -727,6 +774,7 @@ fn run(
     };
     let mut drain = None;
     let mut heal_cursor = head_slot;
+    let mut retention = RetentionGuard::default();
     let result = (|| -> Result<(), ReplayFeedError> {
         loop {
             counter!(REPLAY_HEARTBEAT).increment(1);
@@ -883,6 +931,21 @@ fn run(
                 tip.load(Ordering::Relaxed),
                 writer.root().id.slot,
             ));
+            // Sustained-wedge supervision: fail closed only when the budget
+            // sits at high water with no root advance and no charge release.
+            let retained = writer.driver().store.retained_bytes();
+            let high_water = retained_high_water(writer.driver().store.retained_limit());
+            if retention.observe(
+                retained >= high_water,
+                writer.root().id.slot,
+                retained,
+                Instant::now(),
+            ) {
+                return Err(confirmed_chain
+                    .frozen
+                    .capacity_error(&writer.driver().store, "retained_wedge")
+                    .into());
+            }
             maybe_log(&mut stats, &slots, writer.driver(), writer.oracle(), &tip);
             observer_forks.emit_metrics(writer.driver().store.retained_bytes());
             emit_confirmed_chain_metrics(&confirmed_chain, writer.driver());
@@ -1386,7 +1449,7 @@ pub(crate) fn apply_cluster_roots(
     Ok(())
 }
 
-fn retire_rooted_execution(
+pub(crate) fn retire_rooted_execution(
     driver: &ReplayDriver,
     forks: &mut crate::observer::ObserverForks,
     frozen: &mut crate::frozen_banks::FrozenBanks,
@@ -1621,6 +1684,7 @@ fn note_frozen_and_sync(
 /// application retires entries), plus the unsealed RAM-layer window.
 fn emit_confirmed_chain_metrics(chain: &crate::confirmed::ConfirmedChain, driver: &ReplayDriver) {
     gauge!(crate::metrics::RETAINED_BYTES).set(driver.store.retained_bytes() as f64);
+    gauge!(crate::metrics::RETAINED_LIMIT).set(driver.store.retained_limit() as f64);
     gauge!(crate::metrics::GOSSIP_RETAINED_ENTRIES).set(chain.frozen.gossip_len() as f64);
     let evidence = chain.frozen.evidence.stats();
     counter!("bm_replay_identity_computed_total").absolute(evidence.computed);
@@ -2079,11 +2143,17 @@ pub(crate) fn run_speculative_step(
 ) -> Result<Option<SlotOutcome>, ReplayFeedError> {
     use crate::metrics::{SPECULATIVE_EXECUTED, SPECULATIVE_FAILED, SPECULATIVE_SKIPPED};
     driver.store.check_flush_worker()?;
-    if driver.store.retained_bytes() >= crate::overlay::MAX_RETAINED_BYTES - (1 << 20) {
-        return Err(confirmed_chain
-            .frozen
-            .capacity_error(&driver.store, "retained_bytes")
-            .into());
+    if driver.store.retained_bytes() >= retained_high_water(driver.store.retained_limit()) {
+        // Post-cutover high-water deferral: retained execution is required and
+        // root application drains this budget, so approaching the cap defers
+        // selection while `apply_cluster_roots`/retirement release charges;
+        // the feed's retention guard fails closed only on a sustained wedge.
+        counter!(SPECULATIVE_SKIPPED).increment(1);
+        tracing::debug!(
+            retained = driver.store.retained_bytes(),
+            "retained selection deferred at high water; roots draining"
+        );
+        return Ok(None);
     }
     if confirmed_chain.frozen.admission_full() {
         return Err(confirmed_chain
@@ -2120,12 +2190,9 @@ pub(crate) fn run_speculative_step(
         Ok(None) => return Ok(None),
         Err(ReplayFeedError::Overlay(error @ OverlayError::RetentionExceeded { .. })) => {
             driver.store.check_flush_worker()?;
-            if driver.store.retained_bytes() >= crate::overlay::MAX_RETAINED_BYTES * 3 / 4 {
-                return Err(confirmed_chain
-                    .frozen
-                    .capacity_error(&driver.store, "retained_admission")
-                    .into());
-            }
+            // Selection refusal under pressure is recoverable deferral: evict
+            // optional work and let root application drain the budget. The
+            // feed's retention guard owns the sustained-wedge fatal.
             observer_forks.evict_for_capacity();
             counter!(SPECULATIVE_SKIPPED).increment(1);
             tracing::debug!(%error, "optional retained admission deferred by capacity");
@@ -2318,15 +2385,11 @@ pub(crate) fn run_speculative_step(
         }
         Err(ReplayFeedError::Overlay(error @ OverlayError::RetentionExceeded { .. })) => {
             // The scoped driver has fully restored canonical state and discarded
-            // partial scratch. Do not falsely kill a valid block for pressure.
+            // partial scratch. Do not falsely kill a valid block for pressure:
+            // evict optional work and defer while roots drain; the feed's
+            // retention guard owns the sustained-wedge fatal.
             drop(parent);
             driver.store.check_flush_worker()?;
-            if driver.store.retained_bytes() >= crate::overlay::MAX_RETAINED_BYTES * 3 / 4 {
-                return Err(confirmed_chain
-                    .frozen
-                    .capacity_error(&driver.store, "retained_execution")
-                    .into());
-            }
             observer_forks.evict_for_capacity();
             counter!(SPECULATIVE_SKIPPED).increment(1);
             tracing::debug!(slot, %root, %error, "optional retained execution deferred by capacity");
@@ -3724,6 +3787,37 @@ mod tests {
 
     use std::collections::HashMap;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn retention_guard_fails_closed_only_on_sustained_wedge() {
+        let t0 = Instant::now();
+        let mut guard = RetentionGuard::default();
+        // Below high water never arms the clock.
+        assert!(!guard.observe(false, 100, 5000, t0));
+        assert!(!guard.observe(true, 100, 5000, t0 + Duration::from_secs(10)));
+        // Root progress resets the wedge clock even at high water.
+        assert!(!guard.observe(true, 101, 5000, t0 + Duration::from_secs(100)));
+        assert!(!guard.observe(true, 101, 5000, t0 + Duration::from_secs(200)));
+        // Byte release resets it too.
+        assert!(!guard.observe(true, 101, 4999, t0 + Duration::from_secs(250)));
+        assert!(!guard.observe(true, 101, 4999, t0 + Duration::from_secs(300)));
+        // Static root and bytes at high water past the timeout is the wedge.
+        assert!(guard.observe(
+            true,
+            101,
+            4999,
+            t0 + Duration::from_secs(300) + RETAINED_WEDGE_TIMEOUT
+        ));
+        // Dropping below high water clears the wedge arm.
+        assert!(!guard.observe(false, 101, 4999, t0 + Duration::from_secs(600)));
+        assert!(!guard.observe(true, 101, 4999, t0 + Duration::from_secs(700)));
+    }
+
+    #[test]
+    fn retained_high_water_tracks_the_live_budget_limit() {
+        assert_eq!(retained_high_water(8 << 30), (8 << 30) * 15 / 16);
+        assert_eq!(retained_high_water(64 << 20), 60 << 20);
+    }
 
     use bm_store::{AccountWrite, AccountsStore};
     use solana_account::{AccountSharedData, ReadableAccount};
@@ -6495,10 +6589,16 @@ mod tests {
                 .unwrap();
             let candidates = BTreeMap::from([(3, 2), (4, 2)]);
             let metrics = bm_metrics::Collector::default();
-            assert!(matches!(
-                ::metrics::with_local_recorder(&metrics, || step(&candidates, &mut forks)),
-                Err(ReplayFeedError::FrozenCapacity(_))
-            ));
+            // A full budget defers selection at high water instead of the
+            // pre-cutover typed fatal: retained execution is the only engine
+            // and root application drains the budget (sustained-wedge fatal
+            // belongs to the feed's retention guard).
+            assert!(
+                ::metrics::with_local_recorder(&metrics, || step(&candidates, &mut forks))
+                    .unwrap()
+                    .is_none(),
+                "high-water pressure defers retained work, not a fatal"
+            );
             assert_retained_checkpoint_unchanged(&driver, &before);
             assert!(forks.frozen_hashes_at(4).is_empty());
             assert_eq!(
@@ -6511,9 +6611,15 @@ mod tests {
                     .render()
                     .contains("bm_replay_speculative_failed_total")
             );
+            assert!(
+                metrics
+                    .render()
+                    .contains("bm_replay_speculative_skipped_total"),
+                "high-water deferral counts a skip"
+            );
             drop(exhausted);
-            // Unit-level restoration check only. Production propagates the typed
-            // failure terminally; an external reservation release is not recovery proof.
+            // Unit-level restoration check only. Production defers at high
+            // water; an external reservation release is not drain proof.
             for _ in 0..4 {
                 step(&candidates, &mut forks).unwrap();
                 if !forks.frozen_hashes_at(4).is_empty() {
@@ -8244,7 +8350,9 @@ mod tests {
                 crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes(),
             )
             .unwrap();
-        assert!(matches!(
+        // A full budget defers selection at high water (pre-cutover typed
+        // fatal removed); the sustained-wedge fatal belongs to the feed loop.
+        assert!(
             run_speculative_step(
                 &slots,
                 &window,
@@ -8258,10 +8366,12 @@ mod tests {
                 &commitment,
                 &bridge,
                 &mut confirmed
-            ),
-            Err(ReplayFeedError::FrozenCapacity(_))
-        ));
-        assert_eq!(forks.dead_len(), 0, "budget failure is not a dead bank");
+            )
+            .unwrap()
+            .is_none(),
+            "high-water pressure defers retained work, not a fatal"
+        );
+        assert_eq!(forks.dead_len(), 0, "budget pressure is not a dead bank");
         assert_retained_checkpoint_unchanged(&driver, &before);
         drop(exhausted);
         for _ in 0..16 {
