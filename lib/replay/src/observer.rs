@@ -715,14 +715,21 @@ impl ObserverForks {
                     .find(|candidate| candidate.root == prior.metadata.version_tag)
             });
             if let Some(existing) = existing {
-                assert_eq!(
-                    existing.metadata,
-                    Some(prior.metadata),
-                    "canonical identity conflicts with retained metadata"
-                );
                 if existing.status == BankStatus::Pending {
+                    // A late completion may have no surviving payload to peek.
+                    // The canonical freeze supplies validated metadata; this
+                    // path checks its parent and any existing metadata first.
                     self.mark_frozen(prior);
                 } else {
+                    assert_eq!(
+                        existing.parent, prior.metadata.parent_slot,
+                        "retained parent changed"
+                    );
+                    assert_eq!(
+                        existing.metadata,
+                        Some(prior.metadata),
+                        "canonical identity conflicts with retained metadata"
+                    );
                     assert_eq!(
                         existing.status,
                         BankStatus::Frozen(prior.hash),
@@ -742,10 +749,12 @@ impl ObserverForks {
         {
             let candidate = &versions[index];
             assert_eq!(
-                candidate.metadata,
-                Some(bank.metadata),
-                "canonical metadata changed"
+                candidate.parent, bank.metadata.parent_slot,
+                "canonical parent conflicts with retained candidate"
             );
+            if let Some(metadata) = candidate.metadata {
+                assert_eq!(metadata, bank.metadata, "canonical metadata changed");
+            }
             assert!(
                 candidate.status == BankStatus::Pending
                     || candidate.status == BankStatus::Frozen(bank.hash),

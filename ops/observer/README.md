@@ -143,3 +143,42 @@ python3 -B -m unittest discover -s ops/observer -p test_preserve_inputs.py -v
 No old `.agave` data is selected for reuse. Necessary cleanup requires exact
 classification and evidence preservation even under this task's operator
 authority. Do not interrupt tmux pipelines or blindly escalate a failed stop.
+
+## Local-Full Leg 2
+
+The original reference entered snapshot restore before rotation was eligible.
+These helpers are **staged, not executed**; do not use the earlier preparation
+plan to interrupt healthy bootstrap. The report owns the keep-healthy decision
+and actual input pair.
+
+The operator selected a one-shot fresh local-full bootstrap to end the obsolete
+incremental/full-reselection cycle. `prepare-local-full.py` accepts **only** the
+completed, retained full at slot 444955709 and its existing SHA-256 manifest.
+It rehashes the archive before creating `local-full-leg-2`, hard-links it into
+that leg's otherwise-empty snapshot directory, and copies the original manifest
+without changing it. Missing/mismatched inputs or an existing leg refuse; there
+is no automatic selection of the older full. Run the potentially lengthy hash
+in a retained tmux pane, not a waiting SSH command.
+
+`run-local-full-sahil.sh --check-profile` only checks CLI parsing with the exact
+built binary. Normal invocation refuses a running validator, absent old-leg exit
+marker, changed input metadata, extra snapshot files or populated runtime paths.
+It uses `--no-snapshot-fetch --no-incremental-snapshots` and
+`--use-snapshot-archives-at-startup always`, with the original minimal index,
+caches, no-voting profile and unchanged journal binary. `bank_forks_utils` accepts
+an absent incremental; the single supplied full is the only local candidate.
+
+Neither helper stops a process, waits for downloads, nor retries a leg. Before
+rotating, independently recheck the old PID/executable/start and actual admin
+phase. An old leg already unpacking/indexing/replaying blocks this change and
+requires reevaluating whether to keep it. The current action decision prefers
+admin exit (including its hard-exit semantics); only if admin is unavailable does
+it authorize one directly targeted SIGTERM as an intentional interrupted
+bootstrap. No pipeline signal or escalation is allowed. Preserve/classify the old
+leg; do not treat exit zero as clean completion.
+
+All new outputs are beneath `local-full-leg-2`. The old sampler and input watcher
+remain fixed to the original root and do not monitor or modify the new paths.
+The new process gets a fresh journal run ID; capture remains incomplete, not S6.
+Five preparation regressions run with `python3 -B -m unittest discover -s
+ops/observer -p test_local_full.py -v`.

@@ -9596,6 +9596,308 @@ mod tests {
     }
 
     #[test]
+    fn canonical_advancement_preserves_pending_metadata_and_retained_descendants() {
+        use solana_keypair::Keypair;
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        for late_prior in [true, false] {
+            let (driver, cache, worker, dir) = stake_cache_test_driver();
+            let window = bm_shred::ShredWindow::open(
+                dir.join("pending-metadata"),
+                bm_shred::WindowConfig {
+                    ram_slots: 64,
+                    ram_bytes: 1 << 20,
+                },
+                1,
+            )
+            .unwrap();
+            let mut forks = crate::observer::ObserverForks::new();
+            let canonical = |slot, forks: &mut crate::observer::ObserverForks, pending| {
+                let parent = driver.current_bank_id();
+                let entries = solana_entry::entry::create_ticks(
+                    slot - parent.slot,
+                    1,
+                    driver.last_blockhash().unwrap(),
+                );
+                let (data, _) = Shredder::new(slot, parent.slot, 0, 0)
+                    .unwrap()
+                    .entries_to_merkle_shreds_for_tests(
+                        &Keypair::new_from_array([91; 32]),
+                        &entries,
+                        true,
+                        parent.block_id,
+                        0,
+                        0,
+                        &ReedSolomonCache::default(),
+                        &mut ProcessShredsStats::default(),
+                    );
+                let tag = data[0].merkle_root().unwrap();
+                if pending {
+                    forks
+                        .note_completion(slot, parent.slot, tag, &driver.store)
+                        .unwrap();
+                    assert!(window.peek_slot_version(slot, tag).unwrap().is_none());
+                }
+                for shred in data {
+                    window.insert_payload(shred.payload()).unwrap();
+                }
+                let (metadata, expected) = window.peek_slot_version(slot, tag).unwrap().unwrap();
+                let (taken_parent, entries) = window.take_slot(slot).unwrap().unwrap();
+                assert_eq!(taken_parent, metadata.parent_slot);
+                assert_eq!(entries, expected);
+                driver.begin_bank(metadata).unwrap();
+                let mut harness = crate::feed::ReplayHarness::new(&driver, 1).unwrap();
+                let hash = harness
+                    .replay(slot, taken_parent, entries, &driver)
+                    .unwrap()
+                    .computed_hash;
+                driver.promote_scratch(slot).unwrap();
+                driver.set_slot(slot);
+                driver.note_canonical_block(metadata, hash);
+                driver.retained_canonical_parent().unwrap().unwrap()
+            };
+            let a = canonical(2, &mut forks, false);
+            forks.advance_canonical(a.clone(), &driver.store).unwrap();
+            if late_prior {
+                // Production Complete(stale-but-unrooted) admission after the
+                // canonical take: the payload is gone, so no peek hydrates it.
+                forks
+                    .note_completion(2, 1, a.metadata.version_tag, &driver.store)
+                    .unwrap();
+                assert!(
+                    window
+                        .peek_slot_version(2, a.metadata.version_tag)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    forks.next_pending(&mut 1),
+                    Some((2, a.metadata.version_tag, None))
+                );
+            }
+            let sibling_tag = Hash::new_unique();
+            forks
+                .note_completion(3, 2, sibling_tag, &driver.store)
+                .unwrap();
+            let descendant = |parent: &RetainedExecution, slot| {
+                let metadata = CompletedSlotVersion {
+                    slot,
+                    parent_slot: parent.metadata.slot,
+                    parent_block_id: parent.metadata.block_id,
+                    block_id: Hash::new_unique(),
+                    version_tag: Hash::new_unique(),
+                };
+                let entries = solana_entry::entry::create_ticks(
+                    slot - metadata.parent_slot,
+                    1,
+                    *parent.state.recent_blockhashes.front().unwrap(),
+                );
+                let mut harness = crate::feed::ReplayHarness::new(&driver, 1).unwrap();
+                driver
+                    .with_frozen_parent(parent, metadata, || -> Result<(), OverlayError> {
+                        harness
+                            .replay(slot, metadata.parent_slot, entries, &driver)
+                            .unwrap();
+                        Ok(())
+                    })
+                    .unwrap()
+                    .unwrap()
+                    .bank
+                    .unwrap()
+            };
+            let c = descendant(&a, 4);
+            forks.admit_validated(c.metadata, &driver.store).unwrap();
+            forks.mark_frozen(c.clone());
+            let d = descendant(&c, 6);
+            forks.admit_validated(d.metadata, &driver.store).unwrap();
+            forks.mark_frozen(d.clone());
+            let b = canonical(3, &mut forks, !late_prior);
+            forks.advance_canonical(b.clone(), &driver.store).unwrap();
+            assert_eq!(
+                forks.frozen_hashes_at(2),
+                vec![(a.metadata.version_tag, a.hash)]
+            );
+            assert!(Arc::ptr_eq(
+                &forks.exact_parent(&c.metadata).unwrap().unwrap(),
+                &a
+            ));
+            assert!(Arc::ptr_eq(
+                &forks.exact_parent(&d.metadata).unwrap().unwrap(),
+                &c
+            ));
+            assert!(
+                forks.known_candidate(3, sibling_tag),
+                "different version must survive canonical cleanup"
+            );
+            assert!(
+                !forks.known_candidate(3, b.metadata.version_tag),
+                "canonical identity must not remain duplicated"
+            );
+            assert_eq!(forks.bank_count(), 5); // A, C, D, pending sibling, canonical B.
+            // Repeat the missed late peek on the next canonical parent.
+            forks
+                .note_completion(3, 2, b.metadata.version_tag, &driver.store)
+                .unwrap();
+            let e = canonical(5, &mut forks, true);
+            forks.advance_canonical(e.clone(), &driver.store).unwrap();
+            let next = CompletedSlotVersion {
+                slot: 7,
+                parent_slot: 6,
+                parent_block_id: d.metadata.block_id,
+                block_id: Hash::new_unique(),
+                version_tag: Hash::new_unique(),
+            };
+            assert!(Arc::ptr_eq(
+                &forks.exact_parent(&next).unwrap().unwrap(),
+                &d
+            ));
+            let continued = descendant(&forks.exact_parent(&next).unwrap().unwrap(), 7);
+            assert_eq!(continued.metadata.parent_block_id, d.metadata.block_id);
+            assert_eq!(
+                driver.current_slot(),
+                5,
+                "retained continuation must restore the canonical workspace"
+            );
+            drop(continued);
+            assert_eq!(
+                forks.frozen_hashes_at(3),
+                vec![(b.metadata.version_tag, b.hash)]
+            );
+            assert_eq!(forks.bank_count(), 6);
+            assert_eq!(forks.pending_children_of(2), vec![(3, sibling_tag)]);
+            let c_weak = Arc::downgrade(&c);
+            let d_weak = Arc::downgrade(&d);
+            let d_accounts = Arc::downgrade(&d.accounts);
+            drop(c);
+            drop(d);
+            assert!(c_weak.upgrade().is_some() && d_weak.upgrade().is_some());
+            if late_prior {
+                forks.set_protected_tips(vec![6, 3, 5]);
+                for offset in 0..crate::observer::MAX_OBSERVER_BANKS + 8 {
+                    forks
+                        .note_completion(100 + offset as Slot, 1, Hash::new_unique(), &driver.store)
+                        .unwrap();
+                }
+                assert_eq!(forks.bank_count(), crate::observer::MAX_OBSERVER_BANKS);
+                assert!(forks.dead_len() <= crate::observer::MAX_OBSERVER_BANKS);
+                assert!(forks.evictions() > 0);
+                assert!(Arc::ptr_eq(
+                    &forks.exact_parent(&next).unwrap().unwrap(),
+                    &d_weak.upgrade().unwrap()
+                ));
+                assert!(forks.known_candidate(3, sibling_tag));
+            }
+            drop(forks);
+            assert!(c_weak.upgrade().is_none() && d_weak.upgrade().is_none());
+            assert!(
+                d_accounts.upgrade().is_none(),
+                "registry teardown must release retained ancestry handles"
+            );
+            drop(a);
+            drop(b);
+            drop(e);
+            drop(window);
+            drop(driver);
+            drop(cache);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn canonical_advancement_still_rejects_real_metadata_parent_and_hash_conflicts() {
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let mut banks = Vec::new();
+        let mut wrong_hashes = Vec::new();
+        for slot in [2, 3] {
+            driver.prepare_slot(slot, slot - 1).unwrap();
+            let hash = driver
+                .finalize_slot(slot, slot - 1, Hash::new_unique(), &pool)
+                .unwrap();
+            driver.promote_scratch(slot).unwrap();
+            driver.set_slot(slot);
+            let metadata = driver.completed_metadata();
+            driver.note_canonical_block(metadata, hash);
+            banks.push(driver.retained_canonical_parent().unwrap().unwrap());
+            // Inject a contradictory frozen hash into the registry, without
+            // mutating the driver's real executed bank or its account store.
+            let mut bank = driver.pin_current_bank().unwrap();
+            Arc::get_mut(&mut bank).unwrap().hash = Hash::new_unique();
+            wrong_hashes.push(Arc::new(RetainedExecution { metadata, bank }));
+        }
+        for target in 0..2 {
+            for conflict in 0..6 {
+                let mut forks = crate::observer::ObserverForks::new();
+                forks.set_canonical(banks[0].clone());
+                let metadata = banks[target].metadata;
+                let mut changed = metadata;
+                match conflict {
+                    0 => forks
+                        .note_completion(
+                            metadata.slot,
+                            metadata.parent_slot - 1,
+                            metadata.version_tag,
+                            &driver.store,
+                        )
+                        .unwrap(),
+                    1..=3 => {
+                        match conflict {
+                            1 => changed.block_id = Hash::new_unique(),
+                            2 => changed.parent_block_id = Hash::new_unique(),
+                            3 => changed.parent_slot -= 1,
+                            _ => unreachable!(),
+                        }
+                        assert!(forks.admit_validated(changed, &driver.store).unwrap());
+                    }
+                    4 => {
+                        assert!(forks.admit_validated(metadata, &driver.store).unwrap());
+                        assert!(forks.mark_frozen(wrong_hashes[target].clone()));
+                    }
+                    5 => forks
+                        .note_completion(
+                            metadata.slot,
+                            metadata.parent_slot,
+                            metadata.version_tag,
+                            &driver.store,
+                        )
+                        .unwrap(),
+                    _ => unreachable!(),
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if conflict == 5 {
+                        forks
+                            .note_completion(
+                                metadata.slot,
+                                metadata.parent_slot - 1,
+                                metadata.version_tag,
+                                &driver.store,
+                            )
+                            .unwrap();
+                    } else {
+                        forks
+                            .advance_canonical(banks[1].clone(), &driver.store)
+                            .unwrap();
+                    }
+                }));
+                assert!(
+                    result.is_err(),
+                    "accepted conflict {conflict} for prior/new bank {target}"
+                );
+                assert!(Arc::ptr_eq(forks.canonical.as_ref().unwrap(), &banks[0]));
+            }
+        }
+        drop(wrong_hashes);
+        drop(banks);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn retained_competing_epoch_contexts_rewards_and_environments_are_isolated() {
         let (mut driver, cache, worker, dir) = stake_cache_test_driver();
         let pool = rayon::ThreadPoolBuilder::new()

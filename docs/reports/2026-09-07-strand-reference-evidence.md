@@ -1,0 +1,278 @@
+# STRAND Reference Evidence
+
+## Result and Provenance
+
+Date: 2026-09-07. **The recovered ALT history is create/extend 20, then extend
+six: 26 addresses, not the previously reported 27.** More importantly, the
+preserved A1 log explicitly records the exact six-address extension as
+**executed with failure**, `InsufficientFundsForRent { account_index: 0 }`.
+It is neither an unobserved transaction nor a demonstrated successful extension
+whose write was subsequently stranded.
+
+Evidence has two distinct producers:
+
+- **Primary's RPC collection:** the primary assistant supplied results from actual credential-authorized requests: three HTTP requests carrying four JSON-RPC calls, one `getSignaturesForAddress` and three `getTransaction` calls. History returned exactly three records; all three transactions had `meta.err == null` at finalized commitment. The normalized facts below came through the primary's handoff, not a raw-response file independently inspected by this agent. HTTP statuses, exact collection times, and raw-response hashes were not supplied.
+- **This agent's A1 inspection:** bounded, read-only metadata and saved-text reads on 2026-09-07, `07:16:34Z` through `07:19:24Z`. The old log and fatal artifact were located and selected excerpts inspected directly. No bm process, checkout, active/new run root, database, account index, or slab was opened or changed. No remote writes, signals, stores reopened, or rotation operations occurred.
+
+This agent made no external RPC request and received no endpoint or credential.
+The initial presence-only check found `BM_EVIDENCE_RPC_URL` and `SOLANA_RPC_URL`
+absent/empty; **that is no longer an evidence blocker**, because primary performed
+the collection. No credential search or handoff is requested.
+
+Initial local source inspection was at
+`83f1c937a8e0b44047ea86722bdcd8df51ad4f54`, with a clean workspace. Follow-up
+local HEAD was `f3240d72628d0cc9b167e5dea3ddbe111925a693`; concurrent agents'
+changes were left alone. This uncommitted report is this agent's only repository
+change. No product, dependency, `STATUS.md`, or `CHANGELOG.md` edit or commit was
+made. Primary separately corrected `STATUS.md`.
+
+## Primary RPC Evidence
+
+Target table: `y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N`.
+Reported authority and payer: `3Kwunm5Sv6Ha6aQocy2qT2ve3M2Kqd4dAF1FcrNLY9mi`.
+The history request used the target table and `limit: 100`; no pagination was
+needed for the three returned records. Bodies were inspected by primary as
+`jsonParsed` transaction evidence. The record below is ordered by slot, not by
+the newest-first history response.
+
+| Slot | Transaction | Public Signature |
+|---|---|---|
+| `444595924` | Create table and extend with 20 addresses | `5aNmt63nqPjkKCiF6PrnBFUFYNnJEva4BqNaefpWXK2cAevNdydmeB6pSUUyeqbNTAvbCBFVEXEeKtLDLQTzRRyh` |
+| `444595926` | Extend with six addresses | `3cG7AtoHFMoiPNCEXbDd18naZY4Ef6WTdRS4PwT77dUyohxv1Sk4j9ky9mgB7RJZXtzC4kgrevhzj8DX3PAmN9fe` |
+| `444595992` | Deactivate table | `4UJfk3TxaJstRrdt12yVnHrFiWqwqXaG68ERvikZawvv9Ka6vdBKvmYmZbaRZjxXBriEh5MHoF7cF1m3PsVG1WzX` |
+
+All three results were reported finalized with non-null transaction metadata and
+`meta.err == null`.
+
+| Detail | Create + Extend 20 | Extend Six | Deactivate |
+|---|---|---|---|
+| Slot | `444595924` | `444595926` | `444595992` |
+| Primary-reported transaction index | `625` | `468` | `815` |
+| Table lamports before | `0` | `5,218,392` | `6,434,328` |
+| Table lamports after | `5,218,392` | `6,434,328` | `6,434,328` |
+| Fee, lamports | `5,000` | `5,000` | `5,000` |
+| Additional supplied details | `recentSlot=444595921`, `bumpSeed=255`, initial allocation/rent for 56 bytes, then 20 addresses | System transfer `1,215,936` lamports; compute units `7,542` | No table-balance change |
+
+The transaction indexes are retained as primary-reported values; their raw
+source was not supplied here. They must not be equated with bm's batch-local
+`tx_index=0` in the execution log. The initial 56-byte allocation is not the
+post-extension table size. The original 20 address values were not supplied in
+the handoff and are not invented here.
+
+The extension's `newAddresses`, in exact supplied order:
+
+```json
+[
+  "5o9W6rQQu59wFMEagsTX2TTcDQnsfb2GcTxArEmoTy3r",
+  "Dz9mQ9NzkBcCsuGPFJ3r1bS4wgqKMHBPiVuniW8Mbonk",
+  "2qFhPKggN9MNeRZvcXuqmBLVdFRUSbdNgtcHD5qverrw",
+  "8Mic7nTTaURHNz7iotEtoECLSbTz6pjAdTe3QiaixgZk",
+  "ChVzxWRmrTeSgwd3Ui3UumcN8KX7VK3WaD4KGeSKpypj",
+  "H5p7SA8rsJGDyoww3k72Y5NwWbteisNv6JaE3HpYAcP"
+]
+```
+
+Derived from the reported lifecycle, these append at zero-based indexes
+`20` through `25`. The table-balance difference is exactly
+`6,434,328 - 5,218,392 = 1,215,936`, matching the reported transfer.
+The successful extension precedes the failing consumer by 38 slots, and the
+deactivation follows the consumer by 28 slots. Neither same-slot extension
+warmup nor that later deactivation explains this consumer's missing indexes.
+
+These are transaction-history and balance facts, **not historical RPC account
+images**. No RPC blockhash or transaction `recentBlockhash` is used as a bank
+hash. The earlier 27-address claim is unsupported by this recovered history.
+
+## A1 Discovery and Bounds
+
+The operator specifically authorized coexistence with another agent's A1
+rotation for saved logs/artifact evidence only. Host procedure and both active
+machine summaries were read first. Every SSH tool call had a 45-second ceiling,
+10-second connection timeout, and a remote `timeout 35s` around read operations.
+
+Discovery was metadata-only before content reads:
+
+- Exact roots checked: `/home/bm/.blockmachine`, its `ledger`, `extracted`, and `logs` children, `/home/bm/fatal-evidence`, and `/home/bm/prototype/logs`. The standalone `extracted`, `fatal-evidence`, and checkout `logs` paths were absent.
+- `/home/bm/.blockmachine` was searched only at depth one for names containing `fatal` or `evidence`; no matching child was returned.
+- The historical default `ledger` was searched to maximum depth three for `extracted`, `fatal-evidence*`, and the target filename. Directories named `db`, `accounts`, `index`, `slabs`, and `snapshots` were pruned, and symlinks were not followed. Several other historical artifact names were listed but their contents were not read.
+- The default `logs` directory was listed only at depth one for `bm-20260905*.log`. No home-wide scan, whole-log grep, other-host access, or active-run inspection occurred.
+
+September 5 log candidates, with byte sizes and UTC modification times:
+
+| Log Basename | Bytes | Modification Time, UTC |
+|---|---|---|
+| `bm-20260905T003955Z.log` | `766244` | `2026-09-05T01:04:04.064561757Z` |
+| `bm-20260905T011227Z.log` | `3376903` | `2026-09-05T01:21:56.040172661Z` |
+| `bm-20260905T012158Z.log` | `1069029537` | `2026-09-05T04:39:27.207949275Z` |
+| `bm-20260905T111425Z.log` | `2746785138` | `2026-09-05T19:11:36.264459868Z` |
+| `bm-20260905T213047Z.log` | `1311829499` | `2026-09-06T02:46:41.748960883Z` |
+
+Only `bm-20260905T111425Z.log` was content-read. Its modification time aligns
+with the target fatal artifact. The final 4,194,304 bytes contained the exact
+creation, extension failure, consumer failure, and artifact-publication records.
+Initial output selection was capped at 35 matches, then narrowed to the exact
+signature/table/payer/fatal identifiers with a 30-match cap; output lines were
+capped at 3,500 bytes. A separate first-65,536-byte revision-marker probe found
+no exact binary revision. No full log was scanned or hashed.
+
+| Selected Source | Size / Read Region | SHA-256 of Raw Region |
+|---|---|---|
+| `/home/bm/.blockmachine/logs/bm-20260905T111425Z.log` | Size `2746785138`; final `4194304` bytes, zero-based offsets `2742590834..2746785137` inclusive | `49065c02420fbda278ff4effda62ab6b1478386134cacbb0e5a5dd6920ee1030` |
+| `/home/bm/.blockmachine/ledger/extracted/fatal-evidence-slot-444595963.txt` | Size `240474001`; first `65536` bytes, offsets `0..65535` | `8398871e5673d62649df9338db8d87a20f7cd10ec43966cef28313b0acaa6144` |
+
+The artifact modification time was `2026-09-05T19:11:28.764007169Z`. Both source
+sizes and modification times were unchanged when rechecked at `07:19:24Z`.
+The hashes identify bounded regions, **not the full files**. Artifact reads
+selected only header/transaction/table probe metadata; its large account-index
+dump and encoded transaction body were not exported or decoded.
+
+## Direct BM Evidence
+
+The following excerpts remove terminal color escapes and omit unrelated fields;
+the outcome wording with a non-ASCII separator is normalized to ASCII. `L` names
+the line within the raw 4-MiB tail, not the full log. The tail starts mid-file,
+potentially mid-line. Timestamps and exact public signatures provide independent
+search anchors. The historical executable revision was not independently
+attested by this bounded inspection; current checkout identity is not substituted.
+
+### Creation Applied
+
+```text
+L14577 2026-09-05T19:11:10.004271Z INFO bm_replay::alt:
+  ALT-program transaction executed successfully
+  slot=444595924 tx_index=0
+  signature=5aNmt63nqPjkKCiF6PrnBFUFYNnJEva4BqNaefpWXK2cAevNdydmeB6pSUUyeqbNTAvbCBFVEXEeKtLDLQTzRRyh
+  table=y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N
+  address_count=20 deactivation_slot=18446744073709551615
+  last_extended_slot=444595924 last_extended_slot_start_index=0
+L14578 2026-09-05T19:11:10.004326Z TRACE scratch stage_write
+  pubkey=y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N lamports=5218392
+L14598 2026-09-05T19:11:10.060731Z TRACE stage_commit
+  slot=444595924 pubkey=y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N
+  action="WRITE" lamports=5218392
+```
+
+### Extension Executed With Failure
+
+```text
+L14681 2026-09-05T19:11:10.508232Z TRACE svm load hit
+  pubkey=y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N slot=444595924
+L14682 2026-09-05T19:11:10.511149Z WARN bm_replay::alt:
+  ALT-program transaction executed with failure - table NOT updated
+  slot=444595926 tx_index=0
+  signature=3cG7AtoHFMoiPNCEXbDd18naZY4Ef6WTdRS4PwT77dUyohxv1Sk4j9ky9mgB7RJZXtzC4kgrevhzj8DX3PAmN9fe
+  error="Err(InsufficientFundsForRent { account_index: 0 })"
+  writable_static_keys=[3Kwunm5Sv6Ha6aQocy2qT2ve3M2Kqd4dAF1FcrNLY9mi, y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N]
+L14703 2026-09-05T19:11:10.600517Z INFO bm_replay::feed:
+  slot replayed slot=444595926 entries=980 transactions=935
+```
+
+This is an explicit executed-failure outcome, not an inference from a missing
+trace signature. It is not `AccountNotFound`, fees-only, or not-processed.
+The table was found for the execution attempt; the successful cluster extension
+was not successfully applied by bm.
+
+### Consumer and Fatal Artifact
+
+```text
+L18044 2026-09-05T19:11:22.377395Z WARN bm_replay::alt:
+  ALT address resolution failed slot=444595964 entry_index=Some(218)
+  lookup_table=y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N
+  location=Scratch account_slot=444595924 address_count=20
+  writable_indexes=[25, 22, 16, 17, 4, 20, 5, 23, 11, 14, 19]
+  readonly_indexes=[8, 13, 10, 15, 18, 3, 9, 7, 12, 24, 21, 2, 6]
+  deactivation_slot=18446744073709551615
+  last_extended_slot=444595924 last_extended_slot_start_index=0
+  error=InvalidLookupIndex
+L18045 2026-09-05T19:11:22.377437Z WARN bm_replay::feed:
+  transaction sanitation failed slot=444595964 entry_index=Some(218)
+  transaction_signature=Some(3P4GcWXH8GkdyJ6KniJDb9hvYTL6XbjNL9nmtTJZLVLRCxnNnSqKmwNmR8J3wPWBCysvnXyQZfbpWRV8EzVyzuYC)
+  error=InvalidAddressLookupTableIndex
+L18049 2026-09-05T19:11:29.017511Z ERROR bm_replay::driver:
+  fatal-evidence quarantine artifact written size_bytes=240474001
+```
+
+The consumer requests all six appended indexes, `20..25`, with maximum index
+`25`, not `26`. The direct artifact header independently agrees:
+
+```text
+bm-fatal-evidence v1
+bank_slot=444595927
+current_slot=444595963
+fatal_slot=444595964
+fatal_entry_index=218
+fatal_signature=3P4GcWXH8GkdyJ6KniJDb9hvYTL6XbjNL9nmtTJZLVLRCxnNnSqKmwNmR8J3wPWBCysvnXyQZfbpWRV8EzVyzuYC
+fatal_error=Transaction address table lookup uses an invalid index
+fatal_static_key_probe=3Kwunm5Sv6Ha6aQocy2qT2ve3M2Kqd4dAF1FcrNLY9mi hot=none pending=none cache=hit(slot=444595926) base=Delta(mod_slot=444595926,lamports=1401120)
+fatal_referenced_table=y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N
+fatal_referenced_table_state=y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N location=ReadCache slot=444595924 lamports=5218392 owner=AddressLookupTab1e1111111111111111111111111 len=696 decoded=Some(TableSummary { address_count: 20, deactivation_slot: 18446744073709551615, last_extended_slot: 444595924, last_extended_slot_start_index: 0 })
+fatal_referenced_table_scratch=y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N slot=444595924 lamports=5218392 owner=AddressLookupTab1e1111111111111111111111111 len=696
+```
+
+The artifact filename/current slot is `444595963`; the actual failing consumer
+slot is `444595964`. The table's 696 bytes equal `56 + 20 * 32`, consistent with
+its decoded count. The payer's `1,401,120` lamports are a **bm probe at fatal
+capture**, not the RPC payer balance or a directly observed pre-execution image
+at slot `444595926`.
+
+The consumer was historically reported successful on-chain in `STATUS.md`.
+Primary's newly supplied RPC results cover the three table mutations, not a new
+body for this now-identified consumer; its historical success was not separately
+revalidated here.
+
+## Interpretation and Missing Boundary
+
+The immediate chain is now evidenced:
+
+1. Cluster and bm successfully created/extended the table to 20 addresses at `444595924`; bm traced the table through scratch staging and `stage_commit`.
+2. Cluster successfully appended six at `444595926`; bm executed the exact same signature with a rent failure on account index 0 and did not apply the extension.
+3. At `444595964`, bm still resolved the creation-slot 20-address table and rejected a consumer using indexes `20..25`.
+
+**The next unresolved boundary is the extension payer's account/rent state,
+not promotion of a demonstrated successful 26-address table write.** Index 0
+identifies the fee payer, matching the authority/payer supplied by primary and
+the first writable static key logged by bm:
+`3Kwunm5Sv6Ha6aQocy2qT2ve3M2Kqd4dAF1FcrNLY9mi`.
+The underlying reason for the cluster-success/bm-rent-failure difference is not
+yet known: earlier account-view loss, different prior execution, or rent/feature
+state must be distinguished with actual inputs rather than guessed balances.
+
+The minimal next evidence is primary's already-fetched extension response's
+account-key-indexed payer `preBalances`/`postBalances`, payer instructions and
+complete execution status/logs, plus the corresponding creation response.
+No new credential is needed to inspect those existing responses. Then correlate
+actual funding/spending signatures with preserved bm payer-state evidence. The
+fatal probe alone does not reconstruct the exact payer prestate, data size,
+owner, rent-state inputs, or feature set during the failed execution. A historical
+binary/revision manifest would also strengthen source-to-run attribution.
+
+This does not establish a common cause with STRAND B. The separately recorded
+wallet ancestry at `444428522`, `444429792`, and `444429861` still lacks public
+wallet/source identities in the inspected local prose. The earlier STRAND A
+payer `FRnjTWYfotbGoMWDimK7xz2arzeSJtiUP1erwZigPCmH` is another identified case,
+not a substitute for either of those wallets. No other historical artifact was
+opened to expand this pass.
+
+## Source Checks and Limits
+
+Cargo pins and the matching local dependency checkout identify Agave
+`3e516432e5d4029c16ee88c59a9bda02e997cb5a`. The initial source checks below
+refer to local revision `83f1c937`, not an independently attested A1 executable:
+
+- `lib/replay/src/driver.rs:5055-5130` calls the ALT audit before the unprocessed early exit. The success branch and executed-failure branch are distinct; touched writable ALT accounts are summarized only on success. `tx_index` enumerates the supplied execution batch, not the full RPC block.
+- `lib/replay/src/alt.rs:254-348` defines the table metadata and explicit audit outcomes. Success summaries are execution diagnostics, not promotion/durability receipts. The top-level instruction trigger does not guarantee an audit for CPI-only ALT calls; absence alone would remain inconclusive.
+- `lib/replay/src/alt.rs:699-747` tests same-slot extension warmup; the recovered extension is well before this consumer.
+- Pinned `transaction-status/src/parse_address_lookup_table.rs:56-81` emits `extendLookupTable`, `lookupTableAccount`, ordered `newAddresses`, authority, and optional instruction payer. Instruction payer and transaction fee payer must not be conflated without actual account keys.
+- Pinned `svm/src/transaction_account_state_info.rs:105-124` checks account rent-state changes using transaction account indexes. `svm/src/rent_calculator.rs:36-70` returns `InsufficientFundsForRent { account_index }` for a rejected transition. An error label alone does not reveal the input balance/data/feature state or establish a missing payer.
+- `lib/replay/src/overlay.rs:444-469` implements a 256-entry birth-trace ring. Missing promotion traces, pure absence, or no tombstone do not prove pre-commit stranding. The [September 6 hardening report](2026-09-06-strand-oracle-local-hardening.md) qualifies the older session-10 narrative and does not attribute its reproduced cache race to this incident.
+
+The [September 4 findings](2026-09-04-alt-view-hole-findings.md) and
+[urgent blockers](../../STATUS.md#blockers-urgent) remain the related incident
+context. No earlier 1,629-write trace claim was recounted. Archive errors, null
+transaction responses, or incomplete history would be availability/coverage
+gaps, not proof that a transaction never executed; this pass instead found an
+explicit positive bm execution-failure record.
+
+No code tests or runtime gates were run for this evidence-only change. No full
+historical account images, independent bank-transition capture, funding ancestry,
+fresh/resume equivalence, common STRAND fix, or oracle/soak acceptance is claimed.

@@ -2,14 +2,17 @@
 
 ## Status
 
-In progress, last bounded identity/progress check **01:30:31 UTC**. The same
-source-instrumented validator is alive and the full archive download is **42.1%**
-complete. A separate
-bounded input preserver is running; no completed archives exist yet.
-**No surviving bootstrap, strict transition capture, shared
-A1 input window, parity pass, or S6/S7/S8 acceptance is claimed.** The producer
-is deliberately an incomplete resolver source journal, not a strict trace.
-Subsequent sections will record the terminal result or live handoff.
+In progress, last bounded resource/RPC sample **07:26:51 UTC**. The original
+validator **completed accounts-index construction and snapshot bootstrap without
+a new OOM**, passed its initial zero-stake/no-voting profile, and is replaying
+frozen banks with advancing roots and responsive localhost RPC. The latest
+reported catch-up deficit is **3,342 slots**, so tip readiness is not yet proved.
+The lifetime RSS high-water mark is **54.32 GiB** on this 62.80-GiB physical host;
+this proves survival of this particular bootstrap, not the sustained/worst-case
+memory envelope. Both selected archives remain retained with SHA-256 manifests.
+The original leg was kept; no stop, restart or local-full leg was needed.
+Its active producer remains an **incomplete resolver source journal**, not a
+strict trace. **No matched A1 window, strict parity or S6/S7/S8 pass is claimed.**
 
 ## Scope And Isolation
 
@@ -434,3 +437,412 @@ change would not reconfigure that already-running server. Even exit zero can
 therefore mean hard exit: preserve and classify that leg as interrupted unless
 joined/drained completion is independently proved; do not reuse it as acceptance
 state or escalate a timeout.
+
+## 04:43Z Download Reset Diagnosis
+
+The operator reported that the same PID had written about 152 GB while its
+current download showed only about 32 GB. The immediate bounded inspection
+confirmed the cause from the **3.84-MB validator log**, completed archive names,
+and the preservation manifest. No ledger contents were scanned, no full archive
+was rehashed or decompressed, and no endpoint override or additional download
+was initiated by the agent. Relevant log boundaries and archive/binary identity
+are preserved in `capture/bootstrap-reselection-20260907.txt`; resource evidence
+is in `capture/sample-20260907T044318.*.txt`.
+
+### Causal Sequence
+
+1. **03:39:16.528Z:** the original full archive at slot **444855671** completed
+   successfully from `191.44.100.13:8899`: **119,940,923,745 bytes** in
+   **12,601.193 seconds**, approximately 3h30m and 9.52 MB/s overall.
+2. **03:39:16.919Z-03:39:28.978Z:** the preselected incremental
+   `incremental-snapshot-444855671-444925295-7on3cQDumYo4UWpAk9gsHyat99YQ8JaXA8jrjjkur63z`
+   returned **404 for both `.tar.zst` and `.tar.lz4`**, on the original peer and
+   five alternatives. Agave excluded those peers. Each alternative explicitly
+   logged that the full archive already existed and skipped downloading it.
+3. **03:39:30.993Z:** after exhausting that candidate batch, discovery selected
+   new target **444964918**. The old full was outside the local-age policy.
+4. **03:39:39.239Z:** Agave began a **different** full archive, base **444955709**,
+   from `37.142.120.102:8899`, advertised length **119,944,097,780 bytes**:
+   `snapshot-444955709-31iMNNfYA4ZB5CUwz1xTvYxXnXZAjBtyE39Gasv2JDVr.tar.zst`.
+
+Thus the reported 152-GB process-write total is consistent with the completed
+119.94-GB first archive plus approximately 32 GB of the second. It is **not** a
+counter reset, a restarted process, or evidence that the first full failed.
+No slow-download-abort, snapshot CRC/checksum failure, or snapshot unpack attempt
+appeared in the relevant log scan; the earlier unpack messages were genesis only.
+The concrete failure is the selected incremental's unavailability after the
+multi-hour full transfer. Peer retention/expiry is consistent with this evidence,
+but the remote servers' reason for those 404s was not independently established.
+
+Pinned `validator/src/bootstrap.rs::download_snapshots` retains the selected
+full/incremental tuple while downloading the full, then requests that exact
+incremental. It does not refresh the incremental immediately after the long full
+transfer. `should_use_local_snapshot` compares the local highest archive slot
+with the selected target minus the default **2,500 slots**. The first full was
+69,624 slots behind its selected incremental; the second full is 9,209 slots
+behind its selected incremental. Neither full alone satisfies that automatic
+fallback test. This explains both reuse of the first full during same-tuple
+retries and the new full fetch after discovery selected a different tuple.
+
+### Retained Input
+
+The first full is preserved at:
+
+```text
+/home/aniket/observer/pre-latch-20260907/capture/inputs/snapshot-444855671-5xN4RoFm5Zr4WZNcjKBBidz1rmLWJbEZturhintLYFS3.tar.zst
+```
+
+Its adjacent `.json` manifest was published at **03:42:22.554Z** with SHA-256:
+`b22245ed42e3117069ec82058aa9e288cd4b816df3a9af2888904d3b56d42328`.
+The manifest length is **119,940,923,745 bytes**. Inspection found the retained
+and original completed paths on the same device/inode (**65028 / 4050339**),
+link count **2**, with size and mtime matching the manifest. The helper therefore
+did preserve the completed first input before normal retention can remove it.
+There is no completed incremental or incremental manifest.
+
+This full archive is available for primary-owned matched-input planning **without
+another network fetch of that full**. Byte hashing and successful HTTP completion
+are not decompression or snapshot-bank verification. Neither node has been shown
+here to restore this input, and no shared initial-bank or A1 acceptance claim is
+made. No archive was transferred to another host.
+
+### Current Decision And Readiness
+
+At **04:40:52Z**, PID **198241** still matched the original executable path and
+SHA-256 `4b8db0b5526ec19262303273544a849f742843a47784fa69507171eacd7eb0eb`.
+At **04:43:18Z**, it had been alive **4h35m20s**, RSS **454,336 KiB**. The latest
+download record (04:43:17Z) was **42,333,455,416 bytes, 35.3%**, of the second
+full. Available RAM was **65,617,240,064 bytes**, available disk
+**889,836,146,688 bytes**, current memory PSI zero, host `oom_kill` still **6**,
+and user-slice OOM counters still zero. Historical direct-reclaim counters did
+advance since 01:25Z; this is not a claim of zero pressure over the whole gap.
+RPC 8899/8900 remained absent. The watcher remained alive as PID **205091** in
+`observer-inputs-20260907`; no duplicate watcher or sampler was installed.
+
+**Decision:** leave this already-progressing second full transfer intact for now,
+preserve it on completion, and do not blame or override a peer merely because
+the old incremental was absent across six peers. At its overall mean of about
+11.1 MB/s, roughly 77.6 GB remained, approximately another 1h57m or **06:40Z**;
+recent six-second rates varied about 2.4-24.4 MB/s, so this is conditional, not a
+finish promise. Incremental acquisition, extraction, index build and catch-up
+are excluded from that estimate. The same stale-incremental failure can recur.
+
+A further 404-driven full reselection is **not** to be counted as healthy
+bootstrap or accepted as an indefinite strategy. The supported way to bypass
+that chooser loop, without changing source, is a deliberate new leg on fresh
+runtime paths with an explicitly selected retained full (and matching incremental
+only if actually available) and **`--no-snapshot-fetch`**. The pin's CLI and
+bootstrap source support local-snapshot startup with that flag. It requires a
+stop/relaunch; there is no hot change made to the current selected download.
+The fresher second full would reduce catch-up versus the retained first full.
+This alternative was source-checked, **not executed or automatically scheduled**.
+The existing input watcher only preserves files; it cannot prevent Agave retries.
+
+No stop, signal, state reuse, cleanup, source/executable change, build, or other
+host operation occurred. Any deliberate rotation still uses the exact supported
+admin request recorded above and must account for its server-side default
+five-second hard-exit fallback; exit zero alone does not prove joined completion.
+Preserve/classify the interrupted leg and use fresh paths, never reopen it as
+acceptance state.
+
+**Bootstrap is not ready:** one full is byte-hashed and retained, another is
+in flight, and the selected incremental/restore/profile/index/replay steps remain
+unproved. Strict source capture separately requires the operator's semantic
+decision about non-joint RPC reads and validated source visibility plus matched
+barriers. Journal tags and the strict parser remain unchanged; no S6 pass.
+
+## Local-Full Rotation Authorization And Preparation
+
+The primary relayed an explicit operator-authorized decision to end repeated
+obsolete-incremental/full reselection: once the second full completes and is
+preserved/verified, start the **same binary** in fresh
+`local-full-leg-2/{ledger,accounts,index,snapshots,tower,logs,capture}` with only
+that local full and no snapshot fetch. Do not interrupt a healthy in-flight
+second full merely to use the older one. If the old process is already unpacking,
+indexing or replaying, stop this change and reevaluate keeping that healthy leg.
+The authorized stop preference is callable admin exit with its hard-exit behavior;
+only if admin is unavailable is one direct SIGTERM to the exactly reverified
+Agave PID authorized as an **intentional interrupted bootstrap**, never a clean
+checkpoint. No pipeline signal, escalation, old-state reuse or rebuild.
+
+At **05:43:28Z**, the original PID/start/argv and `/proc/198241/exe` digest matched.
+The second full was **89,480,500,560 bytes, 74.6%**; only the older full and its
+manifest were retained. At **05:52:32Z**, it reached **96,315,852,384 bytes, 80.3%**,
+leaving **23,628,245,396 bytes**. Recent rates increased to about 16-19 MB/s,
+but completion still depends on network throughput. RSS was **454,452 KiB**,
+available RAM **65,589,297,152 bytes**, available disk **835,844,153,344 bytes**,
+memory PSI zero, host OOM count **6**, and user-slice OOM counts zero. RPC remained
+absent. `capture/sample-20260907T055232.*.txt` preserves this sample.
+
+The local admin socket exists and is owned by this exact Agave process. A bounded
+read-only JSON-RPC batch at approximately **05:49Z** returned:
+
+```json
+{"pid":198241,"startTime":{"secs_since_epoch":1788739678,"nanos_since_epoch":830502969},"startProgress":{"DownloadingSnapshot":{"rpc_addr":"37.142.120.102:8899","slot":444955709}}}
+```
+
+This positively establishes download-only state and admin availability at that
+sample, not permission to skip a fresh phase check immediately before a stop.
+The old bounded sampler PID 202939 was absent; archive watcher PID 205091 was
+still running. Both old helpers use fixed original-root paths, not the proposed
+leg-2 children. No duplicate monitor was installed.
+
+Pinned source was checked at `ledger/src/bank_forks_utils.rs::get_snapshots_to_load`
+and `try_load_bank_forks_from_snapshot`: the incremental is optional and `None`
+is passed to archive restoration when absent. `UseSnapshotArchivesAtStartup::Always`
+forces archive extraction, bypassing fastboot state. The fresh snapshot directory
+will contain exactly one full, eliminating accidental local incremental choice.
+The flags `--no-snapshot-fetch --no-incremental-snapshots` disable snapshot
+acquisition; ordinary default-gossip genesis discovery remains enabled.
+
+Two new helpers were written with `apply_patch`, validated and transferred into
+the original owned `capture` directory without changing any running script:
+
+- `prepare-local-full.py`, SHA-256
+  `40c690cac03acd51d6bd0a5769a768286827c12d80b84c7a3b8bb65f55c62a30`:
+  requires the exact completed 119,944,097,780-byte second full and its retained
+  manifest, rehashes bytes, then creates the fresh leg, hard-links the archive,
+  copies `source-manifest.json`, and records `selected-input.json`. Refuses an
+  existing leg, wrong digest, symlink, missing manifest or unexpected snapshot.
+- `run-local-full-sahil.sh`, SHA-256
+  `ebbf81c2123768dc1cea443575ca487eeefa09e7b90a11c7ba39787dfd60da31`:
+  preserves minimal index/caches/no-voting and uses the three local-archive flags
+  above. It refuses a live validator, missing original exit marker, changed input
+  or nonempty runtime paths, and writes only new-leg logs/markers/journal. It
+  never stops, retries or silently falls back to another input.
+
+Five local preparation regressions passed, including wrong-hash refusal before
+directory creation, absent manifest, existing state, incremental contamination,
+and symlink rejection. Shell syntax passed. At **05:50:13Z**, the exact built
+binary accepted the full candidate argv with `--help`; output is retained at
+`capture/local-full-profile-help.txt` (23,539 bytes). Both transferred script
+digests matched locally. No compilation or live source/executable mutation occurred.
+
+At this preparation checkpoint, **no stop, signal or launch occurred** and the
+new leg directory is deliberately absent: its completed second full/manifest
+gate has not passed. A bounded observation window of at most 25 further minutes
+was selected at approximately 05:53Z, not an indefinite SSH wait or automatic
+restart controller. Strict source visibility semantics are outside this rotation
+and remain unresolved; the journal remains incomplete regardless of bootstrap.
+
+## Rotation Stopped: Original Leg Entered Restore
+
+The bounded observation continued through **06:18:26Z**: the same process and
+admin start time still matched, admin reported `DownloadingSnapshot(444955709)`,
+and the full was **95.3%** complete with about 5.66 GB remaining. Given that
+near-completion state, one additional observation window ending by **06:34Z**
+was selected. All SSH calls remained individually bounded; waits were local,
+not waiting SSH sessions. No delayed stop/rotation controller was installed.
+
+The subsequent evidence changed the applicable action:
+
+1. **06:27:54.477Z:** the second full completed, exactly **119,944,097,780 bytes**
+   in **10,095.400 seconds** (2h48m15s).
+2. Its old selected incremental `444955709 -> 444964918` returned 404 in both
+   formats on two peers. At **06:27:57.878Z**, discovery selected **444996926**.
+3. **06:28:07.072Z:** Agave explicitly logged **"Full snapshot archive already
+   exists locally. Skipping download"** for base **444955709**. There was no
+   third full transfer. It fetched the newly selected **581,626,399-byte**
+   incremental from default-discovered `103.88.233.21:8899` in **34.771 seconds**,
+   completing at **06:28:41.843Z**.
+4. **06:28:41.867Z:** `snapshot_bank_utils` explicitly logged loading the bank
+   from the second full and that incremental under the original
+   `snapshots/remote` directory. By **06:29:41Z**, read-only admin reported
+   **`LoadingLedger`** and storage reconstruction had reached **15,755 slots**,
+   with **zero collisions**.
+
+**Decision:** stop the rotation work and keep the original progressing reference,
+under the operator's explicit healthy-bootstrap exception. The input hash gate
+for the proposed new leg had not completed before this restore began. There was
+no justification for interrupting useful restore to force an older full-only
+initial bank. `local-full-leg-2` remains absent, and neither preparation nor
+normal launch mode was executed. The new flags were only CLI-tested, **not
+applied to the running validator**. The original store is active bootstrap,
+not an intentionally interrupted or reusable-checkpoint leg.
+
+### Selected Pair Preserved
+
+Both actual restore inputs are hard-linked under the original `capture/inputs`
+directory, alongside the preserved first full. Each selected archive has link
+count 2 and a completed adjacent `.json` manifest; no manifest was overwritten.
+
+| Input | Bytes | SHA-256 | Manifest UTC |
+|---|---|---|---|
+| Full 444955709 | 119,944,097,780 | `0c8f8c3672442ca6e99646f9d7713c1c314ea5489ef79888fdc3d0a90bed17b8` | 06:30:53.277Z |
+| Incremental 444955709 -> 444996926 | 581,626,399 | `fe2faddd7deda126d73fc36d7defee3a4c28def4b056cc6efc14298e1562ef74` | 06:31:53.714Z |
+
+The selected filenames, joined directly to the actual loader log, are:
+
+```text
+snapshot-444955709-31iMNNfYA4ZB5CUwz1xTvYxXnXZAjBtyE39Gasv2JDVr.tar.zst
+incremental-snapshot-444955709-444996926-1Ju2Y4reoS7d3kHgETxzBVivnaUJkwWhqVYsVLGpsk2.tar.zst
+```
+
+Source and retained paths share device **65028**, with full inode **4050395**
+and incremental inode **4050417**. These are independently retained byte-identity
+inputs for primary-owned matched-input planning; no cross-host transfer was
+performed. The loader's selected target is **444996926**, but an actual restored
+initial bank/hash/profile is not yet proved by this extraction sample.
+
+### Live Handoff
+
+At **06:33:31Z**, the exact original binary digest was reverified, PID **198241**
+was alive for **6h25m33s**, and storage reconstruction advanced through **81,471
+slots at 06:33:30Z** (82,040 at 06:33:32Z), still **zero collisions**. This count
+is snapshot-storage reconstruction, **not replayed banks or proof that the
+accounts index has finished**. RSS was **1,329,640 KiB**, available RAM
+**64,713,113,600 bytes**, available disk **713,296,044,032 bytes**, memory PSI zero,
+host OOM count still **6**, and user-slice OOM counters zero. Extraction is
+I/O-heavy: I/O PSI `some/full avg10` was **42.42 / 42.21** while reconstruction
+continued advancing. No new OOM, fatal, or collision was observed in this sample.
+The initial missing RocksDB `CURRENT` diagnostic was followed by successful
+blockstore opening in 137 ms, not a terminal open failure.
+
+Evidence: `capture/local-full-keep-healthy-20260907.txt` records the completion,
+reselection, exact loader paths, both manifests, archive identity and executable
+identity; `capture/sample-20260907T063331.*.txt` records live resources/progress.
+The original sampler remains expired. The original archive watcher remains
+bounded and fixed to the original root; no new monitoring/restart loop was added.
+All 13 local observer Python tests (8 preservation + 5 new preparation) passed,
+as did scoped shell syntax and whitespace checks.
+
+No stop, SIGTERM, cleanup, old-state reopen, new run ID, source/binary rebuild,
+parser change, other-host operation or commit occurred. Storage extraction,
+accounts-index generation/completion, initial zero-stake profile assertions,
+catch-up and sustained health still require observation. Strict capture remains
+incomplete pending the separate source-visibility semantic decision and matched
+logical barriers; **no S6/S7/S8 pass** follows from this successful acquisition.
+
+## 07:26Z Minimal-Index Bootstrap Survived
+
+This continuation was bounded read-only observation on sahil, using individually
+limited SSH calls and localhost RPC. The original PID **198241**, launcher,
+tmux session and exact pin-plus-journal executable remained unchanged; the
+binary SHA-256 matched again at **07:26:51Z**. No helper/source edits, deployment,
+stop, restart, cleanup, other-host operation or commit was performed. The
+original input watcher was still alive; the earlier resource sampler remained
+expired, and no unbounded sampling loop was installed.
+
+### Completion Evidence
+
+Startup analysis read at most the first **8 MiB** of the live validator log,
+not the ledger. The index percentage below counts snapshot storage slots, not
+accounts, replayed banks or memory consumption.
+
+| UTC | Observed Milestone |
+|---|---|
+| 06:53:25.507 | Full snapshot untar completed, 1,480.5 seconds |
+| 06:53:45.623 | Incremental untar completed, 18.3 seconds |
+| 06:57:05.898 | Index scan reached 426,202 / 467,373 storage slots, **91.19%** |
+| 06:57:26.410 | Index scan reported **all slots processed, 100%** |
+| 07:04:32.043 | **Building accounts index... Done**, 646.384 seconds including post-scan work |
+| 07:05:03.199 | Snapshot bank verification completed and bank **444996926** froze |
+| 07:05:04.325 | **Validator initialized** |
+| 07:06:03.895 | First observed post-snapshot freeze, **444996927** |
+| 07:06:10.755 | First observed advancing local root, **444996927** |
+
+Thus this leg passed beyond the historical roughly-91% failure band, completed
+the whole index build, and reached live replay/RPC without restarting. It is not
+merely an extraction-progress or percentage extrapolation. The runtime logged
+successful bank verification; no additional verifier or protocol modification
+was introduced by this observation.
+
+The actual restored initial bank is now known, not just selected from filenames:
+slot **444996926**, bank hash
+**`5e3jVNAH1ksrXahB2DZxJcZVXS2EicURLJSAEiKw7mw8`**. It matches the journal's
+initial processed, confirmed and root identities and the previously preserved
+full/incremental loader paths. The snapshot archive hashes and SHA-256 digests
+remain distinct from this bank hash.
+
+### Initial Profile And Journal
+
+The journal started at approximately **07:05:03.492Z**, run ID
+`sahil-198241-1788764703492045717`, with these actual initial epoch-**1030** facts:
+
+- Identity: `TRoVPcwgGaXT8PeuN2KT6t1YFH3nKQEssd7RGgKCgXx`, independently returned
+  by localhost `getIdentity`.
+- Synthetic vote account: `G45Lc4adCDjsCnd8CQhsyEt4MhTDqgLHSV1oZBuSPx2P`, absent.
+- Node stake **0**, vote-account epoch stake **0**, cached leader slots **0**,
+  and **`voting_disabled:true`**. Startup also logged `voting disabled`; the
+  owned Tower directory remained empty when inspected.
+
+The startup assertions therefore passed on the real restored bank. This proves
+the initial profile in epoch 1030, not continuous account/schedule checks across
+future epochs or packet-level vote-propagation measurement. INFO lines containing
+`voting` are not used as evidence of transmitted votes.
+
+A bounded **8,388,608-byte** journal prefix contained **36,211 consecutive source
+rows**, sequences **1..36211**, with a consistent run ID and no malformed complete
+row or cache-slot decrease. Counts: 6,055 bank freezes, 6,054 cache publications,
+6,003 confirmed-pointer assignments, 6,055 fork insertions, 6,020 removals and
+6,024 root mutations. The fixed byte boundary cut 227 bytes into the next row;
+those trailing bytes were excluded from this diagnostic, **not dropped from the
+producer's retained file**. Prefix digest:
+`a5db602da74188ba98948941f4499d5835a5fbe285e0d9cda285d518ec1b0dd2`.
+`capture/journal-prefix-8mib-20260907.json` preserves the bounded check.
+
+This is evidence of an active, sequence-consistent source journal and monotone
+cache progress during this catch-up prefix. It does **not** establish joint RPC
+visibility, complete transition semantics or a drained window. The header still
+declares `resolver_source_mutations_incomplete` and `matched_window:false`.
+No raw row was relabeled, no strict parser was weakened, and the prior visibility
+counterexample is not an operator gate approval.
+
+### Catch-Up And Memory
+
+Localhost **127.0.0.1:8899** was listening and responded to minimal RPC. The batch
+reads below are diagnostic observations, not an atomic commitment capture.
+
+| UTC | Processed | Confirmed | Finalized | `getHealth` Slots Behind |
+|---|---|---|---|---|
+| 07:18:18 | 445001669 | 445001669 | 445001637 | 4,929 |
+| 07:20:49 | 445002692 | 445002691 | 445002660 | 4,387 |
+| 07:26:51 | 445004868 | 445004868 | 445004836 | 3,342 |
+
+Over **513 seconds**, processed and finalized each advanced **3,199 slots**,
+approximately **6.24 slots/s**. The reported deficit closed by **1,587 slots**,
+approximately **3.09 slots/s** net. Processed minus finalized was **32 slots**
+in all three batches. This is slot-number advancement, not a count of executed
+non-skipped blocks. At the measured net rate, another approximately 18 minutes
+would close the last sampled deficit, but that is conditional, not a tip-arrival
+promise. `getHealth` still returned **-32005 / Node is behind**, not `ok`.
+
+Pinned `rpc_health.rs::check` defines this deficit as the latest observed
+optimistically confirmed slot in local Blockstore minus the locally replayed
+optimistic-bank slot. It is a useful cluster-relative estimate, not an external
+RPC measurement of the absolute head. The optional `getMaxShredInsertSlot` and
+`getMaxRetransmitSlot` probes returned **method not found** on this deliberately
+minimal RPC profile; no service or flag was enabled to obtain them.
+
+| UTC | RSS KiB | Anonymous KiB | File-Backed KiB | Available RAM Bytes |
+|---|---|---|---|---|
+| 07:16:39 | 42,349,228 | 16,228,012 | 26,121,216 | 46,656,815,104 |
+| 07:20:49 | 44,005,576 | 18,792,024 | 25,213,552 | 44,139,134,976 |
+| 07:26:51 | 41,610,148 | 17,133,368 | 24,476,780 | 45,894,701,056 |
+
+`VmHWM` stayed **56,963,464 KiB / 54.32 GiB**, about **86.5%** of physical RAM,
+across these samples. Its precise timestamp and anonymous-memory component at
+the peak were not sampled. Current RSS was **39.68 GiB / 63.2%** of RAM, including
+**16.34 GiB anonymous** and **23.34 GiB file-backed**; available RAM was **42.74 GiB**.
+The much larger `VmPeak` is virtual address space, not physical RSS. No memory
+limit, swap, page-cache operation or other host tuning was changed.
+
+The host-wide OOM counter remained **6**, with all user-slice OOM counters **0**.
+Current memory PSI was zero; cumulative faults/direct reclaim did advance, so
+this is not a claim of zero reclaim throughout startup. At the final sample,
+I/O PSI `some/full avg10` was **7.78 / 4.77**. Available disk was
+**191,674,228,736 bytes**, filesystem **91% used**, down from 201.68 GB at the
+first sample. Disk growth/headroom remains an operational watchpoint; no
+archives or stores were removed.
+
+**Conclusion:** the exact minimal-index/cache profile survived this particular
+64-GB-class fresh bootstrap and reached frozen banks, roots and usable RPC.
+Tip hold, the sustained/stalled memory envelope and long-running health remain
+unproved. The selected inputs remain preserved, but the operator reports A1's
+current fresh default bootstrap uses independent inputs; there is **no matched
+A1 initial window**. No A1 access or S6/S7/S8 acceptance occurred.
+
+`capture/runtime-ready-20260907T072651.*.txt` preserves exact identity, completion
+milestones, the initial journal/profile, resources and final RPC response. This
+continuation edited only this report and created bounded evidence under the
+owned capture directory; all staged local-full helpers remain unused.

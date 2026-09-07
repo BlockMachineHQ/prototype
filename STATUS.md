@@ -78,6 +78,49 @@ before opening. This is not general cross-revision reuse or permission to reopen
 a future failed leg. A new fatal terminates that diagnostic. A1 rotation remains
 held until the startup fix demonstrates actual replay progress.
 
+Fix candidate `f3240d7` passed the unchanged 691-test P1/D1 gates. Its explicitly
+selected D1 seed reopen added 2,460 exact matches and demonstrated 701 retained
+executions/hash agreements before stop. Final accounting was
+`2,466 = 2,460 matched + 6 pending`, zero mismatch/age-out/prefetch/flush error.
+The 32-slot root drain clean-closed at `444982387`. The 32-GB diagnostic could
+not close its roughly 22k-slot lag and did not pass the 15-minute near-tip gate.
+[Resume evidence](docs/reports/2026-09-07-spool-floor-d1-resume.md).
+
+Under the operator's delegated all-host session authority, the next selected
+action is an A1 **fresh diagnostic** on exact `f3240d7`, after supported clean
+stop of its unchanged `cb2a9e5` leg and a successful host gate. This explicitly
+does not claim or inherit a D1 near-tip pass, S6 parity, or 48-hour acceptance.
+Use new `/home/bm/.blockmachine/prelatch-f3240d7-a1/{ledger,snapshots,logs,tmp}`
+paths and default F1/gossip inputs; preserve the old leg and evidence unless
+capacity requires separately recorded necessary cleanup. No old checkpoint
+reuse is selected. The startup-floor fix itself is now live-validated; sustained
+throughput, coverage and independent capture remain open.
+
+A1's `f3240d7` fresh diagnostic passed its full gate and self-check, then failed
+at canonical advancement after 900 replay records: a pending retained candidate
+had no metadata and was incorrectly asserted equal to validated canonical
+metadata. The process exited 1 without a checkpoint; its store is terminal and
+must not reopen. The quarantine artifact is preserved under
+`/home/bm/.blockmachine/prelatch-f3240d7-a1/terminal-evidence`.
+[A1 evidence](docs/reports/2026-09-07-prelatch-a1-diagnostic.md).
+The exact None-versus-Some failure was reproduced; canonical adoption now
+validates/hydrates pending metadata while still rejecting genuine parent/hash/
+metadata conflicts. The full local gate passed 693 tests.
+
+The next selected A1 leg is fresh on the next gate-green metadata-fix candidate.
+To provide capacity while preserving the failed `f3240d7` store, the task now
+selects removal of ONLY the obsolete clean-closed `cb2a9e5` run's `ledger` and
+`snapshots` children under `/home/bm/.blockmachine/soak-retained-cb2a9e5`, after
+preserving logs, checkpoint/manifest metadata and any failure artifacts. The
+historical default ledger and the failed candidate are excluded. Verify no live
+process, exact owned paths and no nested mounts/symlinks before deletion. Use
+a new candidate-qualified run root; do not reuse either old store.
+
+Sahil has now completed minimal-index construction and reached live replay/RPC
+without a new OOM; peak observed RSS was 54.32 GiB. It is catching up, not yet a
+strict matched reference. The completed selected full/incremental archives and
+their hashes are preserved; source-journal visibility limitations remain open.
+
 ### Active host handoff (2026-09-06 22:00Z)
 
 **A1 is running `cb2a9e5`** in tmux `bm-a1-soak-cb2a9e5`, pid `1840105`,
@@ -401,9 +444,19 @@ bar before `main` can be called fully gated.
     - Variant B, wallet birth-write lost (payer absent downstream):
       the 444428522 chain → 444429861.
     - Variant C, table EXTEND lost → stale-short copy → "lookup uses an
-      invalid index": 444595964 (bm's copy 20 addresses vs the chain's 27;
-      the failing tx SUCCEEDED on-chain; artifact preserved on A1 at
-      `extracted/fatal-evidence-slot-444595963.txt`).
+      invalid index": 444595964 (bm's reported copy had 20 addresses;
+      the original 27-address chain claim is not supported by newly recovered
+      RPC history: create/extend 20 at 444595924, extend six at 444595926,
+      then deactivate at 444595992; no historical account image is implied).
+      Successful extend signature:
+      `3cG7AtoHFMoiPNCEXbDd18naZY4Ef6WTdRS4PwT77dUyohxv1Sk4j9ky9mgB7RJZXtzC4kgrevhzj8DX3PAmN9fe`;
+      the preserved bm log explicitly records that exact extension as executed
+      with `InsufficientFundsForRent { account_index: 0 }`, not as a successful
+      extension write subsequently stranded. The immediate unresolved boundary
+      is the payer/rent view. The reported failing consumer's success is also
+      supported by the recovered finalized history. Artifact remains on A1 at
+      `ledger/extracted/fatal-evidence-slot-444595963.txt`; exact paths and bounded
+      source hashes are in the [evidence report](docs/reports/2026-09-07-strand-reference-evidence.md).
     - Session 10 reported **1,629 writes without traced commits per leg**,
       in bursts, and an on-time stage at 444428522 absent from the traced
       promotion while 59 sibling keys committed. The birth-slot fence

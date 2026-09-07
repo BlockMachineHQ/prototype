@@ -1,5 +1,33 @@
 # bm — changelog
 
+## 2026-09-07 (pending metadata adoption fix; STRAND evidence narrowed)
+
+- A1's fresh `f3240d7` diagnostic exposed a None-versus-validated-metadata
+  assertion during canonical advancement. Reproduced late pending completion
+  without a surviving peek, fixed adoption/hydration, and retained genuine
+  metadata/hash/parent conflict failures. Full local gate: **693 tests** plus
+  all checks/build passed. The failed A1 store remains closed and quarantined;
+  another fresh diagnostic is selected after bounded capacity reclamation.
+  [A1 report](docs/reports/2026-09-07-prelatch-a1-diagnostic.md).
+- Recovered historical ALT signatures and correlated the exact extension with
+  preserved bm logs. The cluster extended 20 to 26 addresses; bm executed that
+  transaction with a payer rent failure. This narrows STRAND C to the prior
+  payer/rent-state boundary, not a demonstrated successful extension lost at
+  promotion. [Evidence](docs/reports/2026-09-07-strand-reference-evidence.md).
+- Sahil's pinned minimal-index reference completed index construction and
+  entered live replay without a new OOM. Strict capture and matched-window
+  acceptance remain open. [Reference report](docs/reports/2026-09-07-pinned-observer-night.md).
+
+## 2026-09-07 (spool-floor fix live-validated; A1 diagnostic selected)
+
+- `f3240d7` passed P1/D1 full gates (691 tests). The named clean D1 seed
+  checkpoint reopened without snapshot acquisition, added 2,460 exact matches,
+  exercised 701 retained banks and clean-drained 32 slots to checkpoint
+  `444982387`. Zero mismatch/age-out/prefetch/flush error; near-tip validation
+  failed because the 32-GB host did not close its lag. A fresh A1 diagnostic is
+  selected under the session authority, not a D1 performance or S6 waiver.
+  [D1 evidence](docs/reports/2026-09-07-spool-floor-d1-resume.md).
+
 ## 2026-09-07 (first-bank canary stall reproduced and fixed locally)
 
 - P1 and D1 passed the full 688-test gate on `83f1c93`. D1 passed fresh mainnet
