@@ -790,6 +790,7 @@ struct FeedStats {
     /// interval. A long elapsed here is a benign confirmation wait, or — near
     /// `STALL_WEDGE_TIMEOUT` — a genuine wedge.
     last_advance_at: Instant,
+    ready_batches_since_speculation: u8,
 }
 
 impl FeedStats {
@@ -807,12 +808,23 @@ impl FeedStats {
             catchup: CatchupStats::new(initial_slot),
             async_profiles,
             last_advance_at: Instant::now(),
+            ready_batches_since_speculation: 0,
         }
     }
 
     fn drain_async_profiles(&mut self) {
         while let Ok(profile) = self.async_profiles.try_recv() {
             self.profile.add(profile);
+        }
+    }
+
+    fn take_ready_speculation_turn(&mut self) -> bool {
+        self.ready_batches_since_speculation += 1;
+        if self.ready_batches_since_speculation == 4 {
+            self.ready_batches_since_speculation = 0;
+            true
+        } else {
+            false
         }
     }
 }
@@ -3202,20 +3214,25 @@ fn replay_ready_slots(
         emit_confirmed_chain_metrics(confirmed_chain, driver);
         canonical_steps += 1;
         if canonical_steps == 4 {
-            run_speculative_step(
-                slots,
-                window,
-                driver,
-                pool,
-                exec_pool,
-                exec_threads,
-                observer_forks,
-                shadow,
-                shadow_tower,
-                commitment,
-                bridge,
-                confirmed_chain,
-            )?;
+            // Keep input polling at four banks, but amortize redundant shadow
+            // execution over sixteen. A1 measured 36% serial cost at one-in-four.
+            // Wait, retention pressure and shutdown root work are independent.
+            if stats.take_ready_speculation_turn() {
+                run_speculative_step(
+                    slots,
+                    window,
+                    driver,
+                    pool,
+                    exec_pool,
+                    exec_threads,
+                    observer_forks,
+                    shadow,
+                    shadow_tower,
+                    commitment,
+                    bridge,
+                    confirmed_chain,
+                )?;
+            }
             return Ok(FeedControl::Continue);
         }
     }
@@ -5429,6 +5446,23 @@ mod tests {
 
     use crate::driver::{BankHashSeed, DriverSeed};
     use crate::overlay::{OverlayFlushWorker, OverlayStore};
+
+    #[test]
+    fn ready_speculation_is_bounded_and_independent_of_log_interval() {
+        let mut stats = FeedStats::new(1, never());
+        let mut turns = Vec::new();
+        for batch in 1..=12 {
+            if stats.take_ready_speculation_turn() {
+                turns.push(batch);
+            }
+            // The periodic log clears interval counters; it must not starve or
+            // accelerate the busy-loop execution budget.
+            stats.slots_replayed = 0;
+            stats.profile = SlotProfile::default();
+        }
+        assert_eq!(turns, vec![4, 8, 12]);
+        assert_eq!(stats.ready_batches_since_speculation, 0);
+    }
 
     // Turn an entry into a non-tick so trailing-entry verification can be
     // exercised without constructing a full valid transaction.

@@ -1,5 +1,15 @@
 # bm — changelog
 
+## 2026-09-07 (A1 advancing; redundant replay cadence bounded)
+
+- `b331899` passed the P1/A1 full gates and fresh A1 replay surpassed the prior
+  panic length, with 4,751 matches and 1,333 retained executions at 09:16Z.
+  Near-tip acceptance remains open. Its measured retained-step wall cost was
+  36.12%, motivating a smaller opportunistic budget while preserving four-bank
+  polling and all Wait/pressure/drain work. Full local gate: **694 tests** plus
+  checks/build passed; a named clean-stop/resume benchmark is selected, not yet
+  measured. [A1 baseline](docs/reports/2026-09-07-pending-metadata-a1-diagnostic.md).
+
 ## 2026-09-07 (pending metadata adoption fix; STRAND evidence narrowed)
 
 - A1's fresh `f3240d7` diagnostic exposed a None-versus-validated-metadata

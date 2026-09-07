@@ -11,7 +11,7 @@ whose write was subsequently stranded.
 
 Evidence has two distinct producers:
 
-- **Primary's RPC collection:** the primary assistant supplied results from actual credential-authorized requests: three HTTP requests carrying four JSON-RPC calls, one `getSignaturesForAddress` and three `getTransaction` calls. History returned exactly three records; all three transactions had `meta.err == null` at finalized commitment. The normalized facts below came through the primary's handoff, not a raw-response file independently inspected by this agent. HTTP statuses, exact collection times, and raw-response hashes were not supplied.
+- **Primary's initial RPC collection:** the primary assistant supplied results from actual credential-authorized requests: three HTTP requests carrying four JSON-RPC calls, one `getSignaturesForAddress` and three `getTransaction` calls. History returned exactly three records; all three transactions had `meta.err == null` at finalized commitment. The normalized facts below came through the primary's handoff, not a raw-response file independently inspected by this agent. HTTP statuses, exact collection times, and raw-response hashes were not supplied. The payer follow-up below adds a fourth HTTP request/fifth RPC call and indexed balances from the existing transaction responses.
 - **This agent's A1 inspection:** bounded, read-only metadata and saved-text reads on 2026-09-07, `07:16:34Z` through `07:19:24Z`. The old log and fatal artifact were located and selected excerpts inspected directly. No bm process, checkout, active/new run root, database, account index, or slab was opened or changed. No remote writes, signals, stores reopened, or rotation operations occurred.
 
 This agent made no external RPC request and received no endpoint or credential.
@@ -216,9 +216,10 @@ capture**, not the RPC payer balance or a directly observed pre-execution image
 at slot `444595926`.
 
 The consumer was historically reported successful on-chain in `STATUS.md`.
-Primary's newly supplied RPC results cover the three table mutations, not a new
-body for this now-identified consumer; its historical success was not separately
-revalidated here.
+Primary's initial RPC results covered the three table mutations, not a new body
+for this now-identified consumer. The subsequent payer history reports the exact
+consumer finalized with `err == null`, as recorded in the follow-up below; a
+consumer transaction body was not supplied here.
 
 ## Interpretation and Missing Boundary
 
@@ -237,14 +238,13 @@ The underlying reason for the cluster-success/bm-rent-failure difference is not
 yet known: earlier account-view loss, different prior execution, or rent/feature
 state must be distinguished with actual inputs rather than guessed balances.
 
-The minimal next evidence is primary's already-fetched extension response's
-account-key-indexed payer `preBalances`/`postBalances`, payer instructions and
-complete execution status/logs, plus the corresponding creation response.
-No new credential is needed to inspect those existing responses. Then correlate
-actual funding/spending signatures with preserved bm payer-state evidence. The
-fatal probe alone does not reconstruct the exact payer prestate, data size,
-owner, rent-state inputs, or feature set during the failed execution. A historical
-binary/revision manifest would also strengthen source-to-run attribution.
+The initial next-evidence request was the indexed payer balances and execution
+details from primary's existing creation/extension responses. Those payer
+balances have now been supplied and are recorded below. Correlation with actual
+bm payer-state writes remains missing: the fatal probe alone does not reconstruct
+the exact payer prestate, data size, owner, rent-state inputs, or feature set
+during the failed execution. A historical binary/revision manifest would also
+strengthen source-to-run attribution.
 
 This does not establish a common cause with STRAND B. The separately recorded
 wallet ancestry at `444428522`, `444429792`, and `444429861` still lacks public
@@ -276,3 +276,111 @@ explicit positive bm execution-failure record.
 No code tests or runtime gates were run for this evidence-only change. No full
 historical account images, independent bank-transition capture, funding ancestry,
 fresh/resume equivalence, common STRAND fix, or oracle/soak acceptance is claimed.
+
+## Payer Follow-Up (08:26Z)
+
+Primary supplied an additional credential-authorized
+`getSignaturesForAddress` request for
+`3Kwunm5Sv6Ha6aQocy2qT2ve3M2Kqd4dAF1FcrNLY9mi`, with `limit: 100`.
+Cumulative primary collection is now **four HTTP requests / five JSON-RPC
+calls**: two address-history calls and the original three transaction-body calls.
+The payer balances below came from the already-fetched bodies, not additional
+`getTransaction` requests. This agent made no external request and received no
+credential, endpoint, or raw RPC response file.
+
+The primary-supplied payer history includes:
+
+| Slot | Observation |
+|---|---|
+| `444595964` | Consumer `3P4GcWXH8GkdyJ6KniJDb9hvYTL6XbjNL9nmtTJZLVLRCxnNnSqKmwNmR8J3wPWBCysvnXyQZfbpWRV8EzVyzuYC`, finalized with `err == null`; primary-reported index `176` |
+| `444595926` / `444595924` | The exact extension and creation signatures above are adjacent in the returned payer history. No returned payer interaction is at `444595925` between them. |
+| `444595044` | The previous returned payer interaction before creation: `63Zh15nXRfkHBZy5d5T3AzihEGAof7zUsUk8o41EDRQD2c8JEyxj7UeNa7VasS3ncvRzMbzW4dV1AFF1qH78z2N4` |
+| `444594944` | Next older interaction mentioned by primary; no signature/body supplied in this handoff |
+
+This is an observation about the returned transaction history, not a historical
+account image or proof of complete account-state transition coverage. Consumer
+index `176` is retained as primary-reported metadata, not equated with bm entry
+index `218` or a batch-local transaction index.
+
+### Indexed Cluster Balances
+
+Primary identified the payer's actual account-key-indexed balances:
+
+| Transaction Slot | Payer Before | Payer After | Debit | Explained By |
+|---|---|---|---|---|
+| Create/extend 20, `444595924` | `501,062,805` | `495,839,413` | `5,223,392` | Table funding `5,218,392` + fee `5,000` |
+| Extend six, `444595926` | `495,839,413` | `494,618,477` | `1,220,936` | Table top-up `1,215,936` + fee `5,000` |
+
+The creation post-balance equals the extension pre-balance exactly, consistent
+with the returned history adjacency. Both debits reconcile without an invented
+intermediate payer transaction. bm and RPC also agree on the initial table's
+`5,218,392` lamports. This makes the payer-value discrepancy the next concrete
+lead; agreement on one table-funding amount does not establish parity of all
+rent/feature-state inputs.
+
+### Bounded BM Search
+
+Follow-up local base: `b331899d2746daed8826ecef2001bcfc01b0a94e`, clean at entry;
+the report was already tracked by that point. No commit was made by this agent.
+A1 reads ran from `2026-09-07T08:26:38Z` through `08:28:58Z`, under the same
+45-second SSH / 35-second remote-command bounds. Only the already identified
+historical log `/home/bm/.blockmachine/logs/bm-20260905T111425Z.log` was read.
+No artifact, runtime, store, checkout, new A1 root, or other log was opened in
+this follow-up.
+
+The final 4 MiB was searched for the full payer pubkey, previous-interaction
+signature, and the exact creation/extension signatures. It returned just the
+two known ALT audit lines. Because there was no payer write/load value, the
+same log's tail was widened once to **8,388,608 bytes**, not scanned in full.
+The widened search also returned only those two lines, at 8-MiB-tail lines
+`32317` (creation success) and `32422` (extension rent failure). The 60-match
+output cap was not reached; output lines were limited to 3,500 bytes with color
+escapes removed and URLs redacted.
+
+**No exact-payer `scratch stage_write`, `stage_commit`, SVM-load provenance, or
+balance trace was found in either bounded tail.** The earlier SVM-load hit at
+`444595924` names the ALT table, not its payer. There was also no match for the
+previous payer-interaction signature at `444595044`.
+
+| Widened Region Fact | Value |
+|---|---|
+| File size | `2746785138` bytes, unchanged |
+| Region, zero-based inclusive | `2738396530..2746785137` |
+| SHA-256 of raw 8-MiB tail | `2ee1e61d2147396f6691c0f6dff6bd0a2a4edc4c0a3b4162a9d2574d1701ac20` |
+| First complete `slot replayed` record | Tail line `53`, `2026-09-05T19:09:06.116678Z`, slot `444595529`, 978 entries / 922 transactions |
+| Last `slot replayed` record | Tail line `35735`, `2026-09-05T19:11:22.335798Z`, slot `444595963`, 1,028 entries / 975 transactions |
+| Number of matching `slot replayed` records | `435` |
+
+These are replay-marker bounds, not a claim that every kind of log event is
+complete. The window does not reach the replay of the preceding payer interaction
+at `444595044`. File size/mtime remained unchanged at `08:28:58Z`, and the
+4-MiB tail's SHA-256 still matched the earlier `49065c...1030` digest above.
+The 8-MiB limit was not exceeded to seek the older interaction.
+
+### Remaining Boundary
+
+No further exact losing stage was located. The directly observed low bm value
+is still only the previously captured fatal probe: durable Delta modification
+slot `444595926`, `1,401,120` lamports, with no hot or pending entry at capture.
+That is **not** a direct execution-prestate observation and does not identify
+which transaction or earlier boundary introduced the discrepancy. Missing traces
+do not establish an uncommitted birth, scratch discard, failed promotion, or
+pre-creation loss.
+
+Conditional arithmetic only: **if** that capture value is exactly the failed
+extension's fee-only rollback result, **if** bm charged the same `5,000` fee, and
+**if** no other same-slot write, branch difference, or later view/overwrite issue
+changed the value, then the inferred pre-fee payer balance would be
+`1,401,120 + 5,000 = 1,406,120`. Those assumptions are not established by the
+bounded log, so this is not a measured prestate or proof of where balance was
+lost. No further pre-creation balance is inferred from it.
+
+The useful next reference anchor is primary's separate transaction-body lookup
+for the known `444595044` signature, including indexed payer pre/post balances
+and instructions. It can constrain the earlier cluster history, but locating the
+bm loss still requires an actual earlier bm payer value/load/write receipt or
+other explicitly authorized preserved evidence. No additional endpoint request,
+larger remote scan, source change, or diagnostic fixture was made here.
+
+Local arithmetic checks verified both RPC debits and the bounded byte offset.
+No runtime tests or fixtures were run; this follow-up changes only this report.

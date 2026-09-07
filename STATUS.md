@@ -121,6 +121,35 @@ without a new OOM; peak observed RSS was 54.32 GiB. It is catching up, not yet a
 strict matched reference. The completed selected full/incremental archives and
 their hashes are preserved; source-journal visibility limitations remain open.
 
+The fresh `b331899` A1 leg passed 693 tests/self-check and surpassed the earlier
+failure length without recurrence. At 09:16Z it had
+`4,757 = 4,751 matched + 6 pending`, 1,333 retained executions/hash agreements,
+zero observed mismatch/age-out/prefetch/flush error, and continuing roots. It
+remains a diagnostic: lag stayed around 600-770 slots instead of closing.
+Measured synchronous retained steps consumed 36.12% of one 594-second interval.
+[Evidence](docs/reports/2026-09-07-pending-metadata-a1-diagnostic.md).
+
+A narrow pre-latch scheduling adjustment passed the full 694-test local gate:
+opportunistic retained execution runs after four four-bank ready batches rather
+than each batch. Input polling still yields every four canonical banks; Wait,
+retention-pressure and shutdown root work remain independent. The next selected
+benchmark is a supported clean stop of A1's unchanged `b331899` run, recording
+its resulting exact clean checkpoint, then one reopen of that same
+`/home/bm/.blockmachine/prelatch-b331899-a1/ledger` on the gate-green scheduling
+candidate. No checkpoint/dependency format changes or failed-state reuse are
+authorized by this selection. The new report must record the closed slot/hash
+before opening and compare actual catch-up, not infer it from lower work counts.
+
+Cutover audit still finds implementation work beyond removing the latch:
+selected observer-branch account/root persistence and matching checkpoint state
+must be implemented/tested independently of canonical re-execution; duplicate
+52% evidence must drive actual version/progress retirement (not wait for >2/3);
+all-bank identity accounting and saturated-frozen retention require explicit
+proof. The existing real-vote drain test roots canonical bytes using retained
+vote evidence; it does not prove persistence of a winning speculative sibling.
+Independent strict capture remains a separate S6 blocker. Do not label S7 a
+mere flag deletion while these contracts remain open.
+
 ### Active host handoff (2026-09-06 22:00Z)
 
 **A1 is running `cb2a9e5`** in tmux `bm-a1-soak-cb2a9e5`, pid `1840105`,
