@@ -144,7 +144,8 @@ impl BankEvidenceLedger {
                 disposition: Disposition::Rooted,
                 canonical_seen: true,
                 votes: Vec::new(),
-                _charge: store.reserve_retained_bytes(1024)?,
+                _charge: store
+                    .reserve_retained_as(crate::overlay::RetainedOwner::Evidence, 1024)?,
             },
         );
         self.base = Some(base);
@@ -206,7 +207,10 @@ impl BankEvidenceLedger {
                 "identity evidence capacity exhausted",
             ));
         }
-        let charge = store.reserve_retained_bytes(1024 + votes.len() as u64 * 256)?;
+        let charge = store.reserve_retained_as(
+            crate::overlay::RetainedOwner::Evidence,
+            1024 + votes.len() as u64 * 256,
+        )?;
         let votes = votes
             .iter()
             .filter(|(_, slot, _)| self.base.is_none_or(|base| *slot >= base.slot))
@@ -352,8 +356,10 @@ impl BankEvidenceLedger {
                 "root is not on the selected evidence lineage",
             ))?;
         let vote_count: usize = path.iter().map(|id| self.records[id].votes.len()).sum();
-        let charge =
-            store.reserve_retained_bytes(path.len() as u64 * 1024 + vote_count as u64 * 512)?;
+        let charge = store.reserve_retained_as(
+            crate::overlay::RetainedOwner::Evidence,
+            path.len() as u64 * 1024 + vote_count as u64 * 512,
+        )?;
         let mut tallies = BTreeMap::<Slot, SlotConfirm>::new();
         let mut contexts = BTreeMap::new();
         let mut slot_epochs = BTreeMap::new();

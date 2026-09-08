@@ -1546,7 +1546,7 @@ impl ReplayDriver {
             Some(charge) => charge,
             None => self
                 .store
-                .reserve_retained_bytes(1024)
+                .reserve_retained_as(crate::overlay::RetainedOwner::StatusBank, 1024)
                 .map_err(|e| e.to_string())?,
         };
         let prior_hash = status.banks.get(&bank).and_then(|entry| entry.frozen_hash);
@@ -5484,9 +5484,10 @@ impl ReplayDriver {
                     self.current_bank_id(),
                     "status commit in foreign bank"
                 );
-                let charge = self
-                    .store
-                    .reserve_retained_bytes(entry.status_updates.len() as u64 * 2048)?;
+                let charge = self.store.reserve_retained_as(
+                    crate::overlay::RetainedOwner::StatusBank,
+                    entry.status_updates.len() as u64 * 2048,
+                )?;
                 let mut status = self.status.lock().unwrap();
                 let status = status.as_mut().expect("mandatory transaction status cache");
                 for (blockhash, message, signature, result) in entry.status_updates {
@@ -6319,9 +6320,10 @@ impl ReplayDriver {
             .ready_stakes_cache()
             .expect("retained parent requires stake cache")
             .pin_history(accounts.anchor.clone())?;
-        let charge = accounts
-            .anchor
-            .reserve_retained_bytes(self.retained_state_bytes(&state, None, 0))?;
+        let charge = accounts.anchor.reserve_retained_as(
+            crate::overlay::RetainedOwner::BankState,
+            self.retained_state_bytes(&state, None, 0),
+        )?;
         Ok(Arc::new(FrozenBank {
             account_identity: Arc::downgrade(&accounts),
             driver_id: self.identity.clone(),
@@ -6382,7 +6384,8 @@ impl ReplayDriver {
                 bytes = bytes.saturating_add(vote.account().capacity() as u64);
             }
         }
-        let charge = Arc::new(pin.reserve_retained_bytes(bytes)?);
+        let charge =
+            Arc::new(pin.reserve_retained_as(crate::overlay::RetainedOwner::BankState, bytes)?);
         *retained = Arc::downgrade(&charge);
         Ok(charge)
     }
@@ -6463,7 +6466,10 @@ impl ReplayDriver {
         let mut registered = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.install_branch_state(parent.state.clone());
-            let status_charge = parent.accounts.anchor.reserve_retained_bytes(1024)?;
+            let status_charge = parent
+                .accounts
+                .anchor
+                .reserve_retained_as(crate::overlay::RetainedOwner::StatusBank, 1024)?;
             self.begin_bank_with_charge(metadata, Some(status_charge))
                 .unwrap_or_else(|error| panic!("begin exact retained bank: {error}"));
             registered = true;

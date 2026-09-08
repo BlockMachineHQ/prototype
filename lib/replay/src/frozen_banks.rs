@@ -237,7 +237,7 @@ impl FrozenBanks {
         }
         let budget = store.retention_budget();
         let ceiling = budget.limit() * 3 / 4;
-        match budget.reserve_below(512, ceiling) {
+        match budget.reserve_below_as(crate::overlay::RetainedOwner::Gossip, 512, ceiling) {
             Ok(charge) => {
                 self.gossip.insert(key, charge);
                 true
@@ -282,7 +282,8 @@ impl FrozenBanks {
                     state: None,
                     snapshot: None,
                     selection_charge: None,
-                    _charge: store.reserve_retained_bytes(4096)?,
+                    _charge: store
+                        .reserve_retained_as(crate::overlay::RetainedOwner::Registry, 4096)?,
                 },
             );
         }

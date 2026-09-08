@@ -1773,6 +1773,12 @@ fn note_frozen_and_sync(
 fn emit_confirmed_chain_metrics(chain: &crate::confirmed::ConfirmedChain, driver: &ReplayDriver) {
     gauge!(crate::metrics::RETAINED_BYTES).set(driver.store.retained_bytes() as f64);
     gauge!(crate::metrics::RETAINED_LIMIT).set(driver.store.retained_limit() as f64);
+    // Diagnostic per-owner breakdown of the same budget (admission
+    // arithmetic unchanged): identifies the dominant retained-charge holder.
+    for owner in crate::overlay::RetainedOwner::ALL {
+        gauge!(crate::metrics::RETAINED_BYTES_OWNER, "owner" => owner.key())
+            .set(driver.store.retained_owner_bytes(owner) as f64);
+    }
     gauge!(crate::metrics::GOSSIP_RETAINED_ENTRIES).set(chain.frozen.gossip_len() as f64);
     let evidence = chain.frozen.evidence.stats();
     counter!("bm_replay_identity_computed_total").absolute(evidence.computed);
@@ -2926,7 +2932,8 @@ fn replay_slot(
         .expect("live bank stake cache")
         .0 as u64;
     let selection_charge = Some(
-        driver.store.reserve_retained_bytes(
+        driver.store.reserve_retained_as(
+            crate::overlay::RetainedOwner::Selection,
             voters
                 .saturating_mul(8192)
                 .saturating_add(crate::observer::MAX_OBSERVER_BANKS as u64 * 256),

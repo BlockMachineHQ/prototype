@@ -610,7 +610,9 @@ impl RewardStatus {
                         (size_of::<StakeRewardItem>() + 2 * size_of::<usize>()) as u64,
                     ))
                     .saturating_add((active.num_partitions as u64).saturating_mul(128));
-                let lease = Arc::new(pin.reserve_retained_bytes(bytes)?);
+                let lease = Arc::new(
+                    pin.reserve_retained_as(crate::overlay::RetainedOwner::BankState, bytes)?,
+                );
                 *charge = Arc::downgrade(&lease);
                 return Ok(Some(lease));
             }

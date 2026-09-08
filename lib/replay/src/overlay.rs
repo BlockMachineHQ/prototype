@@ -64,10 +64,68 @@ pub enum OverlayError {
 
 type Result<T> = std::result::Result<T, OverlayError>;
 
+/// Diagnostic owner for one retained-budget reservation (breakdown gauges
+/// only; admission arithmetic is identical for every owner). Untagged sites
+/// report as [`RetainedOwner::Other`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum RetainedOwner {
+    AnchorMeta,
+    AnchorPreimage,
+    PendingWrite,
+    ScratchWrite,
+    FrozenView,
+    BankState,
+    Selection,
+    StatusBank,
+    Registry,
+    Commitment,
+    Evidence,
+    Gossip,
+    Other,
+}
+
+impl RetainedOwner {
+    pub const COUNT: usize = 13;
+    pub const ALL: [RetainedOwner; Self::COUNT] = [
+        RetainedOwner::AnchorMeta,
+        RetainedOwner::AnchorPreimage,
+        RetainedOwner::PendingWrite,
+        RetainedOwner::ScratchWrite,
+        RetainedOwner::FrozenView,
+        RetainedOwner::BankState,
+        RetainedOwner::Selection,
+        RetainedOwner::StatusBank,
+        RetainedOwner::Registry,
+        RetainedOwner::Commitment,
+        RetainedOwner::Evidence,
+        RetainedOwner::Gossip,
+        RetainedOwner::Other,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            RetainedOwner::AnchorMeta => "anchor_meta",
+            RetainedOwner::AnchorPreimage => "anchor_preimage",
+            RetainedOwner::PendingWrite => "pending_write",
+            RetainedOwner::ScratchWrite => "scratch_write",
+            RetainedOwner::FrozenView => "frozen_view",
+            RetainedOwner::BankState => "bank_state",
+            RetainedOwner::Selection => "selection",
+            RetainedOwner::StatusBank => "status_bank",
+            RetainedOwner::Registry => "registry",
+            RetainedOwner::Commitment => "commitment",
+            RetainedOwner::Evidence => "evidence",
+            RetainedOwner::Gossip => "gossip",
+            RetainedOwner::Other => "other",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RetainedBudget {
     used: AtomicU64,
     limit: AtomicU64,
+    owners: [AtomicU64; RetainedOwner::COUNT],
 }
 
 impl Default for RetainedBudget {
@@ -75,6 +133,7 @@ impl Default for RetainedBudget {
         Self {
             used: AtomicU64::new(0),
             limit: AtomicU64::new(max_retained_bytes()),
+            owners: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 }
@@ -88,6 +147,12 @@ impl RetainedBudget {
         self.limit.load(Ordering::Acquire)
     }
 
+    /// Current per-owner reservations (diagnostic snapshot; per-owner
+    /// values are individually ordered, only their sum is atomic-consistent).
+    pub fn owner_bytes(&self, owner: RetainedOwner) -> u64 {
+        self.owners[owner as usize].load(Ordering::Acquire)
+    }
+
     /// Rebind the ceiling without touching outstanding charges. Test seam;
     /// production derives the limit once at startup (`BM_MAX_RETAINED_BYTES`).
     #[cfg(test)]
@@ -96,13 +161,32 @@ impl RetainedBudget {
     }
 
     pub(crate) fn reserve(self: &Arc<Self>, bytes: u64) -> Result<RetainedCharge> {
-        self.reserve_below(bytes, self.limit())
+        self.reserve_as(RetainedOwner::Other, bytes)
+    }
+
+    pub(crate) fn reserve_as(
+        self: &Arc<Self>,
+        owner: RetainedOwner,
+        bytes: u64,
+    ) -> Result<RetainedCharge> {
+        self.reserve_below_as(owner, bytes, self.limit())
     }
 
     /// Reserve atomically against a soft ceiling without letting concurrent
     /// optional callers consume the headroom intended for required state.
+    /// (Untagged variant retained for the budget unit tests.)
+    #[cfg(test)]
     pub(crate) fn reserve_below(
         self: &Arc<Self>,
+        bytes: u64,
+        ceiling: u64,
+    ) -> Result<RetainedCharge> {
+        self.reserve_below_as(RetainedOwner::Other, bytes, ceiling)
+    }
+
+    pub(crate) fn reserve_below_as(
+        self: &Arc<Self>,
+        owner: RetainedOwner,
         bytes: u64,
         ceiling: u64,
     ) -> Result<RetainedCharge> {
@@ -116,9 +200,11 @@ impl RetainedBudget {
                 used,
                 limit,
             })?;
+        self.owners[owner as usize].fetch_add(bytes, Ordering::AcqRel);
         Ok(RetainedCharge(Arc::new(RetainedReservation {
             budget: self.clone(),
             bytes,
+            owner,
         })))
     }
 }
@@ -132,6 +218,7 @@ pub struct RetainedCharge(Arc<RetainedReservation>);
 struct RetainedReservation {
     budget: Arc<RetainedBudget>,
     bytes: u64,
+    owner: RetainedOwner,
 }
 
 impl RetainedCharge {
@@ -144,6 +231,7 @@ impl Drop for RetainedReservation {
     fn drop(&mut self) {
         // Never acquire overlay locks here: the last owner can drop under hot.
         self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.budget.owners[self.owner as usize].fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
@@ -470,6 +558,11 @@ impl PinnedOverlayReader {
         self.inner.retained.reserve(bytes)
     }
 
+    /// Owner-tagged [`Self::reserve_retained_bytes`] (diagnostic breakdown).
+    pub fn reserve_retained_as(&self, owner: RetainedOwner, bytes: u64) -> Result<RetainedCharge> {
+        self.inner.retained.reserve_as(owner, bytes)
+    }
+
     /// Shared pool usage; see [`OverlayStore::retained_bytes`] for exclusions.
     pub fn retained_bytes(&self) -> u64 {
         self.inner.retained.used.load(Ordering::Acquire)
@@ -607,7 +700,7 @@ impl OverlayStore {
                     + 4 * size_of::<(Weak<SnapshotAnchor>, RetainedCharge)>()
                     + size_of::<RetainedReservation>()
                     + 4 * size_of::<usize>();
-                let charge = self.reserve_retained_bytes(bytes as u64)?;
+                let charge = self.reserve_retained_as(RetainedOwner::AnchorMeta, bytes as u64)?;
                 let anchor = Arc::new(SnapshotAnchor {
                     generation: hot.generation,
                     preimages: Mutex::new(HashMap::new()),
@@ -627,6 +720,16 @@ impl OverlayStore {
     /// for the allocation's lifetime. No eviction/recovery is performed here.
     pub fn reserve_retained_bytes(&self, bytes: u64) -> Result<RetainedCharge> {
         self.inner.retained.reserve(bytes)
+    }
+
+    /// Owner-tagged [`Self::reserve_retained_bytes`] (diagnostic breakdown).
+    pub fn reserve_retained_as(&self, owner: RetainedOwner, bytes: u64) -> Result<RetainedCharge> {
+        self.inner.retained.reserve_as(owner, bytes)
+    }
+
+    /// Per-owner reservation snapshot for the breakdown gauges.
+    pub fn retained_owner_bytes(&self, owner: RetainedOwner) -> u64 {
+        self.inner.retained.owner_bytes(owner)
     }
 
     pub(crate) fn retention_budget(&self) -> Arc<RetainedBudget> {
@@ -834,9 +937,10 @@ impl OverlayStore {
         for (pubkey, account) in &writes {
             charges.insert(
                 *pubkey,
-                self.reserve_retained_bytes(retained_account_bytes(
-                    (account.lamports() != 0).then_some(account),
-                ))?,
+                self.reserve_retained_as(
+                    RetainedOwner::PendingWrite,
+                    retained_account_bytes((account.lamports() != 0).then_some(account)),
+                )?,
             );
         }
         let next_generation = hot
@@ -874,10 +978,12 @@ impl OverlayStore {
                             Some(saved) => saved.clone(),
                             None => {
                                 let value = self.inner.resolve_with_hot(&hot, pubkey, false)?.0;
-                                let charge =
-                                    self.reserve_retained_bytes(retained_account_bytes(
+                                let charge = self.reserve_retained_as(
+                                    RetainedOwner::AnchorPreimage,
+                                    retained_account_bytes(
                                         value.as_ref().map(|value| &value.account),
-                                    ))?;
+                                    ),
+                                )?;
                                 let captured = Arc::new(SavedPreimage {
                                     value,
                                     _charge: charge,
@@ -886,7 +992,10 @@ impl OverlayStore {
                                 captured
                             }
                         };
-                        let charge = self.reserve_retained_bytes(retained_account_bytes(None))?;
+                        let charge = self.reserve_retained_as(
+                            RetainedOwner::AnchorPreimage,
+                            retained_account_bytes(None),
+                        )?;
                         captures.push((
                             index,
                             *pubkey,
@@ -1411,6 +1520,7 @@ mod tests {
         let budget = Arc::new(RetainedBudget {
             used: AtomicU64::new(0),
             limit: AtomicU64::new(100),
+            owners: std::array::from_fn(|_| AtomicU64::new(0)),
         });
         let start = Arc::new(std::sync::Barrier::new(9));
         let workers: Vec<_> = (0..8)
@@ -1857,6 +1967,7 @@ mod tests {
             inner.retained = Arc::new(RetainedBudget {
                 used: AtomicU64::new(0),
                 limit: AtomicU64::new(4096),
+                owners: std::array::from_fn(|_| AtomicU64::new(0)),
             });
             inner.read_cache = (cache_bytes != 0).then(|| ReadCache::new(cache_bytes));
             let pin = overlay.pin_current().unwrap();
@@ -2033,6 +2144,7 @@ mod tests {
         Arc::get_mut(&mut overlay.inner).unwrap().retained = Arc::new(RetainedBudget {
             used: AtomicU64::new(0),
             limit: AtomicU64::new(per_slot * 512),
+            owners: std::array::from_fn(|_| AtomicU64::new(0)),
         });
         let key = Pubkey::new_unique();
         for slot in 1..=512 {

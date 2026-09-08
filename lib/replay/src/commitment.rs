@@ -258,9 +258,13 @@ impl CommitmentTracker {
         bytes: u64,
     ) -> Result<crate::overlay::RetainedCharge, crate::overlay::OverlayError> {
         if self.frozen.contains(&slot) {
-            budget.reserve(bytes)
+            budget.reserve_as(crate::overlay::RetainedOwner::Commitment, bytes)
         } else {
-            budget.reserve_below(bytes, budget.limit() * 3 / 4)
+            budget.reserve_below_as(
+                crate::overlay::RetainedOwner::Commitment,
+                bytes,
+                budget.limit() * 3 / 4,
+            )
         }
     }
 

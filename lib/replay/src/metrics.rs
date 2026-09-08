@@ -126,6 +126,8 @@ pub const COMMITMENT_RETAINED_ENTRIES: &str = "bm_replay_commitment_retained_ent
 pub const COMMITMENT_INTAKE_ENTRIES: &str = "bm_replay_commitment_intake_entries";
 pub const COMMITMENT_RESERVED_BYTES: &str = "bm_replay_commitment_reserved_bytes";
 pub const RETAINED_BYTES: &str = "bm_replay_retained_bytes";
+/// Per-owner breakdown of [`RETAINED_BYTES`] (diagnostic; labeled by owner).
+pub const RETAINED_BYTES_OWNER: &str = "bm_replay_retained_bytes_owner";
 pub const RETAINED_LIMIT: &str = "bm_replay_retained_limit";
 pub const GOSSIP_RETAINED_ENTRIES: &str = "bm_replay_gossip_retained_entries";
 pub const GOSSIP_CAPACITY_DROPPED: &str = "bm_replay_gossip_capacity_dropped_total";
@@ -509,6 +511,10 @@ pub fn describe() {
     describe_gauge!(
         RETAINED_BYTES,
         "Global conservative retained-byte reservations, including confirmation, gossip, account and execution owners; not RSS"
+    );
+    describe_gauge!(
+        RETAINED_BYTES_OWNER,
+        "Retained-byte reservations by diagnostic owner (anchor_meta, anchor_preimage, pending_write, scratch_write, frozen_view, bank_state, selection, status_bank, registry, commitment, evidence, gossip, other); sums approximately to bm_replay_retained_bytes"
     );
     describe_gauge!(
         RETAINED_LIMIT,

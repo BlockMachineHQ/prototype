@@ -419,7 +419,7 @@ impl ReplayStakesCache {
     ) -> Result<BranchStakesDelta, OverlayError> {
         let mut state = self.write();
         assert!(state.speculative_undo.is_none(), "pin during speculation");
-        let charge = pin.reserve_retained_bytes(32_768)?;
+        let charge = pin.reserve_retained_as(crate::overlay::RetainedOwner::BankState, 32_768)?;
         let historical = Arc::new(HistoricalStakes {
             identity: self.identity.clone(),
             pin,
@@ -1227,7 +1227,9 @@ impl ReplayStakes {
                             .as_ref()
                             .map_or(0, |stake| stake.account.capacity() as u64),
                     );
-                let charge = history.pin.reserve_retained_bytes(bytes)?;
+                let charge = history
+                    .pin
+                    .reserve_retained_as(crate::overlay::RetainedOwner::BankState, bytes)?;
                 pending.push((
                     history.clone(),
                     *pubkey,

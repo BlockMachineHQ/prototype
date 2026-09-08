@@ -18,7 +18,7 @@ use bm_store::Result as StoreResult;
 
 use crate::overlay::{
     OverlayAccount, OverlayAccountLocation, OverlayError, OverlayStore, PinnedOverlayReader,
-    RetainedCharge, retained_account_bytes,
+    RetainedCharge, RetainedOwner, retained_account_bytes,
 };
 
 /// Immutable, sender-free account ancestry. Each delta owns its budget leases;
@@ -45,7 +45,8 @@ impl FrozenAccountView {
         slot: Slot,
         anchor: PinnedOverlayReader,
     ) -> Result<Arc<Self>, OverlayError> {
-        let charge = anchor.reserve_retained_bytes((size_of::<Self>() + 128) as u64)?;
+        let charge = anchor
+            .reserve_retained_as(RetainedOwner::AnchorMeta, (size_of::<Self>() + 128) as u64)?;
         Ok(Arc::new(Self {
             slot,
             depth: 0,
@@ -237,9 +238,10 @@ impl SpeculativeScratch {
             ScratchPhase::Frozen,
             "retain requires frozen scratch"
         );
-        let charge = parent
-            .anchor
-            .reserve_retained_bytes((size_of::<FrozenAccountView>() + 128) as u64)?;
+        let charge = parent.anchor.reserve_retained_as(
+            RetainedOwner::FrozenView,
+            (size_of::<FrozenAccountView>() + 128) as u64,
+        )?;
         let mut charges: Vec<_> = std::mem::take(&mut state.charges).into_values().collect();
         charges.push(charge);
         let writes = std::mem::take(&mut state.writes);
@@ -329,7 +331,9 @@ impl SpeculativeScratch {
             // Capacity is a recoverable speculative refusal. Return while the
             // mutex is healthy; the scoped driver discards all partial writes.
             let bytes = retained_account_bytes((lamports != 0).then_some(&account));
-            let charge = parent.anchor.reserve_retained_bytes(bytes)?;
+            let charge = parent
+                .anchor
+                .reserve_retained_as(RetainedOwner::ScratchWrite, bytes)?;
             state.charges.insert(pubkey, charge);
         }
         // Agave AccountsDb::load filters zero lamports; retain the delete
@@ -522,7 +526,10 @@ impl ObserverBank {
         root: Hash,
         shared: &OverlayStore,
     ) -> Result<Self, OverlayError> {
-        let charge = shared.reserve_retained_bytes((4 * size_of::<Self>() + 128) as u64)?;
+        let charge = shared.reserve_retained_as(
+            RetainedOwner::Registry,
+            (4 * size_of::<Self>() + 128) as u64,
+        )?;
         Ok(Self {
             slot,
             parent,
@@ -638,7 +645,8 @@ impl ObserverForks {
         shared: &OverlayStore,
     ) -> Result<bool, OverlayError> {
         if self.ledger_charge.is_none() {
-            self.ledger_charge = Some(shared.reserve_retained_bytes(
+            self.ledger_charge = Some(shared.reserve_retained_as(
+                RetainedOwner::Registry,
                 (4 * MAX_OBSERVER_BANKS * size_of::<((Slot, Hash), RetiredCandidate)>()
                     + size_of::<Self>()) as u64,
             )?);
