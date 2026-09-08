@@ -35,6 +35,12 @@ pub const OBSERVER_EVICTED_TOTAL: &str = "bm_replay_observer_evicted_total";
 pub const OBSERVER_SUPERSEDED_TOTAL: &str = "bm_replay_observer_superseded_total";
 pub const OBSERVER_SCRATCH_BYTES: &str = "bm_replay_observer_scratch_bytes";
 pub const OBSERVER_MAX_BRANCH_DEPTH: &str = "bm_replay_observer_max_branch_depth";
+/// Live FrozenAccountView instances (constructed minus dropped).
+pub const OBSERVER_LIVE_VIEWS: &str = "bm_replay_observer_live_views";
+/// Live SpeculativeScratch instances (constructed minus dropped).
+pub const OBSERVER_LIVE_SCRATCHES: &str = "bm_replay_observer_live_scratches";
+/// Banks held by the ObserverForks registry (canonical + pending + dead-ledger).
+pub const OBSERVER_BANK_COUNT: &str = "bm_replay_observer_bank_count";
 // Retained primary/sibling execution.
 pub const SPECULATIVE_EXECUTED: &str = "bm_replay_speculative_executed_total";
 pub const SPECULATIVE_FAILED: &str = "bm_replay_speculative_failed_total";

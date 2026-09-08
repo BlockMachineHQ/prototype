@@ -32,6 +32,25 @@ pub struct FrozenAccountView {
     _charges: Vec<RetainedCharge>,
 }
 
+/// Live-instance diagnostics: frozen views vs scratch stages.
+pub(crate) mod live {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    pub static FROZEN_VIEWS: AtomicI64 = AtomicI64::new(0);
+    pub static SCRATCHES: AtomicI64 = AtomicI64::new(0);
+    pub fn frozen_views() -> i64 {
+        FROZEN_VIEWS.load(Ordering::Relaxed)
+    }
+    pub fn scratches() -> i64 {
+        SCRATCHES.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for FrozenAccountView {
+    fn drop(&mut self) {
+        live::FROZEN_VIEWS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl FrozenAccountView {
     pub(crate) fn parent_view(&self) -> Option<&Arc<Self>> {
         self.parent.as_ref()
@@ -47,6 +66,7 @@ impl FrozenAccountView {
     ) -> Result<Arc<Self>, OverlayError> {
         let charge = anchor
             .reserve_retained_as(RetainedOwner::AnchorMeta, (size_of::<Self>() + 128) as u64)?;
+        live::FROZEN_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Arc::new(Self {
             slot,
             depth: 0,
@@ -149,6 +169,12 @@ pub struct SpeculativeScratch {
     birth_slot: Slot,
 }
 
+impl Drop for SpeculativeScratch {
+    fn drop(&mut self) {
+        live::SCRATCHES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ScratchPhase {
     Open,
@@ -194,6 +220,7 @@ impl SpeculativeScratch {
 
     pub(crate) fn for_bank(shared: Arc<OverlayStore>, slot: Slot, speculative: bool) -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        live::SCRATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             shared,
             parent: None,
@@ -247,6 +274,7 @@ impl SpeculativeScratch {
         let writes = std::mem::take(&mut state.writes);
         state.phase = ScratchPhase::Taken;
         state.bytes = 0;
+        live::FROZEN_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Arc::new(FrozenAccountView {
             slot: self.birth_slot,
             depth: parent.depth + 1,
@@ -1177,6 +1205,9 @@ impl ObserverForks {
         ::metrics::counter!(crate::metrics::OBSERVER_EVICTED_TOTAL).absolute(self.evicted);
         ::metrics::counter!(crate::metrics::OBSERVER_SUPERSEDED_TOTAL).absolute(self.superseded);
         ::metrics::gauge!(crate::metrics::OBSERVER_SCRATCH_BYTES).set(retained_bytes as f64);
+        ::metrics::gauge!(crate::metrics::OBSERVER_BANK_COUNT).set(self.bank_count() as f64);
+        ::metrics::gauge!(crate::metrics::OBSERVER_LIVE_VIEWS).set(live::frozen_views() as f64);
+        ::metrics::gauge!(crate::metrics::OBSERVER_LIVE_SCRATCHES).set(live::scratches() as f64);
         ::metrics::gauge!(crate::metrics::OBSERVER_MAX_BRANCH_DEPTH)
             .set(self.max_branch_depth() as f64);
     }
