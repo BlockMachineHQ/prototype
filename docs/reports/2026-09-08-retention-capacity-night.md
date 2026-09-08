@@ -17,6 +17,7 @@ explicit operator directive). This report owns the session evidence.
 | `a6d520b4` | High-water deferral replaces the near-cap typed fatal in `run_speculative_step`; `BM_MAX_RETAINED_BYTES` env-tunable (default 8 GiB unchanged); `bm_replay_retained_limit` gauge; sustained-wedge fatal (180s: at high water, applied root static, bytes not falling); coordinator regression (shrunken live budget: `apply_root` + retire strictly releases `retained_bytes`; deferral; resume) | 696 |
 | `5bc53e0` + `b203e4a` | Root-progress admission: at high water selection continues restricted to children of the vendored-HSF best head (blanket deferral had closed the drain valve — root evidence flows through vote-account states in newly frozen banks). `b203e4a` adds a clippy allow `5bc53e0` alone missed (clippy `-D warnings` on the 9-arg selection signature) | 696 / 697 |
 | `ed8c76b` | Admission valve: at high water at most ONE root-progress slot per applied-root advance — b203e4a's unrestricted root-progress admission raced the writer to the cap. Unit tests for the valve contract | 697 |
+| `4827c6a` | Env-tunable branch-depth limit (`BM_MAX_BRANCH_DEPTH`, floored at the 512 default): the ed8c76b A1 soak halted typed on `branch_depth` — a 512-deep retained chain — at 18.5 GiB of its 28-GiB byte cap with the valve never engaged. 512 was the 2026-09-02 pre-cutover default when depth bounded only optional speculation; post-cutover the retained chain is the chain | 697 |
 
 ## Faced failures and diagnoses (chronological)
 
@@ -110,20 +111,127 @@ decision (default unchanged).
   the wedge quarantine artifact and logs to `/home/bm/fatal-evidence/`; 910 GiB
   free after.
 
-## ed8c76b legs (in flight at report time)
+### 4. ed8c76b legs — depth bound, catch-up-to-tip achieved, the production ratchet
 
-- **P1 canary** (`night-ed8c76b-p1`, default 8-GiB cap): validates the valve —
-  expected alive at high water with root-gated cadence, bounded bytes, zero
-  mismatch; catch-up closure not expected on 12 vCPU.
-- **A1 soak** (`night-ed8c76b-a1`, `BM_MAX_RETAINED_BYTES=28 GiB`, capture +
-  debug): the 30-60-minute tip-hold attempt.
-- **D1 cycle** (`night-ed8c76b-d1`, 16-GiB cap): fresh -> clean stop ->
-  checkpoint verified -> one reopen -> >= 128 new exact matches -> clean stop.
+- **A1** (28-GiB byte cap, launched 00:20Z class): replay ~00:33Z; at 00:44:15Z
+  halted typed on `branch_depth` (banks 33/8191, 19,873,391,996 bytes, root
+  `445203716`). Decisive negatives in that fatal: **root == frontier ==
+  445203716** — with the 28-GiB cap keeping pressure below the 3/4 soft
+  ceiling, intake flowed and the applied root tracked the frontier the whole
+  run (contrast P1's 8-GiB soft-ceiling stall). The byte-cap sizing fixed the
+  root cadence; the 512 depth default was simply the next binding bound on a
+  retained sibling chain. Quarantine (21.8 MB) + log preserved at
+  `/home/bm/fatal-evidence/20260908-depth-ed8c76b-a1/`.
+- **P1** (default 8 GiB, relaunch after the disk rotation): **reached the live
+  tip** (current_slot 445204782 == the cluster tip proxy) at ~00:48Z, then
+  died at the hard cap by a 14,526-byte REQUIRED intake reservation
+  (used 8,589,926,058). Net charging through the run was ~7 MB/slot despite
+  advancing roots — the production ratchet below.
+- **D1** (16-GiB cap): died at 00:45:20Z when the root-progress admission's
+  own ~8.3-MB slot reservation no longer fit (used 17,175,230,662). One small
+  defect exposed for the next fix: `driver.pin_current_bank()?` in the
+  selection path propagates `RetentionExceeded` directly instead of deferring
+  like the admission/execution arms.
+
+### 5. The production ratchet — anchor preimage capture (identified, not fixed)
+
+`OverlayStore::stage_commit`'s pin-capture (`lib/replay/src/overlay.rs:848-900`)
+saves a **full `SavedPreimage` of the old account value plus a `PinnedEntry`
+charge for every written key under every live anchor**; anchors are the
+`PinnedOverlayReader`s the coordinator must "rotate/drop as roots advance"
+(`overlay.rs:319-341`), and `retained_bytes` explicitly includes "dead weak
+registrations until reaped" (lazily, at `pin_current`). While the unrooted
+served/confirmed span is deep, per-anchor key preimages multiply into the
+multi-GB drift my 5-bank coordinator fixture cannot reproduce. At tip with a
+tracking root the served span is short and pressure stabilizes (A1's
+root==frontier run is the positive control). A proper fix — anchor rotation
+policy, preimage sharing across adjacent anchors, or a served-span bound — is
+an operator decision for the next session; tonight it is contained by cap
+sizing plus the typed fail-closed paths.
 
 Sahil (pinned Agave 4.2.1 reference, never restarted): getEpochInfo baseline
 22:55Z processed 445183815 epoch 1030; used for matched-wall-time commitment
 comparisons during the A1 soak.
 
+### 6. Checkpoint/reopen validated live; the resume path's ancestry panic
+
+A1's fresh leg-1 (36 GiB, pinned) replayed ~2 min at 9.9 GiB when `make stop`
+clean-stopped it: `[bm] exited status=0`, checkpoint verified at
+bank_slot=445223277. The reopen completed in **32.6 s** (`store populated;
+skipping gossip + download + unpack`, `resuming replay from persisted
+checkpoint (no re-extract)`) vs ~13-15 min for a fresh bootstrap, and
+resumed retained replay with the root tracking (318 rooted within minutes).
+Two reopen defects were hit and recorded before the third attempt ran:
+
+- a stale `banks.ndjson` from a dead capture leg refuses
+  `bank_capture::start` (`AlreadyExists`) — per-leg capture paths or cleanup
+  required;
+- `make run` hardcodes `--fresh-snapshot` inside BM_FLAGS: a reopen needs a
+  full BM_FLAGS override, and the interrupted fresh leg CONSUMED the clean
+  checkpoint in the same root (state.bin destroyed) — per-leg roots are
+  mandatory.
+
+The running reopen then halted on a NEW correctness failure at 02:47:29Z:
+
+```text
+thread 'bmReplayFlow00' panicked at lib/replay/src/driver.rs:218:9:
+unprovable private program deployment ancestry: 445223445 vs 445224064: Unknown
+```
+
+A program deployed AFTER the resume point (445223445 > resume 445223277)
+read `Unknown` when used 619 slots later: the strict `ForkAncestry` walk
+from the use slot hit a missing parent edge (the map keeps the
+first-completed version's edge per slot; duplicate-slot version changes and
+root-cadence edge retention interact on the resumed range). This
+fail-loud assert is the exact-ancestry contract doing its job; the resume
+path must reconstruct provable edges for post-resume program deployments.
+The fatal marked the clean checkpoint store dirty-terminal (consumed).
+Evidence: `/home/bm/fatal-evidence/20260908-ancestry-panic-4827c6a-a1/`
+(log + 35.3-MB quarantine). This is now the top blocker for the
+persistence/restart contract (target 4's reopen half) and for any
+checkpoint-based soak rotation.
+
+### 7. D1 writer-checkpoint cycle
+
+Two full leg-1 halves passed: fresh replay -> `make stop` -> clean checkpoint
+verified (bank_slot 445217840 at 01:56Z; bank_slot ~445230,064 at 03:07Z;
+bank_slot ~445236,924 at 03:47Z — all `exited status=0` + state.bin). The
+first reopen attempt was mis-launched with the default `--fresh-snapshot`
+BM_FLAGS (see 6) and consumed its checkpoint. The second reopen resumed
+cleanly and accrued matches before its 16-GiB cap halted it. The final
+tight rotation completed: fresh leg -> clean stop + checkpoint (03:47Z) ->
+reopen resuming at 445236924 -> **426 new exact-match computations with zero
+mismatch in ~5 minutes** -> the final clean stop lost a seconds-level race
+to the 16-GiB cap (fatal at 03:55:31 by an 883-KB required reservation at
+17,179,509,073/17,179,869,184; the stop's SIGINT arrived after the halt).
+D1's 31-GiB RAM cannot carry a larger cap, so the cycle stands at three of
+four steps clean (fresh, checkpoint, reopen+>=128 matches) with the closing
+stop blocked by capacity, not contract.
+
 ## Results
 
-(To be finalized at handoff.)
+- **Landed:** `a6d520b`, `5bc53e0`+`b203e4a`, `ed8c76b`, `4827c6a` — all
+  full-gate (696/697) and pushed. Four distinct capacity/wedge mechanisms
+  identified and fixed or contained; every host fatal was the designed typed
+  fail-closed with evidence preserved under `/home/bm/fatal-evidence/`.
+- **Catch-up-to-tip: achieved** (P1, ed8c76b, default caps, before the
+  8-GiB cap race). **Root cadence: proven capacity-bound** (A1 28-GiB leg:
+  root == frontier throughout). **Checkpoint/reopen: 32.6-s reopen, live
+  resumed replay, 426 new exact matches zero-mismatch post-reopen (D1).**
+- **30-60-minute tip hold: NOT achieved tonight.** The binding economics:
+  a fresh bootstrap's catch-up span (~2,400 slots × ~10-15 MB) exceeds any
+  budget that fits the 62.8-GiB A1 envelope without throttling, and
+  throttling below cluster cadence permanently starves the root (transient
+  vote evidence). The viable path — early-stop checkpoint + reopen (small
+  span) — completed its throughput half on A1 (root tracking, 14.8-18 GB
+  held) before the resume-path ancestry panic (below) consumed the store.
+- **New top blocker:** the resume-path program-deployment ancestry panic
+  (`driver.rs:218` strict `ForkAncestry`; program deployed post-resume read
+  `Unknown` 619 slots later). Then: the per-anchor preimage ratchet
+  (`overlay.rs:848-900`); `pin_current_bank` RetentionExceeded deferral;
+  bootstrap signal masking; BM_FLAGS `--fresh-snapshot` ergonomics.
+- **Hosts at wrap:** A1 idle, 1.2 TiB free, the ancestry-panic terminal
+  store preserved in place as evidence; D1 idle, the cycle's terminal store
+  preserved; P1 idle on `4827c6a`, 908 GiB free; sahil untouched throughout
+  (read-only reference, healthy at 02:43Z: processed 445227281).
+

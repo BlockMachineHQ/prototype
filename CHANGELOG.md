@@ -1,5 +1,37 @@
 # bm — changelog
 
+## 2026-09-08 (retention-capacity night: four fixes, catch-up-to-tip, ratchet attributed)
+
+- Landed `a6d520b` (696-test gate): the near-cap typed fatal in
+  `run_speculative_step` became 15/16 high-water deferral with a 180s
+  sustained-wedge fatal (at high water, applied root static, bytes not
+  falling); `BM_MAX_RETAINED_BYTES` env-tunable (default 8 GiB unchanged);
+  `bm_replay_retained_limit` gauge; production-coordinator regression proving
+  `apply_root` + retire strictly releases `retained_bytes` (no coordinator
+  ratchet), deferral at a full budget, and resume.
+- Landed `5bc53e0`+`b203e4a` (697): at high water selection continues
+  restricted to children of the vendored-HSF best head — blanket deferral had
+  closed the drain valve (root evidence arrives through vote-account states in
+  newly frozen banks; the a6d520b P1 canary wedged exactly there and the
+  typed backstop fired as designed). `b203e4a` is the clippy allow `5bc53e0`
+  missed.
+- Landed `ed8c76b` (697): the b203e4a P1 canary raced the writer to the cap
+  (root validation lost the last 11 MB at 8587055697/8589934592), so at high
+  water at most ONE root-progress slot executes per applied-root advance.
+- Landed `4827c6a` (697): `BM_MAX_BRANCH_DEPTH` env-tunable (floored at the
+  512 default) — the A1 28-GiB soak halted typed on a 512-deep retained
+  chain, a pre-cutover design default that no longer bounds only optional
+  speculation.
+- Host validation of the generation: P1's ed8c76b canary **reached the live
+  tip** before dying at the 8-GiB cap on a 14.5-KB required intake; A1's
+  28-GiB leg showed root == frontier the whole run (cap sizing fixes root
+  cadence); 36 GiB on A1 also filled — the catch-up span (~2,400 slots ×
+  ~14 MB) structurally matches any cap that fits 62.8-GiB RAM, and
+  sub-cluster-cadence throttling starves the root permanently (vote evidence
+  is transient). Ratchet attributed to `stage_commit`'s per-anchor preimage
+  capture (overlay.rs:848-900). Full evidence and host rotations in the
+  [night report](docs/reports/2026-09-08-retention-capacity-night.md).
+
 ## 2026-09-08 (first cutover canary: authority live, capacity fail-closed)
 
 - P1 passed the full 693-test gate on `8357d8c` and ran the first live

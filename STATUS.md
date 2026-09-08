@@ -6,9 +6,52 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-08 (night handoff: cutover live-validated once, capacity fail-closed; night session selected).
+**Last updated:** 2026-09-08 ~04:05Z (retention-capacity night wrapped: four fixes landed and live-validated, catch-up-to-tip and checkpoint-reopen proven, tip hold blocked by capacity economics + a new resume-path ancestry panic — now the top restart-contract blocker).
 
 ## Current state
+
+### Night session 2026-09-08 wrap (retention capacity)
+
+Four gate-green fixes landed on `v0.1-observer-cutover` (each full local
+`make gate`, pushed): `a6d520b` (high-water deferral + `BM_MAX_RETAINED_BYTES`
++ 180s wedge fatal + release regression), `5bc53e0`/`b203e4a` (root-progress
+admission), `ed8c76b` (one root-progress admission per applied-root advance),
+`4827c6a` (`BM_MAX_BRANCH_DEPTH`). Every host fatal was the designed typed
+fail-closed with quarantine/log evidence preserved under
+`/home/bm/fatal-evidence/20260908-*` on the producing host. Full evidence:
+[night report](docs/reports/2026-09-08-retention-capacity-night.md).
+
+**Validated live:** catch-up-to-tip (P1 ed8c76b canary reached the live tip
+on default caps); root cadence is capacity-bound, not vote-processing-bound
+(A1 28-GiB leg held root == frontier throughout); the persistence contract's
+first half — `make stop` clean checkpoints (3x D1, 1x A1) — and the reopen
+half — 32.6-s resume, live replay, 426 new exact matches zero-mismatch
+post-reopen on D1.
+
+**The 30-60-minute tip hold was NOT achieved.** Binding economics: a fresh
+bootstrap's catch-up span (~2,400 slots × ~10-15 MB) exceeds any budget that
+fits the 62.8-GiB A1 envelope, and throttling below cluster cadence
+permanently starves the supermajority root (vote evidence is transient).
+The viable path — early-stop checkpoint + reopen (small span; A1 proved it:
+root tracking at 14.8-18 GiB) — is blocked by the next blocker.
+
+**New top blocker (restart contract):** the resume-path program-deployment
+ancestry panic — `driver.rs:218` strict `ForkAncestry` returned `Unknown`
+for a program deployed AFTER the resume point when used 619 slots later
+(A1, 02:47:29Z; the fatal consumed the clean checkpoint store). Then, in
+order: the per-anchor preimage ratchet (`overlay.rs:848-900`, the largest
+reducible span-cost term); `pin_current_bank` RetentionExceeded should defer
+like the other arms; SIGINT/SIGTERM are masked during streaming bootstrap;
+`make run` hardcodes `--fresh-snapshot` in BM_FLAGS (reopen needs a full
+override; an interrupted fresh leg consumes a clean checkpoint in the same
+root — per-leg roots mandatory).
+
+**Hosts at wrap:** A1 idle on `4827c6a` (1.2 TiB free; the ancestry-panic
+terminal store preserved in place); D1 idle (cycle terminal store preserved);
+P1 idle on `4827c6a` (908 GiB free; tip-reach log + quarantine preserved);
+sahil untouched (read-only reference throughout). The fast snapshot peer
+`EozXzcbmbvspyRnC7ZUfJ3s977Mhb7JxbojzzR1vfW5R @ 185.189.45.78:8899`
+(probe 58 MB/s) is recorded in the report for future `--snapshot-peer` pins.
 
 ### Latest handoff (2026-09-08 night — night-agent instructions)
 
