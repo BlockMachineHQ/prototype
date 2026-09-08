@@ -606,6 +606,21 @@ pub struct ShadowVoteViews<'a> {
     pub epoch_stakes: &'a VersionedEpochStakes,
 }
 
+/// Agave local-root parity: one rooting of the simulated Tower — the slot
+/// evicted from the 31-lockout stack while voting the HSF-heaviest chain
+/// (pinned `replay_stage.rs::handle_votable_bank` ->
+/// `Tower::record_bank_vote` -> `TowerVoteState::process_next_vote_slot` ->
+/// `check_and_handle_new_root`). `voted` is the bank whose vote evicted the
+/// root; its exact frozen ancestry carries the rooted bank. Durability and
+/// retirement may follow this cadence while the served finalized pointer
+/// stays cluster-supermajority-gated (agave's `highest_super_majority_root`
+/// is a read-side floor for keeping ancestors, never a rooting input).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TowerRoot {
+    pub root: Slot,
+    pub voted: SlotHashKey,
+}
+
 /// Session-local shadow Tower (Phase 3): selects the shadow `processed`
 /// candidate from the HSF best-overall, agave's
 /// `select_vote_and_reset_forks` shape — the switch-threshold decision
@@ -643,6 +658,8 @@ pub struct ShadowTower {
     last_voted: Option<SlotHashKey>,
     /// Commitment-cache slot, resolved independently of hash-qualified Tower history.
     processed_slot: Slot,
+    /// The latest 31-lockout eviction rooting, if the stack has filled once.
+    tower_root: Option<TowerRoot>,
     /// Cumulative counters (mirrored to metrics by the feed).
     pub selected_total: u64,
     pub vetoed_recent: u64,
@@ -681,6 +698,7 @@ impl ShadowTower {
             },
             last_voted: None,
             processed_slot: root,
+            tower_root: None,
             selected_total: 0,
             vetoed_recent: 0,
             vetoed_voted: 0,
@@ -702,11 +720,18 @@ impl ShadowTower {
     pub fn set_root(&mut self, root: Slot) {
         // The local simulated Tower can have rooted before bank-state cluster
         // commitment catches up. Adopting durability must not rewind that Tower.
+        let adopted = root;
         let root = root.max(self.vote_state.root_slot.unwrap_or(root));
         self.vote_state.root_slot = Some(root);
         self.vote_state.votes.retain(|vote| vote.slot() > root);
         if self.last_voted.is_some_and(|key| key.0 <= root) {
             self.last_voted = None;
+        }
+        // Eviction evidence at or below the ADOPTED root has been consumed
+        // (or superseded by a higher application); a rooting still above
+        // durability stays pending application.
+        if self.tower_root.is_some_and(|tower| tower.root <= adopted) {
+            self.tower_root = None;
         }
     }
 
@@ -841,7 +866,14 @@ impl ShadowTower {
         // Votable: advance the tower and publish the candidate. A
         // divergence carried through the checks on an assembled proof is a
         // taken switch.
+        let prior_root = self.vote_state.root_slot;
         self.vote_state.process_next_vote_slot(candidate.0);
+        if self.vote_state.root_slot > prior_root {
+            self.tower_root = Some(TowerRoot {
+                root: self.vote_state.root_slot.expect("root just advanced"),
+                voted: candidate,
+            });
+        }
         self.last_voted = Some(candidate);
         self.processed_slot = candidate.0;
         self.selected_total += 1;
@@ -854,6 +886,19 @@ impl ShadowTower {
     /// The shadow's last-voted slot (diagnostics).
     pub fn last_voted(&self) -> Option<Slot> {
         self.last_voted.map(|key| key.0)
+    }
+
+    /// The latest 31-lockout eviction rooting, if the stack has filled and
+    /// the evidence is still pending adoption below an applied root
+    /// (agave's local-root advancement; see [`TowerRoot`]).
+    pub fn tower_root(&self) -> Option<TowerRoot> {
+        self.tower_root
+    }
+
+    /// The simulated tower's current root slot (seeded at the session root;
+    /// only ever advances).
+    pub fn root_slot(&self) -> Slot {
+        self.vote_state.root_slot.expect("observer Tower root")
     }
 
     pub(crate) fn processed_slot(&self) -> Slot {
@@ -1208,6 +1253,59 @@ mod tests {
             );
             parent = candidate;
         }
+    }
+
+    #[test]
+    fn tower_roots_by_lockout_eviction_and_adoption_consumes_evidence() {
+        use solana_vote_program::vote_state::MAX_LOCKOUT_HISTORY as MAX_LOCKOUT;
+        let schedule = EpochSchedule::default();
+        let (stake_map, _total) = stakes(3);
+        let voters: Vec<Pubkey> = stake_map.keys().copied().collect();
+        let voter = voters[0];
+        let mut shadow = ShadowSelector::new(1, Hash::new_unique(), schedule);
+        shadow.ensure_epoch(0, |_| Some((stake_map.clone(), _total)));
+        let mut tower = ShadowTower::new(1);
+
+        // One vote per distinct best bank fills the 31-lockout stack; from
+        // the 32nd vote onward each vote evicts the oldest and the tower
+        // roots it — pinned handle_votable_bank cadence (agave's local
+        // root, identical for non-voting observers). Every bank carries
+        // landed chain votes so the depth-8 stake threshold never vetoes.
+        let mut parent = shadow.hsf.tree_root();
+        for slot in 2..=(MAX_LOCKOUT as Slot + 3) {
+            let key = (slot, Hash::new_unique());
+            shadow.on_frozen_bank(slot, key.1, parent);
+            shadow.add_replayed_votes(&[(voter, slot, key.1)]);
+            parent = key;
+            let accounts: HashMap<_, _> = voters
+                .iter()
+                .map(|&voter| (voter, (1, vote_account(2..slot))))
+                .collect();
+            shadow.record_bank_vote_lockouts(key, &BankVoteLockouts::collect(slot, &accounts));
+            assert_eq!(tower.select(&shadow), Some(key));
+            let expected = (slot > MAX_LOCKOUT as Slot + 1).then(|| slot - MAX_LOCKOUT as Slot);
+            assert_eq!(
+                tower.tower_root().map(|root| (root.root, root.voted)),
+                expected.map(|root| (root, key)),
+                "root pops once per vote after the stack fills (MAX_LOCKOUT_HISTORY = 31)"
+            );
+        }
+        assert_eq!(
+            tower.root_slot(),
+            MAX_LOCKOUT as Slot + 3 - MAX_LOCKOUT as Slot
+        );
+
+        // Adopting an applied root below the evidence root keeps the
+        // pending rooting (it is still ahead of durability); the tower
+        // root itself never rewinds (max semantics).
+        let pending = tower.tower_root().unwrap();
+        tower.set_root(pending.root - 1);
+        assert_eq!(tower.tower_root().map(|root| root.root), Some(pending.root));
+        assert_eq!(tower.root_slot(), pending.root);
+        // Adopting the evidence root consumes it.
+        tower.set_root(pending.root);
+        assert_eq!(tower.tower_root(), None);
+        assert_eq!(tower.root_slot(), pending.root);
     }
 
     #[test]

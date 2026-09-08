@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey;
 use thiserror::Error;
 
 use crate::commitment::CommitmentTracker;
@@ -14,6 +15,34 @@ use crate::observer::MAX_OBSERVER_BANKS;
 use crate::oracle::{Oracle, Reconcile};
 use crate::overlay::{ObserverStoreAuthority, OverlayError};
 use crate::status_cache::StatusBankId;
+
+/// Which cadence authorizes one root application.
+///
+/// Agave parity: a node's durable root (`BankForks::set_root` via
+/// `Tower::record_bank_vote` -> `check_and_handle_new_root`) follows the
+/// LOCAL tower at its own 31-lockout pace — identically for voting and
+/// non-voting nodes — while the cluster `highest_super_majority_root` is a
+/// read-side floor for keeping ancestor banks, never a rooting input. The
+/// writer therefore accepts two authorizations. Durability and retirement
+/// advance at either cadence; the SERVED finalized pointer stays
+/// supermajority-gated in the feed (it publishes only the on-path
+/// supermajority prefix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootAuthorization {
+    /// Cluster supermajority root from replayed vote-account states: bound
+    /// to [`CommitmentTracker`] evidence and independently re-derived from
+    /// the source's live vote accounts.
+    Supermajority,
+    /// Agave local-root parity: the vendored tower rooted `root` by
+    /// 31-lockout eviction while voting `voted` on the HSF-heaviest chain;
+    /// `voted` must be the application source. The writer cannot
+    /// re-simulate the tower (upstream trusts `record_bank_vote` the same
+    /// way); the exact-ancestry, confirmed-crossing, duplicate and oracle
+    /// checks below remain the durable-write gate. One accepted widening:
+    /// late-arriving confirmation evidence for an already-towered slot is
+    /// checked by the confirmed-chain lineage, not this interval.
+    Tower { voted: SlotHashKey },
+}
 
 #[derive(Debug, Error)]
 pub enum RootWriteError {
@@ -100,6 +129,29 @@ impl<'a> ObserverRootWriter<'a> {
         banks: &[Arc<FrozenBank>],
         evidence: &CommitmentTracker,
     ) -> Result<bool, RootWriteError> {
+        self.apply_authorized_root(
+            root,
+            source,
+            banks,
+            evidence,
+            RootAuthorization::Supermajority,
+        )
+    }
+
+    /// [`Self::apply_root`] with an explicit authorization cadence: the
+    /// cluster supermajority root (evidence-bound) or the simulated tower's
+    /// local root (agave `check_and_handle_new_root` parity — see
+    /// [`RootAuthorization`]). Every lineage/confirmation/oracle check
+    /// applies identically at either cadence; only the decision-evidence
+    /// binding differs.
+    pub fn apply_authorized_root(
+        &mut self,
+        root: &Arc<FrozenBank>,
+        source: &Arc<FrozenBank>,
+        banks: &[Arc<FrozenBank>],
+        evidence: &CommitmentTracker,
+        authorization: RootAuthorization,
+    ) -> Result<bool, RootWriteError> {
         if self.failed {
             return Err(RootWriteError::Failed);
         }
@@ -152,28 +204,46 @@ impl<'a> ObserverRootWriter<'a> {
         }
         let repeated = root.id == self.root.id && root.hash == self.root.hash;
         // A repeated root already has durable authority. A new proposal must
-        // prove its source's actual vote roots before evidence can be contradictory.
+        // prove its authorization before evidence can be contradictory.
         if !repeated {
-            if evidence.supermajority_root() != root.id.slot
-                || evidence.root_source_bank() != Some((source.id.slot, source.hash))
-            {
-                return Err(RootWriteError::Invalid(
-                    "root decision does not bind the selected source and target".into(),
-                ));
-            }
-            let (roots, total) = self
-                .driver
-                .observer_root_votes(source)
-                .map_err(RootWriteError::Invalid)?;
-            let mut actual =
-                CommitmentTracker::new(self.root.id.slot, self.driver.epoch_stake_catalog());
-            actual.observe_bank_roots((source.id.slot, source.hash), roots, total);
-            if actual.supermajority_root() != root.id.slot
-                || actual.root_source_bank() != Some((source.id.slot, source.hash))
-            {
-                return Err(RootWriteError::Invalid(
-                    "selected bank's live vote state does not prove this root".into(),
-                ));
+            match authorization {
+                RootAuthorization::Supermajority => {
+                    if evidence.supermajority_root() != root.id.slot
+                        || evidence.root_source_bank() != Some((source.id.slot, source.hash))
+                    {
+                        return Err(RootWriteError::Invalid(
+                            "root decision does not bind the selected source and target".into(),
+                        ));
+                    }
+                    let (roots, total) = self
+                        .driver
+                        .observer_root_votes(source)
+                        .map_err(RootWriteError::Invalid)?;
+                    let mut actual = CommitmentTracker::new(
+                        self.root.id.slot,
+                        self.driver.epoch_stake_catalog(),
+                    );
+                    actual.observe_bank_roots((source.id.slot, source.hash), roots, total);
+                    if actual.supermajority_root() != root.id.slot
+                        || actual.root_source_bank() != Some((source.id.slot, source.hash))
+                    {
+                        return Err(RootWriteError::Invalid(
+                            "selected bank's live vote state does not prove this root".into(),
+                        ));
+                    }
+                }
+                RootAuthorization::Tower { voted } => {
+                    // The tower's eviction evidence must bind exactly this
+                    // application: the voted bank is the source and the root
+                    // is the evicted slot below it (structurally proven on
+                    // the resolved path by `path_to` above).
+                    if (source.id.slot, source.hash) != voted || root.id.slot >= source.id.slot {
+                        return Err(RootWriteError::Invalid(
+                            "tower authorization does not bind the voted source and evicted root"
+                                .into(),
+                        ));
+                    }
+                }
             }
         }
         // The complete root path proves both hashes and skipped slots in the
@@ -1745,6 +1815,343 @@ mod tests {
         writer.finish().unwrap();
         let base = driver.store.base().clone();
         drop((root, loser, winner, parent, source));
+        drop((driver, chain, forks, bridge));
+        worker.join().unwrap();
+        base.persist_on_shutdown().unwrap();
+        drop(base);
+    }
+
+    #[test]
+    fn tower_root_application_leads_cluster_finality_and_releases_the_span() {
+        // Split-root contract: after 31-lockout evictions the simulated
+        // tower roots ahead of the (lagging) cluster supermajority root;
+        // durability follows the tower root, the unrooted span collapses,
+        // and the SERVED finalized pin stays at cluster finality until the
+        // supermajority root itself advances onto the applied path.
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let bridge = bm_bridge::Bridge::new();
+        for level in [
+            bm_bridge::Commitment::Processed,
+            bm_bridge::Commitment::Confirmed,
+            bm_bridge::Commitment::Finalized,
+        ] {
+            bridge
+                .publish_bank(level, writer.root().bank_snapshot().unwrap(), None)
+                .unwrap();
+        }
+        let events = bridge.hub.subscribe_default();
+        let window = bm_shred::ShredWindow::open(
+            fixture.dir.join("tower-root-window"),
+            bm_shred::WindowConfig {
+                ram_slots: 256,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let mut chain = crate::confirmed::ConfirmedChain::new();
+        chain.frozen.root = Some((writer.root().id.slot, writer.root().hash));
+        chain.frozen.root_id = Some(writer.root().id);
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(1, writer.root().hash, fixture.schedule.clone());
+        let mut tower = crate::shadow::ShadowTower::new(1);
+        let commitment = Mutex::new(CommitmentTracker::new(
+            1,
+            writer.driver().epoch_stake_catalog(),
+        ));
+        let mut slots = BTreeMap::new();
+        #[allow(clippy::too_many_arguments)]
+        fn execute_slot(
+            fixture: &Fixture,
+            window: &bm_shred::ShredWindow,
+            pool: &rayon::ThreadPool,
+            slots: &mut BTreeMap<Slot, Slot>,
+            forks: &mut crate::observer::ObserverForks,
+            writer: &ObserverRootWriter<'_>,
+            parent: &Arc<FrozenBank>,
+            slot: Slot,
+            transactions: Vec<solana_transaction::Transaction>,
+            chain: &mut crate::confirmed::ConfirmedChain,
+            shadow: &mut crate::shadow::ShadowSelector,
+            tower: &mut crate::shadow::ShadowTower,
+            commitment: &Mutex<CommitmentTracker>,
+            bridge: &bm_bridge::Bridge,
+        ) -> Arc<FrozenBank> {
+            use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+            let mut hash =
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash);
+            let mut entries = Vec::new();
+            if !transactions.is_empty() {
+                let entry = solana_entry::entry::Entry::new(&hash, 1, transactions);
+                hash = entry.hash;
+                entries.push(entry);
+            }
+            entries.extend(solana_entry::entry::create_ticks(
+                slot - parent.id.slot,
+                1,
+                hash,
+            ));
+            let (data, _) = Shredder::new(slot, parent.id.slot, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &fixture.node,
+                    &entries,
+                    true,
+                    parent.id.block_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            let id = data.last().unwrap().merkle_root().unwrap();
+            for shred in data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            slots.insert(slot, parent.id.slot);
+            for _ in 0..64 {
+                crate::feed::run_speculative_step(
+                    slots,
+                    window,
+                    writer.driver(),
+                    pool,
+                    pool,
+                    1,
+                    forks,
+                    shadow,
+                    tower,
+                    commitment,
+                    bridge,
+                    chain,
+                    &mut crate::feed::RetentionGuard::default(),
+                )
+                .unwrap();
+                if let Some(bank) = chain
+                    .frozen
+                    .banks
+                    .values()
+                    .filter_map(|bank| bank.state.as_ref())
+                    .find(|bank| bank.id.slot == slot && bank.id.block_id == id)
+                {
+                    return bank.clone();
+                }
+            }
+            panic!("retained child did not execute");
+        }
+        let root = writer.root().clone();
+        // Chain 2..60 with one realistic vote transaction per bank: each
+        // sync carries the account's actual 31-lockout tower (mirrored
+        // through the vendored process_next_vote_slot — a hand-built
+        // count-less tower is rejected by the vote program), rooting the
+        // evicted slot exactly like a live validator. The fixture's single
+        // 100% account then latches the supermajority root one slot behind
+        // the observer tower's own eviction — a miniature of the catch-up
+        // lag (cluster finality always trails the local tower).
+        let mut mirror = bm_parity::vendored::tower_vote_state::TowerVoteState {
+            votes: Default::default(),
+            root_slot: Some(1),
+        };
+        let vote_chain = |mirror: &mut bm_parity::vendored::tower_vote_state::TowerVoteState,
+                          parent: &Arc<FrozenBank>|
+         -> solana_transaction::Transaction {
+            mirror.process_next_vote_slot(parent.id.slot);
+            let mut sync = TowerSync::new_from_slot(parent.id.slot, parent.hash);
+            sync.root = mirror.root_slot;
+            sync.lockouts = mirror.votes.clone();
+            solana_vote::vote_transaction::new_tower_sync_transaction(
+                sync,
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash),
+                &fixture.node,
+                &fixture.vote,
+                &fixture.voter,
+                None,
+            )
+        };
+        let mut parent = root.clone();
+        for slot in 2..=60u64 {
+            let transactions = if slot == 2 {
+                vec![fixture.transfer(&fixture.payer, fixture.loser, 2_000_000, &root)]
+            } else {
+                vec![vote_chain(&mut mirror, &parent)]
+            };
+            parent = execute_slot(
+                &fixture,
+                &window,
+                &pool,
+                &mut slots,
+                &mut forks,
+                &writer,
+                &parent,
+                slot,
+                transactions,
+                &mut chain,
+                &mut shadow,
+                &mut tower,
+                &commitment,
+                &bridge,
+            );
+        }
+        // run_speculative_step selects once per frozen bank: 59 votes,
+        // evictions from the 32nd, tower root at 60 - 31.
+        let tower_root = tower.tower_root().expect("eviction evidence pending");
+        assert_eq!(tower.selected_total, 59);
+        assert_eq!(tower_root.root, 29, "one eviction per vote after the fill");
+        assert_eq!(
+            commitment.lock().unwrap().supermajority_root(),
+            28,
+            "cluster finality trails the local tower by one slot"
+        );
+        // The tower binding must name the voted source exactly (validation
+        // refuses before any mutation; the writer stays usable).
+        {
+            let frozen = &chain.frozen;
+            let banks: Vec<_> = frozen
+                .banks
+                .values()
+                .filter_map(|bank| bank.state.clone())
+                .collect();
+            let target = banks
+                .iter()
+                .find(|bank| bank.id.slot == tower_root.root)
+                .unwrap()
+                .clone();
+            let source = banks
+                .iter()
+                .find(|bank| (bank.id.slot, bank.hash) == tower_root.voted)
+                .unwrap()
+                .clone();
+            let tracker = commitment.lock().unwrap();
+            let result = writer.apply_authorized_root(
+                &target,
+                &source,
+                &banks,
+                &tracker,
+                RootAuthorization::Tower {
+                    voted: (999, Hash::default()),
+                },
+            );
+            assert!(matches!(result, Err(RootWriteError::Invalid(_))));
+        }
+        // Tower-cadence application: durability advances to slot 29 and
+        // releases the span below it; serving advances only to the
+        // supermajority root (28) on the applied path.
+        let before_span = writer.driver().store.retained_bytes();
+        assert_eq!(
+            bridge
+                .pin_bank(bm_bridge::Commitment::Finalized)
+                .unwrap()
+                .bank
+                .slot(),
+            1,
+            "nothing served beyond the seed before the first application"
+        );
+        crate::feed::apply_cluster_roots(
+            &mut writer,
+            &bridge,
+            &commitment,
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+            None,
+        )
+        .unwrap();
+        assert_eq!(writer.root().id.slot, 29);
+        assert_eq!(
+            tower.tower_root(),
+            None,
+            "application consumed the evidence"
+        );
+        assert_eq!(
+            bridge
+                .pin_bank(bm_bridge::Commitment::Finalized)
+                .unwrap()
+                .bank
+                .slot(),
+            28,
+            "served finalized follows the supermajority root, not the applied root"
+        );
+        assert_eq!(bridge.view.cluster_finalized_slot(), 28);
+        assert_eq!(bridge.view.root_slot(), 29);
+        assert!(
+            chain.frozen.banks.len() < 34,
+            "the unrooted span collapses toward lockout depth: {}",
+            chain.frozen.banks.len()
+        );
+        crate::feed::retire_rooted_execution(writer.driver(), &mut forks, &mut chain.frozen)
+            .unwrap();
+        assert!(
+            writer.driver().store.retained_bytes() < before_span,
+            "tower-cadence application must release retained charges"
+        );
+        // Two more chain banks: the tower evicts again, cluster finality
+        // follows one slot behind, and the next application advances both
+        // with serving still exactly at the supermajority root.
+        for slot in 61..=62u64 {
+            let vote = vote_chain(&mut mirror, &parent);
+            parent = execute_slot(
+                &fixture,
+                &window,
+                &pool,
+                &mut slots,
+                &mut forks,
+                &writer,
+                &parent,
+                slot,
+                vec![vote],
+                &mut chain,
+                &mut shadow,
+                &mut tower,
+                &commitment,
+                &bridge,
+            );
+        }
+        let tower_root = tower.tower_root().expect("fresh eviction evidence");
+        assert_eq!(tower_root.root, 31);
+        assert_eq!(commitment.lock().unwrap().supermajority_root(), 30);
+        crate::feed::apply_cluster_roots(
+            &mut writer,
+            &bridge,
+            &commitment,
+            &mut chain,
+            &mut shadow,
+            &mut tower,
+            None,
+        )
+        .unwrap();
+        assert_eq!(writer.root().id.slot, 31);
+        assert_eq!(
+            bridge
+                .pin_bank(bm_bridge::Commitment::Finalized)
+                .unwrap()
+                .bank
+                .slot(),
+            30,
+            "serving keeps tracking cluster finality across applications"
+        );
+        assert_eq!(bridge.view.cluster_finalized_slot(), 30);
+        let rooted: Vec<_> = std::iter::from_fn(|| {
+            events
+                .recv_timeout(std::time::Duration::from_millis(1))
+                .ok()
+        })
+        .filter_map(|event| match event {
+            bm_bridge::BridgeEvent::Slot(event) if event.phase == bm_bridge::SlotPhase::Rooted => {
+                Some(event.slot)
+            }
+            _ => None,
+        })
+        .collect();
+        assert_eq!(rooted.first(), Some(&2));
+        assert_eq!(rooted.last(), Some(&31));
+        writer.finish().unwrap();
+        let base = driver.store.base().clone();
+        drop((root, parent));
         drop((driver, chain, forks, bridge));
         worker.join().unwrap();
         base.persist_on_shutdown().unwrap();

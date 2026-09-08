@@ -110,6 +110,16 @@ pub const CLUSTER_CONFIRMED_LAG_SLOTS: &str = "bm_replay_cluster_confirmed_lag_s
 pub const CLUSTER_FINALIZED_TIP: &str = "bm_replay_cluster_finalized_tip";
 pub const CLUSTER_FINALIZED_LAG_SLOTS: &str = "bm_replay_cluster_finalized_lag_slots";
 
+// ---- split-root application (agave local-root parity) ----
+// Durability/retirement apply at the higher of the cluster supermajority
+// root and the simulated tower's 31-lockout local root; serving stays
+// supermajority-gated (see `feed::apply_cluster_roots`).
+pub const ROOT_APPLIED_SUPERMAJORITY_TOTAL: &str = "bm_replay_root_applied_supermajority_total";
+pub const ROOT_APPLIED_TOWER_TOTAL: &str = "bm_replay_root_applied_tower_total";
+/// Applied durable root minus cluster supermajority root (the retained-span
+/// lead the local tower roots ahead of cluster finality).
+pub const APPLIED_ROOT_LEAD_SLOTS: &str = "bm_replay_applied_root_lead_slots";
+
 // ---- retained confirmation evidence admission ----
 pub const COMMITMENT_CAPACITY_REJECTED: &str = "bm_replay_commitment_capacity_rejected_total";
 pub const COMMITMENT_RETAINED_ENTRIES: &str = "bm_replay_commitment_retained_entries";
@@ -467,6 +477,18 @@ pub fn describe() {
     describe_gauge!(
         CLUSTER_FINALIZED_LAG_SLOTS,
         "Retained frozen execution frontier minus cluster-finalized evidence tip"
+    );
+    describe_counter!(
+        ROOT_APPLIED_SUPERMAJORITY_TOTAL,
+        "Roots applied at cluster-supermajority cadence (vote-account evidence; also carries the served finalized publication)"
+    );
+    describe_counter!(
+        ROOT_APPLIED_TOWER_TOTAL,
+        "Roots applied at the simulated tower's local 31-lockout cadence ahead of cluster finality (agave check_and_handle_new_root parity; durability/retirement only)"
+    );
+    describe_gauge!(
+        APPLIED_ROOT_LEAD_SLOTS,
+        "Applied durable root minus cluster supermajority root; the local tower rooting ahead of cluster finality"
     );
     describe_counter!(
         COMMITMENT_CAPACITY_REJECTED,

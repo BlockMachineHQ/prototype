@@ -31,18 +31,18 @@ use crate::commitment::CommitmentTracker;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
 use crate::locks::{EntryLocks, LockError, critical_path_dag_ns};
 use crate::metrics::{
-    ALT_TX_NOT_PROCESSED, BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED, BANKHASH_COMPUTED_UNRECONCILED,
-    BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED, BANKHASH_OLDEST_UNRECONCILED,
-    BANKHASH_PENDING, BANKHASH_RECONCILED, BM_FATAL, CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO,
-    CATCHUP_SECONDS, CLUSTER_CONFIRMED_LAG_SLOTS, CLUSTER_CONFIRMED_PENDING, CLUSTER_CONFIRMED_TIP,
-    CLUSTER_CONFIRMED_TOTAL, CLUSTER_FINALIZED_LAG_SLOTS, CLUSTER_FINALIZED_TIP,
-    CONFIRMED_CHAIN_LEN, CONFIRMED_CHAIN_TIP, CONFIRMED_CROSS_EPOCH, CONFIRMED_PENDING_ROOT,
-    CONFIRMED_VIOLATION, OVERLAY_BASE_CACHE_EVICTS, OVERLAY_BASE_CACHE_HIT,
-    OVERLAY_BASE_CACHE_MISS, OVERLAY_BASE_CACHE_SEED, OVERLAY_DELTA_ALIVE_BYTES,
-    OVERLAY_DELTA_ALLOCATIONS, OVERLAY_DELTA_CAPACITY_BYTES, OVERLAY_DELTA_OCCUPIED_SLOT_BYTES,
-    OVERLAY_DELTA_REUSED_ALLOCATIONS, OVERLAY_DELTA_SEGMENTS, OVERLAY_FLUSH_BACKLOG,
-    OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR, OVERLAY_GET_BASE, OVERLAY_GET_HOT,
-    OVERLAY_HOT_ACCOUNTS, OVERLAY_UNSEALED_SLOTS, REPLAY_APPLY_WRITES_CALLS,
+    ALT_TX_NOT_PROCESSED, APPLIED_ROOT_LEAD_SLOTS, BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED,
+    BANKHASH_COMPUTED_UNRECONCILED, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
+    BANKHASH_OLDEST_UNRECONCILED, BANKHASH_PENDING, BANKHASH_RECONCILED, BM_FATAL,
+    CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS, CLUSTER_CONFIRMED_LAG_SLOTS,
+    CLUSTER_CONFIRMED_PENDING, CLUSTER_CONFIRMED_TIP, CLUSTER_CONFIRMED_TOTAL,
+    CLUSTER_FINALIZED_LAG_SLOTS, CLUSTER_FINALIZED_TIP, CONFIRMED_CHAIN_LEN, CONFIRMED_CHAIN_TIP,
+    CONFIRMED_CROSS_EPOCH, CONFIRMED_PENDING_ROOT, CONFIRMED_VIOLATION, OVERLAY_BASE_CACHE_EVICTS,
+    OVERLAY_BASE_CACHE_HIT, OVERLAY_BASE_CACHE_MISS, OVERLAY_BASE_CACHE_SEED,
+    OVERLAY_DELTA_ALIVE_BYTES, OVERLAY_DELTA_ALLOCATIONS, OVERLAY_DELTA_CAPACITY_BYTES,
+    OVERLAY_DELTA_OCCUPIED_SLOT_BYTES, OVERLAY_DELTA_REUSED_ALLOCATIONS, OVERLAY_DELTA_SEGMENTS,
+    OVERLAY_FLUSH_BACKLOG, OVERLAY_FLUSH_COMMIT_NS, OVERLAY_FLUSH_ERROR, OVERLAY_GET_BASE,
+    OVERLAY_GET_HOT, OVERLAY_HOT_ACCOUNTS, OVERLAY_UNSEALED_SLOTS, REPLAY_APPLY_WRITES_CALLS,
     REPLAY_APPLY_WRITES_NS, REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS,
     REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN, REPLAY_COST_ACTUAL_REJECTED,
     REPLAY_COST_ADMISSION_REJECTED, REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_DAG_CALC_NS,
@@ -55,10 +55,10 @@ use crate::metrics::{
     REPLAY_PROMOTE_SCRATCH_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS,
     REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT,
     REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
-    REPLAY_VOTE_TIMESTAMP_NS, SHADOW_HSF_BEST_SLOT, SHADOW_HSF_TRANSITIONS,
-    SHADOW_PROCESSED_SELECTED, SHADOW_PROCESSED_SLOT, SHADOW_SWITCH_PROOFS, SHADOW_SWITCH_REFUSED,
-    SHADOW_VETO_LOCKOUT, SHADOW_VETO_RECENT, SHADOW_VETO_THRESHOLD, SHADOW_VETO_VOTED,
-    STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
+    REPLAY_VOTE_TIMESTAMP_NS, ROOT_APPLIED_SUPERMAJORITY_TOTAL, ROOT_APPLIED_TOWER_TOTAL,
+    SHADOW_HSF_BEST_SLOT, SHADOW_HSF_TRANSITIONS, SHADOW_PROCESSED_SELECTED, SHADOW_PROCESSED_SLOT,
+    SHADOW_SWITCH_PROOFS, SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT, SHADOW_VETO_RECENT,
+    SHADOW_VETO_THRESHOLD, SHADOW_VETO_VOTED, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
@@ -1261,7 +1261,7 @@ fn publish_processed_bank(
 /// Pinned replay_stage: select_vote_and_reset_forks -> record_bank_vote ->
 /// update_commitment_cache. Never aggregate from an unselected freeze or from
 /// the canonical workspace restored after a retained execution.
-fn select_processed_bank(
+pub(crate) fn select_processed_bank(
     bridge: &Bridge,
     frozen: &crate::frozen_banks::FrozenBanks,
     shadow: &crate::shadow::ShadowSelector,
@@ -1311,6 +1311,17 @@ fn select_processed_bank(
 
 /// Resolve the selected bank's actual vote root through exact frozen ancestry.
 /// Missing source/ancestry defers under the shared retention bound, never clamps.
+///
+/// Split-root contract (agave parity, 2026-09-08 audit): durability and
+/// retirement follow the HIGHER of the cluster supermajority root and the
+/// simulated tower's local 31-lockout root (pinned `handle_votable_bank`
+/// roots at the LOCAL tower's cadence — identically for non-voting
+/// observers — because rooting needs only a votable bank and rooting frees
+/// memory; `highest_super_majority_root` is a read-side ancestor floor).
+/// The served finalized pin, cluster-finalized view and its gauges advance
+/// only with the supermajority root found ON the applied path. This keeps
+/// the unrooted span at ~lockout depth instead of the catch-up lag while
+/// `finalized` serving keeps cluster-finality semantics.
 pub(crate) fn apply_cluster_roots(
     writer: &mut crate::observer_root::ObserverRootWriter<'_>,
     bridge: &Bridge,
@@ -1336,13 +1347,36 @@ pub(crate) fn apply_cluster_roots(
     }
     publish_confirmed_bank(bridge, &confirmed_chain.frozen, &tracker)?;
     let from = writer.root().id.slot;
-    let target = tracker.supermajority_root();
+    let supermajority = tracker.supermajority_root();
     let frozen = &confirmed_chain.frozen;
+    // Local-root parity: apply at the tower's eviction root when it leads
+    // cluster finality (the common case during catch-up, where the
+    // supermajority root observed in replayed vote accounts trails the
+    // frontier by the full lag). Otherwise apply the supermajority root.
+    let authorization = match shadow_tower.tower_root() {
+        Some(tower) if tower.root > supermajority.max(from) => {
+            crate::observer_root::RootAuthorization::Tower { voted: tower.voted }
+        }
+        _ => crate::observer_root::RootAuthorization::Supermajority,
+    };
+    let target = match authorization {
+        crate::observer_root::RootAuthorization::Tower { .. } => {
+            shadow_tower
+                .tower_root()
+                .expect("authorization matched a tower root")
+                .root
+        }
+        crate::observer_root::RootAuthorization::Supermajority => supermajority,
+    };
     if target <= from {
         return Ok(());
     }
     let prior = (from, writer.root().hash);
-    let Some(source_key) = tracker.root_source_bank() else {
+    let source_key = match authorization {
+        crate::observer_root::RootAuthorization::Tower { voted } => Some(voted),
+        crate::observer_root::RootAuthorization::Supermajority => tracker.root_source_bank(),
+    };
+    let Some(source_key) = source_key else {
         return Ok(());
     };
     let Some(source) = frozen
@@ -1380,10 +1414,20 @@ pub(crate) fn apply_cluster_roots(
         .values()
         .filter_map(|bank| bank.state.clone())
         .collect();
-    writer.apply_root(&state, &source, &banks, &tracker)?;
+    writer.apply_authorized_root(&state, &source, &banks, &tracker, authorization)?;
     if let Some(obligation) = obligation {
         obligation.rooted |= path.contains(&obligation.key);
     }
+    // Serving split: Rooted events, account updates and the view root slot
+    // follow the APPLIED root (agave ROOTED = local-root cadence). The
+    // served finalized pin advances only with the supermajority root found
+    // ON the applied path — agave keeps ancestors down to
+    // `highest_super_majority_root` for exactly this serving role.
+    let served = if supermajority > from {
+        path.iter().copied().find(|key| key.0 == supermajority)
+    } else {
+        None
+    };
     // Publish the exact submitted winner deltas, including zero-lamport deletes.
     // The driver's canonical publication stash is deliberately not consulted.
     for bank in &path {
@@ -1409,13 +1453,15 @@ pub(crate) fn apply_cluster_roots(
             updates.sort_unstable_by_key(|update| update.pubkey);
             bridge.publish_account_updates(bank.0, &mut updates);
         }
-        publish_selected_bank(
-            bridge,
-            frozen,
-            bm_bridge::Commitment::Finalized,
-            *bank,
-            None,
-        )?;
+        if served.is_some_and(|served| bank.0 <= served.0) {
+            publish_selected_bank(
+                bridge,
+                frozen,
+                bm_bridge::Commitment::Finalized,
+                *bank,
+                None,
+            )?;
+        }
         bridge.view.set_root_slot(bank.0);
         bridge.hub.publish(BridgeEvent::Slot(SlotEvent::with_parent(
             bank.0,
@@ -1428,15 +1474,23 @@ pub(crate) fn apply_cluster_roots(
     }
     shadow_tower.set_root(target);
     writer.driver().fork_graph.write().unwrap().set_root(target);
-    bridge.view.advance_cluster_finalized_slot(target);
-    gauge!(CLUSTER_FINALIZED_TIP).set(target as f64);
-    gauge!(CLUSTER_FINALIZED_LAG_SLOTS)
-        .set(shadow_tower.processed_slot().saturating_sub(target) as f64);
-    if bridge
-        .pin_bank(bm_bridge::Commitment::Confirmed)
-        .map_or(true, |pin| pin.bank.slot() < target)
-    {
-        publish_selected_bank(bridge, frozen, bm_bridge::Commitment::Confirmed, key, None)?;
+    if let Some(served) = served {
+        bridge.view.advance_cluster_finalized_slot(served.0);
+        gauge!(CLUSTER_FINALIZED_TIP).set(served.0 as f64);
+        gauge!(CLUSTER_FINALIZED_LAG_SLOTS)
+            .set(shadow_tower.processed_slot().saturating_sub(served.0) as f64);
+        if bridge
+            .pin_bank(bm_bridge::Commitment::Confirmed)
+            .map_or(true, |pin| pin.bank.slot() < served.0)
+        {
+            publish_selected_bank(
+                bridge,
+                frozen,
+                bm_bridge::Commitment::Confirmed,
+                served,
+                None,
+            )?;
+        }
     }
     if bridge
         .pin_bank(bm_bridge::Commitment::Processed)
@@ -1460,15 +1514,26 @@ pub(crate) fn apply_cluster_roots(
     root.snapshot = Some(writer.root().bank_snapshot()?);
     root.execution = None;
     root.selection_charge = None;
-    publish_selected_bank(
-        bridge,
-        &confirmed_chain.frozen,
-        bm_bridge::Commitment::Finalized,
-        key,
-        None,
-    )?;
+    if let Some(served) = served {
+        publish_selected_bank(
+            bridge,
+            &confirmed_chain.frozen,
+            bm_bridge::Commitment::Finalized,
+            served,
+            None,
+        )?;
+    }
     confirmed_chain.retire_below(target);
     tracker.note_applied_root(target);
+    match authorization {
+        crate::observer_root::RootAuthorization::Supermajority => {
+            counter!(ROOT_APPLIED_SUPERMAJORITY_TOTAL).increment(1);
+        }
+        crate::observer_root::RootAuthorization::Tower { .. } => {
+            counter!(ROOT_APPLIED_TOWER_TOTAL).increment(1);
+        }
+    }
+    gauge!(APPLIED_ROOT_LEAD_SLOTS).set(target.saturating_sub(supermajority) as f64);
     Ok(())
 }
 
