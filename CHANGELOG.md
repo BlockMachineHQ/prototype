@@ -1,5 +1,27 @@
 # bm — changelog
 
+## 2026-09-08 (verbatim Agave audit: root stall root-caused; machines closed out)
+
+- Completed the 1:1 pinned-Agave comparison of the replayer (`377215f` vs
+  fork `3e51643` = upstream v4.2.1 + shred export) —
+  [audit report](docs/reports/2026-09-08-agave-verbatim-replay-audit.md). The
+  root stall is attributed to two compounding deviations, not vote processing:
+  bm gates retention release on the cluster supermajority root (trailing the
+  frontier by the full catch-up lag) where Agave roots at its local
+  31-lockout tower cadence with supermajority roots as a read-side floor; and
+  bm charges ~8-10 MB/bank reservations plus per-(key,anchor) preimage
+  captures where Agave charges deduped written bytes with metadata-only
+  squash. Fix direction recorded (top item: split the retirement root from
+  the served Finalized root — architecture change awaiting operator go).
+  Gossip-vote handling, HSF weight sources, and 0.52/2/3 thresholds are
+  confirmed verbatim; the stale CLAUDE.md fork-choice source-map row is
+  corrected to `lib/replay/src/shadow.rs`.
+- Close-out verification (read-only, 12:01-12:05Z): no bm process or tmux on
+  P1/A1/D1, all worktrees clean on the branch; P1 is at `ed8c76b`
+  (correcting STATUS's `4827c6a` claim); all night fatal-evidence sets and the
+  A1/D1 terminal stores verified in place; sahil reference healthy
+  (processed 445,333,413). No store opened, removed, or modified.
+
 ## 2026-09-08 (retention-capacity night: four fixes, catch-up-to-tip, ratchet attributed)
 
 - Landed `a6d520b` (696-test gate): the near-cap typed fatal in

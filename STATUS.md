@@ -6,9 +6,43 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-08 ~04:05Z (retention-capacity night wrapped: four fixes landed and live-validated, catch-up-to-tip and checkpoint-reopen proven, tip hold blocked by capacity economics + a new resume-path ancestry panic — now the top restart-contract blocker).
+**Last updated:** 2026-09-08 ~12:10Z (verbatim Agave audit: root stall root-caused to two design deviations — durability gated on cluster supermajority instead of Agave's local 31-lockout tower root, plus per-anchor preimage charging; all machines verified closed/idle for the next session. P1 revision corrected: it is at `ed8c76b`, not `4827c6a`).
 
 ## Current state
+
+### 2026-09-08 audit close-out (verbatim Agave comparison + machine wrap)
+
+The requested 1:1 verbatim audit of bm (`377215f`, clean) against the pinned
+fork `3e51643` (= upstream v4.2.1 `c4b48df` + the shred::recover export) is
+complete: [audit report](docs/reports/2026-09-08-agave-verbatim-replay-audit.md).
+**The root stall is root-caused, not vote-processing-bound:** bm releases
+retained execution only at cluster-supermajority cadence (vote-account states
+in newly frozen banks), so during catch-up the applied root trails the frontier
+by the full lag (~2,400 slots) and the whole span must stay charged — while
+Agave roots at its local 31-lockout tower's cadence (self-paced, identical for
+non-voting observers) and merely keeps supermajority-root ancestors as a
+read-side floor. Multiplied by bm's per-(key,anchor) preimage capture and
+~8-10 MB/bank selection/state reservations (Agave: deduped written bytes only,
+metadata-only squash, async prune/flush), this is the whole capacity wall; the
+high-water valve then locks execution to the starved root cadence. The report
+also confirms verified-parity for gossip-vote handling, HSF weight sources,
+and thresholds, and records the fix direction — top item: split the
+retirement/pruning root (ShadowTower cadence) from the served
+Finalized/checkpoint root (supermajority cadence). **That item changes the S7
+cutover contract and awaits an explicit operator go.**
+
+Machine close-out verified read-only at 12:01-12:05Z (nothing running, nothing
+to stop, no store touched; lanes stand as last night: P1 gate/canary, A1 soak,
+D1 checkpoint cycle, sahil read-only reference): P1 idle at `ed8c76b` (clean;
+**corrects the night-wrap claim of `4827c6a`** — P1 never pulled the last
+night rev), 908 GiB free, four fatal-evidence sets intact; A1 idle at
+`4827c6a` (clean), 1.2 TiB free, the ancestry-panic terminal store
+`night-4827c6a-a1` (533 GiB) preserved in place; D1 idle at `4827c6a` (clean),
+403 GiB free, the cycle terminal store `night-4827c6a-d1` (531 GiB) preserved;
+sahil reference healthy (processed 445,333,413, epoch 1030; disk at 92% —
+watch on future rotations). Terminal stores remain closed; disposition needs a
+separate operator decision.
+
 
 ### Night session 2026-09-08 wrap (retention capacity)
 

@@ -102,7 +102,8 @@ and patches must not change as a side effect of another task.
 | Bootstrap phase/stage definitions | `lib/metrics/src/lib.rs` |
 | Metric definitions and emission | `bin/bm/src/metrics.rs`, `lib/*/src/metrics.rs`, the emitting module |
 | Tip estimator and verified gossip votes | `bin/bm/src/tip.rs`, `bin/bm/src/vote_listener.rs` |
-| Confirmation gate and raw descendant votes | `lib/shred/src/fork_choice.rs`, `lib/shred/src/vote_tally.rs`, `lib/replay/src/feed.rs` |
+| Supermajority root, confirmed latch, thresholds | `lib/replay/src/commitment.rs`, `lib/shred/src/vote_tally.rs`, `lib/replay/src/feed.rs` |
+| Fork choice (vendored HSF) and shadow tower | `lib/replay/src/shadow.rs` |
 | Replay scheduling and execution | `lib/replay/src/feed.rs`, `driver.rs`, `scheduler.rs` |
 | Bank hash and vote oracle | `lib/replay/src/bankhash.rs`, `oracle.rs` |
 | Persistence/restart contract | `lib/store/src/store.rs`, `bin/bm/src/main.rs` |
