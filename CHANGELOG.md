@@ -1,5 +1,21 @@
 # bm — changelog
 
+## 2026-09-08 (core night: retained-chain and block-rejection local validation)
+
+- Reproduced and fixed retained descendant account-chain growth across rolling
+  roots, including exact stake-history rebasing, bounded incremental internal
+  replacement, immutable historical reads and poisoned-writer failure tests.
+- Removed the arbitrary 512-hop ancestry cutoff without guessing missing edges.
+- Matched pinned Agave outer transaction/sanitation rejection, retaining valid
+  processed-failure and FeesOnly effects; added shared-failure precedence,
+  concurrent rejection/pressure ordering and bank-qualified evidence regressions.
+- Full local `make gate` passed. The first gate exposed invalid duplicate-bearing
+  boundary fixtures; successful streams now exclude duplicates and separate
+  snapshot/restart probes require exact AlreadyProcessed rejection.
+- Read-only host preflight completed. Approved A1 evidence copies were verified;
+  cleanup stopped because the approved privileged reference-check tool is absent.
+  No original stores were removed. [Evidence and limits](docs/reports/2026-09-08-core-replayer-night.md).
+
 ## 2026-09-08 (tower-split roots landed; registry-tag leak fixed; residual view leak measured)
 
 - Landed the split-root architecture (operator go on the audit's item 1) in

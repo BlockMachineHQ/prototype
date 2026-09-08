@@ -10,6 +10,42 @@ behavior is defined by Rust code and tests.
 
 ## Current state
 
+### 2026-09-08 core-replayer night (local gate green; host validation pending)
+
+The operator approved executing the parallel core-behavioral-parity plan,
+gate-green commit/push, P1 fresh validation, D1 clean checkpoint/reopen, then
+A1 soak. The candidate based on `40356b1` fixes the reproduced retained-view
+chain: surviving descendants are rebased onto the applied root with exact
+account/stake/ancestry state and incremental registry replacement. The production
+128-root regression now releases old views with a fixed 32-bank inventory and
+31-deep account chain, including limited replacement headroom and historical
+reader pins. Complete ancestry no longer falsely returns Unknown after 512 hops.
+
+Pinned Agave block verification rejects outer processing/sanitation failures;
+the previous ALT transaction-filtering policy was not block-replay parity.
+The candidate removes that filtering, rejects invalid candidates before freeze,
+preserves processed instruction-failure/FeesOnly effects, and makes shared
+failures dominate candidate rejection and pressure. Bank-qualified rejection
+evidence is logged without contaminating another sibling's fatal capture.
+Full local `make gate` passed after invalid duplicate-bearing boundary fixtures
+were separated into explicit rejection probes. This is local/source-based proof,
+not independent Agave runtime acceptance or historical STRAND attribution.
+
+P1/D1 were idle with approximately 907/933 GiB free. A1 is idle with about
+673 GiB free; the approved default partial-extraction retirement remains BLOCKED:
+evidence was copied and hash-verified, but the separately approved privileged
+reference check could not run because `/usr/bin/lsof` is absent. No original
+data was deleted and no package was installed. Both terminal stores stay closed.
+Sahil's original pinned reference remains healthy and unchanged (epoch 1031,
+about 164 GiB free); its journal remains non-strict. Details and evidence:
+[core night report](docs/reports/2026-09-08-core-replayer-night.md).
+
+Remaining gates: live default-cap retention/throughput, long-deployment restart,
+STRAND/oracle coverage, independent reference outcomes, guarded commission
+support, and 48-hour acceptance. Descendant stake reconstruction remains
+depth-sensitive and must be measured on mainnet; post-root allocation failures
+still fail closed rather than retrying partial durable mutation.
+
 ### 2026-09-08 tower-split session (audit fix item 1 executed; fix-forward live)
 
 The operator approved and the split-root architecture landed through five

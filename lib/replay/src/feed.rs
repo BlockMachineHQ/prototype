@@ -31,7 +31,7 @@ use crate::commitment::CommitmentTracker;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
 use crate::locks::{EntryLocks, LockError, critical_path_dag_ns};
 use crate::metrics::{
-    ALT_TX_NOT_PROCESSED, APPLIED_ROOT_LEAD_SLOTS, BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED,
+    APPLIED_ROOT_LEAD_SLOTS, BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED,
     BANKHASH_COMPUTED_UNRECONCILED, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
     BANKHASH_OLDEST_UNRECONCILED, BANKHASH_PENDING, BANKHASH_RECONCILED, BM_FATAL,
     CATCHUP_ETA_SECONDS, CATCHUP_PROGRESS_RATIO, CATCHUP_SECONDS, CLUSTER_CONFIRMED_LAG_SLOTS,
@@ -875,14 +875,10 @@ fn run(
                 &bridge,
                 &commitment,
                 &mut confirmed_chain,
+                &mut observer_forks,
                 &mut shadow,
                 &mut shadow_tower,
                 drain.as_mut().map(|(_, obligation)| obligation),
-            )?;
-            retire_rooted_execution(
-                writer.driver(),
-                &mut observer_forks,
-                &mut confirmed_chain.frozen,
             )?;
             maintain_window_root(&window, &filter, writer.driver(), &confirmed_chain.frozen)?;
             // Root adoption reconstructs the program cache graph. Restore spool
@@ -939,14 +935,10 @@ fn run(
                     &bridge,
                     &commitment,
                     &mut confirmed_chain,
+                    &mut observer_forks,
                     &mut shadow,
                     &mut shadow_tower,
                     drain.as_mut().map(|(_, obligation)| obligation),
-                )?;
-                retire_rooted_execution(
-                    writer.driver(),
-                    &mut observer_forks,
-                    &mut confirmed_chain.frozen,
                 )?;
                 maintain_window_root(&window, &filter, writer.driver(), &confirmed_chain.frozen)?;
             }
@@ -1322,11 +1314,13 @@ pub(crate) fn select_processed_bank(
 /// only with the supermajority root found ON the applied path. This keeps
 /// the unrooted span at ~lockout depth instead of the catch-up lag while
 /// `finalized` serving keeps cluster-finality semantics.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_cluster_roots(
     writer: &mut crate::observer_root::ObserverRootWriter<'_>,
     bridge: &Bridge,
     commitment: &Mutex<CommitmentTracker>,
     confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+    forks: &mut crate::observer::ObserverForks,
     shadow: &mut crate::shadow::ShadowSelector,
     shadow_tower: &mut crate::shadow::ShadowTower,
     obligation: Option<&mut ShutdownObligation>,
@@ -1531,6 +1525,10 @@ pub(crate) fn apply_cluster_roots(
     root.execution = None;
     root.retired_tag = retired_tag.or(root.retired_tag);
     root.selection_charge = None;
+    drop((banks, source, state));
+    forks.refresh_rebased_execution(key, None);
+    retire_rooted_execution(writer.driver(), forks, &mut confirmed_chain.frozen)?;
+    writer.rebase_descendants(&mut confirmed_chain.frozen, forks)?;
     if let Some(served) = served {
         publish_selected_bank(
             bridge,
@@ -1554,7 +1552,7 @@ pub(crate) fn apply_cluster_roots(
     Ok(())
 }
 
-pub(crate) fn retire_rooted_execution(
+fn retire_rooted_execution(
     driver: &ReplayDriver,
     forks: &mut crate::observer::ObserverForks,
     frozen: &mut crate::frozen_banks::FrozenBanks,
@@ -2797,7 +2795,7 @@ impl ReplayHarness {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn replay_slot(
+pub(crate) fn replay_slot(
     slot: Slot,
     parent_slot: Slot,
     entries: Vec<Entry>,
@@ -3019,8 +3017,17 @@ struct ExecDone {
 /// panic is terminal, including a panic concurrent with a capacity error. The
 /// feed's outer catch cannot reach handlers, so they catch and wake loaders here.
 enum ExecFail {
-    Overlay(OverlayError),
+    Replay(ReplayFeedError),
     Panicked,
+}
+
+#[cfg(test)]
+type CompletionHook = Arc<dyn Fn(usize, bool) + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    // Per-coordinator scheduling seam; never changes a handler's actual result.
+    static TEST_COMPLETION_HOOK: std::cell::RefCell<Option<CompletionHook>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Execute a slot's entries with the continuous-dataflow scheduler.
@@ -3090,13 +3097,15 @@ fn execute_slot_dataflow(
     let panicked = AtomicBool::new(false);
 
     let execute_start = Instant::now();
-    let result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
+    let mut result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
         for handler in 0..exec_threads.max(1) {
             let job_rx = job_rx.clone();
             let done_tx = done_tx.clone();
             let program_cache = &program_cache;
             let loading_waiter = &loading_waiter;
             let panicked = &panicked;
+            #[cfg(test)]
+            let completion_hook = TEST_COMPLETION_HOOK.with(|hook| hook.borrow().clone());
             std::thread::Builder::new()
                 .name(format!("bmReplayFlow{handler:02}"))
                 .spawn_scoped(scope, move || {
@@ -3115,7 +3124,7 @@ fn execute_slot_dataflow(
                                 execute_and_commit_entry(driver, exec_env, slot, &txs)
                             })) {
                                 Ok(Ok(done)) => Ok(done),
-                                Ok(Err(error)) => Err(ExecFail::Overlay(error)),
+                                Ok(Err(error)) => Err(ExecFail::Replay(error)),
                                 Err(_) => {
                                     panicked.store(true, Ordering::Release);
                                     // A panic outside the cache write lock can
@@ -3136,8 +3145,16 @@ fn execute_slot_dataflow(
                                 }
                             }
                         };
+                        #[cfg(test)]
+                        if let Some(hook) = &completion_hook {
+                            hook(id, false);
+                        }
                         if done_tx.send(ExecDone { id, outcome }).is_err() {
                             break;
+                        }
+                        #[cfg(test)]
+                        if let Some(hook) = &completion_hook {
+                            hook(id, true);
                         }
                     }
                 })
@@ -3160,7 +3177,7 @@ fn execute_slot_dataflow(
             let dispatch_start = Instant::now();
             let done = match outcome {
                 Ok(done) => done,
-                Err(ExecFail::Overlay(error)) => return Err(ReplayFeedError::Overlay(error)),
+                Err(ExecFail::Replay(error)) => return Err(error),
                 Err(ExecFail::Panicked) => {
                     return Err(ReplayFeedError::SlotReplayPanicked { slot });
                 }
@@ -3207,6 +3224,28 @@ fn execute_slot_dataflow(
     if panicked.load(Ordering::Acquire) {
         return Err(ReplayFeedError::SlotReplayPanicked { slot });
     }
+    // Match pinned unified-scheduler-pool::abort_or_accumulate_result_with_timings:
+    // retain the first OBSERVED transaction error, not Rayon's input-order batch
+    // reduction. bm-only precedence: shared faults > proven invalidity > pressure.
+    for done in done_rx.try_iter() {
+        if let Err(ExecFail::Replay(error)) = done.outcome {
+            match error {
+                error @ ReplayFeedError::Transaction(_) => {
+                    if matches!(
+                        &result,
+                        Err(ReplayFeedError::Overlay(
+                            OverlayError::RetentionExceeded { .. }
+                        ))
+                    ) {
+                        result = Err(error);
+                    }
+                }
+                ReplayFeedError::Overlay(OverlayError::RetentionExceeded { .. }) => {}
+                error => return Err(error),
+            }
+        }
+    }
+    driver.store.check_flush_worker()?;
     result?;
     // Handlers complete out of order. Agave scans replayed entries in ledger
     // order; preserve that order so an equivocation cannot make first-threshold
@@ -3227,7 +3266,7 @@ fn execute_and_commit_entry(
     exec_env: &crate::driver::SlotExecEnv,
     slot: Slot,
     txs: &[ReplayTransaction],
-) -> Result<EntryDone, OverlayError> {
+) -> Result<EntryDone, ReplayFeedError> {
     let exec = driver.execute_entry(exec_env, slot, txs)?;
     let (check_ns, svm_ns, load_ns, load_count, collect_ns) = (
         exec.check_ns,
@@ -3333,40 +3372,6 @@ fn create_static_transaction(
     )
 }
 
-/// Per-tx ALT-load containment (operator decision 2026-09-05): agave's check
-/// stage treats the two ALT-resolution failures — the referenced table absent
-/// and an index outside the table — as TRANSACTION failures, not block
-/// failures; bm's sanitize stage previously failed the whole entry (and the
-/// leg) on either. A v0 tx whose lookups cannot resolve is dropped from the
-/// entry's execution set here (agave `check_transactions` filtering: no fee,
-/// no signature count, no writes), with per-tx evidence retained. Where the
-/// cluster actually executed the dropped tx, the slot's computed bank hash
-/// diverges and the oracle mismatch fatal fires on reconciliation — the P0-1
-/// discipline unchanged: this buys liveness and true parity for
-/// cluster-failed txs, not tolerance for bm-side view damage.
-fn alt_tx_not_processed(
-    address_loader: &StoreAddressLoader,
-    transaction: &solana_transaction::versioned::VersionedTransaction,
-) -> Option<solana_transaction_error::AddressLoaderError> {
-    let solana_message::VersionedMessage::V0(message) = &transaction.message else {
-        return None;
-    };
-    if message.address_table_lookups.is_empty() {
-        return None;
-    }
-    let error = solana_message::AddressLoader::load_addresses(
-        address_loader.clone(),
-        &message.address_table_lookups,
-    )
-    .err()?;
-    matches!(
-        error,
-        solana_transaction_error::AddressLoaderError::LookupTableAccountNotFound
-            | solana_transaction_error::AddressLoaderError::InvalidLookupIndex
-    )
-    .then_some(error)
-}
-
 /// Hash + sanitize one entry's transactions, WITHOUT verifying signatures. The
 /// `unverified_signatures` are returned for the caller to verify asynchronously
 /// (overlapping execute) — agave's `confirm_slot_entries` defers sig-verify off
@@ -3380,52 +3385,11 @@ fn sanitize_entry(
     pool: &ThreadPool,
     driver: &ReplayDriver,
 ) -> Result<(Vec<ReplayTransaction>, UnverifiedSignatures), ReplayFeedError> {
-    // ALT-load containment pre-filter: drop (with evidence) the txs whose
-    // lookups cannot resolve before the batch sanitize — the survivors'
-    // in-closure ALT resolution is then deterministic-Ok.
-    let mut kept_transactions = Vec::with_capacity(entry.transactions.len());
-    for versioned_tx in entry.transactions.clone() {
-        if let Some(error) = alt_tx_not_processed(address_loader, &versioned_tx) {
-            let signature = versioned_tx.signatures.first().copied();
-            let referenced_tables = match &versioned_tx.message {
-                solana_message::VersionedMessage::V0(message) => message
-                    .address_table_lookups
-                    .iter()
-                    .map(|lookup| lookup.account_key)
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            };
-            tracing::warn!(
-                slot = address_loader.current_slot(),
-                entry_index = ?address_loader.entry_index(),
-                ?signature,
-                ?error,
-                "ALT resolution failed — transaction not processed (per-tx; agave check-stage semantics)"
-            );
-            counter!(ALT_TX_NOT_PROCESSED).increment(1);
-            // Per-tx evidence: first-wins into the fatal-capture store so any
-            // later genuine fatal's artifact carries the earliest ALT failure.
-            let tx_bytes = wincode::serialize(&versioned_tx).unwrap_or_default();
-            driver.record_fatal_tx(crate::driver::FatalTxCapture {
-                slot: address_loader.current_slot(),
-                entry_index: address_loader.entry_index().unwrap_or(0),
-                signature,
-                error: error.to_string(),
-                tx_bytes,
-                referenced_tables,
-            });
-            continue;
-        }
-        kept_transactions.push(versioned_tx);
-    }
-    let num_txs = kept_transactions.len();
-    let cloned = Entry {
-        num_hashes: entry.num_hashes,
-        hash: entry.hash,
-        transactions: kept_transactions,
-    };
+    // Pinned confirm_slot_entries rejects any sanitation/address-loading error;
+    // never remove transactions from the block or its signature-verification set.
+    let num_txs = entry.transactions.len();
     let validated = entry::validate_and_hash_transactions(
-        vec![cloned],
+        vec![entry.clone()],
         num_txs,
         pool,
         |versioned_tx, serialized_message| {
@@ -7069,6 +7033,99 @@ mod tests {
     }
 
     #[test]
+    fn retained_attempt_shared_flush_failure_wins_after_restoration() {
+        for exit in 0..4 {
+            let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
+            let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let parent = retained_anchor(&driver, &pool);
+            let before = driver.shutdown_checkpoint(2);
+            let metadata = retained_metadata(3, 2, parent.metadata.block_id);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                driver.with_retained_parent(&parent, metadata, || {
+                    let entries = if exit == 0 {
+                        let payer = Keypair::new();
+                        let tx = VersionedTransaction::try_new(
+                            VersionedMessage::V0(v0::Message {
+                                header: solana_message::MessageHeader {
+                                    num_required_signatures: 1,
+                                    num_readonly_signed_accounts: 0,
+                                    num_readonly_unsigned_accounts: 0,
+                                },
+                                account_keys: vec![payer.pubkey()],
+                                recent_blockhash: driver.last_blockhash().unwrap(),
+                                instructions: vec![],
+                                address_table_lookups: vec![v0::MessageAddressTableLookup {
+                                    account_key: Pubkey::new_unique(),
+                                    writable_indexes: vec![0],
+                                    readonly_indexes: vec![],
+                                }],
+                            }),
+                            &[&payer],
+                        )
+                        .unwrap();
+                        vec![Entry {
+                            num_hashes: 1,
+                            hash: Hash::new_unique(),
+                            transactions: vec![tx],
+                        }]
+                    } else {
+                        retained_entries(driver.last_blockhash().unwrap(), None)
+                    };
+                    let result = replay_slot(3, 2, entries, &driver, &pool, &pool, 1, 0);
+                    if exit == 0 {
+                        assert!(matches!(&result, Err(ReplayFeedError::Transaction(
+                            solana_transaction_error::TransactionError::AddressLookupTableNotFound
+                        ))));
+                    } else {
+                        assert!(result.is_ok());
+                    }
+                    // Fail the real worker only AFTER replay's local result,
+                    // bypassing both entry-handler and successful-replay probes.
+                    driver
+                        .store
+                        .base()
+                        .commit_slot(2, &[], &[], Some(&before))
+                        .unwrap();
+                    driver.store.base().persist_on_shutdown().unwrap();
+                    driver.store.seal_slot(2).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while driver.store.check_flush_error().is_ok() {
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                    match exit {
+                        1 => Err(driver
+                            .store
+                            .reserve_retained_bytes(u64::MAX)
+                            .err()
+                            .unwrap()
+                            .into()),
+                        3 => panic!("terminal attempt panic"),
+                        _ => result,
+                    }
+                })
+            }));
+            if exit == 3 {
+                assert!(
+                    result.is_err(),
+                    "panic must not become a returned flush error"
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Ok(Err(ReplayFeedError::Overlay(OverlayError::FlushFailed(_))))
+                ));
+            }
+            assert_retained_checkpoint_unchanged(&driver, &before);
+            assert_eq!(driver.current_bank_id(), parent.id);
+            drop(parent);
+            drop(driver);
+            assert!(matches!(worker.join(), Err(OverlayError::FlushFailed(_))));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn retained_capacity_does_not_mask_shared_flush_failure() {
         let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
         driver
@@ -7162,6 +7219,252 @@ mod tests {
         assert_eq!(after.sections, before.sections);
         assert!(!driver.is_speculative());
         assert!(driver.active_scratch().is_none());
+    }
+
+    #[test]
+    fn retained_transaction_rejection_matches_pinned_block_verification() {
+        use solana_account::WritableAccount;
+        use solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta};
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        use solana_transaction_error::TransactionError;
+
+        // Agave 3e51643: blockstore_processor::execute_batch calls get_first_error
+        // on OUTER processing results before commit. confirm_slot_entries also
+        // propagates ALT sanitation errors. Inner errors/FeesOnly still commit.
+        for handlers in [1, 4] {
+            for case in 0..8 {
+                let payer = Keypair::new();
+                let absent = Keypair::new();
+                let recipient = Pubkey::new_unique();
+                let table = Pubkey::new_unique();
+                let system = solana_sdk_ids::system_program::id();
+                let mut program =
+                    AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
+                program.set_executable(true);
+                let table_data = AddressLookupTable {
+                    meta: LookupTableMeta::default(),
+                    addresses: std::borrow::Cow::Owned(vec![]),
+                }
+                .serialize_for_tests()
+                .unwrap();
+                let mut table_account = AccountSharedData::new(
+                    1_000_000,
+                    0,
+                    &solana_sdk_ids::address_lookup_table::id(),
+                );
+                table_account.set_data_from_slice(&table_data);
+                let accounts = vec![
+                    (
+                        payer.pubkey(),
+                        AccountSharedData::new(50_000_000, 0, &system),
+                    ),
+                    (recipient, AccountSharedData::new(1_000_000, 0, &system)),
+                    (system, program),
+                    (table, table_account),
+                ];
+                let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 3);
+                let pool = ThreadPoolBuilder::new()
+                    .num_threads(handlers)
+                    .build()
+                    .unwrap();
+                let anchor = retained_anchor(&driver, &pool);
+                let blockhash = driver.last_blockhash().unwrap();
+                let signer = if case == 0 { &absent } else { &payer };
+                let instructions = match case {
+                    2 => vec![solana_instruction::Instruction::new_with_bytes(
+                        solana_sdk_ids::compute_budget::id(),
+                        &[255],
+                        vec![],
+                    )],
+                    5 => vec![solana_instruction::Instruction::new_with_bytes(
+                        Pubkey::new_unique(),
+                        &[],
+                        vec![],
+                    )],
+                    _ => vec![solana_system_interface::instruction::transfer(
+                        &signer.pubkey(),
+                        &recipient,
+                        if case == 4 { u64::MAX } else { 1 },
+                    )],
+                };
+                let tx = if case >= 6 {
+                    VersionedTransaction::try_new(
+                        VersionedMessage::V0(v0::Message {
+                            header: solana_message::MessageHeader {
+                                num_required_signatures: 1,
+                                num_readonly_signed_accounts: 0,
+                                num_readonly_unsigned_accounts: 0,
+                            },
+                            account_keys: vec![payer.pubkey()],
+                            recent_blockhash: blockhash,
+                            instructions: vec![],
+                            address_table_lookups: vec![v0::MessageAddressTableLookup {
+                                account_key: if case == 6 {
+                                    Pubkey::new_unique()
+                                } else {
+                                    table
+                                },
+                                writable_indexes: vec![0],
+                                readonly_indexes: vec![],
+                            }],
+                        }),
+                        &[&payer],
+                    )
+                    .unwrap()
+                } else {
+                    Transaction::new_signed_with_payer(
+                        &instructions,
+                        Some(&signer.pubkey()),
+                        &[signer],
+                        if case == 1 {
+                            Hash::new_unique()
+                        } else {
+                            blockhash
+                        },
+                    )
+                    .into()
+                };
+                let expected = match case {
+                    0 => Some(TransactionError::AccountNotFound),
+                    1 => Some(TransactionError::BlockhashNotFound),
+                    2 => Some(TransactionError::InstructionError(
+                        0,
+                        solana_instruction::error::InstructionError::InvalidInstructionData,
+                    )),
+                    3 => Some(TransactionError::AlreadyProcessed),
+                    4 | 5 => None,
+                    6 => Some(TransactionError::AddressLookupTableNotFound),
+                    7 => Some(TransactionError::InvalidAddressLookupTableIndex),
+                    _ => unreachable!(),
+                };
+                let first = Entry {
+                    num_hashes: 1,
+                    hash: solana_entry::entry::next_hash(&blockhash, 1, std::slice::from_ref(&tx)),
+                    transactions: vec![tx.clone()],
+                };
+                let mut entries = vec![first];
+                if case == 3 {
+                    entries.push(Entry {
+                        num_hashes: 1,
+                        hash: solana_entry::entry::next_hash(
+                            &entries.last().unwrap().hash,
+                            1,
+                            std::slice::from_ref(&tx),
+                        ),
+                        transactions: vec![tx],
+                    });
+                }
+                entries.push(Entry::new(
+                    &entries.last().unwrap().hash,
+                    3 - entries.len() as u64,
+                    vec![],
+                ));
+                let window = ShredWindow::open(
+                    dir.join("rejection-window"),
+                    bm_shred::WindowConfig {
+                        ram_slots: 4096,
+                        ram_bytes: 0,
+                    },
+                    1,
+                )
+                .unwrap();
+                let (data, _) = Shredder::new(3, 2, 0, 0)
+                    .unwrap()
+                    .entries_to_merkle_shreds_for_tests(
+                        &Keypair::new(),
+                        &entries,
+                        true,
+                        anchor.metadata.block_id,
+                        0,
+                        0,
+                        &ReedSolomonCache::default(),
+                        &mut ProcessShredsStats::default(),
+                    );
+                let tag = data[0].merkle_root().unwrap();
+                for shred in data {
+                    window.insert_payload(shred.payload()).unwrap();
+                }
+                let metadata = window.peek_slot_version(3, tag).unwrap().unwrap().0;
+                let before = driver.shutdown_checkpoint(2);
+                let result = driver.with_retained_parent(&anchor, metadata, || {
+                    replay_slot(3, 2, entries, &driver, &pool, &pool, handlers, 0)
+                });
+                match (&expected, result) {
+                    (Some(expected), Err(ReplayFeedError::Transaction(actual))) => {
+                        assert_eq!(&actual, expected, "case {case}, handlers {handlers}")
+                    }
+                    (None, Ok(Some(outcome))) => {
+                        let bank = outcome.bank.unwrap();
+                        assert!(outcome.outcome.votes.is_empty());
+                        assert_eq!(
+                            bank.accounts
+                                .get(&payer.pubkey())
+                                .unwrap()
+                                .unwrap()
+                                .account
+                                .lamports(),
+                            49_995_000
+                        );
+                        assert_eq!(
+                            bank.accounts
+                                .get(&recipient)
+                                .unwrap()
+                                .unwrap()
+                                .account
+                                .lamports(),
+                            1_000_000
+                        );
+                    }
+                    _ => {
+                        panic!("wrong block verification result: case {case}, handlers {handlers}")
+                    }
+                }
+                assert_retained_checkpoint_unchanged(&driver, &before);
+                let mut forks = crate::observer::ObserverForks::new();
+                let mut shadow =
+                    crate::shadow::ShadowSelector::new(2, anchor.hash, driver.epoch_schedule());
+                let mut tower = crate::shadow::ShadowTower::new(2);
+                let commitment =
+                    Mutex::new(CommitmentTracker::new(2, driver.epoch_stake_catalog()));
+                let bridge = Bridge::new();
+                let mut confirmed = crate::confirmed::ConfirmedChain::new();
+                let result = run_speculative_step(
+                    &BTreeMap::from([(3, 2)]),
+                    &window,
+                    &driver,
+                    &pool,
+                    &pool,
+                    handlers,
+                    &mut forks,
+                    &mut shadow,
+                    &mut tower,
+                    &commitment,
+                    &bridge,
+                    &mut confirmed,
+                    &mut RetentionGuard::default(),
+                )
+                .unwrap();
+                assert_eq!(result.is_none(), expected.is_some(), "case {case}");
+                assert_eq!(forks.dead_len(), usize::from(expected.is_some()));
+                assert_eq!(
+                    forks.frozen_hashes_at(3).len(),
+                    usize::from(expected.is_none())
+                );
+                if expected.is_some() {
+                    assert!(confirmed.frozen.banks.keys().all(|key| key.0 != 3));
+                    assert_eq!(shadow.best(), (2, anchor.hash));
+                    assert!(tower.last_voted().is_none());
+                }
+                assert_retained_checkpoint_unchanged(&driver, &before);
+                drop(confirmed);
+                drop(forks);
+                drop(anchor);
+                drop(window);
+                drop(driver);
+                worker.join().unwrap();
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -7381,8 +7684,23 @@ mod tests {
                 &[&wallet],
                 blockhash,
             );
-            let entries = retained_entries(blockhash, Some(tx));
-            let metadata = retained_metadata(4, 3, parent.metadata.block_id);
+            let mut entries = retained_entries(blockhash, Some(tx));
+            let mut metadata = retained_metadata(4, 3, parent.metadata.block_id);
+            if index == 1 {
+                assert!(matches!(
+                    driver.with_retained_parent(parent, metadata, || {
+                        replay_slot(4, 3, entries.clone(), &driver, &pool, &pool, 1, 0)
+                    }),
+                    Err(ReplayFeedError::Transaction(
+                        solana_transaction_error::TransactionError::AccountNotFound
+                    ))
+                ));
+                assert_retained_checkpoint_unchanged(&driver, &before);
+                // Retain a valid empty sibling for the later isolation checks;
+                // the unfunded spend itself cannot freeze under Agave replay.
+                entries = retained_entries(blockhash, None);
+                metadata = retained_metadata(4, 3, parent.metadata.block_id);
+            }
             let result = driver
                 .with_retained_parent(parent, metadata, || {
                     replay_slot(4, 3, entries.clone(), &driver, &pool, &pool, 1, 0)
@@ -7601,16 +7919,22 @@ mod tests {
                 nonce_hash,
             );
             let payload = retained_entries(parent_hash, Some(tx));
-            let bank = driver
-                .with_retained_parent(
-                    parent,
-                    retained_metadata(4, 3, parent.metadata.block_id),
-                    || replay_slot(4, 3, payload, &driver, &pool, &pool, 1, 0),
-                )
-                .unwrap()
-                .unwrap()
-                .bank
-                .unwrap();
+            let result = driver.with_retained_parent(
+                parent,
+                retained_metadata(4, 3, parent.metadata.block_id),
+                || replay_slot(4, 3, payload, &driver, &pool, &pool, 1, 0),
+            );
+            if !processed {
+                assert!(matches!(
+                    result,
+                    Err(ReplayFeedError::Transaction(
+                        solana_transaction_error::TransactionError::BlockhashNotFound
+                    ))
+                ));
+                assert_retained_checkpoint_unchanged(&driver, &before);
+                continue;
+            }
+            let bank = result.unwrap().unwrap().bank.unwrap();
             let payer_before = parent
                 .accounts
                 .get(&payer.pubkey())
@@ -8315,6 +8639,109 @@ mod tests {
         drop(driver);
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_handler_rejection_outranks_pressure_and_keeps_observed_error_order() {
+        use solana_transaction_error::TransactionError;
+        for pressure in [false, true] {
+            for first in [0, 1] {
+                let payer = Keypair::new();
+                let absent = Keypair::new();
+                let accounts = [(
+                    payer.pubkey(),
+                    AccountSharedData::new(50_000_000, 0, &solana_sdk_ids::system_program::id()),
+                )];
+                let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+                let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+                let parent = retained_anchor(&driver, &pool);
+                let before = driver.shutdown_checkpoint(2);
+                let result = driver.with_retained_parent(
+                    &parent,
+                    retained_metadata(3, 2, parent.metadata.block_id),
+                    || {
+                        prepare_test_slot(&driver, 3, 2)?;
+                        let hash = driver.last_blockhash().unwrap();
+                        let mut batches = Vec::new();
+                        let mut locks = Vec::new();
+                        for (signer, hash) in [
+                            (&payer, if pressure { hash } else { Hash::new_unique() }),
+                            (&absent, hash),
+                        ] {
+                            let entry = Entry::new(
+                                &hash,
+                                1,
+                                vec![Transaction::new_signed_with_payer(
+                                    &[],
+                                    Some(&signer.pubkey()),
+                                    &[signer],
+                                    hash,
+                                )],
+                            );
+                            let (txs, signatures) = sanitize_entry(
+                                &entry,
+                                &driver.address_loader(3),
+                                &driver.sanitize_params(),
+                                &pool,
+                                &driver,
+                            )?;
+                            signatures.verify()?;
+                            locks.push(EntryLocks::from_entry(
+                                &txs,
+                                driver.relax_intrabatch_locks(),
+                            )?);
+                            batches.push(txs);
+                        }
+                        let exhausted = if pressure {
+                            Some(driver.store.reserve_retained_bytes(
+                                crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes(),
+                            )?)
+                        } else {
+                            None
+                        };
+                        let (sent, received) = crossbeam_channel::bounded(1);
+                        TEST_COMPLETION_HOOK.with(|hook| {
+                            *hook.borrow_mut() = Some(Arc::new(move |id, after_send| {
+                                if id == first && after_send {
+                                    sent.send(()).unwrap();
+                                }
+                                if id != first && !after_send {
+                                    received.recv_timeout(Duration::from_secs(5)).unwrap();
+                                }
+                            }))
+                        });
+                        let result = execute_slot_dataflow(
+                            3,
+                            &driver,
+                            &driver.slot_exec_env(),
+                            2,
+                            batches,
+                            &locks,
+                            &mut [0, 0],
+                            &mut SlotProfile::default(),
+                            &mut Vec::new(),
+                        );
+                        TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
+                        drop(exhausted);
+                        result
+                    },
+                );
+                let expected = if pressure || first == 1 {
+                    TransactionError::AccountNotFound
+                } else {
+                    TransactionError::BlockhashNotFound
+                };
+                assert!(
+                    matches!(result, Err(ReplayFeedError::Transaction(ref actual)) if *actual == expected)
+                );
+                assert_retained_checkpoint_unchanged(&driver, &before);
+                assert!(driver.bank_hash_at(3).is_none());
+                drop(parent);
+                drop(driver);
+                worker.join().unwrap();
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -9051,7 +9478,6 @@ mod tests {
                     })
                     .join()
                     .unwrap()
-                    .unwrap()
             });
             let metrics = collector.render();
             assert!(metrics.contains(&format!(
@@ -9061,6 +9487,21 @@ mod tests {
                 metrics.matches("bm_replay_vote_candidates_total{").count(),
                 1
             );
+            if !funded {
+                assert!(matches!(
+                    done,
+                    Err(ReplayFeedError::Transaction(
+                        solana_transaction_error::TransactionError::AccountNotFound
+                    ))
+                ));
+                assert_eq!(oracle.stats().computed, 1);
+                driver.abort_bank().unwrap();
+                drop(driver);
+                worker.join().unwrap();
+                std::fs::remove_dir_all(dir).unwrap();
+                continue;
+            }
+            let done = done.unwrap();
             let computed_hash = driver.finalize_slot(2, 1, last_blockhash, &pool).unwrap();
             let outcome = SlotOutcome {
                 entry_count: 2,
@@ -9621,12 +10062,9 @@ mod tests {
     }
 
     #[test]
-    fn alt_resolution_failures_are_per_tx_not_fatal() {
-        // The 2026-09-05 operator decision: the two ALT-resolution failures
-        // are per-TRANSACTION (agave check-stage semantics), not block
-        // fatals. A v0 tx whose table is absent drops from the entry's
-        // execution set; its siblings sanitize normally; non-ALT sanitize
-        // errors still halt.
+    fn alt_resolution_failure_rejects_the_entire_entry() {
+        // Pinned confirm_slot_entries propagates Bank transaction sanitation
+        // errors rather than filtering the failing transaction out of the block.
         let (driver, worker, dir, _) = replay_test_driver();
         let loader = crate::alt::StoreAddressLoader::new(
             driver.store.clone(),
@@ -9675,16 +10113,14 @@ mod tests {
             hash: Hash::new_unique(),
             transactions: vec![v0_tx, legacy],
         };
-        let (txs, sigs) =
-            sanitize_entry(&entry, &loader, &sanitize, &pool, &driver).expect("per-tx, not fatal");
+        assert!(matches!(
+            sanitize_entry(&entry, &loader, &sanitize, &pool, &driver),
+            Err(ReplayFeedError::Transaction(
+                solana_transaction_error::TransactionError::AddressLookupTableNotFound
+            ))
+        ));
         drop(loader);
         drop(pool);
-        assert_eq!(txs.len(), 1, "the v0 tx dropped, the legacy tx survived");
-        // The dropped tx also exits sig-verify: the surviving batch must
-        // verify cleanly (both signatures here are invalid, so verify()
-        // failing proves nothing about membership — instead assert the
-        // sanitized set is exactly the legacy tx by message shape).
-        let _ = sigs;
         drop(driver);
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
@@ -9692,9 +10128,7 @@ mod tests {
 
     #[test]
     fn non_alt_sanitize_failures_remain_fatal() {
-        // The containment is scoped to the two ALT-resolution errors: a
-        // signer-count sanitize failure (agave SanitizeFailure) still fails
-        // the entry — the fidelity discipline is unchanged elsewhere.
+        // A signer-count sanitize failure still rejects the entire entry.
         let (driver, worker, dir, _) = replay_test_driver();
         let loader = crate::alt::StoreAddressLoader::new(
             driver.store.clone(),

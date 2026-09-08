@@ -355,6 +355,45 @@ impl FrozenBanks {
         })
     }
 
+    pub(crate) fn rebase_descendants(
+        &mut self,
+        driver: &crate::driver::ReplayDriver,
+        root: &Arc<crate::driver::FrozenBank>,
+        forks: &mut crate::observer::ObserverForks,
+    ) -> Result<(), crate::observer_root::RootWriteError> {
+        use crate::observer_root::RootWriteError;
+        let keys: Vec<_> = self
+            .banks
+            .keys()
+            .copied()
+            .filter(|key| *key != (root.id.slot, root.hash))
+            .collect();
+        // Slots strictly increase along authenticated parents, including skips
+        // and same-slot siblings. Each parent has already acquired its new view.
+        for key in keys {
+            let record = &self.banks[&key];
+            let parent = self
+                .banks
+                .get(&record.parent)
+                .and_then(|bank| bank.state.clone())
+                .ok_or_else(|| RootWriteError::Invalid("rebase parent missing".into()))?;
+            let state = record
+                .state
+                .as_ref()
+                .ok_or_else(|| RootWriteError::Invalid("rebase bank state missing".into()))?;
+            let execution = driver.rebase_observer_execution(state, &parent, root)?;
+            let snapshot = execution.bank_snapshot()?;
+            let record = self.banks.get_mut(&key).unwrap();
+            record.state = Some(execution.frozen_bank());
+            record.snapshot = Some(snapshot);
+            record.execution = Some(execution);
+            // Release this old internal bank before reserving the next one.
+            // External snapshots/handles keep their own immutable ownership.
+            forks.refresh_rebased_execution(key, record.execution.as_ref());
+        }
+        Ok(())
+    }
+
     pub fn retire(&mut self, root: BankKey) -> Result<(), evidence::EvidenceError> {
         if self.evidence.initialized() {
             self.evidence.advance_root(

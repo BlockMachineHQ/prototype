@@ -458,6 +458,30 @@ impl<'a> ObserverRootWriter<'a> {
         }
     }
 
+    pub(crate) fn rebase_descendants(
+        &mut self,
+        banks: &mut crate::frozen_banks::FrozenBanks,
+        forks: &mut crate::observer::ObserverForks,
+    ) -> Result<(), RootWriteError> {
+        if self.failed {
+            return Err(RootWriteError::Failed);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            banks.rebase_descendants(self.driver, &self.root, forks)
+        }));
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                self.poison();
+                Err(error)
+            }
+            Err(panic) => {
+                self.poison();
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
     /// Queue and drain the FIFO checkpoint barrier. Main owns final metadata
     /// publication after joining mandatory workers and checking their failures.
     pub fn finish(mut self) -> Result<(), RootWriteError> {
@@ -1120,6 +1144,17 @@ mod tests {
             slot: Slot,
             transactions: Vec<solana_transaction::Transaction>,
         ) -> Arc<FrozenBank> {
+            self.try_execute(driver, parent, slot, transactions)
+                .unwrap()
+        }
+
+        fn try_execute(
+            &self,
+            driver: &ReplayDriver,
+            parent: &FrozenBank,
+            slot: Slot,
+            transactions: Vec<solana_transaction::Transaction>,
+        ) -> Result<Arc<FrozenBank>, Box<dyn std::error::Error + Send + Sync>> {
             use solana_entry::entry::Entry;
             use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
             let start = parent.bank_snapshot().unwrap().latest_blockhash().hash;
@@ -1155,7 +1190,7 @@ mod tests {
                 block_id: data.last().unwrap().merkle_root().unwrap(),
             };
             let mut harness = crate::feed::ReplayHarness::new(driver, 2).unwrap();
-            driver
+            Ok(driver
                 .with_frozen_parent(
                     parent,
                     metadata,
@@ -1164,12 +1199,11 @@ mod tests {
                             .replay(slot, parent.id.slot, entries, driver)?
                             .computed_hash)
                     },
-                )
-                .unwrap()
+                )?
                 .unwrap()
                 .bank
                 .unwrap()
-                .frozen_bank()
+                .frozen_bank())
         }
 
         fn transfer(
@@ -1311,6 +1345,7 @@ mod tests {
         ));
         let mut slots = BTreeMap::new();
         let mut execute = |writer: &ObserverRootWriter<'_>,
+                           forks: &mut crate::observer::ObserverForks,
                            parent: &FrozenBank,
                            slot: Slot,
                            transactions: Vec<solana_transaction::Transaction>,
@@ -1356,7 +1391,7 @@ mod tests {
                     &pool,
                     &pool,
                     1,
-                    &mut forks,
+                    forks,
                     shadow,
                     tower,
                     &commitment,
@@ -1380,6 +1415,7 @@ mod tests {
         let root = writer.root().clone();
         let loser = execute(
             &writer,
+            &mut forks,
             &root,
             2,
             vec![fixture.transfer(&fixture.payer, fixture.loser, 2_000_000, &root)],
@@ -1389,6 +1425,7 @@ mod tests {
         );
         let winner = execute(
             &writer,
+            &mut forks,
             &root,
             2,
             vec![fixture.transfer(&fixture.drain, fixture.winner, 50_000_000 - 5000, &root)],
@@ -1410,6 +1447,7 @@ mod tests {
         );
         let parent = execute(
             &writer,
+            &mut forks,
             &winner,
             4,
             vec![],
@@ -1419,6 +1457,7 @@ mod tests {
         );
         let source = execute(
             &writer,
+            &mut forks,
             &parent,
             5,
             vec![fixture.vote_root(&parent, 2)],
@@ -1435,6 +1474,7 @@ mod tests {
             &bridge,
             &commitment,
             &mut chain,
+            &mut forks,
             &mut shadow,
             &mut tower,
             None,
@@ -1475,6 +1515,7 @@ mod tests {
         bridge.stop_serving_banks();
         execute(
             &writer,
+            &mut forks,
             &source,
             6,
             vec![fixture.vote_root(&source, 4)],
@@ -1487,6 +1528,7 @@ mod tests {
             &bridge,
             &commitment,
             &mut chain,
+            &mut forks,
             &mut shadow,
             &mut tower,
             Some(&mut obligation),
@@ -1714,6 +1756,11 @@ mod tests {
         }
         // Root application through the writer plus retirement must RELEASE
         // retained charges (the ratchet regression from the 2026-09-08 canary).
+        // External frozen handles intentionally retain their old state; they
+        // are not part of the production coordinator's release obligation.
+        let winner_id = winner.id;
+        let loser_hash = loser.hash;
+        drop((root, loser, winner, parent, source));
         let before_root = writer.driver().store.retained_bytes();
         assert!(
             before_root > 1024,
@@ -1724,20 +1771,19 @@ mod tests {
             &bridge,
             &commitment,
             &mut chain,
+            &mut forks,
             &mut shadow,
             &mut tower,
             None,
         )
         .unwrap();
-        assert_eq!(writer.root().id, winner.id);
-        crate::feed::retire_rooted_execution(writer.driver(), &mut forks, &mut chain.frozen)
-            .unwrap();
+        assert_eq!(writer.root().id, winner_id);
         let after_root = writer.driver().store.retained_bytes();
         assert!(
             after_root < before_root,
             "apply_root + retire must release retained charges, not ratchet: {before_root} -> {after_root}"
         );
-        assert!(!chain.frozen.banks.contains_key(&(2, loser.hash)));
+        assert!(!chain.frozen.banks.contains_key(&(2, loser_hash)));
         // Shrink the live budget to exactly the charged bytes: selection sits
         // at high water where only root-progress (best-head child) work may be
         // admitted, and even that refuses with zero headroom — completed
@@ -1814,7 +1860,6 @@ mod tests {
         );
         writer.finish().unwrap();
         let base = driver.store.base().clone();
-        drop((root, loser, winner, parent, source));
         drop((driver, chain, forks, bridge));
         worker.join().unwrap();
         base.persist_on_shutdown().unwrap();
@@ -2056,6 +2101,7 @@ mod tests {
             &bridge,
             &commitment,
             &mut chain,
+            &mut forks,
             &mut shadow,
             &mut tower,
             None,
@@ -2083,8 +2129,6 @@ mod tests {
             "the unrooted span collapses toward lockout depth: {}",
             chain.frozen.banks.len()
         );
-        crate::feed::retire_rooted_execution(writer.driver(), &mut forks, &mut chain.frozen)
-            .unwrap();
         assert!(
             writer.driver().store.retained_bytes() < before_span,
             "tower-cadence application must release retained charges"
@@ -2119,6 +2163,7 @@ mod tests {
             &bridge,
             &commitment,
             &mut chain,
+            &mut forks,
             &mut shadow,
             &mut tower,
             None,
@@ -2149,6 +2194,158 @@ mod tests {
         .collect();
         assert_eq!(rooted.first(), Some(&2));
         assert_eq!(rooted.last(), Some(&31));
+        // Keep a real external reader while rolling the production coordinator.
+        // Registry counts alone miss descendants retaining the old root chain.
+        let historical = parent.bank_snapshot().unwrap();
+        let historical_account = parent.accounts.get(&fixture.loser).unwrap().unwrap();
+        let historical_view = Arc::downgrade(&parent.accounts);
+        let mut retired_views = Vec::new();
+        let mut steady_bytes = None;
+        for slot in 63..=190 {
+            let vote = vote_chain(&mut mirror, &parent);
+            parent = execute_slot(
+                &fixture,
+                &window,
+                &pool,
+                &mut slots,
+                &mut forks,
+                &writer,
+                &parent,
+                slot,
+                vec![vote],
+                &mut chain,
+                &mut shadow,
+                &mut tower,
+                &commitment,
+                &bridge,
+            );
+            let target = tower.tower_root().unwrap().root;
+            let accounts = &chain
+                .frozen
+                .banks
+                .values()
+                .filter_map(|bank| bank.state.as_ref())
+                .find(|bank| bank.id.slot == target)
+                .unwrap()
+                .accounts;
+            retired_views.push((target, Arc::downgrade(accounts)));
+            // Allow a writer anchor and a few replacement banks, not a second
+            // complete inventory (each bank-state reservation is at least 1 MiB).
+            let headroom = 8 << 20;
+            assert!((chain.frozen.banks.len() as u64 - 2) * (1 << 20) > headroom);
+            let limit = writer.driver().store.retained_bytes() + headroom;
+            writer.driver().store.set_retained_limit(limit);
+            crate::feed::apply_cluster_roots(
+                &mut writer,
+                &bridge,
+                &commitment,
+                &mut chain,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                None,
+            )
+            .unwrap();
+            // A test-local execution handle must not become an accidental holder.
+            parent = chain.frozen.banks[&(parent.id.slot, parent.hash)]
+                .state
+                .clone()
+                .unwrap();
+            assert!(writer.driver().store.retained_bytes() <= limit);
+            writer
+                .driver()
+                .store
+                .set_retained_limit(crate::overlay::MAX_RETAINED_BYTES);
+            if slot == 126 {
+                steady_bytes = Some(
+                    writer
+                        .driver()
+                        .store
+                        .retained_owner_bytes(crate::overlay::RetainedOwner::ScratchWrite),
+                );
+            }
+            assert_eq!(chain.frozen.banks.len(), 32);
+            assert_eq!(forks.bank_count(), 32);
+            assert_eq!(parent.anchor, (writer.root().id.slot, writer.root().hash));
+            assert_eq!(parent.accounts.depth, 31);
+        }
+        assert_eq!(
+            historical
+                .account(&fixture.loser.to_bytes())
+                .unwrap()
+                .unwrap()
+                .lamports,
+            historical_account.account.lamports(),
+        );
+        assert!(historical_view.upgrade().is_some());
+        drop(historical);
+        let remaining: Vec<_> = retired_views
+            .iter()
+            .filter(|(slot, view)| *slot < writer.root().id.slot - 1 && view.upgrade().is_some())
+            .map(|(slot, _)| *slot)
+            .collect();
+        let scratch_bytes = writer
+            .driver()
+            .store
+            .retained_owner_bytes(crate::overlay::RetainedOwner::ScratchWrite);
+        assert!(
+            remaining.is_empty(),
+            "rooted delta views still held: {remaining:?}; scratch bytes {:?} -> {scratch_bytes}",
+            steady_bytes
+        );
+        assert!(historical_view.upgrade().is_none());
+        assert!(
+            scratch_bytes <= steady_bytes.unwrap(),
+            "scratch retention must plateau across rolling roots: {:?} -> {scratch_bytes}",
+            steady_bytes,
+        );
+        eprintln!(
+            "rolling-root scratch bytes: {} -> {scratch_bytes}; all old delta views released",
+            steady_bytes.unwrap()
+        );
+        // Measure the actual replacement pass, excluding replay and disk flush.
+        // This one-voter fixture is a baseline, not a mainnet performance claim.
+        for bank_count in [32, 128] {
+            while chain.frozen.banks.len() < bank_count {
+                let slot = parent.id.slot + 1;
+                let vote = vote_chain(&mut mirror, &parent);
+                parent = execute_slot(
+                    &fixture,
+                    &window,
+                    &pool,
+                    &mut slots,
+                    &mut forks,
+                    &writer,
+                    &parent,
+                    slot,
+                    vec![vote],
+                    &mut chain,
+                    &mut shadow,
+                    &mut tower,
+                    &commitment,
+                    &bridge,
+                );
+            }
+            let mut samples = Vec::new();
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                writer
+                    .rebase_descendants(&mut chain.frozen, &mut forks)
+                    .unwrap();
+                samples.push(started.elapsed());
+                parent = chain.frozen.banks[&(parent.id.slot, parent.hash)]
+                    .state
+                    .clone()
+                    .unwrap();
+                assert_eq!(parent.accounts.depth, bank_count - 1);
+                assert_eq!(forks.bank_count(), bank_count);
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "rebase {bank_count} banks, one voter: median {:?}, samples {samples:?}",
+                samples[1]
+            );
+        }
         writer.finish().unwrap();
         let base = driver.store.base().clone();
         drop((root, parent));
@@ -2156,6 +2353,79 @@ mod tests {
         worker.join().unwrap();
         base.persist_on_shutdown().unwrap();
         drop(base);
+    }
+
+    #[test]
+    fn descendant_rebase_capacity_failure_poisoned_writer_cannot_checkpoint() {
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        let root = fixture.execute(writer.driver(), &base, 2, vec![]);
+        let child = fixture.execute(writer.driver(), &root, 4, vec![]);
+        let source = fixture.execute(
+            writer.driver(),
+            &child,
+            5,
+            vec![fixture.vote_root(&child, 2)],
+        );
+        let evidence = fixture.evidence(writer.driver(), &source, 2);
+        writer
+            .apply_root(&root, &source, std::slice::from_ref(&child), &evidence)
+            .unwrap();
+        let mut frozen = crate::frozen_banks::FrozenBanks::default();
+        for (bank, parent) in [(writer.root(), &base), (&child, &root), (&source, &child)] {
+            let key = (bank.id.slot, bank.hash);
+            frozen
+                .record(
+                    key,
+                    (parent.id.slot, parent.hash),
+                    false,
+                    &writer.driver().store,
+                )
+                .unwrap();
+            frozen.banks.get_mut(&key).unwrap().state = Some(bank.clone());
+        }
+        let used = writer.driver().store.retained_bytes();
+        let probe = writer
+            .driver()
+            .rebase_observer_execution(&child, writer.root(), writer.root())
+            .unwrap();
+        let snapshot = probe.bank_snapshot().unwrap();
+        let one_bank = writer.driver().store.retained_bytes() - used;
+        drop((probe, snapshot));
+        assert_eq!(writer.driver().store.retained_bytes(), used);
+        // External bank handles deliberately keep the originals alive. The first
+        // replacement fits, the second cannot: partial publication stays terminal.
+        writer.driver().store.set_retained_limit(used + one_bank);
+        assert!(matches!(
+            writer.rebase_descendants(&mut frozen, &mut crate::observer::ObserverForks::new()),
+            Err(RootWriteError::Storage(
+                OverlayError::RetentionExceeded { .. }
+            )),
+        ));
+        assert_eq!(
+            frozen.banks[&(4, child.hash)]
+                .state
+                .as_ref()
+                .unwrap()
+                .accounts
+                .depth,
+            1
+        );
+        assert_eq!(
+            frozen.banks[&(5, source.hash)]
+                .state
+                .as_ref()
+                .unwrap()
+                .accounts
+                .depth,
+            3
+        );
+        assert_eq!(writer.driver().store.retained_bytes(), used + one_bank);
+        assert!(matches!(writer.finish(), Err(RootWriteError::Failed)));
+        drop((base, root, child, source, frozen, driver));
+        worker.join().unwrap();
     }
 
     #[test]
@@ -2306,7 +2576,15 @@ mod tests {
                 .is_none()
         );
         fixture.assert_root_accounts_hash(writer.driver());
-        let expected = fixture.execute(writer.driver(), &parent, 7, vec![spend.clone()]);
+        assert_eq!(
+            fixture
+                .try_execute(writer.driver(), &parent, 7, vec![spend.clone()])
+                .err()
+                .unwrap()
+                .to_string(),
+            solana_transaction_error::TransactionError::AlreadyProcessed.to_string(),
+        );
+        let expected = fixture.execute(writer.driver(), &parent, 7, vec![]);
         let winning_hash = parent.hash;
         let continued_hash = expected.hash;
         let winning_balance = parent
@@ -2326,7 +2604,7 @@ mod tests {
                 .account
                 .lamports(),
             winning_balance,
-            "duplicate status is not charged again"
+            "rejected duplicate leaves the subsequent valid bank unchanged"
         );
         writer.finish().unwrap();
         drop(expected);
@@ -2342,12 +2620,20 @@ mod tests {
         Fixture::persist_clean_shutdown(driver, worker);
         let (mut resumed, resumed_worker, _) = fixture.open();
         assert_eq!(resumed.chain_head(), (4, winning_hash));
-        let next = fixture.execute(
-            &resumed,
-            &resumed.pin_current_bank().unwrap(),
-            7,
-            vec![spend],
+        assert_eq!(
+            fixture
+                .try_execute(
+                    &resumed,
+                    &resumed.pin_current_bank().unwrap(),
+                    7,
+                    vec![spend]
+                )
+                .err()
+                .unwrap()
+                .to_string(),
+            solana_transaction_error::TransactionError::AlreadyProcessed.to_string(),
         );
+        let next = fixture.execute(&resumed, &resumed.pin_current_bank().unwrap(), 7, vec![]);
         assert_eq!(
             next.hash, continued_hash,
             "reopened winner continues with the same bank hash and fees"
@@ -2360,7 +2646,7 @@ mod tests {
                 .account
                 .lamports(),
             winning_balance,
-            "restored status suppresses the exact prior transaction"
+            "restored status rejects the duplicate without charging it"
         );
         let resumed_writer = ObserverRootWriter::enable(&mut resumed).unwrap();
         resumed_writer.finish().unwrap();
@@ -3048,6 +3334,16 @@ mod tests {
         let old = a.bank_snapshot().unwrap();
         let spend = fixture.transfer(&fixture.winner_signer, fixture.sink, 1_000_000, &a);
         let child = fixture.execute(writer.driver(), &a, 4, vec![spend.clone()]);
+        let sibling = fixture.execute(
+            writer.driver(),
+            &a,
+            4,
+            vec![fixture.transfer(&fixture.winner_signer, fixture.sink, 500_000, &a)],
+        );
+        assert!(matches!(
+            writer.driver().rebase_observer_execution(&child, &b, &base),
+            Err(RootWriteError::Invalid(_)),
+        ));
         let metadata = child.completion().unwrap();
         let before = writer.driver().shutdown_checkpoint(1);
         let bytes = writer.driver().store.retained_bytes();
@@ -3091,6 +3387,44 @@ mod tests {
             .apply_root(&a, &source, std::slice::from_ref(&child), &evidence)
             .unwrap();
         fixture.assert_root_accounts_hash(writer.driver());
+        let rebased = writer
+            .driver()
+            .rebase_observer_execution(&child, writer.root(), writer.root())
+            .unwrap();
+        let rebased_sibling = writer
+            .driver()
+            .rebase_observer_execution(&sibling, writer.root(), writer.root())
+            .unwrap();
+        let rebased_source = writer
+            .driver()
+            .rebase_observer_execution(&source, &rebased, writer.root())
+            .unwrap();
+        assert_eq!(rebased.accounts.depth, 1);
+        assert_eq!(rebased_source.accounts.depth, 2);
+        assert_eq!(rebased_source.anchor, (2, a.hash));
+        for (old, new) in [
+            (&child, &rebased),
+            (&sibling, &rebased_sibling),
+            (&source, &rebased_source),
+        ] {
+            assert_eq!(old.id, new.id);
+            assert_eq!(old.hash, new.hash);
+            for key in [fixture.winner, fixture.sink] {
+                assert_eq!(
+                    old.accounts
+                        .get(&key)
+                        .unwrap()
+                        .map(|entry| (entry.slot, entry.account)),
+                    new.accounts
+                        .get(&key)
+                        .unwrap()
+                        .map(|entry| (entry.slot, entry.account)),
+                );
+            }
+            let from_old = fixture.execute(writer.driver(), old, 7, vec![]);
+            let from_rebased = fixture.execute(writer.driver(), new, 7, vec![]);
+            assert_eq!(from_old.hash, from_rebased.hash);
+        }
         let from_old = fixture.execute(writer.driver(), &a, 4, vec![spend.clone()]);
         let reanchored = fixture.execute(writer.driver(), writer.root(), 4, vec![spend]);
         assert_eq!(from_old.hash, child.hash);
@@ -3112,7 +3446,20 @@ mod tests {
             3_000_000
         );
         writer.finish().unwrap();
-        drop((base, a, b, child, old, source, from_old, reanchored));
+        drop((
+            base,
+            a,
+            b,
+            child,
+            old,
+            source,
+            from_old,
+            reanchored,
+            sibling,
+            rebased,
+            rebased_sibling,
+            rebased_source,
+        ));
         drop(driver);
         worker.join().unwrap();
     }
@@ -3484,6 +3831,36 @@ mod tests {
                 .is_none()
         );
         assert!(base.accounts.get(&rewards_key).unwrap().is_none());
+        let rebased_middle = writer
+            .driver()
+            .rebase_observer_execution(&middle, writer.root(), writer.root())
+            .unwrap();
+        let rebased_source = writer
+            .driver()
+            .rebase_observer_execution(&source, &rebased_middle, writer.root())
+            .unwrap();
+        assert_eq!(
+            rebased_middle
+                .accounts
+                .get(&stake_key)
+                .unwrap()
+                .unwrap()
+                .account,
+            expected_stake
+        );
+        assert_eq!(
+            rebased_middle
+                .accounts
+                .get(&rewards_key)
+                .unwrap()
+                .unwrap()
+                .account,
+            expected_rewards
+        );
+        let from_old = fixture.execute(writer.driver(), &source, 35, vec![]);
+        let from_rebased = fixture.execute(writer.driver(), &rebased_source, 35, vec![]);
+        assert_eq!(from_old.hash, from_rebased.hash);
+        drop((rebased_middle, rebased_source, from_old, from_rebased));
         let expected_hash = middle.hash;
         let root_hash = root.hash;
         let capitalization = writer.driver().capitalization();

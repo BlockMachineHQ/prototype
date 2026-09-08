@@ -70,7 +70,8 @@
 //! restart (promotion gate #2's fault matrix), live boundary validation
 //! (phase D — this test gates the attempt, it does not close P0-6), the
 //! permanent Alpenglow exception. Snapshot and checkpoint status-cache inputs
-//! are exercised by duplicate signed transactions before and after resumes.
+//! are exercised by isolated duplicate-rejection probes before and after resumes;
+//! the valid boundary stream never includes an AlreadyProcessed transaction.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -930,11 +931,6 @@ fn build_entries(slot: Slot, fixture: &Fixture, driver: &bm_replay::ReplayDriver
     let entry = Entry::new(&parent_blockhash, 1, votes);
     let mut prev = entry.hash;
     entries.push(entry);
-    if slot == SNAPSHOT_SLOT + 1 {
-        let duplicate = Entry::new(&prev, 1, vec![snapshot_status_transaction(fixture)]);
-        prev = duplicate.hash;
-        entries.push(duplicate);
-    }
 
     // The transfer touches a vote payer, so it belongs in a separate entry.
     if slot == 45 || slot == 70 || slot == LAST_SLOT {
@@ -1079,6 +1075,98 @@ struct LegReport {
     restored_generated_epochs: Vec<Epoch>,
 }
 
+/// Reject a duplicate through production replay on a separate scratch workspace.
+/// This driver never promotes/seals/checkpoints, so the valid leg's base and
+/// initialized state remain untouched, including active reward progress.
+fn assert_duplicate_rejected(
+    store: &Arc<bm_store::AccountsStore>,
+    extract_dir: &Path,
+    fixture: &Fixture,
+    transaction: solana_transaction::versioned::VersionedTransaction,
+    exec_threads: usize,
+) {
+    let parent = store.bank_slot();
+    let slot = parent + 1;
+    let ReplayInit {
+        mut driver,
+        overlay_store,
+        overlay_flush,
+        epoch_schedule,
+        runtime_epoch_vote_stakes,
+        restored_epoch_artifacts,
+        epoch_stake_catalog,
+        ..
+    } = init_replay(store, extract_dir, &fixture.manifest, parent, 0, None).unwrap();
+    attach_epoch_source(
+        &mut driver,
+        runtime_epoch_vote_stakes,
+        &restored_epoch_artifacts,
+        extract_dir,
+        epoch_schedule,
+        epoch_stake_catalog,
+        bm_shred::SharedSlotPubkeys::default(),
+    )
+    .unwrap();
+    let mut harness = bm_replay::ReplayHarness::new(&driver, exec_threads).unwrap();
+    let before_oracle = oracle_report(&harness);
+    let payer_before = store
+        .get(&fixture.payer.pubkey())
+        .unwrap()
+        .map(crate::account_from_view);
+    let checkpoint_before = store.checkpoint_slot();
+    let transactions = vec![transaction];
+    let entry = Entry {
+        num_hashes: 1,
+        hash: solana_entry::entry::next_hash(&driver.last_blockhash().unwrap(), 1, &transactions),
+        transactions,
+    };
+    let tick = Entry::new(&entry.hash, 1, vec![]);
+    let entries = vec![entry, tick];
+    driver
+        .begin_bank(block_metadata(
+            slot,
+            parent,
+            driver.current_bank_id().block_id,
+            &entries,
+        ))
+        .unwrap();
+    let error = match harness.replay(slot, parent, entries, &driver) {
+        Err(error) => error,
+        Ok(_) => panic!("duplicate at slot {slot} must reject the bank before freeze"),
+    };
+    assert_eq!(
+        error,
+        solana_transaction::TransactionError::AlreadyProcessed.to_string()
+    );
+    assert!(driver.bank_hash_at(slot).is_none());
+    assert_eq!(oracle_report(&harness), before_oracle);
+    assert_eq!(driver.current_slot(), parent);
+    assert_eq!(
+        driver
+            .active_scratch()
+            .unwrap()
+            .get(&fixture.payer.pubkey(), slot)
+            .unwrap()
+            .map(|entry| entry.account),
+        payer_before,
+        "duplicate rejection must not charge the payer even in scratch"
+    );
+    driver.abort_bank().unwrap();
+    drop(harness);
+    drop(driver);
+    drop(overlay_store);
+    overlay_flush.join().unwrap();
+    assert_eq!(store.bank_slot(), parent);
+    assert_eq!(store.checkpoint_slot(), checkpoint_before);
+    assert_eq!(
+        store
+            .get(&fixture.payer.pubkey())
+            .unwrap()
+            .map(crate::account_from_view),
+        payer_before
+    );
+}
+
 /// One process lifetime: open the store, run the PRODUCTION init + epoch-source
 /// wiring, replay `(resume, upto]` through the real feed path, then publish the
 /// one clean-shutdown checkpoint.
@@ -1096,6 +1184,19 @@ fn run_leg(
     );
     let bank_slot = store.bank_slot();
     assert_ne!(bank_slot, 0, "fixture store must open populated");
+    let duplicate = if bank_slot == SNAPSHOT_SLOT {
+        snapshot_status_transaction(fixture).into()
+    } else {
+        // Exact slot-45 bytes from A test B's restored processed status, rather
+        // than signing a new transaction or relying on an invalid block's hash.
+        reference.unwrap().entries[&45]
+            .iter()
+            .flat_map(|entry| &entry.transactions)
+            .find(|tx| tx.message.static_account_keys()[0] == fixture.payer.pubkey())
+            .unwrap()
+            .clone()
+    };
+    assert_duplicate_rejected(&store, extract_dir, fixture, duplicate, exec_threads);
 
     let ReplayInit {
         mut driver,
@@ -1250,36 +1351,10 @@ fn run_leg(
             );
         }
         let parent = driver.current_slot();
-        let mut entries = match reference {
+        let entries = match reference {
             Some(reference) => reference.entries[&slot].clone(),
             None => build_entries(slot, fixture, &driver),
         };
-        if reference.is_none() && RESTARTS.contains(&(slot - 1)) {
-            // Replay the exact signed slot-45 transfer after every future resume.
-            // Run B receives these same bytes from A, so a missing restored
-            // status entry changes fees/accounts/hash immediately after restart.
-            let old: &Vec<Entry> = recorded_entries.get(&45).unwrap();
-            let duplicate = old
-                .iter()
-                .flat_map(|entry| &entry.transactions)
-                .find(|tx| tx.message.static_account_keys()[0] == fixture.payer.pubkey())
-                .unwrap()
-                .clone();
-            let tick = entries.pop().unwrap();
-            assert!(tick.transactions.is_empty());
-            let transactions = vec![duplicate];
-            let duplicate = Entry {
-                num_hashes: 1,
-                hash: solana_entry::entry::next_hash(
-                    &entries.last().unwrap().hash,
-                    1,
-                    &transactions,
-                ),
-                transactions,
-            };
-            let tick = Entry::new(&duplicate.hash, tick.num_hashes, vec![]);
-            entries.extend([duplicate, tick]);
-        }
         let expected_votes: Vec<_> = fixture
             .validators
             .iter()
@@ -1359,7 +1434,7 @@ fn run_leg(
                     .unwrap()
                     .lamports(),
                 10 * SOL,
-                "snapshot status must suppress the historical transaction without charging fees"
+                "valid slot 41 contains no payer transfer or fee"
             );
         }
         if slot >= BIRTH_SLOT {

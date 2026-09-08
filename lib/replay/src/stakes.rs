@@ -446,6 +446,39 @@ impl ReplayStakesCache {
             .is_some_and(|history| Arc::ptr_eq(&history.identity, &self.identity))
     }
 
+    /// Reprice an exact raw bank image against the just-pinned live root. Final
+    /// account writes alone cannot reconstruct owner history or vote weights.
+    pub(crate) fn rebase_history(
+        &self,
+        bank: &BranchStakesDelta,
+        root: &BranchStakesDelta,
+    ) -> BranchStakesDelta {
+        assert!(self.owns_history(bank) && self.owns_history(root));
+        assert!(root.vote_accounts.is_empty() && root.stake_accounts.is_empty());
+        assert!(root.delegated_stakes.is_empty() && root.exception_candidates.is_empty());
+        assert!(
+            root.historical
+                .as_ref()
+                .unwrap()
+                .entries
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        self.begin_speculative_from(bank);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // The undo journal still describes the live root. Reconstruction
+            // above journaled every inherited stake/exception key before changing it.
+            self.write().speculative_undo.as_mut().unwrap().historical = root.historical.clone();
+            self.capture_speculative()
+        }));
+        self.end_speculative();
+        match result {
+            Ok(delta) => delta,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
     /// Reconstruct just the small vote map for root evidence. No live cache
     /// installation and no account-store read or full stake-catalog copy.
     pub(crate) fn vote_accounts_at(&self, bank: &BranchStakesDelta) -> ReplayVoteAccounts {
@@ -1687,6 +1720,63 @@ mod tests {
     }
 
     #[test]
+    fn root_rebase_preserves_growing_cumulative_stake_deltas() {
+        for bank_count in [32usize, 128] {
+            let (seed, accounts, voter, _, _) = one_stake_fixture(42);
+            let cache = load_cache(seed.clone(), &accounts).unwrap();
+            let expected = load_cache(seed, &accounts).unwrap();
+            let dir =
+                std::env::temp_dir().join(format!("bm-stakes-rebase-{}", Pubkey::new_unique()));
+            let (overlay, worker) = crate::overlay::OverlayStore::spawn(
+                Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+                0,
+            );
+            let mut banks = vec![cache.pin_history(overlay.pin_current().unwrap()).unwrap()];
+            let mut writes = Vec::new();
+            for _ in 0..bank_count {
+                let key = Pubkey::new_unique();
+                let account = stake_account(bootstrap_delegation(voter, 84), 85);
+                cache.begin_speculative_from(banks.last().unwrap());
+                cache.check_and_store(&key, &account, None, false);
+                banks.push(cache.capture_speculative());
+                cache.end_speculative();
+                writes.push((key, account));
+            }
+            cache.adopt_root(&banks[1]).unwrap();
+            let root = cache.pin_history(overlay.pin_current().unwrap()).unwrap();
+            let mut samples = Vec::new();
+            let mut rebased = Vec::new();
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                let next: Vec<_> = banks
+                    .iter()
+                    .skip(2)
+                    .map(|bank| cache.rebase_history(bank, &root))
+                    .collect();
+                samples.push(started.elapsed());
+                rebased = next;
+            }
+            let cumulative_keys: usize = rebased.iter().map(|bank| bank.stake_accounts.len()).sum();
+            assert_eq!(cumulative_keys, bank_count * (bank_count - 1) / 2);
+            samples.sort_unstable();
+            eprintln!(
+                "stake rebase {bank_count} banks, {cumulative_keys} cumulative keys: median {:?}, samples {samples:?}",
+                samples[1]
+            );
+            expected.check_and_store(&writes[0].0, &writes[0].1, None, false);
+            for ((key, account), bank) in writes.iter().skip(1).zip(&rebased) {
+                expected.check_and_store(key, account, None, false);
+                cache.begin_speculative_from(bank);
+                assert_cache_matches(&cache, &expected);
+                cache.end_speculative();
+            }
+            drop((banks, root, rebased, cache, overlay));
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn selected_root_adopts_raw_owner_history_and_preserves_old_cache_pins() {
         let (seed, accounts, voter, stake_key, _) = one_stake_fixture(42);
         let cache = load_cache(seed.clone(), &accounts).unwrap();
@@ -1736,6 +1826,25 @@ mod tests {
         assert_eq!(cache.vote_accounts_at(&selected), expected.vote_accounts());
         assert_eq!(cache.stake_account(&added_stake), Some(delegated));
         let adopted = cache.pin_history(overlay.pin_current().unwrap()).unwrap();
+        let rebased_old = cache.rebase_history(&old, &adopted);
+        let rebased_selected = cache.rebase_history(&selected, &adopted);
+        assert_cache_matches(&cache, &expected);
+        assert!(Arc::ptr_eq(
+            rebased_old.historical.as_ref().unwrap(),
+            adopted.historical.as_ref().unwrap(),
+        ));
+        assert!(rebased_selected.vote_accounts.is_empty());
+        assert!(rebased_selected.stake_accounts.is_empty());
+        assert!(rebased_selected.delegated_stakes.is_empty());
+        assert!(rebased_selected.exception_candidates.is_empty());
+        // Reversals to the old baseline were absent from its cumulative delta,
+        // but must become explicit overrides against the newly adopted root.
+        cache.begin_speculative_from(&rebased_old);
+        assert_cache_matches(&cache, &original);
+        cache.end_speculative();
+        cache.begin_speculative_from(&rebased_selected);
+        assert_cache_matches(&cache, &expected);
+        cache.end_speculative();
         let checkpoint = cache.checkpoint_blob(99);
         cache.begin_speculative_from(&old);
         assert_cache_matches(&cache, &original);
@@ -1762,6 +1871,12 @@ mod tests {
         cache.check_and_store(&added_stake, &AccountSharedData::default(), None, false);
         cache.adopt_root(&selected).unwrap();
         assert_cache_matches(&cache, &expected);
+        cache.begin_speculative_from(&rebased_old);
+        assert_cache_matches(&cache, &original);
+        cache.end_speculative();
+        cache.begin_speculative_from(&rebased_selected);
+        assert_cache_matches(&cache, &expected);
+        cache.end_speculative();
         cache.begin_speculative_from(&adopted);
         assert_cache_matches(&cache, &expected);
         cache.end_speculative();
@@ -1772,6 +1887,7 @@ mod tests {
         drop(old);
         drop(selected);
         drop(adopted);
+        drop((rebased_old, rebased_selected));
         drop(cache);
         drop(overlay);
         worker.join().unwrap();

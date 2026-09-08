@@ -118,11 +118,6 @@ pub struct ForkAncestry {
     pub(crate) relationship_test_hook: Option<Arc<dyn Fn(Slot, Slot) + Send + Sync>>,
 }
 
-/// Walk bound for `relationship` — the design's branch-depth retention cap
-/// (512). A branch deeper than this is pruned long before it matters to
-/// program visibility; the bound only stops pathological input.
-const MAX_ANCESTRY_HOPS: usize = 512;
-
 #[cfg(test)]
 std::thread_local! {
     // Correlate a graph test hook with an entry, not a nondeterministically
@@ -165,7 +160,9 @@ impl ForkAncestry {
         // an ancestor) or reaches the committed region at a join point `cur`
         // (decide by where `lo` lives relative to that point).
         let mut cur = hi;
-        for _ in 0..MAX_ANCESTRY_HOPS {
+        // Every hop consumes a distinct decreasing edge. Inspect the terminal
+        // node too; a fixed 512-iteration cap rejected fully known deeper paths.
+        for _ in 0..=self.parents.len() {
             if cur == lo {
                 return if a == hi {
                     BlockRelation::Descendant
@@ -198,8 +195,8 @@ impl ForkAncestry {
                 };
             }
             match self.parents.get(&cur) {
-                Some(&parent) => cur = parent,
-                None => return BlockRelation::Unknown,
+                Some(&parent) if parent < cur => cur = parent,
+                _ => return BlockRelation::Unknown,
             }
         }
         BlockRelation::Unknown
@@ -1140,7 +1137,7 @@ pub(crate) fn admit_transactions<
 /// (P0-1): enough to reconstruct the exact failure offline — the failing slot,
 /// entry, signature, error, the raw transaction bytes, and every address
 /// lookup table the message references.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FatalTxCapture {
     pub slot: Slot,
     pub entry_index: usize,
@@ -5095,7 +5092,7 @@ impl ReplayDriver {
         env: &SlotExecEnv,
         slot: Slot,
         txs: &[ReplayTransaction],
-    ) -> Result<EntryExec, OverlayError> {
+    ) -> Result<EntryExec, TransactionError> {
         #[cfg(test)]
         TEST_ENTRY_PAYER.set(txs.first().map(|tx| *tx.fee_payer()));
         let ec = self.epoch_ctx();
@@ -5209,6 +5206,15 @@ impl ReplayDriver {
         };
         let svm_ns = elapsed_ns(svm_start);
 
+        // Pinned ledger/blockstore_processor::get_first_error runs before batch
+        // commit. Outer errors reject the bank; inner execution errors and
+        // FeesOnly remain processed results. Keep diagnostics below, but collect
+        // no commit effects (including costs) from a rejected batch.
+        let first_error = output
+            .processing_results
+            .iter()
+            .find_map(|result| result.as_ref().err().cloned());
+
         // Collect signature count + fees + writes over PROCESSED transactions
         // (agave keys this on `Ok` results — executed plus fees-only, both
         // fee-paying). signature_count uses only transaction signatures
@@ -5315,6 +5321,9 @@ impl ReplayDriver {
             let Ok(processed) = result else {
                 continue;
             };
+            if first_error.is_some() {
+                continue;
+            }
             status_updates.push((
                 *tx.recent_blockhash(),
                 *tx.message_hash(),
@@ -5405,6 +5414,10 @@ impl ReplayDriver {
             }
         }
         let collect_ns = elapsed_ns(collect_start);
+
+        if let Some(error) = first_error {
+            return Err(error);
+        }
 
         Ok(EntryExec {
             oracle_votes,
@@ -6339,6 +6352,72 @@ impl ReplayDriver {
         }))
     }
 
+    /// Rebuild a surviving bank after rooting, without reexecution or changing
+    /// any frozen protocol state. The caller visits descendants parent-first.
+    pub(crate) fn rebase_observer_execution(
+        &self,
+        bank: &FrozenBank,
+        parent: &FrozenBank,
+        root: &FrozenBank,
+    ) -> Result<Arc<RetainedExecution>, crate::observer_root::RootWriteError> {
+        use crate::observer_root::RootWriteError;
+        for bank in [bank, parent, root] {
+            self.validate_observer_bank(bank, true)
+                .map_err(RootWriteError::Invalid)?;
+        }
+        let metadata = bank.completion().ok_or_else(|| {
+            RootWriteError::Invalid("rebase requires an executed descendant".into())
+        })?;
+        if self.is_speculative()
+            || self.active_scratch().is_some()
+            || self.current_bank_id() != root.id
+            || self.chain_head() != (root.id.slot, root.hash)
+            || self.applied_root() != root.id.slot
+            || root.anchor != (root.id.slot, root.hash)
+            || root.accounts.depth != 0
+            || !root.accounts.anchor.is_current()
+            || parent.anchor != (root.id.slot, root.hash)
+            || parent.ancestry.len() != parent.accounts.depth
+            || metadata.parent_slot != parent.id.slot
+            || metadata.parent_block_id != parent.id.block_id
+            || bank.parent_hash() != Some(parent.hash)
+        {
+            return Err(RootWriteError::Invalid(
+                "rebase parent/root identity mismatch".into(),
+            ));
+        }
+        let accounts = bank.accounts.rebase(parent.accounts.clone())?;
+        let cache = self
+            .ready_stakes_cache()
+            .expect("rebase requires stake cache");
+        let stakes = cache.rebase_history(
+            bank.stakes.as_ref().expect("executed stake history"),
+            root.stakes.as_ref().expect("root stake history"),
+        );
+        let mut ancestry = parent.ancestry.clone();
+        ancestry.push((metadata.slot, metadata.parent_slot));
+        let charge = accounts.anchor.reserve_retained_as(
+            crate::overlay::RetainedOwner::BankState,
+            self.retained_state_bytes(&bank.state, Some(&stakes), ancestry.len()),
+        )?;
+        Ok(Arc::new(RetainedExecution {
+            metadata,
+            bank: Arc::new(FrozenBank {
+                account_identity: Arc::downgrade(&accounts),
+                driver_id: self.identity.clone(),
+                id: bank.id,
+                parent_slot: bank.parent_slot,
+                hash: bank.hash,
+                anchor: root.anchor,
+                accounts,
+                state: bank.state.clone(),
+                stakes: Some(stakes),
+                ancestry,
+                _charge: charge,
+            }),
+        }))
+    }
+
     fn retained_state_bytes(
         &self,
         state: &FrozenBranchState,
@@ -6458,9 +6537,11 @@ impl ReplayDriver {
     ) -> Result<Option<SpeculativeOutcome<T>>, E> {
         self.store.check_flush_worker()?;
         if !self.frozen_parent_eligible(parent, &metadata) {
+            self.store.check_flush_worker()?;
             return Ok(None);
         }
         let Some(snapshot) = self.begin_speculative_from(Some(parent)) else {
+            self.store.check_flush_worker()?;
             return Ok(None);
         };
         let mut registered = false;
@@ -6543,9 +6624,32 @@ impl ReplayDriver {
         } else {
             Ok(())
         };
+        let rejected_capture = lock_recover(&self.fatal_capture).take();
         self.end_speculative(snapshot);
         status_cleanup
             .unwrap_or_else(|error| panic!("discard failed retained status attempt: {error}"));
+        // Recheck shared authority AFTER every non-panicking attempt and its
+        // restoration, including sanitation errors and clean preflight refusals.
+        let result = match result {
+            Ok(result) => Ok(self.store.check_flush_worker().map_err(E::from).and(result)),
+            Err(panic) => Err(panic),
+        };
+        if !matches!(&result, Ok(Ok(_)))
+            && let Some(capture) = rejected_capture
+        {
+            // Preserve the attempt in the diagnostic stream, not the restored
+            // workspace's first-fatal slot. A rejected sibling must not supply
+            // transaction evidence for an unrelated later terminal failure.
+            tracing::warn!(
+                slot = metadata.slot,
+                block_id = %metadata.block_id,
+                version_tag = %metadata.version_tag,
+                parent_slot = metadata.parent_slot,
+                parent_block_id = %metadata.parent_block_id,
+                ?capture,
+                "retained rejection transaction evidence"
+            );
+        }
         match result {
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
@@ -7567,6 +7671,35 @@ mod tests {
         assert_eq!(ancestry.relation(102, 105), BlockRelation::Unknown);
         // Below the root the same gap answers by the committed chain.
         assert_eq!(ancestry.relation(99, 105), BlockRelation::Ancestor);
+    }
+
+    #[test]
+    fn fork_ancestry_complete_paths_cross_512_hops_without_guessing() {
+        for hops in [511, 512, 513, 619] {
+            let mut ancestry = ForkAncestry::new(100);
+            ancestry.strict = true;
+            // Sparse slot numbers ensure the walk is bounded by edges, not slots.
+            for hop in 1..=hops {
+                ancestry.insert_edge(100 + 2 * hop, 100 + 2 * (hop - 1));
+            }
+            let tip = 100 + 2 * hops;
+            assert_eq!(ancestry.relationship(100, tip), BlockRelation::Ancestor);
+            assert_eq!(ancestry.relationship(tip, 100), BlockRelation::Descendant);
+            assert_eq!(ancestry.relationship(102, tip), BlockRelation::Ancestor);
+            assert_eq!(ancestry.relation(101, tip), BlockRelation::Unknown);
+            ancestry.parents.remove(&102);
+            assert_eq!(ancestry.relation(100, tip), BlockRelation::Unknown);
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ancestry.relationship(100, tip);
+                }))
+                .is_err()
+            );
+            ancestry.insert_edge(102, 102);
+            assert_eq!(ancestry.relation(100, tip), BlockRelation::Unknown);
+            ancestry.insert_edge(102, tip);
+            assert_eq!(ancestry.relation(100, tip), BlockRelation::Unknown);
+        }
     }
 
     #[test]
@@ -8815,7 +8948,142 @@ mod tests {
     }
 
     #[test]
+    fn rejected_alt_sanitation_preserves_exact_transaction_evidence() {
+        use solana_entry::entry::Entry;
+        use solana_message::{VersionedMessage, v0};
+        use solana_transaction::versioned::VersionedTransaction;
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let parent = driver.pin_current_bank().unwrap();
+        let table = Pubkey::new_unique();
+        let tx = VersionedTransaction {
+            signatures: vec![solana_signature::Signature::from([7; 64])],
+            message: VersionedMessage::V0(v0::Message {
+                header: solana_message::MessageHeader {
+                    num_required_signatures: 1,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 0,
+                },
+                account_keys: vec![Pubkey::new_unique()],
+                recent_blockhash: driver.last_blockhash().unwrap(),
+                instructions: vec![],
+                address_table_lookups: vec![v0::MessageAddressTableLookup {
+                    account_key: table,
+                    writable_indexes: vec![0],
+                    readonly_indexes: vec![],
+                }],
+            }),
+        };
+        let metadata = CompletedSlotVersion {
+            slot: 2,
+            parent_slot: 1,
+            parent_block_id: driver.current_bank_id().block_id,
+            block_id: Hash::new_unique(),
+            version_tag: Hash::new_unique(),
+        };
+        #[derive(Default)]
+        struct Fields(HashMap<String, String>);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+        }
+        struct EvidenceLog(Arc<Mutex<Vec<Fields>>>);
+        impl tracing::Subscriber for EvidenceLog {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = Fields::default();
+                event.record(&mut fields);
+                if fields
+                    .0
+                    .get("message")
+                    .is_some_and(|m| m.contains("retained rejection transaction evidence"))
+                {
+                    self.0.lock().unwrap().push(fields);
+                }
+            }
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let before = driver.shutdown_checkpoint(1);
+        let result = tracing::subscriber::with_default(EvidenceLog(events.clone()), || {
+            driver.with_retained_parent(&parent, metadata, || {
+                crate::feed::replay_slot(
+                    2,
+                    1,
+                    vec![Entry {
+                        num_hashes: 1,
+                        hash: Hash::new_unique(),
+                        transactions: vec![tx.clone()],
+                    }],
+                    &driver,
+                    &pool,
+                    &pool,
+                    1,
+                    0,
+                )
+            })
+        });
+        assert!(matches!(
+            result,
+            Err(crate::feed::ReplayFeedError::Transaction(
+                TransactionError::AddressLookupTableNotFound
+            ))
+        ));
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let fields = &events[0].0;
+        assert_eq!(fields["slot"], "2");
+        assert_eq!(fields["block_id"], metadata.block_id.to_string());
+        assert_eq!(fields["version_tag"], metadata.version_tag.to_string());
+        assert_eq!(fields["parent_block_id"], parent.id.block_id.to_string());
+        let evidence = FatalTxCapture {
+            slot: 2,
+            entry_index: 0,
+            signature: tx.signatures.first().copied(),
+            tx_bytes: wincode::serialize(&tx).unwrap(),
+            referenced_tables: vec![table],
+            error: TransactionError::AddressLookupTableNotFound.to_string(),
+        };
+        assert_eq!(fields["capture"], format!("{evidence:?}"));
+        assert!(driver.fatal_capture.lock().unwrap().is_none());
+        assert_eq!(driver.shutdown_checkpoint(1).sections, before.sections);
+        assert_eq!(driver.current_bank_id(), parent.id);
+        assert!(driver.bank_hash_at(2).is_none());
+        // A different sibling's terminal attempt must not inherit A's ALT tx.
+        let sibling = CompletedSlotVersion {
+            block_id: Hash::new_unique(),
+            version_tag: Hash::new_unique(),
+            ..metadata
+        };
+        let result =
+            driver.with_retained_parent(&parent, sibling, || -> Result<(), OverlayError> {
+                assert!(driver.fatal_capture.lock().unwrap().is_none());
+                Err(OverlayError::Authority("unrelated sibling failure"))
+            });
+        assert!(matches!(result, Err(OverlayError::Authority(_))));
+        assert!(driver.fatal_capture.lock().unwrap().is_none());
+        drop(parent);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn svm_status_checks_include_processed_failures_and_exclude_siblings_and_future_roots() {
+        use crate::feed::ReplayFeedError;
         use solana_keypair::Keypair;
         use solana_signer::Signer;
         use solana_transaction::{
@@ -8938,12 +9206,59 @@ mod tests {
             .with_retained_parent(
                 &parent,
                 metadata(&parent, 3),
-                || -> Result<(), OverlayError> {
+                || -> Result<(), ReplayFeedError> {
                     driver.prepare_slot(3, 2)?;
                     let env = driver.slot_exec_env();
+                    // Same SVM batch: even the successful transfer must not
+                    // contribute costs, fees, writes or statuses when another
+                    // result is outer Err (pinned pre-commit callback semantics).
+                    let costs = format!("{:?}", driver.branch.actual_cost_tracker.lock().unwrap());
+                    let recipient_before =
+                        driver.active_view(&recipient, 3).unwrap().unwrap().account;
+                    assert!(matches!(
+                        driver.execute_entry(
+                            &env,
+                            3,
+                            &[sanitize(signed[0].clone()), sanitize(signed[3].clone())]
+                        ),
+                        Err(TransactionError::AccountNotFound)
+                    ));
+                    assert_eq!(
+                        format!("{:?}", driver.branch.actual_cost_tracker.lock().unwrap()),
+                        costs
+                    );
+                    assert_eq!(
+                        driver.active_view(&recipient, 3).unwrap().unwrap().account,
+                        recipient_before
+                    );
+                    assert!(
+                        driver
+                            .status
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .cache
+                            .get_status(
+                                driver.current_bank_id(),
+                                transactions[0].message_hash().as_ref(),
+                                &blockhash
+                            )
+                            .unwrap()
+                            .is_none()
+                    );
                     for (index, tx) in transactions.iter().enumerate() {
+                        if index == 3 {
+                            assert!(matches!(
+                                driver.execute_entry(&env, 3, std::slice::from_ref(tx)),
+                                Err(TransactionError::AccountNotFound)
+                            ));
+                            continue;
+                        }
                         let entry = driver.execute_entry(&env, 3, std::slice::from_ref(tx))?;
                         assert_eq!(entry.status_updates.len(), usize::from(index != 3));
+                        assert_eq!(entry.signature_count, 1);
+                        assert_eq!(entry.fee.transaction_fee(), 5000);
                         if index == 0 {
                             assert_eq!(entry.status_updates[0].3, Ok(()));
                         }
@@ -8961,10 +9276,10 @@ mod tests {
                         }
                         driver.commit_group(3, vec![entry])?;
                     }
-                    let duplicate =
-                        driver.execute_entry(&env, 3, std::slice::from_ref(&transactions[0]))?;
-                    assert!(duplicate.status_updates.is_empty());
-                    assert_eq!(duplicate.signature_count, 0);
+                    assert!(matches!(
+                        driver.execute_entry(&env, 3, std::slice::from_ref(&transactions[0])),
+                        Err(TransactionError::AlreadyProcessed)
+                    ));
                     let status = driver.status.lock().unwrap();
                     let id = driver.current_bank_id();
                     let prior = status
@@ -8992,7 +9307,7 @@ mod tests {
             .with_retained_parent(
                 &parent,
                 metadata(&parent, 3),
-                || -> Result<(), OverlayError> {
+                || -> Result<(), ReplayFeedError> {
                     driver.prepare_slot(3, 2)?;
                     let entry = driver.execute_entry(
                         &driver.slot_exec_env(),
@@ -9015,15 +9330,13 @@ mod tests {
             .unwrap();
         let future_tx = sanitize(transfer(&payer, 2));
         let child = driver
-            .with_retained_parent(&a, metadata(&a, 4), || -> Result<(), OverlayError> {
+            .with_retained_parent(&a, metadata(&a, 4), || -> Result<(), ReplayFeedError> {
                 driver.prepare_slot(4, 3)?;
                 let env = driver.slot_exec_env();
-                let duplicate =
-                    driver.execute_entry(&env, 4, std::slice::from_ref(&transactions[1]))?;
-                assert!(
-                    duplicate.status_updates.is_empty(),
-                    "processed execution error must be duplicated too"
-                );
+                assert!(matches!(
+                    driver.execute_entry(&env, 4, std::slice::from_ref(&transactions[1])),
+                    Err(TransactionError::AlreadyProcessed)
+                ));
                 let entry = driver.execute_entry(&env, 4, std::slice::from_ref(&future_tx))?;
                 assert_eq!(entry.status_updates.len(), 1);
                 driver.commit_group(4, vec![entry])?;
@@ -9040,17 +9353,18 @@ mod tests {
             let used = driver.store.retained_bytes();
             let mut exhausted = None;
             let replay = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                driver.with_frozen_parent(&parent, a.metadata, || -> Result<(), OverlayError> {
+                driver.with_frozen_parent(&parent, a.metadata, || -> Result<(), ReplayFeedError> {
                     driver.prepare_slot(3, 2)?;
                     let env = driver.slot_exec_env();
-                    for (index, tx) in transactions.iter().enumerate() {
+                    for (index, tx) in transactions[..3].iter().enumerate() {
                         let entry = driver.execute_entry(&env, 3, std::slice::from_ref(tx))?;
                         driver.commit_group(3, vec![entry])?;
                         if index == 0 {
                             if exit == 1 {
                                 return Err(OverlayError::FlushFailed(
                                     "injected partial reexecution".into(),
-                                ));
+                                )
+                                .into());
                             }
                             if exit == 2 {
                                 panic!("injected status replay unwind");
@@ -9078,8 +9392,8 @@ mod tests {
             }));
             match (exit, replay) {
                 (0, Ok(Ok(Some(outcome)))) => assert_eq!(outcome.bank.unwrap().hash, a.hash),
-                (1, Ok(Err(OverlayError::FlushFailed(_))))
-                | (3, Ok(Err(OverlayError::RetentionExceeded { .. })))
+                (1, Ok(Err(ReplayFeedError::Overlay(OverlayError::FlushFailed(_)))))
+                | (3, Ok(Err(ReplayFeedError::Overlay(OverlayError::RetentionExceeded { .. }))))
                 | (2 | 4, Err(_)) => {}
                 _ => panic!("unexpected replay exit {exit}"),
             }

@@ -28,6 +28,11 @@ pub struct FrozenAccountView {
     pub(crate) depth: usize,
     pub(crate) anchor: PinnedOverlayReader,
     parent: Option<Arc<FrozenAccountView>>,
+    delta: Arc<FrozenAccountDelta>,
+    _charge: RetainedCharge,
+}
+
+struct FrozenAccountDelta {
     writes: HashMap<Pubkey, ScratchDelta>,
     _charges: Vec<RetainedCharge>,
 }
@@ -57,7 +62,31 @@ impl FrozenAccountView {
     }
 
     pub(crate) fn root_delta(&self) -> &HashMap<Pubkey, ScratchDelta> {
-        &self.writes
+        &self.delta.writes
+    }
+
+    /// Rebuild only ancestry metadata after the caller authenticates the exact
+    /// replacement parent bank. Historical readers retain their original chain;
+    /// both chains share the immutable delta and its existing budget leases.
+    pub(crate) fn rebase(&self, parent: Arc<Self>) -> Result<Arc<Self>, OverlayError> {
+        assert_eq!(
+            self.parent.as_ref().map(|old| old.slot),
+            Some(parent.slot),
+            "rebase must preserve the immediate parent slot"
+        );
+        assert!(parent.slot < self.slot);
+        let charge = parent
+            .anchor
+            .reserve_retained_as(RetainedOwner::FrozenView, (size_of::<Self>() + 128) as u64)?;
+        live::FROZEN_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Arc::new(Self {
+            slot: self.slot,
+            depth: parent.depth + 1,
+            anchor: parent.anchor.clone(),
+            parent: Some(parent),
+            delta: self.delta.clone(),
+            _charge: charge,
+        }))
     }
 
     pub(crate) fn anchor(
@@ -72,8 +101,11 @@ impl FrozenAccountView {
             depth: 0,
             anchor,
             parent: None,
-            writes: HashMap::new(),
-            _charges: vec![charge],
+            delta: Arc::new(FrozenAccountDelta {
+                writes: HashMap::new(),
+                _charges: Vec::new(),
+            }),
+            _charge: charge,
         }))
     }
 
@@ -87,7 +119,7 @@ impl FrozenAccountView {
     ) -> StoreResult<(Option<OverlayAccount>, OverlayAccountLocation)> {
         let mut view = self;
         loop {
-            match view.writes.get(pubkey) {
+            match view.delta.writes.get(pubkey) {
                 Some(ScratchDelta::Write(account)) => {
                     return Ok((
                         Some(OverlayAccount {
@@ -269,8 +301,7 @@ impl SpeculativeScratch {
             RetainedOwner::FrozenView,
             (size_of::<FrozenAccountView>() + 128) as u64,
         )?;
-        let mut charges: Vec<_> = std::mem::take(&mut state.charges).into_values().collect();
-        charges.push(charge);
+        let charges = std::mem::take(&mut state.charges).into_values().collect();
         let writes = std::mem::take(&mut state.writes);
         state.phase = ScratchPhase::Taken;
         state.bytes = 0;
@@ -280,8 +311,11 @@ impl SpeculativeScratch {
             depth: parent.depth + 1,
             anchor: parent.anchor.clone(),
             parent: Some(parent.clone()),
-            writes,
-            _charges: charges,
+            delta: Arc::new(FrozenAccountDelta {
+                writes,
+                _charges: charges,
+            }),
+            _charge: charge,
         }))
     }
 
@@ -920,6 +954,31 @@ impl ObserverForks {
         true
     }
 
+    pub(crate) fn refresh_rebased_execution(
+        &mut self,
+        key: crate::frozen_banks::BankKey,
+        execution: Option<&Arc<crate::driver::RetainedExecution>>,
+    ) {
+        if let Some(banks) = self.banks.get_mut(&key.0) {
+            for bank in banks {
+                if bank.status == BankStatus::Frozen(key.1) {
+                    if let Some(execution) = execution {
+                        assert_eq!(bank.metadata, Some(execution.metadata));
+                        assert_eq!((execution.id.slot, execution.hash), key);
+                    }
+                    bank.execution = execution.cloned();
+                }
+            }
+        }
+        if self
+            .canonical
+            .as_ref()
+            .is_some_and(|old| (old.id.slot, old.hash) == key)
+        {
+            self.canonical = execution.cloned();
+        }
+    }
+
     /// Bounded round-robin over live and retryable evicted metadata. Each record,
     /// including a frozen/dead one, spends one scan step. No account/payload clone.
     pub(crate) fn next_pending(
@@ -1355,6 +1414,91 @@ mod tests {
         for slot in [1, 4, 5] {
             shared.seal_slot(slot).unwrap();
         }
+        shared.drain_for_fatal_evidence().unwrap();
+        assert_eq!(shared.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn rebased_account_views_share_deltas_and_preserve_external_siblings() {
+        let shared = test_overlay();
+        let key = Pubkey::new_unique();
+        let deleted = Pubkey::new_unique();
+        let account = AccountSharedData::new(42, 4096, &Pubkey::default());
+        shared
+            .stage_commit(1, vec![(key, account.clone()), (deleted, account.clone())])
+            .unwrap();
+        let base = FrozenAccountView::anchor(1, shared.pin_current().unwrap()).unwrap();
+        let scratch = SpeculativeScratch::for_bank(shared.clone(), 3, true).with_parent(base);
+        let root_account = AccountSharedData::new(43, 4096, &Pubkey::default());
+        scratch.stage_write(key, root_account.clone());
+        scratch.freeze(&HashMap::from([(key, root_account.clone())]));
+        let old_root = scratch.take_frozen_view().unwrap();
+        drop(scratch);
+        let scratch =
+            SpeculativeScratch::for_bank(shared.clone(), 7, true).with_parent(old_root.clone());
+        scratch.stage_delete(deleted);
+        scratch.freeze(&HashMap::from([(deleted, AccountSharedData::default())]));
+        let child = scratch.take_frozen_view().unwrap();
+        drop(scratch);
+        let scratch =
+            SpeculativeScratch::for_bank(shared.clone(), 7, true).with_parent(old_root.clone());
+        let sibling_account = AccountSharedData::new(99, 4096, &Pubkey::default());
+        scratch.stage_write(key, sibling_account.clone());
+        scratch.freeze(&HashMap::from([(key, sibling_account.clone())]));
+        let sibling = scratch.take_frozen_view().unwrap();
+        drop(scratch);
+        let old_root_weak = Arc::downgrade(&old_root);
+        shared
+            .stage_commit(3, vec![(key, root_account.clone())])
+            .unwrap();
+        let root = FrozenAccountView::anchor(3, shared.pin_current().unwrap()).unwrap();
+        let exhausted = shared
+            .reserve_retained_bytes(shared.retained_limit() - shared.retained_bytes())
+            .unwrap();
+        assert!(matches!(
+            child.rebase(root.clone()),
+            Err(OverlayError::RetentionExceeded { .. })
+        ));
+        drop(exhausted);
+        let charged = shared.retained_owner_bytes(RetainedOwner::ScratchWrite);
+        let rebased = child.rebase(root.clone()).unwrap();
+        let rebased_sibling = sibling.rebase(root).unwrap();
+        assert_eq!(
+            shared.retained_owner_bytes(RetainedOwner::ScratchWrite),
+            charged
+        );
+        assert!(Arc::ptr_eq(&child.delta, &rebased.delta));
+        assert!(Arc::ptr_eq(&sibling.delta, &rebased_sibling.delta));
+        assert_eq!((child.depth, rebased.depth), (2, 1));
+        assert_eq!(rebased.get(&key).unwrap().unwrap().slot, 3);
+        assert!(rebased.get(&deleted).unwrap().is_none());
+        for slot in [1, 3] {
+            shared.seal_slot(slot).unwrap();
+        }
+        shared.drain_for_fatal_evidence().unwrap();
+        shared
+            .stage_commit(
+                9,
+                vec![(key, AccountSharedData::default()), (deleted, account)],
+            )
+            .unwrap();
+        shared.seal_slot(9).unwrap();
+        shared.drain_for_fatal_evidence().unwrap();
+        for view in [&child, &rebased] {
+            assert_eq!(view.get(&key).unwrap().unwrap().account, root_account);
+            assert!(view.get(&deleted).unwrap().is_none());
+        }
+        for view in [&sibling, &rebased_sibling] {
+            assert_eq!(view.get(&key).unwrap().unwrap().account, sibling_account);
+            assert!(view.get(&deleted).unwrap().is_some());
+        }
+        drop(old_root);
+        assert!(old_root_weak.upgrade().is_some());
+        drop((child, sibling));
+        assert!(old_root_weak.upgrade().is_none());
+        drop((rebased, rebased_sibling));
+        shared.stage_commit(10, vec![]).unwrap();
+        shared.seal_slot(10).unwrap();
         shared.drain_for_fatal_evidence().unwrap();
         assert_eq!(shared.retained_bytes(), 0);
     }
