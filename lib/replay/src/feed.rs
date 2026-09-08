@@ -1518,10 +1518,18 @@ pub(crate) fn apply_cluster_roots(
     confirmed_chain.frozen.retire(key)?;
     // Replace the retained root's old account chain with the writer's new anchor.
     // Execution parents resolve through this registry, not ObserverForks' stale Arc.
+    // Preserve the old execution's version tag: the NEXT retirement needs it
+    // to mark the registry entry dead — a cleared tag leaks the bank's view
+    // and its scratch charges (+35 MB per application, measured 2026-09-08).
     let root = confirmed_chain.frozen.banks.get_mut(&key).unwrap();
+    let retired_tag = root
+        .execution
+        .as_ref()
+        .map(|execution| execution.metadata.version_tag);
     root.state = Some(writer.root().clone());
     root.snapshot = Some(writer.root().bank_snapshot()?);
     root.execution = None;
+    root.retired_tag = retired_tag.or(root.retired_tag);
     root.selection_charge = None;
     if let Some(served) = served {
         publish_selected_bank(

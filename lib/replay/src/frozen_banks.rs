@@ -27,6 +27,12 @@ pub(crate) struct FrozenBank {
     pub parent: BankKey,
     pub parent_id: Option<crate::status_cache::StatusBankId>,
     pub execution: Option<Arc<RetainedExecution>>,
+    /// Version tag preserved when a root application replaces this record
+    /// with the writer anchor: the NEXT retirement still needs it to mark
+    /// the ObserverForks registry entry dead (a None tag would leak the
+    /// bank's view and its retained charges — the +35 MB/application
+    /// ratchet measured live on 2026-09-08).
+    pub retired_tag: Option<Hash>,
     pub state: Option<Arc<crate::driver::FrozenBank>>,
     pub snapshot: Option<Arc<BankSnapshot>>,
     pub selection_charge: Option<RetainedCharge>,
@@ -279,6 +285,7 @@ impl FrozenBanks {
                     parent,
                     parent_id: None,
                     execution: None,
+                    retired_tag: None,
                     state: None,
                     snapshot: None,
                     selection_charge: None,
@@ -365,12 +372,12 @@ impl FrozenBanks {
             if let Some(bank) = self.banks.remove(&key)
                 && let Some(state) = bank.state
             {
-                self.retired_versions.push((
-                    state.id,
-                    bank.execution
-                        .as_ref()
-                        .map(|execution| execution.metadata.version_tag),
-                ));
+                let tag = bank
+                    .execution
+                    .as_ref()
+                    .map(|execution| execution.metadata.version_tag)
+                    .or(bank.retired_tag);
+                self.retired_versions.push((state.id, tag));
             }
         }
         self.canonical.retain(|_, key| self.banks.contains_key(key));
