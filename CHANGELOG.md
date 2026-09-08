@@ -1,5 +1,32 @@
 # bm — changelog
 
+## 2026-09-08 (tower-split roots landed; registry-tag leak fixed; residual view leak measured)
+
+- Landed the split-root architecture (operator go on the audit's item 1) in
+  `73cc49f`: `RootAuthorization` (Supermajority | Tower) on the writer,
+  31-lockout eviction evidence from the ShadowTower, `apply_cluster_roots`
+  applying at max(tower, supermajority), Rooted events/account updates at
+  applied-root cadence (agave ROOTED semantics) with served
+  Finalized/cluster-finalized/Confirmed publications supermajority-gated;
+  eviction unit test + coordinator split regression. 699-test gate green
+  locally and on P1/A1/D1.
+- Live validation on P1 proved the design: unrooted span collapsed to 32
+  banks, applications fire per eviction, serving tracks the supermajority
+  root — the catch-up-lag capacity wall is gone. Default-cap legs still died
+  at the cap, driving a three-instrument diagnosis:
+  `11c0466` per-owner budget gauges (preimage exonerated at 0.38 GB;
+  scratch_write dominant), `065709d` span/count gauges + per-application
+  INFO log (linear +35 MB/application, path_len 1, span 32),
+  `b64e4bc` live view/scratch/registry counters (+1 registry bank and +1
+  view per application).
+- `ab39725` fixed the first leak: the frozen root record now preserves
+  `retired_tag` when the writer anchor replaces it, so the next retirement
+  marks the ObserverForks registry entry dead (a None tag skipped mark_dead).
+  Registry count holds flat at 32; default-cap leg life extended ~2 -> ~18
+  minutes. Residual blocker (recorded, next session): exactly +1
+  FrozenAccountView (~25-35 MB) per application outlives its registry entry.
+  [Session report](docs/reports/2026-09-08-tower-split-roots-and-ratchet.md).
+
 ## 2026-09-08 (verbatim Agave audit: root stall root-caused; machines closed out)
 
 - Completed the 1:1 pinned-Agave comparison of the replayer (`377215f` vs

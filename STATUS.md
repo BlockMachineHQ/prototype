@@ -6,9 +6,50 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-08 ~12:10Z (verbatim Agave audit: root stall root-caused to two design deviations — durability gated on cluster supermajority instead of Agave's local 31-lockout tower root, plus per-anchor preimage charging; all machines verified closed/idle for the next session. P1 revision corrected: it is at `ed8c76b`, not `4827c6a`).
+**Last updated:** 2026-09-08 ~17:10Z (tower-split roots landed and live-validated: span collapses to 32 banks, applications per eviction, serving stays supermajority; two ratchet layers root-caused live — the registry-tag leak is FIXED (default-cap life 2 -> 18 min) and the residual is exactly +1 FrozenAccountView (~25-35 MB) per root application, registry exonerated).
 
 ## Current state
+
+### 2026-09-08 tower-split session (audit fix item 1 executed; fix-forward live)
+
+The operator approved and the split-root architecture landed through five
+gate-green revisions (73cc49f, 11c0466, 065709d, b64e4bc, ab39725 — all pushed;
+699 local tests, host gates green): durability/retirement apply at the higher of
+the cluster supermajority root and the simulated tower's 31-lockout local root
+(agave `handle_votable_bank` parity), while the served finalized pin,
+cluster-finalized view and Confirmed republish stay supermajority-gated. Full
+session evidence:
+[tower-split report](docs/reports/2026-09-08-tower-split-roots-and-ratchet.md).
+
+**Live-proven on P1:** the unrooted span collapses to 32 banks at tip
+(bm_replay_unrooted_span_slots/frozen_bank_count held 32 through every leg);
+applications fire per eviction (+1 slot, path_len 1, tower-authorized,
+supermajority tracking 1 behind); Rooted/account updates follow the applied
+root; serving follows the supermajority root. The catch-up-lag capacity wall —
+last night's binding economics — is gone.
+
+**Ratchet attribution (the remaining tip-hold blocker), by instrumented
+stages:** per-owner budget gauges exonerated the preimage capture (0.38 GB at
+tip; audit item 2 is NOT the tip-regime holder — scratch_write dominates); the
+application-log trajectory showed a perfectly linear +35 MB per application;
+live-view/registry counters caught one leaked ObserverForks bank + view per
+application — root-caused to the replaced root record's cleared version tag
+skipping `mark_dead`, FIXED in `ab39725` (registry now holds flat at 32;
+default-cap life extended from ~2 to ~18 minutes). **Residual: exactly +1
+FrozenAccountView (~25-35 MB) per application outlives its registry entry** —
+writer-anchor holder chain is the suspect; next instrument is a holder-side
+probe. Secondary recorded residuals: 4.45 GB of untagged "other"-owner sites,
+and the known `pin_current_bank` RetentionExceeded propagation gap.
+
+**Hosts at wrap:** P1 idle on `ab39725` (908 GiB free; six towersplit evidence
+sets under /home/bm/fatal-evidence/20260908-towersplit-*; one evidence artifact
+lost to an ENOSPC'd copy — the P1 `73cc49f` canary quarantine; lesson recorded:
+evidence copy and store removal must be separate verified commands). A1 idle on
+`73cc49f` with its dirty canary store preserved in place (674 GiB free). D1
+idle on `73cc49f` (934 GiB free; ENOSPC'd bootstrap log preserved; last
+night's terminal store body removed after evidence verification). sahil's
+reference healthy throughout. Next: the single-view leak fix, then the standard
+lanes (P1 default-cap canary -> A1 soak -> D1 cycle).
 
 ### 2026-09-08 audit close-out (verbatim Agave comparison + machine wrap)
 
