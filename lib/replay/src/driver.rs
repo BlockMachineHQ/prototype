@@ -6418,7 +6418,7 @@ impl ReplayDriver {
             })
             && metadata.parent_slot == parent.id.slot
             && metadata.parent_block_id == parent.id.block_id
-            && parent.accounts.depth < crate::observer::MAX_BRANCH_DEPTH
+            && parent.accounts.depth < crate::observer::max_branch_depth_limit()
             && metadata.slot > metadata.parent_slot
             && (self.epoch_schedule.get_epoch(metadata.slot) == parent.state.epoch.epoch
                 || (self.epoch_source.is_some()

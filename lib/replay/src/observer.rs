@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use solana_account::AccountSharedData;
@@ -94,7 +94,27 @@ pub const MAX_OBSERVER_BANKS: usize = 8_192;
 pub const MAX_DELTA_UNION_BYTES: u64 = crate::overlay::MAX_RETAINED_BYTES;
 
 /// Maximum actual retained account-parent links, checked before execution.
+/// Operator-accepted 2026-09-02 design default, written when depth bounded
+/// only optional speculative branches; post-cutover the retained chain is the
+/// chain, so catch-up spans (frontier minus applied root) are bounded by this
+/// limit structurally.
 pub const MAX_BRANCH_DEPTH: usize = 512;
+
+/// Effective branch-depth limit (diagnosis/ops surface, same pattern as
+/// [`crate::overlay::max_retained_bytes`]): defaults to
+/// [`MAX_BRANCH_DEPTH`]; `BM_MAX_BRANCH_DEPTH` (parsed once, usize, floored
+/// at the default) overrides it. Runtime comparisons must use this live
+/// value, not the const.
+pub fn max_branch_depth_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("BM_MAX_BRANCH_DEPTH")
+            .ok()
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .filter(|depth| *depth >= MAX_BRANCH_DEPTH)
+            .unwrap_or(MAX_BRANCH_DEPTH)
+    })
+}
 
 /// Diagnostic scalar projection, not an executable parent snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,7 +218,7 @@ impl SpeculativeScratch {
             "non-increasing account ancestry"
         );
         assert!(
-            parent.depth < MAX_BRANCH_DEPTH,
+            parent.depth < max_branch_depth_limit(),
             "retained branch depth exceeded"
         );
         self.parent = Some(parent);

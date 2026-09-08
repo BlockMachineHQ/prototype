@@ -67,7 +67,7 @@ impl Default for FrozenBanks {
             rejected_blocks: BTreeSet::new(),
             duplicate_repairs: BTreeMap::new(),
             bank_limit: crate::observer::MAX_OBSERVER_BANKS,
-            depth_limit: crate::observer::MAX_BRANCH_DEPTH,
+            depth_limit: crate::observer::max_branch_depth_limit(),
         }
     }
 }
