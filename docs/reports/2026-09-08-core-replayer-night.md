@@ -118,3 +118,77 @@ completed. Sahil's journal remains non-strict. Historical STRAND payer/rent and
 oracle starvation attribution, active mainnet retention/throughput, long-program
 restart, guarded commission support and 48-hour acceptance remain open. Root
 publication still needs allocation headroom and fails closed on exhaustion.
+
+## P1/D1 gate and failed fresh canary
+
+Candidate `6476b3fafa1dbd1462b60c925dd5280180b66362` passed both Linux full gates,
+705 top-level tests plus two nested subprocess passes. P1 gate 21:54:28-21:56:00Z;
+D1 gate 21:54:07-21:55:25Z. Both release executables SHA-256:
+`c233c704188eaa09b01226087566b045e6c87c638dc7117d8bb59d8c03f39c4f`.
+D1 remained idle, gate log `/home/bm/.blockmachine/core-6476b3f-d1/gate.log`, hash
+`d16bcf557387cee6adb0b758908ca697e2f21daf787c1d9da1568639b4d7f662`.
+
+P1 fresh run 21:57:08Z, tmux `bm-core-6476b3f-p1`, root
+`/home/bm/.blockmachine/core-6476b3f-p1`, default Makefile resource/ingress flags,
+disk-backed tmp and bank-capture provenance for the exact revision. Store ready
+22:08:27Z; initialization panicked after 22:09:40Z on the CCC guard. bm exit 101,
+pane exit 2; final no-process check passed. No stop/signal or reopen occurred.
+
+Normal discovery selected `84.32.186.102:8899`, identity
+`7DG3VtHZLMmPu61CF9UHR5g8CoGA9Zi8C7xLFmJ4rNXM`. Full snapshot 445356016,
+protocol hash `C85qsKCihwtSvKBX6rzxGxqzccHrxf1wWXf5FMUny2Pc`; incremental
+refreshed to 445447490. Its refreshed hash was not logged; do not attach the
+initial 445445890 hash to it. Compressed archives were streamed, not retained.
+Final account count 1,165,331,605; epoch 1031; restored stake cache had 6,854 vote
+accounts and 1,413,044 stake accounts, zero capture-location fallbacks.
+
+Run log `logs/bm-20260908T215708Z.log`, SHA-256
+`70501d595a4533c82450e8f86a21691a4333fe60a36a6169179f22ae3c20c01d`.
+Three valid bootstrap metrics files remain in logs; the post-exit scrape is empty
+and is not valid telemetry. No banks.ndjson was created. No computed/matched/root
+or memory-retention proof was reached. Ledger allocation 567,645,626,368 bytes;
+available disk afterward about 404,230,901,760 bytes. All state is preserved.
+No state.bin, resume marker or dirty marker exists; failed initialization is not
+a clean checkpoint merely because the dirty marker is absent.
+
+Opaque sidecar hashes under `ledger/extracted/db`:
+
+| File | SHA-256 |
+|---|---|
+| manifest.bin | 0113e34b92c480e14014ef7d26c2b6f11bcb4bdf2f705851c5608ba0a19ecc39 |
+| bootstrap-status-cache-v1.bin | e3c45c6a97390d5ccea086fa59da5939ed9f80e1017a201307c646c3d7154fe1 |
+| stake-capture.bin | efbe1c080d1e6c5783285c5ca40fb19801679f15f3670812e217aaf90fec7469 |
+| stake-capture.capable | 0ac5d91ffb8b8a8067b68790cf6299b7af201e813e7ced871b64fd53d2bd64c9 |
+
+## Collector fix-forward
+
+The sole reward guard entry was custom_commission_collector. Its active state
+is implied by this guard path, but neither its pubkey nor activation slot was
+logged. The port implements the pinned `partitioned_epoch_rewards/calculation.rs`
+accumulator (79-113), destination selection (569-685), payout/burn/capitalization
+(284-350, 986-1101), and fee_distribution.rs collector checks (242-269).
+
+Collector comes from the distribution vote state, independently of delayed rate
+selection. Aggregate zero/nonzero records by destination with self-vote provenance;
+external contributions to another self-collecting vote account burn in either
+merge order. Reload current balances after VAT. Invalid/overflow amounts consume
+EpochRewards but are never minted. Incinerator credits are real writes minted
+before existing freeze-time burn. Successful writes retain hashing/stake-cache
+effects. RAM-only commission metadata becomes optional; no format/pin change.
+The unsupported Alpenglow guards remain. Active reward restore never repays
+commissions and preserves unpaid stake distribution.
+
+Independent source review found no blocking defect. Narrow driver/reward/fee/
+feature tests passed (73), followed by full local make gate (367 replay tests).
+The clean-reopen reward fixture was additionally strengthened: 25% historical
+versus 75% current rate, distinct old/new collector, active reward sysvar and
+nonzero unpaid stake portion at root 32, actual driver/store destruction and
+reopen, then exact slot-33 hash/account/capitalization continuation without
+commission repayment. This is local fixture evidence, not live or independent
+Agave Bank execution.
+
+Operator selected D1 as the next fresh-canary host because it has about 931 GiB
+free, while P1's failed extraction and A1's protected state are preserved. This
+explicitly substitutes the diagnostic host; it does not waive runtime gates or
+claim that P1 passed. D1 clean-only checkpoint/reopen is selected only after a
+healthy leg and supported verified clean stop.

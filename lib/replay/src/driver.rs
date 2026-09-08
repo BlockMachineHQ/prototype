@@ -1953,12 +1953,6 @@ impl ReplayDriver {
             )
             .unwrap_or_else(|error| panic!("fatal slot-time history inconsistency: {error}"));
         }
-        assert!(
-            features::active_unported_reward_feature(&feature_set).is_none(),
-            "a 4.2.1 inflation commission-collector feature is active in the snapshot epoch, but \
-             bm has not ported its collector accounting; refusing instead of reconstructing a \
-             different reward plan"
-        );
         let new_warmup_cooldown_rate_epoch =
             feature_set.new_warmup_cooldown_rate_epoch(&epoch_schedule);
         let use_fixed_point_stake_math =
@@ -2647,6 +2641,8 @@ impl ReplayDriver {
 
         let commission_in_bps =
             feature_set.is_active(&agave_feature_set::commission_rate_in_basis_points::id());
+        let custom_commission_collector =
+            feature_set.is_active(&agave_feature_set::custom_commission_collector::id());
         let commissions_for = |epoch: Epoch| -> Result<HashMap<Pubkey, u16>, String> {
             source
                 .epoch_vote_accounts(epoch)
@@ -2728,7 +2724,7 @@ impl ReplayDriver {
                             stake_pubkey,
                             new_stake: *stake,
                             stake_reward: 0,
-                            commission_bps: 0,
+                            commission_bps: (!custom_commission_collector).then_some(0),
                         });
                     }
                 }
@@ -2764,7 +2760,7 @@ impl ReplayDriver {
                 stake_pubkey,
                 new_stake: redeemed.stake,
                 stake_reward: redeemed.staker_rewards,
-                commission_bps,
+                commission_bps: (!custom_commission_collector).then_some(commission_bps),
             });
         }
 
@@ -2890,16 +2886,6 @@ impl ReplayDriver {
                 boundary_slot,
                 pending = pending_features.contains(&agave_feature_set::alpenglow::id()),
                 "Alpenglow consensus + block-format transition is unsupported",
-            );
-            return Ok(false);
-        }
-        if let Some(feature_id) = features::active_unported_reward_feature(&feature_set) {
-            tracing::warn!(
-                new_epoch,
-                boundary_slot,
-                %feature_id,
-                pending = pending_features.contains(&feature_id),
-                "reward feature requires unimplemented inflation commission-collector accounting",
             );
             return Ok(false);
         }
@@ -4360,6 +4346,8 @@ impl ReplayDriver {
             feature_set.is_active(&agave_feature_set::upgrade_bpf_stake_program_to_v5_1::id());
         let commission_in_bps =
             feature_set.is_active(&agave_feature_set::commission_rate_in_basis_points::id());
+        let custom_commission_collector =
+            feature_set.is_active(&agave_feature_set::custom_commission_collector::id());
         // SIMD-0392 (agave calculation.rs:541 `adjust_delegations_for_rent`,
         // read from the boundary bank's post-activation feature set).
         let adjust_delegations_for_rent =
@@ -4494,7 +4482,7 @@ impl ReplayDriver {
         // `PointValue{0,0}` would instead emit force-credit updates for every
         // delegation and a diverging hashed `num_partitions`.
         let mut all_stake_rewards: Vec<StakeRewardItem> = Vec::new();
-        let mut commissions: HashMap<Pubkey, u64> = HashMap::new();
+        let mut commissions: HashMap<Pubkey, rewards::RewardCommission> = HashMap::new();
         let redeemable: &[(Pubkey, (solana_account::AccountSharedData, StakeStateV2))] =
             if total_points == 0 {
                 &[]
@@ -4532,8 +4520,19 @@ impl ReplayDriver {
                             stake_pubkey: *pk,
                             new_stake: *stake,
                             stake_reward: 0,
-                            commission_bps: 0,
+                            commission_bps: (!custom_commission_collector).then_some(0),
                         });
+                        // Pinned adjustment-only rewards also contribute a zero
+                        // external-collector entry, even when no payout exists.
+                        let commission = rewards::RewardCommission {
+                            commission_lamports: 0,
+                            burned_lamports: 0,
+                            is_vote_account: false,
+                        };
+                        commissions
+                            .entry(vote_pubkey)
+                            .and_modify(|dst| dst.accumulate(&commission))
+                            .or_insert(commission);
                     }
                 }
                 continue;
@@ -4569,38 +4568,49 @@ impl ReplayDriver {
             ) else {
                 continue;
             };
-            if redeemed.voter_rewards > 0 {
-                *commissions.entry(vote_pubkey).or_insert(0) += redeemed.voter_rewards;
-            }
+            let commission_pubkey = if custom_commission_collector {
+                *vsv.inflation_rewards_collector().unwrap_or(&vote_pubkey)
+            } else {
+                vote_pubkey
+            };
+            let commission = rewards::RewardCommission {
+                commission_lamports: redeemed.voter_rewards,
+                burned_lamports: 0,
+                is_vote_account: commission_pubkey == vote_pubkey,
+            };
+            // Zero commissions still affect merging and account validation.
+            commissions
+                .entry(commission_pubkey)
+                .and_modify(|dst| dst.accumulate(&commission))
+                .or_insert(commission);
             // Include EVERY redeemed stake (even a 0-lamport, credits-only update):
             // its Stake state changed, and agave counts it in num_rewards.
             all_stake_rewards.push(StakeRewardItem {
                 stake_pubkey: *pk,
                 new_stake: redeemed.stake,
                 stake_reward: redeemed.staker_rewards,
-                commission_bps: cbps,
+                commission_bps: (!custom_commission_collector).then_some(cbps),
             });
         }
 
         // Pay vote/commission accounts immediately + grow capitalization.
-        let mut writes: Vec<(Pubkey, AccountSharedData)> = Vec::new();
-        let mut total_commissions: u64 = 0;
-        for (vote_pubkey, commission) in &commissions {
-            // Agave deliberately reloads the CURRENT commission destination
-            // after epoch-stake generation (and possible VAT writes) instead of
-            // storing the earlier reward-calculation snapshot.
-            let Some(mut acct) = self
-                .active_view(vote_pubkey, boundary_slot)?
-                .map(|entry| entry.account)
-            else {
-                continue;
-            };
-            if acct.checked_add_lamports(*commission).is_err() {
-                continue;
-            }
-            writes.push((*vote_pubkey, acct));
-            total_commissions = total_commissions.saturating_add(*commission);
-        }
+        let paid = rewards::load_and_reward_commission_accounts(
+            &commissions,
+            custom_commission_collector,
+            &ec.sanitize.reserved_account_keys,
+            &rent,
+            adjust_delegations_for_rent,
+            |key| {
+                self.active_view(key, boundary_slot)
+                    .map(|entry| entry.map(|entry| entry.account))
+            },
+        )?;
+        let minted_commissions =
+            paid.distributed_lamports + paid.distributed_to_incinerator_lamports;
+        let total_commissions = minted_commissions + paid.burned_lamports;
+        // Pinned ordering: store commissions (including stake-cache effects),
+        // check the pool, grow capitalization, then create the rewards sysvar.
+        self.apply_writes(boundary_slot, paid.accounts, None)?;
         // "verify that we didn't pay any more than we expected to" — agave
         // distribute_reward_commissions (calculation.rs:249): the inflation
         // pool bounds commissions + deferred stake rewards.
@@ -4613,7 +4623,7 @@ impl ReplayDriver {
         );
         self.branch
             .capitalization
-            .fetch_add(total_commissions, Ordering::Relaxed);
+            .fetch_add(minted_commissions, Ordering::Relaxed);
 
         // Partition count + distribution schedule (agave get_reward_distribution_num_blocks;
         // mainnet is past warmup so the warmup-forces-1 branch is omitted). The
@@ -4687,8 +4697,11 @@ impl ReplayDriver {
             .lamports()
             .checked_sub(old_epoch_rewards_lamports)
             .expect("EpochRewards sysvar cannot shrink during boundary creation");
-        writes.push((epoch_rewards_id, epoch_rewards_account));
-        self.apply_writes(boundary_slot, writes, None)?;
+        self.apply_writes(
+            boundary_slot,
+            vec![(epoch_rewards_id, epoch_rewards_account)],
+            None,
+        )?;
         self.branch
             .capitalization
             .fetch_add(epoch_rewards_lamport_delta, Ordering::Relaxed);
@@ -4700,6 +4713,8 @@ impl ReplayDriver {
             num_partitions,
             total_rewards = point_value.rewards,
             total_commissions,
+            burned_commissions = paid.burned_lamports,
+            incinerator_commissions = paid.distributed_to_incinerator_lamports,
             "begin partitioned epoch rewards",
         );
 
@@ -8251,12 +8266,13 @@ mod tests {
         crate::overlay::OverlayFlushWorker,
         std::path::PathBuf,
     ) {
-        stake_cache_test_driver_with_inputs(EpochSchedule::default(), 0)
+        stake_cache_test_driver_with_inputs(EpochSchedule::default(), 0, &[])
     }
 
     fn stake_cache_test_driver_with_inputs(
         epoch_schedule: EpochSchedule,
         statuses_per_root: usize,
+        active_features: &[Pubkey],
     ) -> (
         TestDriver,
         Arc<ReplayStakesCache>,
@@ -8324,6 +8340,26 @@ mod tests {
             None,
         )
         .unwrap();
+        for feature in active_features {
+            let data = bincode::serialize(&solana_feature_gate_interface::state::Feature {
+                activated_at: Some(0),
+            })
+            .unwrap();
+            base.commit_slot(
+                1,
+                &[AccountWrite {
+                    pubkey: *feature,
+                    lamports: 1,
+                    rent_epoch: 0,
+                    owner: solana_sdk_ids::feature::id(),
+                    executable: false,
+                    data: &data,
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+        }
         let (overlay, worker) = OverlayStore::spawn(base, 0);
 
         let clock = Clock {
@@ -8897,8 +8933,11 @@ mod tests {
 
     #[test]
     fn bootstrap_status_allocations_retire_with_actual_roots_not_process_lifetime() {
-        let (driver, cache, worker, dir) =
-            stake_cache_test_driver_with_inputs(EpochSchedule::custom(1024, 1024, false), 4000);
+        let (driver, cache, worker, dir) = stake_cache_test_driver_with_inputs(
+            EpochSchedule::custom(1024, 1024, false),
+            4000,
+            &[],
+        );
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
@@ -10423,6 +10462,261 @@ mod tests {
     }
 
     #[test]
+    fn inflation_collectors_account_for_burns_hashes_and_active_reward_restore() {
+        use solana_vote_program::vote_state::{
+            BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteInitV2,
+            VoteStateVersions,
+        };
+        struct Source {
+            inner: TestEpochSource,
+            vote: (Pubkey, AccountSharedData),
+        }
+        impl EpochSource for Source {
+            fn epoch_stakes(&self, epoch: Epoch) -> Option<EpochStakes> {
+                self.inner.epoch_stakes(epoch)
+            }
+            fn epoch_vote_accounts(
+                &self,
+                epoch: Epoch,
+            ) -> Option<HashMap<Pubkey, AccountSharedData>> {
+                Some(if epoch >= 2 {
+                    HashMap::from([self.vote.clone()])
+                } else {
+                    HashMap::new()
+                })
+            }
+            fn prepare_epoch(
+                &self,
+                epoch: Epoch,
+                votes: &HashMap<Pubkey, (u64, AccountSharedData)>,
+            ) -> Result<(EpochStakes, Arc<EpochStakeContext>), String> {
+                self.inner.prepare_epoch(epoch, votes)
+            }
+            fn publish_epoch(
+                &self,
+                epoch: Epoch,
+                votes: HashMap<Pubkey, (u64, AccountSharedData)>,
+            ) -> Result<(), String> {
+                self.inner.publish_epoch(epoch, votes)
+            }
+            fn checkpoint_blob(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn extend_sigverify(&self, _: Epoch) {}
+        }
+        // Upstream calculation.rs:3749: 100% commission at an invalid collector
+        // consumes all distributed sysvar rewards but mints no capitalization.
+        // Also exercise own vote, new/system, reserved, and incinerator targets.
+        for kind in 0..6 {
+            let (mut driver, cache, worker, dir) = stake_cache_test_driver_with_inputs(
+                EpochSchedule::default(),
+                0,
+                &[
+                    agave_feature_set::custom_commission_collector::id(),
+                    agave_feature_set::commission_rate_in_basis_points::id(),
+                    agave_feature_set::relax_post_exec_min_balance_check::id(),
+                ],
+            );
+            assert!(
+                driver
+                    .epoch_ctx()
+                    .feature_set
+                    .is_active(&agave_feature_set::custom_commission_collector::id()),
+                "active snapshot initialization must be supported"
+            );
+            let voter = Pubkey::new_unique();
+            let collector = match kind {
+                0 => voter,
+                4 => solana_sdk_ids::native_loader::id(),
+                5 => incinerator::id(),
+                _ => Pubkey::new_unique(),
+            };
+            let mut state = VoteStateV4::new(
+                &VoteInitV2 {
+                    node_pubkey: voter,
+                    authorized_voter: voter,
+                    authorized_withdrawer: voter,
+                    authorized_voter_bls_pubkey: [7; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+                    authorized_voter_bls_proof_of_possession: [0;
+                        BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
+                    inflation_rewards_commission_bps: 10_000,
+                    block_revenue_commission_bps: 10_000,
+                },
+                &voter,
+                &voter,
+                &Clock::default(),
+            );
+            state.epoch_credits = vec![(0, 100, 0)];
+            state.inflation_rewards_collector = collector;
+            let mut vote = AccountSharedData::new(
+                100_000_000,
+                VoteStateV4::size_of(),
+                &solana_vote_program::id(),
+            );
+            VoteStateV4::serialize(&VoteStateVersions::new_v4(state), vote.data_as_mut_slice())
+                .unwrap();
+            let catalog = driver.epoch_stake_catalog();
+            driver.set_epoch_source(Arc::new(Source {
+                inner: TestEpochSource {
+                    catalog,
+                    vote_pubkey: voter,
+                    published: AtomicBool::new(false),
+                },
+                vote: (voter, vote.clone()),
+            }));
+            driver
+                .branch
+                .capitalization
+                .store(1_000_000_000_000_000, Ordering::Relaxed);
+            let stake_key = Pubkey::new_unique();
+            let mut stake = test_stake_account(voter);
+            stake.set_lamports(10_000_000);
+            let mut writes = vec![(voter, vote), (stake_key, stake)];
+            if kind == 1 || kind == 3 {
+                writes.push((
+                    collector,
+                    AccountSharedData::new(
+                        1_000_000,
+                        0,
+                        &if kind == 3 {
+                            solana_sdk_ids::vote::id()
+                        } else {
+                            solana_sdk_ids::system_program::id()
+                        },
+                    ),
+                ));
+            }
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            driver.prepare_slot(2, 1).unwrap();
+            driver.apply_writes(2, writes, None).unwrap();
+            let hash = driver
+                .finalize_slot(2, 1, Hash::new_unique(), &pool)
+                .unwrap();
+            driver.promote_scratch(2).unwrap();
+            driver.set_slot(2);
+            driver.note_canonical_block(driver.completed_metadata(), hash);
+            let anchor = driver.retained_canonical_parent().unwrap().unwrap();
+            let before = driver.shutdown_checkpoint(2);
+            let collector_before = anchor.accounts.get(&collector).unwrap().map(|a| a.account);
+            let capital_before = driver.capitalization();
+            let metadata = CompletedSlotVersion {
+                slot: 32,
+                parent_slot: 2,
+                parent_block_id: anchor.id.block_id,
+                block_id: Hash::new_unique(),
+                version_tag: Hash::new_unique(),
+            };
+            let blockhash = Hash::new_unique();
+            let boundary = driver
+                .with_retained_parent(&anchor, metadata, || -> Result<_, OverlayError> {
+                    driver.prepare_slot(32, 2)?;
+                    let epoch: EpochRewards = bincode::deserialize(
+                        driver
+                            .active_view(&sysvar::epoch_rewards::id(), 32)?
+                            .unwrap()
+                            .account
+                            .data(),
+                    )
+                    .unwrap();
+                    assert!(epoch.total_rewards > driver.epoch_ctx().rent.minimum_balance(0));
+                    assert_eq!(epoch.distributed_rewards, epoch.total_rewards);
+                    let minted = if kind == 3 || kind == 4 {
+                        0
+                    } else {
+                        epoch.total_rewards
+                    };
+                    let sysvar_rent = driver
+                        .epoch_ctx()
+                        .rent
+                        .minimum_balance(solana_epoch_rewards::SIZE);
+                    assert_eq!(
+                        driver.capitalization(),
+                        capital_before + minted + sysvar_rent
+                    );
+                    let balance = driver
+                        .active_view(&collector, 32)?
+                        .map(|a| a.account.lamports())
+                        .unwrap_or(0);
+                    assert_eq!(
+                        balance,
+                        collector_before.as_ref().map(|a| a.lamports()).unwrap_or(0) + minted
+                    );
+                    let hash = driver.finalize_slot(32, 2, blockhash, &pool)?;
+                    assert_eq!(
+                        driver.capitalization(),
+                        capital_before + if kind == 5 { 0 } else { minted } + sysvar_rent
+                    );
+                    Ok((hash, epoch))
+                })
+                .unwrap()
+                .unwrap();
+            let boundary_bank = boundary.bank.unwrap();
+            assert_eq!(driver.shutdown_checkpoint(2).sections, before.sections);
+            assert_eq!(driver.shutdown_checkpoint(2).lt_hash, before.lt_hash);
+            assert_eq!(
+                driver.store.get(&collector).unwrap().map(|a| a.account),
+                collector_before
+            );
+            // Same production boundary on the canonical workspace must hash
+            // identically. Restoring the active plan must not pay commissions twice.
+            driver.begin_bank(metadata).unwrap();
+            assert!(driver.advance_epoch(32).unwrap());
+            driver.prepare_slot(32, 2).unwrap();
+            assert_eq!(
+                driver.finalize_slot(32, 2, blockhash, &pool).unwrap(),
+                boundary.outcome.0
+            );
+            driver.promote_scratch(32).unwrap();
+            driver.set_slot(32);
+            driver.note_canonical_block(metadata, boundary.outcome.0);
+            let before_restore = driver.shutdown_checkpoint(32);
+            driver.restore_partitioned_rewards_if_active().unwrap();
+            assert_eq!(
+                driver.shutdown_checkpoint(32).sections,
+                before_restore.sections
+            );
+            assert_eq!(
+                driver.shutdown_checkpoint(32).lt_hash,
+                before_restore.lt_hash
+            );
+            let rewards::RewardStatus::Active(restored) =
+                driver.branch.reward_status.lock().unwrap().clone()
+            else {
+                panic!("active reward plan missing")
+            };
+            assert_eq!(
+                restored.distributed_rewards,
+                boundary.outcome.1.total_rewards
+            );
+            assert_eq!(restored.all_stake_rewards.len(), 1);
+            assert!(restored.all_stake_rewards[0].commission_bps.is_none());
+            assert_eq!(restored.all_stake_rewards[0].stake_reward, 0);
+            driver.prepare_slot(33, 32).unwrap();
+            let epoch: EpochRewards = bincode::deserialize(
+                driver
+                    .active_view(&sysvar::epoch_rewards::id(), 33)
+                    .unwrap()
+                    .unwrap()
+                    .account
+                    .data(),
+            )
+            .unwrap();
+            assert!(!epoch.active);
+            assert_eq!(epoch.distributed_rewards, boundary.outcome.1.total_rewards);
+            drop(restored);
+            drop(boundary_bank);
+            drop(anchor);
+            drop(driver);
+            drop(cache);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn retained_competing_epoch_contexts_rewards_and_environments_are_isolated() {
         let (mut driver, cache, worker, dir) = stake_cache_test_driver();
         let pool = rayon::ThreadPoolBuilder::new()
@@ -10501,6 +10795,10 @@ mod tests {
             vec![
                 (gate, pending.clone()),
                 (rent_gate, pending.clone()),
+                (
+                    agave_feature_set::custom_commission_collector::id(),
+                    pending.clone(),
+                ),
                 (agave_feature_set::reduce_slot_time_to_350ms::id(), pending),
             ],
         );
@@ -10565,6 +10863,30 @@ mod tests {
             panic!("boundary plan missing")
         };
         assert!(!Arc::ptr_eq(&a_rewards.plan, &b_rewards.plan));
+        assert!(
+            a32.state
+                .epoch
+                .feature_set
+                .is_active(&agave_feature_set::custom_commission_collector::id())
+        );
+        assert!(
+            !b32.state
+                .epoch
+                .feature_set
+                .is_active(&agave_feature_set::custom_commission_collector::id())
+        );
+        assert!(
+            a_rewards
+                .all_stake_rewards
+                .iter()
+                .all(|reward| reward.commission_bps.is_none())
+        );
+        assert!(
+            b_rewards
+                .all_stake_rewards
+                .iter()
+                .all(|reward| reward.commission_bps.is_some())
+        );
         let original_progress = (a_rewards.distributed_rewards, b_rewards.distributed_rewards);
         assert!(!a_rewards.all_stake_rewards.is_empty());
         assert!(a_rewards.all_stake_rewards[0].stake_reward > 0);

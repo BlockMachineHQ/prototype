@@ -1,5 +1,19 @@
 # bm — changelog
 
+## 2026-09-08 (core night: active inflation collector fix-forward)
+
+- `6476b3f` passed P1/D1 full gates. P1 extracted epoch-1031 snapshot 445447490
+  but failed before replay at the existing unported CCC guard; failed extraction
+  and evidence remain closed and preserved, with no checkpoint or capture pass.
+- Ported pinned inflation collector accounting, including destination collisions,
+  invalid/overflow burns, post-VAT balances, incinerator ordering and exact
+  capitalization versus EpochRewards consumption. No dependency/schema change.
+- Full local gate passed the port; strengthened the real clean-reopen reward
+  fixture with active CCC, different historical/current rates and collectors,
+  and unpaid stake rewards. No commission is repaid after restart.
+- Operator selected D1 fresh validation to avoid retiring P1's failed extraction.
+  [Evidence and remaining limits](docs/reports/2026-09-08-core-replayer-night.md).
+
 ## 2026-09-08 (core night: retained-chain and block-rejection local validation)
 
 - Reproduced and fixed retained descendant account-chain growth across rolling

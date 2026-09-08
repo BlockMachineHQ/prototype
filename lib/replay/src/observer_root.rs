@@ -3704,8 +3704,117 @@ mod tests {
 
     #[test]
     fn selected_epoch_root_reopens_with_active_rewards_and_exact_continuation() {
-        let fixture = Fixture::new(32);
+        use solana_vote_program::vote_state::{
+            BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteInitV2,
+            VoteStateV4,
+        };
+        let mut fixture = Fixture::new(32);
+        let collector = Pubkey::new_unique();
+        let old_collector = Pubkey::new_unique();
+        for key in [collector, old_collector] {
+            fixture.accounts.insert(
+                key,
+                AccountSharedData::new(1_000_000, 0, &solana_sdk_ids::system_program::id()),
+            );
+        }
+        for feature in [
+            agave_feature_set::custom_commission_collector::id(),
+            agave_feature_set::commission_rate_in_basis_points::id(),
+            agave_feature_set::delay_commission_updates::id(),
+        ] {
+            let data = bincode::serialize(&solana_feature_gate_interface::state::Feature {
+                activated_at: Some(0),
+            })
+            .unwrap();
+            fixture.accounts.insert(
+                feature,
+                AccountSharedData::from(Account {
+                    lamports: 1,
+                    data,
+                    owner: solana_sdk_ids::feature::id(),
+                    executable: false,
+                    rent_epoch: 0,
+                }),
+            );
+        }
+        let mut vote_state = VoteStateV4::new(
+            &VoteInitV2 {
+                node_pubkey: fixture.node.pubkey(),
+                authorized_voter: fixture.voter.pubkey(),
+                authorized_withdrawer: fixture.voter.pubkey(),
+                authorized_voter_bls_pubkey: [7; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+                authorized_voter_bls_proof_of_possession: [0;
+                    BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
+                inflation_rewards_commission_bps: 7500,
+                block_revenue_commission_bps: 10_000,
+            },
+            &fixture.vote.pubkey(),
+            &fixture.node.pubkey(),
+            &Clock::default(),
+        );
+        vote_state.epoch_credits = vec![(0, 10, 0)];
+        vote_state.inflation_rewards_collector = collector;
+        let encode_vote = |state| {
+            let mut account = AccountSharedData::new(
+                50_000_000,
+                VoteStateV4::size_of(),
+                &solana_sdk_ids::vote::id(),
+            );
+            VoteStateV4::serialize(
+                &VoteStateVersions::new_v4(state),
+                account.data_as_mut_slice(),
+            )
+            .unwrap();
+            account
+        };
+        let vote_account = encode_vote(vote_state.clone());
+        fixture
+            .accounts
+            .insert(fixture.vote.pubkey(), vote_account.clone());
+        fixture
+            .stakes
+            .vote_accounts
+            .get_mut(&fixture.vote.pubkey())
+            .unwrap()
+            .1 = vote_account;
+        // Rebuild the exact initial accounts hash after customizing this fixture.
+        let mut lt = crate::bankhash::AccountsLtHash::from_seed([0; 1024]);
+        for (key, account) in &fixture.accounts {
+            lt.apply(key, None, Some(account));
+        }
+        for (word, bytes) in fixture
+            .lt_hash
+            .iter_mut()
+            .zip(lt.to_bytes().as_chunks::<2>().0)
+        {
+            *word = u16::from_le_bytes(*bytes);
+        }
+        fixture.root_hash = crate::bankhash::bank_hash(
+            &fixture.parent_hash,
+            0,
+            &fixture.last_hash,
+            &lt,
+            &solana_hard_forks::HardForks::default(),
+            1,
+            0,
+        );
+        fixture.write_base();
         let (mut driver, worker, epoch_source) = fixture.open();
+        // Pinned calculation.rs:627-672: delayed rate uses the epoch-0 snapshot,
+        // but destination comes from CURRENT distribution vote state, not that
+        // snapshot (nor the epoch-1 rate, which is still 75%).
+        vote_state.inflation_rewards_commission_bps = 2500;
+        vote_state.inflation_rewards_collector = old_collector;
+        epoch_source
+            .rows
+            .lock()
+            .unwrap()
+            .get_mut(&0)
+            .unwrap()
+            .get_mut(&fixture.vote.pubkey())
+            .unwrap()
+            .1 = encode_vote(vote_state);
+        driver.set_epoch_source(epoch_source.clone());
         let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
         let base = writer.root().clone();
         let loser = fixture.execute(
@@ -3741,14 +3850,40 @@ mod tests {
         assert!(rewards.active);
         assert!(rewards.total_rewards > 0);
         assert!(rewards.total_points > 0);
+        let commission = (u128::from(rewards.total_rewards) * 2500 / 10_000) as u64;
+        let stake_payout = (u128::from(rewards.total_rewards) * 7500 / 10_000) as u64;
+        assert!(commission > 0 && stake_payout > 0);
+        assert_eq!(rewards.distributed_rewards, commission);
+        assert!(rewards.distributed_rewards < rewards.total_rewards);
+        let expected_collector = root.accounts.get(&collector).unwrap().unwrap().account;
+        assert_eq!(expected_collector.lamports(), 1_000_000 + commission);
+        assert_eq!(
+            root.accounts.get(&old_collector).unwrap().unwrap().account,
+            fixture.accounts[&old_collector]
+        );
         let stake_key = fixture.stakes.stake_delegations[0].0;
         let expected_stake = middle.accounts.get(&stake_key).unwrap().unwrap().account;
-        assert!(expected_stake.lamports() > fixture.accounts[&stake_key].lamports());
+        assert_eq!(
+            expected_stake.lamports(),
+            fixture.accounts[&stake_key].lamports() + stake_payout
+        );
+        let expected_capitalization = middle.bank_snapshot().unwrap().capitalization();
+        assert_eq!(
+            expected_capitalization,
+            root.bank_snapshot().unwrap().capitalization() + stake_payout
+        );
+        assert_eq!(
+            middle.accounts.get(&collector).unwrap().unwrap().account,
+            expected_collector
+        );
         let expected_rewards = middle.accounts.get(&rewards_key).unwrap().unwrap().account;
-        assert!(
-            !bincode::deserialize::<solana_epoch_rewards::EpochRewards>(expected_rewards.data())
-                .unwrap()
-                .active
+        let completed_rewards =
+            bincode::deserialize::<solana_epoch_rewards::EpochRewards>(expected_rewards.data())
+                .unwrap();
+        assert!(!completed_rewards.active);
+        assert_eq!(
+            completed_rewards.distributed_rewards,
+            commission + stake_payout
         );
         assert!(
             epoch_source.catalog.get(2).is_none(),
@@ -3872,10 +4007,22 @@ mod tests {
         drop(middle);
         drop(source);
         Fixture::persist_clean_shutdown(driver, worker);
+        assert!(!fixture.dir.join("db/delta/dirty").exists());
 
         let (mut resumed, resumed_worker, resumed_source) = fixture.open();
+        assert_eq!(resumed.store.base().checkpoint_slot(), Some(32));
         assert_eq!(resumed.chain_head(), (32, root_hash));
         assert_eq!(resumed.capitalization(), capitalization);
+        assert_eq!(
+            resumed.store.get(&rewards_key).unwrap().unwrap().account,
+            rewards_account,
+            "clean reopen must retain the active plan with a nonzero unpaid stake portion"
+        );
+        assert_eq!(
+            resumed.store.get(&collector).unwrap().unwrap().account,
+            expected_collector,
+            "restoring active rewards must not repay commission"
+        );
         assert_eq!(
             resumed_source
                 .catalog
@@ -3890,6 +4037,24 @@ mod tests {
         assert_eq!(
             continued.hash, expected_hash,
             "restored active reward plan must produce the exact next bank"
+        );
+        assert_eq!(
+            continued.bank_snapshot().unwrap().capitalization(),
+            expected_capitalization
+        );
+        assert_eq!(
+            continued.accounts.get(&collector).unwrap().unwrap().account,
+            expected_collector,
+            "continuing stake distribution must not repay commission"
+        );
+        assert_eq!(
+            continued
+                .accounts
+                .get(&old_collector)
+                .unwrap()
+                .unwrap()
+                .account,
+            fixture.accounts[&old_collector]
         );
         assert_eq!(
             continued.accounts.get(&stake_key).unwrap().unwrap().account,

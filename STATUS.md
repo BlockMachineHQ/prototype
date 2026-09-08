@@ -10,6 +10,30 @@ behavior is defined by Rust code and tests.
 
 ## Current state
 
+### 2026-09-08 core night follow-up (active CCC initialization blocker ported)
+
+`6476b3f` passed full local and P1/D1 Linux gates (705 top-level tests).
+P1's fresh canary extracted snapshot `445447490`, epoch 1031, then failed
+initialization on the unported inflation commission-collector guard. No replay
+or checkpoint/capture was reached. The failed 529-GiB extraction and logs remain
+closed and intact at `/home/bm/.blockmachine/core-6476b3f-p1`; P1 now has about
+376 GiB free. D1 did not launch the old candidate. A1 cleanup remains blocked.
+
+The follow-up ports pinned Agave CCC accounting rather than bypassing the guard:
+distribution-state destination, independently delayed rate, destination collision
+burns, post-VAT reload, invalid/overflow burns, incinerator writes and separate
+minted/consumed totals. Active stake-reward restoration never repays commissions.
+Source review and local tests cover current-versus-historical collector/rate and
+actual clean checkpoint/reopen with unpaid stake rewards. Alpenglow guards and
+all dependency/checkpoint identities remain unchanged. Runtime validation is pending.
+
+The operator explicitly selected D1 for the next gate-green fresh canary and,
+if healthy, verified clean-stop/checkpoint/reopen cycle, without claiming a P1
+pass. This avoids deleting failed stores; use a new revision-qualified root.
+The [core night report](docs/reports/2026-09-08-core-replayer-night.md) records
+the failed canary and collector source/validation evidence. STRAND, oracle
+coverage, sustained retention/throughput and independent parity remain open.
+
 ### 2026-09-08 core-replayer night (local gate green; host validation pending)
 
 The operator approved executing the parallel core-behavioral-parity plan,

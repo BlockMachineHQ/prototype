@@ -36,6 +36,105 @@ use solana_vote::vote_state_view::VoteStateView;
 
 use crate::stakes::delegation_activation_status;
 
+/// Pinned Agave 3e51643 partitioned_epoch_rewards::{RewardCommission,
+/// accumulate_lamports}. This plan is boundary-local, not checkpoint data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RewardCommission {
+    pub commission_lamports: u64,
+    pub burned_lamports: u64,
+    pub is_vote_account: bool,
+}
+
+impl RewardCommission {
+    pub fn accumulate(&mut self, src: &Self) {
+        match (src.is_vote_account, self.is_vote_account) {
+            (false, true) => {
+                self.burned_lamports = self
+                    .burned_lamports
+                    .saturating_add(src.commission_lamports)
+                    .saturating_add(src.burned_lamports);
+            }
+            (true, false) => {
+                self.is_vote_account = true;
+                self.burned_lamports = self
+                    .burned_lamports
+                    .saturating_add(self.commission_lamports)
+                    .saturating_add(src.burned_lamports);
+                self.commission_lamports = src.commission_lamports;
+            }
+            _ => {
+                self.commission_lamports = self
+                    .commission_lamports
+                    .saturating_add(src.commission_lamports);
+                self.burned_lamports = self.burned_lamports.saturating_add(src.burned_lamports);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RewardCommissionAccounts {
+    pub accounts: Vec<(Pubkey, solana_account::AccountSharedData)>,
+    pub distributed_lamports: u64,
+    pub distributed_to_incinerator_lamports: u64,
+    pub burned_lamports: u64,
+}
+
+/// Pinned calculation.rs:986-1101. Load CURRENT accounts after VAT mutations,
+/// then credit and validate. Reuse the fee path's identical collector checks.
+pub(crate) fn load_and_reward_commission_accounts<E>(
+    commissions: &HashMap<Pubkey, RewardCommission>,
+    custom_commission_collector: bool,
+    reserved: &std::collections::HashSet<Pubkey>,
+    rent: &solana_rent::Rent,
+    relax_post_exec_min_balance_check: bool,
+    mut load: impl FnMut(&Pubkey) -> Result<Option<solana_account::AccountSharedData>, E>,
+) -> Result<RewardCommissionAccounts, E> {
+    let mut result = RewardCommissionAccounts::default();
+    for (pubkey, commission) in commissions {
+        let account = load(pubkey)?;
+        let account = if custom_commission_collector {
+            account.unwrap_or_default()
+        } else if let Some(account) = account {
+            account
+        } else {
+            continue;
+        };
+        result.burned_lamports = result
+            .burned_lamports
+            .wrapping_add(commission.burned_lamports);
+        match crate::fees::deposit_to_collector(
+            pubkey,
+            &account,
+            commission.commission_lamports,
+            commission.is_vote_account,
+            reserved,
+            rent,
+            relax_post_exec_min_balance_check,
+        ) {
+            Ok(account) => {
+                if !commission.is_vote_account && *pubkey == solana_sdk_ids::incinerator::id() {
+                    result.distributed_to_incinerator_lamports = result
+                        .distributed_to_incinerator_lamports
+                        .wrapping_add(commission.commission_lamports);
+                }
+                result.distributed_lamports += commission.commission_lamports;
+                result.accounts.push((*pubkey, account));
+            }
+            Err(_) => {
+                result.burned_lamports = result
+                    .burned_lamports
+                    .wrapping_add(commission.commission_lamports)
+            }
+        }
+    }
+    result.distributed_lamports = result
+        .distributed_lamports
+        .checked_sub(result.distributed_to_incinerator_lamports)
+        .expect("incinerator lamports must be a subset of all distributed lamports");
+    Ok(result)
+}
+
 /// agave `inflation_rewards/points.rs:19-23` — a rewards round as lamports to be
 /// awarded (`rewards`) over the total `points` they're split across.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -549,7 +648,7 @@ pub struct StakeRewardItem {
     /// agave it only feeds `RewardInfo` (RPC block-rewards history), which bm
     /// doesn't serve — kept for struct-shape parity with the port source.
     #[allow(dead_code)]
-    pub commission_bps: u16,
+    pub commission_bps: Option<u16>,
 }
 
 /// The reward-distribution state carried across the blocks of a new epoch —
@@ -624,6 +723,276 @@ impl RewardStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commission_accounts_match_pinned_collector_vectors() {
+        use solana_account::{AccountSharedData, ReadableAccount};
+        use solana_sdk_ids::{incinerator, native_loader, system_program, vote};
+        let rent = solana_rent::Rent::default();
+        let minimum = rent.minimum_balance(0);
+        let reserved = std::collections::HashSet::from([native_loader::id(), system_program::id()]);
+        let ordinary = Pubkey::new_unique();
+        // Pinned calculation.rs tests: normal (zero/one), overflow, incinerator,
+        // collector creation, invalid owner/reserved/rent, and relaxed rent.
+        for (key, before, reward, own_vote, relax, credited) in [
+            (
+                ordinary,
+                Some(AccountSharedData::new(1, 0, &vote::id())),
+                0,
+                true,
+                false,
+                true,
+            ),
+            (
+                ordinary,
+                Some(AccountSharedData::new(1, 0, &vote::id())),
+                1,
+                true,
+                false,
+                true,
+            ),
+            (
+                ordinary,
+                Some(AccountSharedData::new(u64::MAX, 0, &vote::id())),
+                1,
+                true,
+                true,
+                false,
+            ),
+            (
+                incinerator::id(),
+                Some(AccountSharedData::new(1, 0, &system_program::id())),
+                100,
+                false,
+                false,
+                true,
+            ),
+            (
+                incinerator::id(),
+                Some(AccountSharedData::new(1, 0, &vote::id())),
+                100,
+                false,
+                true,
+                false,
+            ),
+            (ordinary, None, minimum, false, false, true),
+            (ordinary, None, minimum - 1, false, true, false),
+            (ordinary, None, 0, false, true, false),
+            (
+                ordinary,
+                Some(AccountSharedData::new(1, 0, &system_program::id())),
+                1,
+                false,
+                false,
+                false,
+            ),
+            (
+                ordinary,
+                Some(AccountSharedData::new(1, 0, &system_program::id())),
+                1,
+                false,
+                true,
+                true,
+            ),
+            (
+                ordinary,
+                Some(AccountSharedData::new(minimum, 0, &system_program::id())),
+                0,
+                false,
+                false,
+                true,
+            ),
+            (
+                ordinary,
+                Some(AccountSharedData::new(minimum, 0, &vote::id())),
+                100,
+                false,
+                true,
+                false,
+            ),
+            (native_loader::id(), None, minimum, false, true, false),
+            (Pubkey::default(), None, minimum, false, true, false),
+        ] {
+            let commissions = HashMap::from([(
+                key,
+                RewardCommission {
+                    commission_lamports: reward,
+                    burned_lamports: 0,
+                    is_vote_account: own_vote,
+                },
+            )]);
+            let output = load_and_reward_commission_accounts(
+                &commissions,
+                true,
+                &reserved,
+                &rent,
+                relax,
+                |_| Ok::<_, ()>(before.clone()),
+            )
+            .unwrap();
+            assert_eq!(
+                output.accounts.len(),
+                usize::from(credited),
+                "key {key}, reward {reward}, own {own_vote}, relax {relax}"
+            );
+            assert_eq!(output.burned_lamports, if credited { 0 } else { reward });
+            assert_eq!(
+                output.distributed_lamports + output.distributed_to_incinerator_lamports,
+                if credited { reward } else { 0 }
+            );
+            if credited {
+                let expected = before.unwrap_or_default();
+                assert_eq!(
+                    output.accounts[0].1.lamports(),
+                    expected.lamports() + reward
+                );
+                assert_eq!(output.accounts[0].1.data(), expected.data());
+                assert_eq!(output.accounts[0].1.owner(), expected.owner());
+                assert_eq!(output.accounts[0].1.rent_epoch(), expected.rent_epoch());
+            }
+            if key == incinerator::id() && credited {
+                assert_eq!(output.distributed_to_incinerator_lamports, 100);
+                assert_eq!(output.distributed_lamports, 0);
+            }
+        }
+        let commissions = HashMap::from([(
+            ordinary,
+            RewardCommission {
+                commission_lamports: minimum,
+                burned_lamports: 9,
+                is_vote_account: true,
+            },
+        )]);
+        let legacy = load_and_reward_commission_accounts(
+            &commissions,
+            false,
+            &reserved,
+            &rent,
+            false,
+            |_| Ok::<_, ()>(None),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy,
+            RewardCommissionAccounts::default(),
+            "legacy absence skips before counting burns"
+        );
+        assert_eq!(
+            load_and_reward_commission_accounts(
+                &commissions,
+                true,
+                &reserved,
+                &rent,
+                false,
+                |_| Err::<Option<AccountSharedData>, _>("read failed")
+            ),
+            Err("read failed")
+        );
+    }
+
+    #[test]
+    fn commission_reload_matches_pinned_post_vat_balance() {
+        use solana_account::{AccountSharedData, ReadableAccount};
+        // Exact arithmetic from pinned calculation.rs:3418-3467.
+        let burn = crate::slot_params::LEGACY_SLOT_PARAMS.vat_to_burn_per_epoch();
+        let pre_burn = 10 * burn;
+        let commission_lamports = 12_345;
+        let key = Pubkey::new_unique();
+        let plan = HashMap::from([(
+            key,
+            RewardCommission {
+                commission_lamports,
+                burned_lamports: 0,
+                is_vote_account: true,
+            },
+        )]);
+        let mut reads = 0;
+        let paid = load_and_reward_commission_accounts(
+            &plan,
+            true,
+            &Default::default(),
+            &solana_rent::Rent::default(),
+            true,
+            |pubkey| {
+                assert_eq!(*pubkey, key);
+                reads += 1;
+                Ok::<_, ()>(Some(AccountSharedData::new(
+                    pre_burn - burn,
+                    0,
+                    &solana_sdk_ids::vote::id(),
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, 1);
+        assert_eq!(
+            paid.accounts[0].1.lamports(),
+            pre_burn - burn + commission_lamports
+        );
+        assert_eq!(paid.distributed_lamports, commission_lamports);
+    }
+
+    #[test]
+    fn repeated_commissions_merge_before_rent_and_burn_foreign_vote_rewards_in_any_order() {
+        let external = RewardCommission {
+            commission_lamports: 50,
+            burned_lamports: 0,
+            is_vote_account: false,
+        };
+        let own = RewardCommission {
+            commission_lamports: 100,
+            burned_lamports: 0,
+            is_vote_account: true,
+        };
+        for reverse in [false, true] {
+            let (mut merged, other) = if reverse {
+                (own.clone(), &external)
+            } else {
+                (external.clone(), &own)
+            };
+            merged.accumulate(other);
+            assert_eq!(
+                merged,
+                RewardCommission {
+                    commission_lamports: 100,
+                    burned_lamports: 50,
+                    is_vote_account: true
+                }
+            );
+        }
+        // A zero own-vote reward must still burn the external reward, not skip
+        // the merge and subsequently credit a vote account as a system collector.
+        let mut zero = external.clone();
+        zero.accumulate(&RewardCommission {
+            commission_lamports: 0,
+            ..own
+        });
+        assert_eq!(zero.commission_lamports, 0);
+        assert_eq!(zero.burned_lamports, 50);
+        let rent = solana_rent::Rent::default();
+        let minimum = rent.minimum_balance(0);
+        let mut merged = RewardCommission {
+            commission_lamports: minimum / 2,
+            ..external.clone()
+        };
+        merged.accumulate(&RewardCommission {
+            commission_lamports: minimum - minimum / 2,
+            ..external
+        });
+        let key = Pubkey::new_unique();
+        let output = load_and_reward_commission_accounts(
+            &HashMap::from([(key, merged)]),
+            true,
+            &Default::default(),
+            &rent,
+            false,
+            |_| Ok::<_, ()>(None),
+        )
+        .unwrap();
+        assert_eq!(output.distributed_lamports, minimum);
+        assert_eq!(output.accounts.len(), 1);
+        assert_eq!(output.burned_lamports, 0);
+    }
     use solana_stake_interface::{
         stake_flags::StakeFlags, stake_history::StakeHistoryEntry, state::Meta,
     };
