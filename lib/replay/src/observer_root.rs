@@ -1292,6 +1292,7 @@ mod tests {
                     &commitment,
                     &bridge,
                     chain,
+                    &mut crate::feed::RetentionGuard::default(),
                 )
                 .unwrap();
                 if let Some(bank) = chain
@@ -1562,6 +1563,7 @@ mod tests {
                     &commitment,
                     &bridge,
                     chain,
+                    &mut crate::feed::RetentionGuard::default(),
                 )
                 .unwrap();
                 if let Some(bank) = chain
@@ -1688,6 +1690,7 @@ mod tests {
                 &commitment,
                 &bridge,
                 &mut chain,
+                &mut crate::feed::RetentionGuard::default(),
             )
             .unwrap()
             .is_none(),
@@ -1721,6 +1724,7 @@ mod tests {
                 &commitment,
                 &bridge,
                 &mut chain,
+                &mut crate::feed::RetentionGuard::default(),
             )
             .unwrap();
             if chain

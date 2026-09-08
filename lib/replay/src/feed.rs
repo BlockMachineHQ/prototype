@@ -109,13 +109,20 @@ const RETAINED_WEDGE_TIMEOUT: Duration = Duration::from_secs(180);
 /// pre-cutover near-cap fatal assumed speculation was optional and a full
 /// budget wedged the only sealing engine; post-cutover retained execution is
 /// the only engine AND root application drains the budget, so approaching the
-/// cap defers selection while draining. Fail-closed survives as the sustained
-/// wedge: at high water, applied root unchanged, retained bytes not falling.
+/// cap restricts selection to root-progress work. Fail-closed survives as the
+/// sustained wedge: at high water, applied root unchanged, retained bytes not
+/// falling. One root-progress admission per applied-root advance keeps
+/// execution charges from starving the writer's own required root-application
+/// reservation at the cap (the 2026-09-08 b203e4a P1 race: root validation
+/// lost the last 11 MB at 8587055697 of 8589934592).
 #[derive(Default)]
-struct RetentionGuard {
+pub(crate) struct RetentionGuard {
     since: Option<Instant>,
     root: Slot,
     bytes: u64,
+    /// Applied root at the last high-water root-progress admission; the
+    /// admission valve closes until the root advances or pressure resets.
+    admitted_at_root: Option<Slot>,
 }
 
 impl RetentionGuard {
@@ -124,6 +131,7 @@ impl RetentionGuard {
     fn observe(&mut self, at_high_water: bool, root: Slot, bytes: u64, now: Instant) -> bool {
         if !at_high_water {
             self.since = None;
+            self.admitted_at_root = None;
             return false;
         }
         let progressed = match self.since {
@@ -134,10 +142,24 @@ impl RetentionGuard {
             self.since = Some(now);
             self.root = root;
             self.bytes = bytes;
+            self.admitted_at_root = None;
             return false;
         }
         self.since
             .is_some_and(|since| now.duration_since(since) >= RETAINED_WEDGE_TIMEOUT)
+    }
+
+    /// At high water, root-progress work may execute only after the applied
+    /// root advanced past the last such admission (or pressure reset): each
+    /// admitted slot's freeze carries the vote evidence that moves the root,
+    /// and one-at-a-time keeps the writer's required reservations solvent.
+    fn may_admit_root_progress(&self, applied_root: Slot) -> bool {
+        self.admitted_at_root
+            .is_none_or(|admitted| applied_root > admitted)
+    }
+
+    fn note_root_progress_admission(&mut self, applied_root: Slot) {
+        self.admitted_at_root = Some(applied_root);
     }
 }
 /// Slots of forward prefilter headroom beyond the observed tip. The tip estimate
@@ -896,6 +918,7 @@ fn run(
                     &commitment,
                     &bridge,
                     &mut confirmed_chain,
+                    &mut retention,
                 )?;
                 if let Some(mut outcome) = outcome {
                     executed = true;
@@ -2161,6 +2184,7 @@ pub(crate) fn run_speculative_step(
     commitment: &Mutex<CommitmentTracker>,
     bridge: &Bridge,
     confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+    retention: &mut RetentionGuard,
 ) -> Result<Option<SlotOutcome>, ReplayFeedError> {
     use crate::metrics::{SPECULATIVE_EXECUTED, SPECULATIVE_FAILED, SPECULATIVE_SKIPPED};
     driver.store.check_flush_worker()?;
@@ -2169,11 +2193,23 @@ pub(crate) fn run_speculative_step(
     // vote-account states in newly frozen banks. Blanket deferral at the cap
     // closed that valve (the 2026-09-08 P1 wedge: root evidence stopped with
     // execution, nothing retired, budget pinned). Instead, selection at high
-    // water continues restricted to children of the vendored-HSF best head —
-    // one such freeze jumps the supermajority root and retires the span. The
-    // feed's retention guard still fails closed on a sustained true wedge.
+    // water continues restricted to children of the vendored-HSF best head,
+    // ONE admission per applied-root advance: each admitted freeze carries the
+    // vote evidence that moves the root, while the one-at-a-time valve keeps
+    // execution charges from starving the writer's required root-application
+    // reservation at the cap (the b203e4a P1 race). The feed's retention guard
+    // still fails closed on a sustained true wedge.
     let root_progress_only =
         driver.store.retained_bytes() >= retained_high_water(driver.store.retained_limit());
+    if root_progress_only && !retention.may_admit_root_progress(driver.applied_root()) {
+        counter!(SPECULATIVE_SKIPPED).increment(1);
+        tracing::debug!(
+            retained = driver.store.retained_bytes(),
+            applied_root = driver.applied_root(),
+            "root-progress admission waits for the next applied root"
+        );
+        return Ok(None);
+    }
     if root_progress_only {
         tracing::debug!(
             retained = driver.store.retained_bytes(),
@@ -2213,7 +2249,12 @@ pub(crate) fn run_speculative_step(
         entries,
         parent,
     } = match selection {
-        Ok(Some(work)) => work,
+        Ok(Some(work)) => {
+            if root_progress_only {
+                retention.note_root_progress_admission(driver.applied_root());
+            }
+            work
+        }
         Ok(None) => {
             if root_progress_only {
                 counter!(SPECULATIVE_SKIPPED).increment(1);
@@ -3851,6 +3892,29 @@ mod tests {
         assert_eq!(retained_high_water(64 << 20), 60 << 20);
     }
 
+    #[test]
+    fn retention_guard_gates_one_root_progress_admission_per_root_advance() {
+        let mut guard = RetentionGuard::default();
+        // No admission yet: the valve is open.
+        assert!(guard.may_admit_root_progress(100));
+        guard.note_root_progress_admission(100);
+        // Same applied root: closed (execution charges must not starve the
+        // writer's required root-application reservation).
+        assert!(!guard.may_admit_root_progress(100));
+        // Root advance through observe() re-arms the valve.
+        assert!(!guard.observe(true, 101, 5000, Instant::now()));
+        assert!(guard.may_admit_root_progress(101));
+        // A second admission closes it again until the root moves.
+        guard.note_root_progress_admission(101);
+        assert!(!guard.may_admit_root_progress(101));
+        // An applied-root advance (even before observe) re-arms the valve.
+        assert!(guard.may_admit_root_progress(102));
+        guard.note_root_progress_admission(102);
+        // Pressure falling below high water resets the valve outright.
+        assert!(!guard.observe(false, 102, 4000, Instant::now()));
+        assert!(guard.may_admit_root_progress(102));
+    }
+
     use bm_store::{AccountWrite, AccountsStore};
     use solana_account::{AccountSharedData, ReadableAccount};
     use solana_clock::Clock;
@@ -4472,6 +4536,7 @@ mod tests {
                 &self.commitment,
                 &self.bridge,
                 &mut self.chain,
+                &mut RetentionGuard::default(),
             )
             .map(|_| ())
         }
@@ -5486,6 +5551,7 @@ mod tests {
                     &commitment,
                     &bridge,
                     &mut chain,
+                    &mut RetentionGuard::default(),
                 )
                 .unwrap();
                 if forks
@@ -5654,6 +5720,7 @@ mod tests {
             &commitment,
             &bridge,
             &mut chain,
+            &mut RetentionGuard::default(),
         )
         .unwrap();
         assert_eq!(
@@ -5732,6 +5799,7 @@ mod tests {
                     &commitment,
                     &bridge,
                     &mut chain,
+                    &mut RetentionGuard::default(),
                 )
                 .unwrap();
                 if !forks.frozen_hashes_at(slot).is_empty() {
@@ -5795,6 +5863,7 @@ mod tests {
             &commitment,
             &bridge,
             &mut chain,
+            &mut RetentionGuard::default(),
         )
         .err()
         .expect("capacity failure");
@@ -5902,6 +5971,7 @@ mod tests {
                     &tracker,
                     &bridge,
                     &mut chain,
+                    &mut RetentionGuard::default(),
                 ) {
                     failure = Some(error);
                     break;
@@ -6020,6 +6090,7 @@ mod tests {
             &commitment,
             &bridge,
             &mut confirmed,
+            &mut RetentionGuard::default(),
         )
         .unwrap()
         .expect("no-vote sparse child executes");
@@ -6142,6 +6213,7 @@ mod tests {
             &commitment,
             &bridge,
             &mut confirmed,
+            &mut RetentionGuard::default(),
         )
         .unwrap();
         assert!(forks.frozen_hashes_at(seed + 1).is_empty());
@@ -6176,6 +6248,7 @@ mod tests {
                 &commitment,
                 &bridge,
                 &mut confirmed,
+                &mut RetentionGuard::default(),
             )
             .unwrap();
             if !forks.frozen_hashes_at(seed + 1).is_empty() {
@@ -6211,6 +6284,7 @@ mod tests {
                 &commitment,
                 &bridge,
                 &mut confirmed,
+                &mut RetentionGuard::default(),
             )
             .unwrap();
         }
@@ -6269,6 +6343,7 @@ mod tests {
                 &commitment,
                 &bridge,
                 &mut confirmed,
+                &mut RetentionGuard::default(),
             )
             .unwrap();
             assert!(forks.last_visit_peeks <= SPECULATIVE_PEEKS_PER_WAIT);
@@ -6348,6 +6423,7 @@ mod tests {
                 &commitment,
                 &bridge,
                 &mut confirmed,
+                &mut RetentionGuard::default(),
             )
             .unwrap();
             peeks += forks.last_visit_peeks;
@@ -6503,6 +6579,7 @@ mod tests {
                     &commitment,
                     &bridge,
                     &mut confirmed,
+                    &mut RetentionGuard::default(),
                 )
                 .unwrap();
                 assert!(forks.bank_count() <= crate::observer::MAX_OBSERVER_BANKS);
@@ -6586,6 +6663,7 @@ mod tests {
                     &commitment,
                     &bridge,
                     &mut confirmed,
+                    &mut RetentionGuard::default(),
                 )
             };
             let used = driver.store.retained_bytes();
@@ -6839,6 +6917,7 @@ mod tests {
                     &commitment,
                     &bridge,
                     &mut confirmed,
+                    &mut RetentionGuard::default(),
                 )
                 .unwrap();
                 if !forks.frozen_hashes_at(slot).is_empty() {
@@ -6873,6 +6952,7 @@ mod tests {
             &commitment,
             &bridge,
             &mut confirmed,
+            &mut RetentionGuard::default(),
         )
         .unwrap();
         assert_eq!(driver.chain_head(), (2, anchor.hash));
@@ -6946,6 +7026,7 @@ mod tests {
             &commitment,
             &Bridge::new(),
             &mut confirmed,
+            &mut RetentionGuard::default(),
         );
         assert!(matches!(
             result,
@@ -8356,6 +8437,7 @@ mod tests {
             &commitment,
             &bridge,
             &mut confirmed,
+            &mut RetentionGuard::default(),
         )
         .unwrap();
         assert!(
@@ -8401,7 +8483,8 @@ mod tests {
                 &mut tower,
                 &commitment,
                 &bridge,
-                &mut confirmed
+                &mut confirmed,
+                &mut RetentionGuard::default()
             )
             .unwrap()
             .is_none(),
@@ -8424,6 +8507,7 @@ mod tests {
                 &commitment,
                 &bridge,
                 &mut confirmed,
+                &mut RetentionGuard::default(),
             )
             .unwrap();
             assert!(forks.last_visit_peeks <= SPECULATIVE_PEEKS_PER_WAIT);
@@ -8455,6 +8539,7 @@ mod tests {
                 &commitment,
                 &bridge,
                 &mut confirmed,
+                &mut RetentionGuard::default(),
             )
             .unwrap();
             assert!(forks.last_visit_peeks <= SPECULATIVE_PEEKS_PER_WAIT);
@@ -8481,6 +8566,7 @@ mod tests {
             &commitment,
             &bridge,
             &mut confirmed,
+            &mut RetentionGuard::default(),
         )
         .unwrap();
         assert!(forks.exact_parent(&missing_metadata).unwrap().is_none());
