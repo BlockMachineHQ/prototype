@@ -126,8 +126,12 @@ pub const COMMITMENT_RETAINED_ENTRIES: &str = "bm_replay_commitment_retained_ent
 pub const COMMITMENT_INTAKE_ENTRIES: &str = "bm_replay_commitment_intake_entries";
 pub const COMMITMENT_RESERVED_BYTES: &str = "bm_replay_commitment_reserved_bytes";
 pub const RETAINED_BYTES: &str = "bm_replay_retained_bytes";
-/// Per-owner breakdown of [`RETAINED_BYTES`] (diagnostic; labeled by owner).
+/// Diagnostic owner breakdown of [`RETAINED_BYTES`] (labeled by owner).
 pub const RETAINED_BYTES_OWNER: &str = "bm_replay_retained_bytes_owner";
+/// Unrooted span: current workspace slot minus the applied durable root.
+pub const UNROOTED_SPAN_SLOTS: &str = "bm_replay_unrooted_span_slots";
+/// Retained frozen-bank records currently held (ancestors + descendants).
+pub const FROZEN_BANK_COUNT: &str = "bm_replay_frozen_bank_count";
 pub const RETAINED_LIMIT: &str = "bm_replay_retained_limit";
 pub const GOSSIP_RETAINED_ENTRIES: &str = "bm_replay_gossip_retained_entries";
 pub const GOSSIP_CAPACITY_DROPPED: &str = "bm_replay_gossip_capacity_dropped_total";
@@ -515,6 +519,14 @@ pub fn describe() {
     describe_gauge!(
         RETAINED_BYTES_OWNER,
         "Retained-byte reservations by diagnostic owner (anchor_meta, anchor_preimage, pending_write, scratch_write, frozen_view, bank_state, selection, status_bank, registry, commitment, evidence, gossip, other); sums approximately to bm_replay_retained_bytes"
+    );
+    describe_gauge!(
+        UNROOTED_SPAN_SLOTS,
+        "Current workspace slot minus the applied durable root; the retention span tower-cadence application must bound"
+    );
+    describe_gauge!(
+        FROZEN_BANK_COUNT,
+        "Retained frozen-bank records currently held (root path ancestors plus unrooted descendants)"
     );
     describe_gauge!(
         RETAINED_LIMIT,

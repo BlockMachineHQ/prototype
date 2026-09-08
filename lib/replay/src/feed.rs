@@ -1414,6 +1414,15 @@ pub(crate) fn apply_cluster_roots(
         .values()
         .filter_map(|bank| bank.state.clone())
         .collect();
+    tracing::info!(
+        from,
+        target,
+        supermajority,
+        path_len = path.len(),
+        authorization = ?authorization,
+        retained_bytes = writer.driver().store.retained_bytes(),
+        "applying root"
+    );
     writer.apply_authorized_root(&state, &source, &banks, &tracker, authorization)?;
     if let Some(obligation) = obligation {
         obligation.rooted |= path.contains(&obligation.key);
@@ -1773,6 +1782,9 @@ fn note_frozen_and_sync(
 fn emit_confirmed_chain_metrics(chain: &crate::confirmed::ConfirmedChain, driver: &ReplayDriver) {
     gauge!(crate::metrics::RETAINED_BYTES).set(driver.store.retained_bytes() as f64);
     gauge!(crate::metrics::RETAINED_LIMIT).set(driver.store.retained_limit() as f64);
+    gauge!(crate::metrics::UNROOTED_SPAN_SLOTS)
+        .set(driver.current_slot().saturating_sub(driver.applied_root()) as f64);
+    gauge!(crate::metrics::FROZEN_BANK_COUNT).set(chain.frozen.banks.len() as f64);
     // Diagnostic per-owner breakdown of the same budget (admission
     // arithmetic unchanged): identifies the dominant retained-charge holder.
     for owner in crate::overlay::RetainedOwner::ALL {
