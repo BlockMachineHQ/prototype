@@ -448,7 +448,7 @@ fn build_manifest(validators: &[Validator], orphan: &(Pubkey, Delegation)) -> Ma
         },
         fee_rate_governor: FeeRateGovernorSeed {
             target_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
-            target_signatures_per_slot: 20_000,
+            target_signatures_per_slot: 0,
             min_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
             max_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
             burn_percent: 50,
@@ -1830,6 +1830,69 @@ fn run_leg(
         slots,
         entries: recorded_entries,
         restored_generated_epochs,
+    }
+}
+
+#[test]
+fn replay_init_refuses_unsupported_fees_before_initialization_and_resume() {
+    let fixture = build_fixture();
+    for checkpoint in [None, Some(43)] {
+        let dir = tempfile::tempdir().unwrap();
+        build_store_dir(
+            dir.path(),
+            &base_accounts(
+                &fixture.validators,
+                &(fixture.orphan_pubkey, fixture.orphan_stake_account.clone()),
+                &fixture.payer,
+            ),
+            &fixture,
+        );
+        if let Some(slot) = checkpoint {
+            run_leg(dir.path(), &fixture, slot, None, 1);
+        }
+        let store = Arc::new(bm_snapshot::open_store(dir.path()).unwrap().unwrap());
+        let slot = checkpoint.unwrap_or(SNAPSHOT_SLOT);
+        assert_eq!(store.bank_slot(), slot);
+        assert_eq!(store.checkpoint_slot(), checkpoint);
+        let running_before = store.running_state_blob();
+        for (current, target, signatures) in
+            [(5000, 5000, 20_000), (5000, 7000, 0), (7000, 5000, 0)]
+        {
+            let mut manifest = fixture.manifest.clone();
+            manifest.lamports_per_signature = current;
+            manifest.fee_rate_governor.target_lamports_per_signature = target;
+            manifest.fee_rate_governor.target_signatures_per_slot = signatures;
+            // Preserve the old boundary fixture's min=max=5000 negative case.
+            assert_eq!(manifest.fee_rate_governor.min_lamports_per_signature, 5000);
+            assert_eq!(manifest.fee_rate_governor.max_lamports_per_signature, 5000);
+            // The nonexistent extraction also proves fee admission precedes
+            // bootstrap status loading, not merely eventual driver construction.
+            for extract_dir in [dir.path().to_path_buf(), dir.path().join("missing")] {
+                match init_replay(&store, &extract_dir, &manifest, slot, 0, None) {
+                    Err(error) => {
+                        let error = error.to_string();
+                        assert!(error.contains("unsupported manifest fees"), "{error}");
+                        for input in [
+                            format!("lamports_per_signature={current}"),
+                            format!("target_lamports_per_signature={target}"),
+                            format!("target_signatures_per_slot={signatures}"),
+                        ] {
+                            assert!(error.contains(&input), "{error}");
+                        }
+                    }
+                    Ok(init) => {
+                        drop(init.driver);
+                        drop(init.overlay_store);
+                        init.overlay_flush.join().unwrap();
+                        panic!("accepted unsupported fees at checkpoint {checkpoint:?}");
+                    }
+                }
+                assert_eq!(store.bank_slot(), slot);
+                assert_eq!(store.checkpoint_slot(), checkpoint);
+                assert_eq!(store.running_state_blob(), running_before);
+                assert!(!dir.path().join("db/delta/dirty").exists());
+            }
+        }
     }
 }
 

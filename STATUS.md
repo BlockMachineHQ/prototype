@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-09, sysvar/rent/reward correctness slice gate-green locally (781 top-level tests, 403 replay). Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-09, fee/migration-environment and pre-freeze repair slice gate-green locally (792 top-level tests, 412 replay). Historical host observations below are not current host clearance.
 
 ### Runtime imports branch note (2026-09-09)
 
@@ -14,14 +14,14 @@ The operator approved the paired full exports/imports plan:
 [Agave runtime imports](docs/design/agave-runtime-imports.md). bm branch
 `v0.1-agave-runtime-imports` starts at `eb3e388`; Agave branch
 `bm-4.2.1-runtime-exports` starts at `3e516432`. Published export revision is
-`2299355959d9804610ba5c41dd0368660acee4bf`; bm imports timestamp/slot parameters,
+`39bf2ac4a75417d6b72f68a732765ce090c1787c`; bm imports timestamp/slot parameters,
 Tower reward points/redemption, rent adjustment, stake dispatch, native VAT and
 shared consensus/HSF. Six local consensus copies (2,480 lines) are deleted;
 native core and bm use the same runtime implementations without adding core's
 validator-service dependencies. Core-BPF checked inputs/synthesis and snapshot
 archive admission now also use shared native implementations. Shared sysvar
 inheritance/funding and ordered rent transitions are integrated; the latest full
-local gate passed 781 top-level tests (403 replay). The prior consensus slice's
+local gate passed 792 top-level tests (412 replay). The prior consensus slice's
 14 leaf tests moved upstream and nine grouped consumer tests replace their public
 coverage; that slice's native tests passed separately. All 75 Agave patch
 sources move coherently; no package versions change and the production runtime
@@ -65,7 +65,8 @@ performance gates remain open. Evidence:
 [Core-BPF/archive](docs/reports/2026-09-09-runtime-imports-core-bpf-snapshot.md),
 [account-lock/snapshot verification](docs/reports/2026-09-09-account-locks-snapshot-verification.md),
 [gossip admission](docs/reports/2026-09-09-gossip-admission-contract.md),
-[sysvar/rent/rewards](docs/reports/2026-09-09-sysvar-rent-reward-corrections.md).
+[sysvar/rent/rewards](docs/reports/2026-09-09-sysvar-rent-reward-corrections.md),
+[fee/environment and rejection repair](docs/reports/2026-09-09-admission-migration-rejection-repair.md).
 
 **Correctness closures (local):** transaction admission now enforces the pinned
 account-lock limit/uniqueness (block-rejecting, pinned first-error order) after
@@ -91,10 +92,29 @@ present accounts still fail. Production-path tests include retained siblings and
 clean reopen with unpaid stake rewards and no repeated commissions.
 
 These fixes do not establish complete epoch parity: logical sysvar data is still
-branch-cached, dynamic fee-governor support and migration-environment differential
-proof remain open, and Alpenglow stays unsupported. Snapshot reuse verification,
+branch-cached and Alpenglow stays unsupported. Snapshot reuse verification,
 bootstrap cancellation/retry policy and the remaining plan gates are not altered
 by this slice. No live throughput or historical incident resolution is claimed.
+
+**Fee, migration and rejection repair (local):** supported manifest/startup/resume
+fee inputs now require current and target fee 5000 with governor adjustment
+disabled. This is an explicit support restriction, not dynamic-governor support;
+no live snapshot was checked for compatibility. Migration now runs against the
+native epoch-selected environment before current-environment installation, while
+cache merging retains native inherited-current semantics. Independent native Bank
+and bm real-ELF fixtures establish the named ten-case loader-v2 migration matrix,
+not all migration/preparation histories or whole-bank parity.
+
+Never-frozen protocol rejection now retains validated hashless candidate metadata
+and reconciles accepted exact-slot duplicate confirmation with the existing repair
+intent/window generation. Successful matching freeze, not completion or a Merkle
+claim, satisfies repair. Mandatory tombstones are capped/charged and never silently
+evicted; root retirement releases them. Full-cap production rejection fails closed
+after rollback. Local-confirmed sibling precedence and shared-prefix retention
+remain. Native ancestor sampling/service, required dead-slot evidence headroom,
+and full Blockstore/purge recovery are not implemented; the forced-OverCost full
+repair lifecycle still lacks a dedicated fixture. These remaining recovery gates
+must not be inferred closed from direct-confirmation repair progress.
 
 **A1 remains protected.** The latest original worktree
 `prototype-v0.1-fanout/STATUS.md` records A1 resumed on `7525bef` at

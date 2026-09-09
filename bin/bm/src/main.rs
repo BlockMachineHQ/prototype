@@ -1238,6 +1238,10 @@ fn init_replay(
     read_cache_bytes: usize,
     spool_catalog: Option<&bm_shred::EpochStakeCatalog>,
 ) -> Result<ReplayInit, Box<dyn std::error::Error + Send + Sync>> {
+    // Also gate direct ManifestSeed callers and mandatory checkpoint resumes
+    // before any initialization. Public DriverSeed lacks the governor fields
+    // and cannot enforce this admission contract on its own.
+    manifest_seed.validate_supported_fees()?;
     let bootstrap = bm_snapshot::load_bootstrap_status_cache(
         extract_dir,
         manifest_seed.bank_slot,

@@ -1,5 +1,5 @@
 # Original source origin: BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
-# Resolved revision: 2299355959d9804610ba5c41dd0368660acee4bf
+# Resolved revision: 39bf2ac4a75417d6b72f68a732765ce090c1787c
 # Original Tower source blob: e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
 # Current Tower source differs from origin only by removal of an unused import.
 # Original repair reference blob: 63f8ebcd75194b75c5a564e6c6d11786642ff27c core/src/repair/cluster_slot_state_verifier.rs
@@ -35,7 +35,7 @@ e7ce137a5b655465b362736be968be86b3960b2f runtime/src/epoch_stakes.rs
 0b8eb26ebe679721a12d5e835b010328202e3395 runtime/src/sysvar_updates.rs
 bf022374992efb13deca13b9a841bcc0a32a0794 runtime/src/rent_collector.rs
 0c9058192547db315c295a9cdb890adad4241765 runtime/src/bank/builtins/core_bpf_migration/error.rs
-c105261521b3147ab6c5730079da1b20721fe2b9 runtime/src/bank/builtins/core_bpf_migration/mod.rs
+1bc0d0ab057e76c11dc9c81468bd667bbfd47538 runtime/src/bank/builtins/core_bpf_migration/mod.rs
 a926beb8a0445a4083e1cc15a200ae235b0e032e runtime/src/bank/builtins/core_bpf_migration/source_buffer.rs
 678d5ab75ce120d92995c7409b1a19319df8160f runtime/src/bank/builtins/core_bpf_migration/target_bpf_v2.rs
 63211d7f634a08190538413d78659dd590fce576 runtime/src/bank/builtins/core_bpf_migration/target_builtin.rs

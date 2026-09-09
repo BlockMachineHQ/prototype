@@ -23,6 +23,16 @@ pub(crate) mod evidence;
 
 pub(crate) type BankKey = (Slot, Hash);
 
+pub(crate) struct RejectedCandidate {
+    pub metadata: bm_shred::CompletedSlotVersion,
+    pub reason: crate::observer::DeadClass,
+    pub computed_hash: Option<Hash>,
+    _charge: RetainedCharge,
+}
+
+const MAX_REJECTED_CANDIDATES: usize = crate::observer::MAX_OBSERVER_BANKS;
+const REJECTED_CANDIDATE_BYTES: u64 = 1024;
+
 pub(crate) struct FrozenBank {
     pub parent: BankKey,
     pub parent_id: Option<crate::status_cache::StatusBankId>,
@@ -51,6 +61,8 @@ pub(crate) struct FrozenBanks {
     /// Window tags retired by actual duplicate dumps; never re-admit them while
     /// the root stalls, even if the window still owns shared-head payload bytes.
     pub rejected_versions: BTreeMap<(Slot, Hash), BankKey>,
+    /// Mandatory protocol tombstones, independent of the evictable observer ledger.
+    pub rejected_candidates: BTreeMap<(Slot, Hash), RejectedCandidate>,
     pub rejected_blocks: BTreeSet<crate::status_cache::StatusBankId>,
     /// Exact bank-hash repair intents; never substitute these for protocol block IDs.
     pub duplicate_repairs: BTreeMap<Slot, Hash>,
@@ -70,6 +82,7 @@ impl Default for FrozenBanks {
             gossip_capacity_dropped: 0,
             evidence: Default::default(),
             rejected_versions: BTreeMap::new(),
+            rejected_candidates: BTreeMap::new(),
             rejected_blocks: BTreeSet::new(),
             duplicate_repairs: BTreeMap::new(),
             bank_limit: crate::observer::MAX_OBSERVER_BANKS,
@@ -91,6 +104,55 @@ pub(crate) struct FrozenCapacity {
 }
 
 impl FrozenBanks {
+    pub fn reject_candidate(
+        &mut self,
+        metadata: bm_shred::CompletedSlotVersion,
+        reason: crate::observer::DeadClass,
+        computed_hash: Option<Hash>,
+        store: &OverlayStore,
+    ) -> Result<(), evidence::EvidenceError> {
+        assert!(matches!(
+            reason,
+            crate::observer::DeadClass::ExecutionFailed | crate::observer::DeadClass::OverCost
+        ));
+        let key = (metadata.slot, metadata.version_tag);
+        if let Some(prior) = self.rejected_candidates.get(&key) {
+            if prior.metadata != metadata
+                || prior.reason != reason
+                || prior.computed_hash != computed_hash
+            {
+                return Err(evidence::EvidenceError::Invalid(
+                    "protocol rejection identity changed",
+                ));
+            }
+            return Ok(());
+        }
+        if self.root.is_some_and(|root| metadata.slot <= root.0) {
+            return Ok(());
+        }
+        if self.rejected_candidates.len() >= MAX_REJECTED_CANDIDATES {
+            return Err(evidence::EvidenceError::Invalid(
+                "mandatory protocol rejection capacity exhausted",
+            ));
+        }
+        // Failure here is terminal, never optional admission/eviction. The lease
+        // covers metadata, tree overhead and this slot's repair-intent ownership.
+        let charge = store.reserve_retained_as(
+            crate::overlay::RetainedOwner::Registry,
+            REJECTED_CANDIDATE_BYTES,
+        )?;
+        self.rejected_candidates.insert(
+            key,
+            RejectedCandidate {
+                metadata,
+                reason,
+                computed_hash,
+                _charge: charge,
+            },
+        );
+        Ok(())
+    }
+
     pub fn capacity_error(&self, store: &OverlayStore, reason: &'static str) -> FrozenCapacity {
         FrozenCapacity {
             reason,
@@ -422,6 +484,8 @@ impl FrozenBanks {
         self.canonical.retain(|_, key| self.banks.contains_key(key));
         self.gossip.retain(|(slot, _, _), _| *slot >= root.0);
         self.rejected_versions.retain(|(slot, _), _| *slot > root.0);
+        self.rejected_candidates
+            .retain(|(slot, _), _| *slot > root.0);
         self.rejected_blocks.retain(|id| id.slot > root.0);
         self.duplicate_repairs.retain(|slot, _| *slot > root.0);
         self.root = Some(root);

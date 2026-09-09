@@ -76,6 +76,29 @@ pub struct LiveStakesSeed {
 pub struct AccountsLtHashSeed(pub [u16; LT_HASH_ELEMENTS]);
 
 impl ManifestSeed {
+    /// Admit only the static fee regime implemented by bm. At Agave 2299355,
+    /// Bank derives each child's governor with solana-fee-calculator 3.2.2
+    /// `new_derived`: even disabled adjustment adopts the target fee. Serialized
+    /// min/max are overwritten; burn_percent does not affect this derivation.
+    /// Ordinary transaction fees use FeeStructure, while blockhash registration
+    /// and nonce fees use the governor. This is not dynamic-governor support.
+    pub fn validate_supported_fees(&self) -> Result<()> {
+        let governor = &self.fee_rate_governor;
+        anyhow::ensure!(
+            self.lamports_per_signature == 5000
+                && governor.target_signatures_per_slot == 0
+                && governor.target_lamports_per_signature == 5000,
+            "unsupported manifest fees: lamports_per_signature={}, \
+             target_signatures_per_slot={}, target_lamports_per_signature={}; \
+             bm requires current=5000, target_signatures_per_slot=0, target=5000 \
+             (static blockhash/nonce fees; dynamic governor unsupported)",
+            self.lamports_per_signature,
+            governor.target_signatures_per_slot,
+            governor.target_lamports_per_signature,
+        );
+        Ok(())
+    }
+
     /// The snapshot-archive identity hash of this bank: the checksum of its
     /// accounts lt-hash. Pinned verbatim from agave `Bank::get_snapshot_hash`
     /// (`SnapshotHash::new(self.accounts_lt_hash.lock().unwrap().0.checksum())`,
@@ -219,24 +242,6 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
             .all(|pair| pair[0].0 < pair[1].0),
         "manifest hard-fork registrations must be strictly slot-sorted"
     );
-    // bm hardcodes 5000 lamports/signature where agave reads the fee-rate
-    // governor (RecentBlockhashes registration, fee math). Refuse a manifest
-    // whose actual fee differs; a governor that could move the fee mid-run
-    // (target_signatures_per_slot != 0 enables new_derived adjustment) is
-    // only warned — actual movement surfaces as an oracle bank-hash mismatch.
-    anyhow::ensure!(
-        lamports_per_signature == 5000,
-        "manifest lamports_per_signature is {lamports_per_signature}, bm hardcodes 5000 \
-         (RecentBlockhashes registration + fee math would diverge)"
-    );
-    if bank.fee_rate_governor.target_signatures_per_slot != 0 {
-        tracing::warn!(
-            target_signatures_per_slot = bank.fee_rate_governor.target_signatures_per_slot,
-            "fee-rate governor is dynamic-in-principle; bm assumes a static 5000 \
-             lamports/signature (a mid-run fee move would halt as a bank-hash mismatch)"
-        );
-    }
-
     let mut epoch_vote_stakes = HashMap::new();
     let mut epoch_authorized_voters = HashMap::new();
     for (epoch, versioned) in versioned_epoch_stakes {
@@ -267,7 +272,7 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         stake_history: bank.stakes.stake_history.into(),
     };
 
-    Ok(ManifestSeed {
+    let seed = ManifestSeed {
         manifest_slot,
         bank_slot: bank.slot,
         bank_hash: bank.hash,
@@ -301,7 +306,9 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         epoch_vote_stakes,
         epoch_authorized_voters,
         live_stakes,
-    })
+    };
+    seed.validate_supported_fees()?;
+    Ok(seed)
 }
 
 /// Agave's snapshot `VoteAccounts` deserializer DROPS entries whose account
@@ -744,6 +751,24 @@ pub(crate) fn manifest_bytes_with_image(
     accounts_lt_hash: &[u16; LT_HASH_ELEMENTS],
     capitalization: u64,
 ) -> Vec<u8> {
+    manifest_bytes_with_fees(
+        slot,
+        block_id,
+        accounts_lt_hash,
+        capitalization,
+        (5000, 5000, 0, 0, 0, 50),
+    )
+}
+
+#[cfg(test)]
+fn manifest_bytes_with_fees(
+    slot: Slot,
+    block_id: Option<Hash>,
+    accounts_lt_hash: &[u16; LT_HASH_ELEMENTS],
+    capitalization: u64,
+    fees: (u64, u64, u64, u64, u64, u8),
+) -> Vec<u8> {
+    let (current, target, signatures, min, max, burn) = fees;
     let mut bytes = Vec::new();
     macro_rules! fields {
         ($value:expr) => {
@@ -789,7 +814,7 @@ pub(crate) fn manifest_bytes_with_image(
         0u64
     ));
     // FeeRateGovernor, collected rent, RentCollector, EpochSchedule, Inflation.
-    fields!((5000u64, 0u64, 0u64, 0u64, 50u8));
+    fields!((target, signatures, min, max, burn));
     let schedule = (432000u64, 432000u64, false, 0u64, 0u64);
     fields!((0u64, 0u64, schedule, 1f64, 3480u64, 2f64, 50u8));
     fields!(schedule);
@@ -803,7 +828,7 @@ pub(crate) fn manifest_bytes_with_image(
     fields!((0u64, 0u64, slot, [0u8; 32], [0u8; 32]));
     fields!((0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64));
     // ExtraFields: fee, two absent obsolete options, epoch stakes, lt-hash, ID.
-    fields!((5000u64, None::<u64>, None::<Hash>, 0u64));
+    fields!((current, None::<u64>, None::<Hash>, 0u64));
     bytes.push(1);
     for element in accounts_lt_hash {
         bytes.extend_from_slice(&element.to_le_bytes());
@@ -815,6 +840,44 @@ pub(crate) fn manifest_bytes_with_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_supported_fee_matrix() {
+        for (current, target, signatures, accepted) in [
+            (5000, 5000, 0, true),
+            (5000, 5000, 20_000, false),
+            (5000, 7000, 0, false),
+            (7000, 5000, 0, false),
+        ] {
+            // SDK 3.2.2 new_derived source goldens at parent signature_count=0:
+            // (current,target,signatures) -> child current:
+            // (5000,5000,0)->5000; (5000,5000,20000)->4750;
+            // (5000,7000,0)->7000; (7000,5000,0)->5000.
+            // Dynamic min/max=5000 does not pin the fee: SDK overwrites both.
+            for (min, max, burn) in [(5000, 5000, 50), (1, 99_999, 0), (0, 0, 100)] {
+                let bytes = manifest_bytes_with_fees(
+                    10,
+                    Some(Hash::new_from_array([9; 32])),
+                    &[0; LT_HASH_ELEMENTS],
+                    1,
+                    (current, target, signatures, min, max, burn),
+                );
+                let result = parse_manifest_bytes(10, &bytes);
+                if accepted {
+                    result.unwrap().validate_supported_fees().unwrap();
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    for input in [
+                        format!("lamports_per_signature={current}"),
+                        format!("target_signatures_per_slot={signatures}"),
+                        format!("target_lamports_per_signature={target}"),
+                    ] {
+                        assert!(error.contains(&input), "{error}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn snapshot_hash_is_the_lt_hash_checksum() {

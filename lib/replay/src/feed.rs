@@ -1885,12 +1885,14 @@ fn publish_repair_selection(
             by_slot.entry(key.0).or_default().push(key);
         }
     }
+    for &(slot, _) in frozen.rejected_candidates.keys() {
+        if slot > window.root() {
+            by_slot.entry(slot).or_default();
+        }
+    }
     for (slot, mut keys) in by_slot {
         // An earlier height can dump this height's losing descendants.
         keys.retain(|key| frozen.banks.contains_key(key));
-        if keys.is_empty() {
-            continue;
-        }
         // cluster_slot_state_verifier.rs:758-787 gives an already locally
         // duplicate-confirmed version precedence over new gossip evidence.
         let mut local = keys
@@ -1961,6 +1963,13 @@ fn publish_repair_selection(
                 frozen.evidence.duplicate_confirmed(winner_id)?;
             }
             frozen.duplicate_repairs.remove(&slot);
+        } else if frozen
+            .rejected_candidates
+            .range((slot, Hash::default())..)
+            .next()
+            .is_some_and(|(key, _)| key.0 == slot)
+        {
+            frozen.duplicate_repairs.insert(slot, winner.1);
         }
         for (loser, subtree) in plans {
             let losing_id = frozen
@@ -2019,7 +2028,11 @@ fn publish_repair_selection(
             selection.invalid_versions.insert((key.0, version));
         }
     }
-    for &(slot, tag) in frozen.rejected_versions.keys() {
+    for &(slot, tag) in frozen
+        .rejected_versions
+        .keys()
+        .chain(frozen.rejected_candidates.keys())
+    {
         if let Some(version) = window.repair_version(slot, tag) {
             selection.invalid_versions.insert((slot, version));
         }
@@ -2145,7 +2158,10 @@ fn select_speculative_work(
             window.completed_versions(slot)
         })
     {
-        if forks.known_candidate(slot, tag) || frozen.rejected_versions.contains_key(&(slot, tag)) {
+        if forks.known_candidate(slot, tag)
+            || frozen.rejected_versions.contains_key(&(slot, tag))
+            || frozen.rejected_candidates.contains_key(&(slot, tag))
+        {
             continue;
         }
         *peeks += 1;
@@ -2164,7 +2180,9 @@ fn select_speculative_work(
         let Some((slot, tag, cached)) = forks.next_pending(&mut selection_steps) else {
             break;
         };
-        if frozen.rejected_versions.contains_key(&(slot, tag)) {
+        if frozen.rejected_versions.contains_key(&(slot, tag))
+            || frozen.rejected_candidates.contains_key(&(slot, tag))
+        {
             continue;
         }
         let mut payload = None;
@@ -2422,6 +2440,13 @@ pub(crate) fn run_speculative_step(
             // a speculative candidate dies with evidence instead of
             // freezing (the canonical chain above stays evidence-mode).
             if executed.overcost {
+                confirmed_chain.frozen.reject_candidate(
+                    metadata,
+                    crate::observer::DeadClass::OverCost,
+                    Some(outcome.computed_hash),
+                    &driver.store,
+                )?;
+                window.take_slot_version(slot, root)?;
                 counter!(REPLAY_COST_ACTUAL_REJECTED).increment(1);
                 let id = crate::frozen_banks::evidence::BankIdentity {
                     slot,
@@ -2576,6 +2601,13 @@ pub(crate) fn run_speculative_step(
             | ReplayFeedError::Transaction(_)
             | ReplayFeedError::Locks(_)),
         ) => {
+            confirmed_chain.frozen.reject_candidate(
+                metadata,
+                crate::observer::DeadClass::ExecutionFailed,
+                None,
+                &driver.store,
+            )?;
+            window.take_slot_version(slot, root)?;
             observer_forks.mark_dead(slot, root, crate::observer::DeadClass::ExecutionFailed);
             counter!(SPECULATIVE_FAILED).increment(1);
             tracing::warn!(slot, %root, %error, "speculative sibling bank died: replay error");
@@ -2598,6 +2630,14 @@ pub(crate) fn run_speculative_step(
         // scoped driver has restored canonical state before returning/rethrowing.
         Err(error) => return Err(error),
     }
+    publish_repair_selection(
+        window,
+        &mut confirmed_chain.frozen,
+        shadow,
+        commitment,
+        driver,
+        observer_forks,
+    )?;
     Ok(None)
 }
 
@@ -5021,6 +5061,8 @@ mod tests {
         }
     }
 
+    include!("feed_repair_rejection_tests.rs");
+
     #[test]
     fn duplicate_two_heights_in_one_gossip_pass_skip_already_dumped_descendants() {
         let mut f = AdversarialReplay::new();
@@ -7283,6 +7325,8 @@ mod tests {
             Err(ReplayFeedError::Overlay(OverlayError::FlushFailed(_)))
         ));
         assert_eq!(forks.evictions(), 0);
+        assert!(confirmed.frozen.rejected_candidates.is_empty());
+        assert!(confirmed.frozen.duplicate_repairs.is_empty());
         drop(exhaustion);
         drop(driver);
         assert!(matches!(worker.join(), Err(OverlayError::FlushFailed(_))));

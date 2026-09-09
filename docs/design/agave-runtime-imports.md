@@ -170,6 +170,9 @@ The [Core-BPF/archive report](../reports/2026-09-09-runtime-imports-core-bpf-sna
 records shared checked inputs/admission and the explicit bounded-consumer restrictions.
 The [sysvar/rent/reward report](../reports/2026-09-09-sysvar-rent-reward-corrections.md)
 records current-account/capitalization corrections and shared ordered rent updates.
+The [fee/environment and rejection-repair report](../reports/2026-09-09-admission-migration-rejection-repair.md)
+records supported fee admission, native Bank migration comparison and bounded
+never-frozen rejection repair, separately from unsupported ancestor recovery.
 `STATUS.md` owns current progress and remaining blockers. No complete Phase 1,
 independent parity, live throughput or 48-hour pass is implied by this slice.
 

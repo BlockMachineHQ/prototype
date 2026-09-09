@@ -3010,17 +3010,9 @@ impl ReplayDriver {
         let svm_feature_set = feature_set.runtime_features();
         let sanitize = derive_sanitize(&feature_set);
 
-        // Rebuild the processor's runtime environment + builtins for the new
-        // feature set (a feature activating at the boundary can change syscall
-        // registration / builtin gating). The write lock is safe here: the feed
-        // calls this between slots, with no group executing.
-        let (environment, compute_budget) = build_runtime(&svm_feature_set);
-        {
-            let mut proc = self.processor.write().unwrap();
-            proc.set_program_runtime_environment(environment);
-            proc.set_execution_cost(compute_budget.to_cost());
-            register_builtins(&proc, &feature_set);
-        }
+        // Keep the inherited current environment and epoch prediction until
+        // prepare_slot has run migrations. Native process_new_epoch installs
+        // the post-activation environment only after begin_partitioned_rewards.
 
         // Update replay-side BANK epoch stakes, reseed the WS1 vote-timestamp map
         // for that vote set, and extend the fee-recipient leader map. The SVM
@@ -3528,6 +3520,10 @@ impl ReplayDriver {
                     "advance_epoch must install boundary vote accounts before prepare_slot",
                 ),
             )?;
+            let (environment, compute_budget) = build_runtime(&ec.svm_feature_set);
+            let mut proc = self.processor.write().unwrap();
+            proc.set_program_runtime_environment(environment);
+            proc.set_execution_cost(compute_budget.to_cost());
         }
         self.distribute_partitioned_epoch_rewards(slot)?;
 
@@ -3656,9 +3652,9 @@ impl ReplayDriver {
         // then the stateless-builtin migrations; precompiles are assert-empty
         // in 4.1.2 (guard-tested in `features`).
         //
-        // Enables (bank.rs:5699-5712): the PROCESSOR half is `advance_epoch`'s
-        // `register_builtins` rebuild from the post-activation feature set;
-        // here the hash-bearing ACCOUNT half — agave `add_builtin_account`
+        // Enables: install each processor entry alongside its hash-bearing
+        // ACCOUNT half, before that builtin's migration, as in native
+        // `apply_new_builtin_program_feature_transitions` / `add_builtin_account`
         // (bank.rs:5996-6036). A genuine native-loader-owned account is kept
         // as-is; a squatter is burned + purged (bank.rs:2844-2853) and the
         // bogus executable native account (data = name, inherited-lamports
@@ -3717,6 +3713,17 @@ impl ReplayDriver {
                     );
                     self.apply_writes(slot, vec![(builtin.program_id, account)], None)?;
                 }
+                self.processor.read().unwrap().add_builtin(
+                    builtin.program_id,
+                    ProgramCacheEntry::new_builtin(
+                        self.epoch_ctx()
+                            .feature_set
+                            .activated_slot(&feature_id)
+                            .unwrap_or(0),
+                        builtin.name.len(),
+                        builtin.register_fn,
+                    ),
+                );
             }
             if let Some(config) = &builtin.core_bpf_migration_config
                 && pending.contains(&config.feature_id)
@@ -4035,7 +4042,7 @@ impl ReplayDriver {
 
     /// Verbatim `Bank::directly_invoke_loader_v3_deploy`
     /// (core_bpf_migration/mod.rs:132-226): validate the ELF against the
-    /// current runtime environment through the REAL loader-v3 deploy path and
+    /// epoch-selected runtime environment through the REAL loader-v3 deploy path and
     /// merge the produced entry into the global program cache — a migrated
     /// program missing from the cache would diverge every subsequent slot.
     fn directly_invoke_loader_v3_deploy(
@@ -4051,12 +4058,11 @@ impl ReplayDriver {
         // (mod.rs:140-145).
         let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new(slot);
         let proc = self.processor.read().unwrap();
-        // agave: `program_runtime_environment_for_epoch(epoch)` — with no
-        // staged upcoming-epoch environment it falls back to the CURRENT
-        // environment (transaction_processor.rs:379-385), which bm rebuilt for
-        // the post-activation epoch in `advance_epoch`.
+        // Native selects a matching prediction, otherwise inherited CURRENT.
+        // prepare_slot deliberately has not installed the new current yet;
+        // the merge below also needs that inherited current, not the selection.
         let program_runtime_environment =
-            ProgramRuntimeEnvironment::clone(&proc.program_runtime_environment);
+            proc.program_runtime_environment_for_epoch(self.epoch_schedule.get_epoch(slot));
         {
             // agave: `self.compute_budget().unwrap_or(new_with_defaults(false))`
             // (mod.rs:151-155) — the runtime-config override is None on a
@@ -7854,6 +7860,7 @@ mod vote_funnel_diagnostic_tests {
 #[cfg(test)]
 mod tests {
     include!("reward_integration_tests.rs");
+    include!("migration_env.rs");
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::{SystemTime, UNIX_EPOCH};

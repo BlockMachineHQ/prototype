@@ -1,5 +1,29 @@
 # bm — changelog
 
+## 2026-09-09 (fee admission, migration environment and pre-freeze repair)
+
+- Refuse unsupported dynamic and non-5000-target fee governors at manifest parse
+  and before replay initialization, including resume. Preserve native irrelevant
+  min/max/burn inputs; no governor state or checkpoint format was added.
+- Correct migration environment ordering: inherited current/matching upcoming
+  selection during feature migration, post-activation current installation after
+  epoch reward initialization, and inherited-current cache merge. Published Agave
+  `39bf2ac4a75417d6b72f68a732765ce090c1787c` adds an independent native Bank
+  migration fixture only; native production code is unchanged. Both sides test
+  the same real ELF and ten environment cases with account/capitalization/cache
+  assertions. Existing bm sibling/rollback controls remain.
+- Add bounded, charged authoritative pre-freeze rejection metadata. Accepted
+  exact-hash confirmation now activates existing duplicate replacement discovery
+  for never-frozen failures. Preserve hashless identity, failed-status rollback,
+  generation fencing, matching-freeze completion, local winner precedence and
+  root-retired tombstones. No ancestor service or new store recovery mode.
+- Full local gate passed on first invocation: 792 top-level tests, including 412
+  replay. No snapshot-test retry. Native migration suite passed 50 tests; reviews
+  found no introduced defects. Pins move coherently; no package versions or
+  dependency lists change. No hosts were touched. Operational compatibility and
+  broader recovery/performance acceptance remain open.
+  [Evidence and limitations](docs/reports/2026-09-09-admission-migration-rejection-repair.md).
+
 ## 2026-09-09 (sysvar, ordered rent and reward close-out corrections)
 
 - Published Agave `2299355959d9804610ba5c41dd0368660acee4bf`: shared sysvar
