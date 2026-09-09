@@ -6576,6 +6576,9 @@ impl ReplayDriver {
         result
     }
 
+    // bm optional residency policy, not a protocol constant or visibility rule.
+    const PROGRAM_CACHE_IDLE_SLOTS: Slot = 8;
+
     fn retain_program_cache(
         &self,
         parent: &FrozenBank,
@@ -6598,6 +6601,54 @@ impl ReplayDriver {
         if candidates.is_empty() || candidates.len() > MAX_LOADED_ENTRY_COUNT {
             return Ok(None);
         }
+        // Reuse the native tuple's slot field for a captured score, rather than
+        // allocating another candidate array. Charge its full backing capacity.
+        let selection_charge = match self.reserve_program_cache_bytes(
+            crate::overlay::RetainedOwner::ProgramCacheMetadata,
+            (candidates.capacity() * std::mem::size_of_val(&candidates[0])) as u64,
+        ) {
+            Ok(charge) => charge,
+            Err(OverlayError::RetentionExceeded { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        candidates.retain_mut(|(key, score, candidate)| {
+            // This accessor is public and UNGATED in pin 39bf2ac despite its
+            // name. Inspect the latest entry, not just the loaded exporter:
+            // a newer close/unloaded/failed-verification entry must not expose
+            // an older compiled version. Incompatible environments cold-load.
+            let Some(entry) = cache.get_slot_versions_for_tests(key).last() else {
+                return false;
+            };
+            let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(_) =
+                &entry.program
+            else {
+                return false;
+            };
+            if entry.program.get_environment() != Some(&processor.program_runtime_environment)
+                || entry.deployment_slot > bank.slot
+                // Shared sibling/future stats are policy hints only. Propagation
+                // never updates access: genuine idle code expires after 8 slots.
+                || (bank.slot.saturating_sub(entry.latest_access_slot.load(Ordering::Relaxed))
+                    > Self::PROGRAM_CACHE_IDLE_SLOTS
+                    && entry.deployment_slot != bank.slot)
+                || (entry.deployment_slot > cache.latest_root_slot
+                    && !matches!(
+                        graph.relation(entry.deployment_slot, bank.slot),
+                        BlockRelation::Equal | BlockRelation::Ancestor
+                    ))
+            {
+                return false;
+            }
+            *candidate = entry.clone();
+            *score = entry.retention_score();
+            true
+        });
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        candidates.sort_unstable_by(|(key_a, score_a, _), (key_b, score_b, _)| {
+            score_b.cmp(score_a).then_with(|| key_a.cmp(key_b))
+        });
         let metadata_bytes = (std::mem::size_of::<FrozenProgramCache>()
             + 2 * std::mem::size_of::<usize>()
             + candidates.len() * std::mem::size_of::<(Pubkey, Arc<RetainedCompiledProgram>)>())
@@ -6611,43 +6662,20 @@ impl ReplayDriver {
             Err(error) => return Err(error),
         };
         let mut entries = Vec::with_capacity(candidates.len());
-        for (key, _, _) in candidates {
-            // This accessor is public and UNGATED in pin 3e51643 despite its
-            // name. Inspect the latest entry, not just the loaded exporter:
-            // a newer close/unloaded/failed-verification entry must not expose
-            // an older compiled version. Incompatible environments cold-load.
-            let Some(entry) = cache.get_slot_versions_for_tests(&key).last() else {
-                continue;
-            };
+        for (key, _, entry) in candidates {
             let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(
                 executable,
             ) = &entry.program
             else {
-                continue;
+                unreachable!("filtered loaded candidate")
             };
-            if entry.program.get_environment() != Some(&processor.program_runtime_environment)
-                || entry.deployment_slot > bank.slot
-                // Reuse policy, not protocol visibility: keep fresh deployments
-                // and entries accessed at/after this slot (shared stats may
-                // include a sibling). Otherwise stop carrying unused code; old
-                // pins keep its charged payload only until their retirement.
-                || (entry.latest_access_slot.load(Ordering::Relaxed) < bank.slot
-                    && entry.deployment_slot != bank.slot)
-                || (entry.deployment_slot > cache.latest_root_slot
-                    && !matches!(
-                        graph.relation(entry.deployment_slot, bank.slot),
-                        BlockRelation::Equal | BlockRelation::Ancestor
-                    ))
-            {
-                continue;
-            }
             let inherited = parent.state.program_cache.as_ref().and_then(|cache| {
                 cache
                     .entries
                     .binary_search_by_key(&key, |(key, _)| *key)
                     .ok()
                     .map(|index| &cache.entries[index].1)
-                    .filter(|program| SvmArc::ptr_eq(&program.entry, entry))
+                    .filter(|program| SvmArc::ptr_eq(&program.entry, &entry))
             });
             let retained = if let Some(inherited) = inherited {
                 inherited.clone()
@@ -6678,6 +6706,8 @@ impl ReplayDriver {
         if entries.is_empty() {
             return Ok(None);
         }
+        drop(selection_charge);
+        entries.sort_unstable_by_key(|(key, _)| *key);
         Ok(Some(Arc::new(FrozenProgramCache {
             bank,
             bank_hash: hash,
@@ -7861,6 +7891,7 @@ mod vote_funnel_diagnostic_tests {
 mod tests {
     include!("reward_integration_tests.rs");
     include!("migration_env.rs");
+    include!("program_cache_retention_tests.rs");
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -9248,10 +9279,34 @@ mod tests {
         assert_eq!(reused.hash, control.outcome.0);
         drop(control);
         let idle = execute(&reused, metadata(&reused, 5), vec![]);
-        assert!(
-            idle.bank.as_ref().unwrap().state.program_cache.is_none(),
-            "unused inherited code must stop propagating through frozen seeds"
-        );
+        assert!(Arc::ptr_eq(
+            &original,
+            &compiled(idle.bank.as_ref().unwrap(), program)
+        ));
+        let mut idle_bank = idle.bank.as_ref().unwrap().frozen_bank();
+        for slot in 6..=4 + ReplayDriver::PROGRAM_CACHE_IDLE_SLOTS {
+            let next = execute(&idle_bank, metadata(&idle_bank, slot), vec![]);
+            idle_bank = next.bank.unwrap().frozen_bank();
+            assert!(Arc::ptr_eq(&original, &compiled(&idle_bank, program)));
+            assert_eq!(original.entry.latest_access_slot.load(Ordering::Relaxed), 4);
+        }
+        let expired = execute(&idle_bank, metadata(&idle_bank, 13), vec![])
+            .bank
+            .unwrap();
+        assert!(expired.state.program_cache.is_none());
+        let late_metadata = metadata(&expired, 14);
+        let late = execute(&expired, late_metadata, vec![invoke()]);
+        let late_cold = execute(&cold(&expired), late_metadata, vec![invoke()]);
+        assert!(late.outcome.1 > 0);
+        assert_eq!(late.outcome.0, late_cold.outcome.0);
+        assert!(!SvmArc::ptr_eq(
+            &original.entry,
+            &compiled(late.bank.as_ref().unwrap(), program).entry
+        ));
+        drop(late_cold);
+        drop(late);
+        drop(expired);
+        drop(idle_bank);
         drop(idle);
 
         let mut siblings = Vec::new();

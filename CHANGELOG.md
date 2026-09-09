@@ -1,5 +1,26 @@
 # bm — changelog
 
+## 2026-09-09 (bounded useful-idle compiled retention)
+
+- Replace used-this-bank-only propagation with an eight-slot optional idle grace;
+  propagation does not refresh access. Capture native retention_score once per
+  eligible entry, admit by score with deterministic pubkey ties, then restore
+  pubkey ordering. Preserve exact-parent private indices and latest-version,
+  environment/deployment/ancestry barriers. No unsafe reload or interner added.
+- Charge the existing temporary candidate-vector capacity and filtered frozen
+  metadata separately; quotas, global headroom and optional cold fallback are
+  unchanged. Tests cover score ordering, real pin/refund lifetimes, expiry and
+  latest closed/unloaded/failed-verification barriers, including future stats.
+- Same-input 48-bank fixtures reduce loads 24 -> 1 (alternating) and 48 -> 3
+  (rotating), with matching hashes/accounts and shared payload/charge identity.
+  The original quota/runway fixture reaches durable root 10 without cap changes.
+  ARM64 timing medians do not improve; this is reload avoidance, not a measured
+  throughput or JIT gain. Before-source archival limitations are explicit.
+- Full local gate passed 795 top-level tests (415 replay), including a final
+  rerun after adding direct failed-verification barrier coverage. Review found
+  no introduced correctness defect. Pins/dependencies/checkpoints/hosts unchanged.
+  [Benchmark and evidence](docs/reports/2026-09-09-useful-idle-cache-retention.md).
+
 ## 2026-09-09 (fee admission, migration environment and pre-freeze repair)
 
 - Refuse unsupported dynamic and non-5000-target fee governors at manifest parse

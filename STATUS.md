@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-09, fee/migration-environment and pre-freeze repair slice gate-green locally (792 top-level tests, 412 replay). Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-09, useful-idle compiled retention gate-green locally (795 top-level tests, 415 replay); reload avoidance proved, throughput acceptance remains open. Historical host observations below are not current host clearance.
 
 ### Runtime imports branch note (2026-09-09)
 
@@ -21,7 +21,7 @@ native core and bm use the same runtime implementations without adding core's
 validator-service dependencies. Core-BPF checked inputs/synthesis and snapshot
 archive admission now also use shared native implementations. Shared sysvar
 inheritance/funding and ordered rent transitions are integrated; the latest full
-local gate passed 792 top-level tests (412 replay). The prior consensus slice's
+local gate passed 795 top-level tests (415 replay). The prior consensus slice's
 14 leaf tests moved upstream and nine grouped consumer tests replace their public
 coverage; that slice's native tests passed separately. All 75 Agave patch
 sources move coherently; no package versions change and the production runtime
@@ -66,7 +66,8 @@ performance gates remain open. Evidence:
 [account-lock/snapshot verification](docs/reports/2026-09-09-account-locks-snapshot-verification.md),
 [gossip admission](docs/reports/2026-09-09-gossip-admission-contract.md),
 [sysvar/rent/rewards](docs/reports/2026-09-09-sysvar-rent-reward-corrections.md),
-[fee/environment and rejection repair](docs/reports/2026-09-09-admission-migration-rejection-repair.md).
+[fee/environment and rejection repair](docs/reports/2026-09-09-admission-migration-rejection-repair.md),
+[useful-idle cache retention](docs/reports/2026-09-09-useful-idle-cache-retention.md).
 
 **Correctness closures (local):** transaction admission now enforces the pinned
 account-lock limit/uniqueness (block-rejecting, pinned first-error order) after
@@ -123,6 +124,25 @@ documentation is operator-owned and has not been copied into this branch. The
 04:31Z idle observations below are historical and do not authorize host work.
 This local branch session performs no host work, stop, pull, build, restart or
 store operation; leave the running A1 leg and original worktree untouched.
+
+**Compiled retention, first performance slice (local):** eligible exact-parent
+code propagates across up to eight idle slots, without refreshing access on
+propagation. Native retention scores rank optional admission; output indices
+remain private and pubkey-sorted. Latest-version close/unloaded/verification,
+environment, deployment and ancestry fences are unchanged. Payload/metadata
+quotas and global publication runway remain unchanged; temporary selection
+metadata is now charged.
+
+Fixed 48-bank workloads reduce alternating-use loads from 24 to 1 and rotating
+A/B/C loads from 48 to 3, with identical cold-control account state and bank
+hashes. The existing 40-bank quota fixture still reaches durable root 10 at its
+unchanged scaled cap. ARM64 no-op timing medians show no speedup, and no x86 JIT
+or sustained at-tip gain is claimed. Original before-source was not separately
+archived; the report states that benchmark provenance limit. Code absent from
+the immediate parent is still cold-loaded, pinned payloads are not reclaimable
+merely by deselection, and longer one-off retention can worsen quota pressure.
+Source-correct wider payload discovery/residency and measured live performance
+remain open, ahead of any at-tip acceptance claim.
 
 Current target: publish immutable tested export/import SHA pairs, replace local
 protocol copies with shared production Agave functions, then address correctness

@@ -173,6 +173,9 @@ records current-account/capitalization corrections and shared ordered rent updat
 The [fee/environment and rejection-repair report](../reports/2026-09-09-admission-migration-rejection-repair.md)
 records supported fee admission, native Bank migration comparison and bounded
 never-frozen rejection repair, separately from unsupported ancestor recovery.
+The [useful-idle cache report](../reports/2026-09-09-useful-idle-cache-retention.md)
+records the first bounded retention/admission improvement and its explicit lack
+of demonstrated throughput gain; wider payload discovery remains a separate step.
 `STATUS.md` owns current progress and remaining blockers. No complete Phase 1,
 independent parity, live throughput or 48-hour pass is implied by this slice.
 
