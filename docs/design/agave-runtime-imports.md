@@ -168,6 +168,8 @@ The [consensus report](../reports/2026-09-09-runtime-imports-consensus.md) recor
 runtime ownership of HSF/leaves with core adapters, avoiding a new core dependency.
 The [Core-BPF/archive report](../reports/2026-09-09-runtime-imports-core-bpf-snapshot.md)
 records shared checked inputs/admission and the explicit bounded-consumer restrictions.
+The [sysvar/rent/reward report](../reports/2026-09-09-sysvar-rent-reward-corrections.md)
+records current-account/capitalization corrections and shared ordered rent updates.
 `STATUS.md` owns current progress and remaining blockers. No complete Phase 1,
 independent parity, live throughput or 48-hour pass is implied by this slice.
 

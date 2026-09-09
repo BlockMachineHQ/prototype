@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-09, gossip admission-contract slice gate-green locally (767 tests, 390 replay). Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-09, sysvar/rent/reward correctness slice gate-green locally (781 top-level tests, 403 replay). Historical host observations below are not current host clearance.
 
 ### Runtime imports branch note (2026-09-09)
 
@@ -14,13 +14,14 @@ The operator approved the paired full exports/imports plan:
 [Agave runtime imports](docs/design/agave-runtime-imports.md). bm branch
 `v0.1-agave-runtime-imports` starts at `eb3e388`; Agave branch
 `bm-4.2.1-runtime-exports` starts at `3e516432`. Published export revision is
-`1eec90b0590d7d995d1dd32e99e1a87238d1b645`; bm imports timestamp/slot parameters,
+`2299355959d9804610ba5c41dd0368660acee4bf`; bm imports timestamp/slot parameters,
 Tower reward points/redemption, rent adjustment, stake dispatch, native VAT and
 shared consensus/HSF. Six local consensus copies (2,480 lines) are deleted;
 native core and bm use the same runtime implementations without adding core's
 validator-service dependencies. Core-BPF checked inputs/synthesis and snapshot
-archive admission now also use shared native implementations. The latest full
-local gate passed 724 top-level tests (379 replay). The prior consensus slice's
+archive admission now also use shared native implementations. Shared sysvar
+inheritance/funding and ordered rent transitions are integrated; the latest full
+local gate passed 781 top-level tests (403 replay). The prior consensus slice's
 14 leaf tests moved upstream and nine grouped consumer tests replace their public
 coverage; that slice's native tests passed separately. All 75 Agave patch
 sources move coherently; no package versions change and the production runtime
@@ -56,14 +57,15 @@ that codified silent survival now assert the pinned fatal). Confirmed-slot
 re-observation cannot exhaust the terminal intake quota; the shadow channel is
 bounded with counted drops. The cap now also binds the oracle/bank-evidence
 paths, matching the pin. Local-gate-only evidence; independent runtime
-reproduction (STRAND, restart incidents), dead-bank repair transitions,
-epoch/sysvar seams and performance gates remain open. Evidence:
+reproduction (STRAND, restart incidents), dead-bank repair transitions and
+performance gates remain open. Evidence:
 [first slice](docs/reports/2026-09-09-runtime-imports-first-slice.md),
 [reward/stake slice](docs/reports/2026-09-09-runtime-imports-rewards-stakes.md),
 [shared consensus](docs/reports/2026-09-09-runtime-imports-consensus.md),
 [Core-BPF/archive](docs/reports/2026-09-09-runtime-imports-core-bpf-snapshot.md),
 [account-lock/snapshot verification](docs/reports/2026-09-09-account-locks-snapshot-verification.md),
-[gossip admission](docs/reports/2026-09-09-gossip-admission-contract.md).
+[gossip admission](docs/reports/2026-09-09-gossip-admission-contract.md),
+[sysvar/rent/rewards](docs/reports/2026-09-09-sysvar-rent-reward-corrections.md).
 
 **Correctness closures (local):** transaction admission now enforces the pinned
 account-lock limit/uniqueness (block-rejecting, pinned first-error order) after
@@ -74,8 +76,25 @@ incremental, local), bailing fail-closed before any store stamp. A tampered
 account byte, wrong capitalization, or wrong content under a content-addressed
 name now aborts bootstrap instead of surfacing later as replay mismatches.
 Independent runtime reproduction (STRAND, restart incidents), dead-bank repair
-transitions, epoch/sysvar fixes and performance gates remain open; that slice
+transitions and performance gates remain open; that slice
 needed no Agave change (both APIs were already public at the pin).
+
+**Sysvar/rent/reward corrections (local):** recurring sysvar account fields now
+come from the current branch view, not snapshot templates. A sysvar-only store
+accounts for wrapping capitalization deltas before staging, without double-counting
+reward issuance or fee/migration effects. Every rent transition is staged/funded
+in native order, preserving intermediate peak funding even when final rent falls.
+EpochRewards close-out with block_revenue_sharing burns actual account excess to
+the current rent/one-lamport floor; intermediate updates and feature-off close-out
+retain excess. Missing historical commission maps use native fallback; malformed
+present accounts still fail. Production-path tests include retained siblings and
+clean reopen with unpaid stake rewards and no repeated commissions.
+
+These fixes do not establish complete epoch parity: logical sysvar data is still
+branch-cached, dynamic fee-governor support and migration-environment differential
+proof remain open, and Alpenglow stays unsupported. Snapshot reuse verification,
+bootstrap cancellation/retry policy and the remaining plan gates are not altered
+by this slice. No live throughput or historical incident resolution is claimed.
 
 **A1 remains protected.** The latest original worktree
 `prototype-v0.1-fanout/STATUS.md` records A1 resumed on `7525bef` at

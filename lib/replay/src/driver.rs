@@ -978,6 +978,8 @@ struct EpochContext {
     frozen_epochs: Arc<BTreeMap<Epoch, Arc<BranchEpoch>>>,
     retention: Mutex<std::sync::Weak<RetainedCharge>>,
     pending_features: Vec<Pubkey>,
+    /// Ordered funding steps from the pretransition rent.
+    rent_updates: Vec<solana_rent::Rent>,
 }
 
 pub struct ReplayDriver {
@@ -2080,11 +2082,8 @@ impl ReplayDriver {
         .saturating_mul(2);
         let sysvars = SlotSysvars::new(
             clock,
-            clock_account,
             read_slot_hashes(&store),
-            slot_hashes_account,
             read_slot_history(&store),
-            slot_history_account,
             recent_blockhashes_account,
             epoch_schedule.clone(),
             slot_params.clone(),
@@ -2148,6 +2147,7 @@ impl ReplayDriver {
             frozen_epochs: Arc::new(BTreeMap::new()),
             retention: Mutex::default(),
             pending_features: Vec::new(),
+            rent_updates: Vec::new(),
             epoch,
             feature_set: Arc::new(feature_set),
             svm_feature_set,
@@ -2940,8 +2940,11 @@ impl ReplayDriver {
         // Feature activation precedes reward and epoch-stakes calculation
         // (agave process_new_epoch, bank.rs:1749-1774), so VAT's balance floor
         // sees this boundary's post-activation rent.
-        let rent = features::rent_after_activations(&self.epoch_ctx().rent, &pending_features)
-            .unwrap_or_else(|| self.epoch_ctx().rent.clone());
+        let rent_updates =
+            solana_runtime::sysvar_updates::rent_activation_updates(&old_context.rent, |id| {
+                pending_features.contains(id)
+            });
+        let rent = rent_updates.last().unwrap_or(&old_context.rent).clone();
         let cache = self
             .stakes_cache
             .as_ref()
@@ -3076,6 +3079,7 @@ impl ReplayDriver {
             frozen_epochs: Arc::new(frozen_epochs),
             retention: Mutex::default(),
             pending_features,
+            rent_updates,
             epoch: new_epoch,
             feature_set: Arc::new(feature_set),
             svm_feature_set,
@@ -3529,15 +3533,15 @@ impl ReplayDriver {
 
         // Agave writes SlotHashes, boundary-only StakeHistory, then Clock after
         // epoch processing and this block's partition distribution.
-        let mut writes = self.advance_sysvars(slot, parent_slot);
+        let mut writes = self.advance_sysvars(slot, parent_slot)?;
         assert_eq!(writes.len(), 2, "SlotSysvars::advance write shape changed");
         let clock = writes.pop().expect("clock write");
         let slot_hashes = writes.pop().expect("SlotHashes write");
-        self.apply_writes(slot, vec![slot_hashes], None)?;
+        self.store_sysvar_account(slot, slot_hashes.0, slot_hashes.1)?;
         if epoch > parent_epoch {
             self.write_stake_history(slot)?;
         }
-        self.apply_writes(slot, vec![clock], None)?;
+        self.store_sysvar_account(slot, clock.0, clock.1)?;
         self.update_last_restart_slot(slot)?;
         self.refresh_sysvar_cache(slot);
         self.prepare_program_environment(slot);
@@ -3637,37 +3641,13 @@ impl ReplayDriver {
         }
         self.apply_writes(slot, writes, None)?;
 
-        // Rent gates (bank.rs:5612-5650): `advance_epoch` already installed the
-        // transitioned Rent in the epoch context; the boundary block rewrites
-        // the rent sysvar account exactly as agave `update_rent`
-        // (bank.rs:2494-2501 → `update_sysvar_account` bank.rs:2216-2230:
-        // create with inherited lamports/rent_epoch, then
-        // `adjust_sysvar_balance_for_rent` against the NEW rent — both
-        // reproduced by `sysvars::sysvar_account`) with
-        // `store_account_and_update_capitalization`'s lamports delta.
-        if features::activates_rent_gate(&pending) {
-            let ec = self.epoch_ctx();
+        // Each step must inherit the balance funded by its predecessor, even
+        // though preflight has already installed the final epoch-context rent.
+        for rent in &self.epoch_ctx().rent_updates {
             let id = sysvar::rent::id();
-            let template = self
-                .active_view(&id, slot)?
-                .unwrap_or_else(|| panic!("required Rent sysvar {id} is absent"))
-                .account;
-            let account =
-                crate::sysvars::sysvar_account(&template, &ec.rent, solana_rent::SIZE, &ec.rent);
-            match account.lamports().cmp(&template.lamports()) {
-                std::cmp::Ordering::Greater => {
-                    self.branch
-                        .capitalization
-                        .fetch_add(account.lamports() - template.lamports(), Ordering::Relaxed);
-                }
-                std::cmp::Ordering::Less => {
-                    self.branch
-                        .capitalization
-                        .fetch_sub(template.lamports() - account.lamports(), Ordering::Relaxed);
-                }
-                std::cmp::Ordering::Equal => {}
-            }
-            self.apply_writes(slot, vec![(id, account)], None)?;
+            let current = self.active_view(&id, slot)?.map(|entry| entry.account);
+            let account = crate::sysvars::sysvar_account(current.as_ref(), rent, rent);
+            self.store_sysvar_account(slot, id, account)?;
         }
 
         // Builtin program transitions (agave
@@ -4152,36 +4132,39 @@ impl ReplayDriver {
         Ok(())
     }
 
+    /// Native sysvar capitalization accounting, before staging. Never use this
+    /// for SVM writes or rewards whose issuance/burn is accounted separately.
+    fn store_sysvar_account(
+        &self,
+        slot: Slot,
+        id: Pubkey,
+        account: AccountSharedData,
+    ) -> Result<(), OverlayError> {
+        let old_balance = self
+            .active_view(&id, slot)?
+            .map_or(0, |a| a.account.lamports());
+        self.branch.capitalization.fetch_add(
+            account.lamports().wrapping_sub(old_balance),
+            Ordering::Relaxed,
+        );
+        self.apply_writes(slot, vec![(id, account)], None)?;
+        Ok(())
+    }
+
     fn write_stake_history(&self, slot: Slot) -> Result<(), OverlayError> {
         let cache = self
             .ready_stakes_cache()
             .expect("epoch boundary requires a restored replay stake cache");
         let history = cache.history();
         let id = sysvar::stake_history::id();
-        let template = self
-            .active_view(&id, slot)?
-            .unwrap_or_else(|| panic!("required StakeHistory sysvar {id} is absent"))
-            .account;
-        let account = crate::sysvars::sysvar_account(
-            &template,
-            &history,
+        let current = self.active_view(&id, slot)?.map(|entry| entry.account);
+        let account = crate::sysvars::sysvar_account_from_bytes(
+            current.as_ref(),
+            &bincode::serialize(&history).expect("serialize StakeHistory"),
             STAKE_HISTORY_SIZE,
             &self.epoch_ctx().rent,
         );
-        match account.lamports().cmp(&template.lamports()) {
-            std::cmp::Ordering::Greater => {
-                self.branch
-                    .capitalization
-                    .fetch_add(account.lamports() - template.lamports(), Ordering::Relaxed);
-            }
-            std::cmp::Ordering::Less => {
-                self.branch
-                    .capitalization
-                    .fetch_sub(template.lamports() - account.lamports(), Ordering::Relaxed);
-            }
-            std::cmp::Ordering::Equal => {}
-        }
-        self.apply_writes(slot, vec![(id, account)], None)?;
+        self.store_sysvar_account(slot, id, account)?;
         Ok(())
     }
 
@@ -4207,27 +4190,12 @@ impl ReplayDriver {
             return Ok(());
         }
 
-        let template = current_account.unwrap_or_default();
         let account = crate::sysvars::sysvar_account(
-            &template,
+            current_account.as_ref(),
             &LastRestartSlot { last_restart_slot },
-            solana_last_restart_slot::SIZE,
             &self.epoch_ctx().rent,
         );
-        match account.lamports().cmp(&template.lamports()) {
-            std::cmp::Ordering::Greater => {
-                self.branch
-                    .capitalization
-                    .fetch_add(account.lamports() - template.lamports(), Ordering::Relaxed);
-            }
-            std::cmp::Ordering::Less => {
-                self.branch
-                    .capitalization
-                    .fetch_sub(template.lamports() - account.lamports(), Ordering::Relaxed);
-            }
-            std::cmp::Ordering::Equal => {}
-        }
-        self.apply_writes(slot, vec![(id, account)], None)?;
+        self.store_sysvar_account(slot, id, account)?;
         Ok(())
     }
 
@@ -4326,14 +4294,8 @@ impl ReplayDriver {
         let template = self
             .active_view(&sysvar::epoch_rewards::id(), self.current_slot())
             .expect("read EpochRewards template")
-            .map(|entry| entry.account)
-            .unwrap_or_default();
-        crate::sysvars::sysvar_account(
-            &template,
-            epoch_rewards,
-            solana_epoch_rewards::SIZE,
-            &self.epoch_ctx().rent,
-        )
+            .map(|entry| entry.account);
+        crate::sysvars::sysvar_account(template.as_ref(), epoch_rewards, &self.epoch_ctx().rent)
     }
 
     /// agave `begin_partitioned_rewards` (`calculation.rs:107`): at the first slot
@@ -4403,10 +4365,8 @@ impl ReplayDriver {
         let delay_commission =
             feature_set.is_active(&agave_feature_set::delay_commission_updates::id());
         let (snapshot_commissions, rewarded_commissions) = if delay_commission {
-            // Snapshot(rewarded_epoch) is REQUIRED: absent it, every vote would
-            // fall through to the live commission (== the inactive behavior) and
-            // the bank hash would diverge. Fail loud instead, exactly as agave
-            // aborts on divergence.
+            // Native Bank::get_cached_vote_accounts makes both historical maps
+            // optional; malformed accounts in a present map remain fatal.
             let commissions_for = |epoch: u64| -> Option<HashMap<Pubkey, u16>> {
                 let accounts = &ec.frozen_epochs.get(&epoch)?.vote_accounts;
                 Some(
@@ -4430,13 +4390,7 @@ impl ReplayDriver {
                         .collect(),
                 )
             };
-            let snapshot = commissions_for(rewarded_epoch).unwrap_or_else(|| {
-                panic!(
-                    "delay_commission_updates active but manifest lacks epoch-stakes for \
-                     rewarded_epoch {rewarded_epoch} — cannot source the commission snapshot \
-                     (agave calculation.rs:487)"
-                )
-            });
+            let snapshot = commissions_for(rewarded_epoch).unwrap_or_default();
             // The fallback tier is keyed by the CURRENT (boundary) epoch — agave
             // `rewarded_epoch_vote_accounts = epoch_stakes(self.epoch())`
             // (bank.rs:1672-1674), which equals `rewarded_epoch + 1` only when no
@@ -4728,23 +4682,8 @@ impl ReplayDriver {
             active: true,
         };
         let epoch_rewards_id = sysvar::epoch_rewards::id();
-        let old_epoch_rewards_lamports = self
-            .active_view(&epoch_rewards_id, boundary_slot)?
-            .map(|account| account.account.lamports())
-            .unwrap_or(0);
         let epoch_rewards_account = self.build_epoch_rewards_account(&epoch_rewards);
-        let epoch_rewards_lamport_delta = epoch_rewards_account
-            .lamports()
-            .checked_sub(old_epoch_rewards_lamports)
-            .expect("EpochRewards sysvar cannot shrink during boundary creation");
-        self.apply_writes(
-            boundary_slot,
-            vec![(epoch_rewards_id, epoch_rewards_account)],
-            None,
-        )?;
-        self.branch
-            .capitalization
-            .fetch_add(epoch_rewards_lamport_delta, Ordering::Relaxed);
+        self.store_sysvar_account(boundary_slot, epoch_rewards_id, epoch_rewards_account)?;
 
         tracing::info!(
             rewarded_epoch,
@@ -4937,22 +4876,57 @@ impl ReplayDriver {
             active.total_rewards,
         );
 
-        let is_last = block_height + 1 >= distribution_end;
-        let epoch_rewards = EpochRewards {
-            distribution_starting_block_height: active.distribution_starting_block_height,
-            num_partitions: active.num_partitions as u64,
-            parent_blockhash: active.parent_blockhash,
-            total_points: active.total_points,
-            total_rewards: active.total_rewards,
-            distributed_rewards: active.distributed_rewards,
-            active: !is_last,
-        };
-        writes.push((
-            sysvar::epoch_rewards::id(),
-            self.build_epoch_rewards_account(&epoch_rewards),
-        ));
         self.apply_writes(slot, writes, None)?;
+        let id = sysvar::epoch_rewards::id();
+        let mut current = self.active_view(&id, slot)?.map(|entry| entry.account);
+        // Native get_epoch_rewards_sysvar defaults missing/corrupt data, then
+        // update asserts active. Never reconstruct valid bytes from the plan.
+        let mut epoch_rewards: EpochRewards = current
+            .as_ref()
+            .and_then(|account| bincode::deserialize(account.data()).ok())
+            .unwrap_or_default();
+        if block_height < distribution_end {
+            assert!(epoch_rewards.active);
+            epoch_rewards.distribute(distributed + burned);
+            let account = crate::sysvars::sysvar_account(current.as_ref(), &epoch_rewards, &rent);
+            self.store_sysvar_account(slot, id, account.clone())?;
+            current = Some(account);
+        }
+        let is_last = block_height.saturating_add(1) >= distribution_end;
+        tracing::debug!(
+            slot,
+            partition_index,
+            total_points = active.total_points,
+            distributed,
+            burned,
+            is_last,
+            "distributed partitioned epoch rewards",
+        );
         if is_last {
+            assert!(epoch_rewards.total_rewards >= epoch_rewards.distributed_rewards);
+            epoch_rewards.active = false;
+            let account = if self
+                .epoch_ctx()
+                .feature_set
+                .is_active(&agave_feature_set::block_revenue_sharing::id())
+            {
+                // Closeout burns actual account excess, not unissued inflation.
+                // Tower's intermediate update has no block-reward debit.
+                let mut account = solana_account::create_account_shared_data_with_fields(
+                    &epoch_rewards,
+                    (
+                        1,
+                        current
+                            .as_ref()
+                            .map_or(solana_clock::INITIAL_RENT_EPOCH, |a| a.rent_epoch()),
+                    ),
+                );
+                solana_runtime::sysvar_updates::adjust_sysvar_balance_for_rent(&rent, &mut account);
+                account
+            } else {
+                crate::sysvars::sysvar_account(current.as_ref(), &epoch_rewards, &rent)
+            };
+            self.store_sysvar_account(slot, id, account)?;
             *guard = RewardStatus::Inactive;
         }
         Ok(())
@@ -4963,7 +4937,9 @@ impl ReplayDriver {
         &self,
         slot: Slot,
         parent_slot: Slot,
-    ) -> Vec<(Pubkey, solana_account::AccountSharedData)> {
+    ) -> Result<Vec<(Pubkey, solana_account::AccountSharedData)>, OverlayError> {
+        let hashes = self.active_view(&sysvar::slot_hashes::id(), slot)?;
+        let clock = self.active_view(&sysvar::clock::id(), slot)?;
         let slots_per_epoch = self.epoch_schedule.slots_per_epoch;
         let cached_timestamps = self.cached_vote_timestamps();
         let mut bh = lock_recover(&self.branch.bankhash);
@@ -4985,14 +4961,18 @@ impl ReplayDriver {
         self.branch
             .vote_timestamp_ns
             .fetch_add(elapsed_ns(vote_ts_start), Ordering::Relaxed);
-        sysvars.advance(
+        Ok(sysvars.advance(
             slot,
             parent_slot,
             parent_hash,
             &recent,
             &bh.epoch_stakes,
             &self.epoch_ctx().rent,
-        )
+            [
+                hashes.as_ref().map(|a| &a.account),
+                clock.as_ref().map(|a| &a.account),
+            ],
+        ))
     }
 
     /// Fill the processor's sysvar cache through the active scratch when one
@@ -5921,16 +5901,21 @@ impl ReplayDriver {
         // SlotHistory marks the current slot present and RecentBlockhashes
         // registers this slot's blockhash (agave does both in freeze / at the
         // block boundary); the driver mixes both into the lattice below.
-        writes.extend(
-            self.branch
-                .sysvars
-                .lock()
-                .unwrap()
-                .finalize(slot, last_blockhash, &ec.rent),
+        self.apply_writes(slot, writes, None)?;
+        let history = self.active_view(&sysvar::slot_history::id(), slot)?;
+        let recent = self.active_view(&sysvar::recent_blockhashes::id(), slot)?;
+        let sysvar_writes = self.branch.sysvars.lock().unwrap().finalize(
+            slot,
+            last_blockhash,
+            &ec.rent,
+            [
+                history.as_ref().map(|a| &a.account),
+                recent.as_ref().map(|a| &a.account),
+            ],
         );
-
-        // Non-SVM leader-fee / incinerator / sysvar writes: parent from `store.get`.
-        let _ = self.apply_writes(slot, writes, None)?;
+        for (id, account) in sysvar_writes {
+            self.store_sysvar_account(slot, id, account)?;
+        }
 
         // Freeze: fold this slot's net account delta into the lattice ONCE (agave
         // update_accounts_lt_hash), then assemble the bank hash from it. The
@@ -7868,6 +7853,7 @@ mod vote_funnel_diagnostic_tests {
 
 #[cfg(test)]
 mod tests {
+    include!("reward_integration_tests.rs");
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -8653,6 +8639,25 @@ mod tests {
         crate::overlay::OverlayFlushWorker,
         std::path::PathBuf,
     ) {
+        stake_cache_test_driver_with_rent(
+            epoch_schedule,
+            statuses_per_root,
+            active_features,
+            Rent::default(),
+        )
+    }
+
+    fn stake_cache_test_driver_with_rent(
+        epoch_schedule: EpochSchedule,
+        statuses_per_root: usize,
+        active_features: &[Pubkey],
+        rent: Rent,
+    ) -> (
+        TestDriver,
+        Arc<ReplayStakesCache>,
+        crate::overlay::OverlayFlushWorker,
+        std::path::PathBuf,
+    ) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         static SWEPT: std::sync::Once = std::sync::Once::new();
         SWEPT.call_once(|| crate::sweep_stale_test_dirs("bm-replay-driver-stakes-test-"));
@@ -8667,7 +8672,6 @@ mod tests {
             std::process::id()
         ));
         let base = Arc::new(AccountsStore::open(&dir).unwrap());
-        let rent = Rent::default();
         let rent_data = bincode::serialize(&rent).unwrap();
         let stake_history_data = bincode::serialize(&StakeHistory::default()).unwrap();
         let recent_blockhashes_data = vec![0u8; MAX_RECENT_BLOCKHASHES * 40 + 8];
@@ -9030,7 +9034,16 @@ mod tests {
         let buffers = [Pubkey::new_unique(), Pubkey::new_unique()];
         let sink = Pubkey::new_unique();
         let loader = solana_sdk_ids::bpf_loader_upgradeable::id();
-        let elf = include_bytes!("../../../bin/bm/tests/fixtures/noop_aligned.so");
+        // Elf64::parse is zero-copy and requires an aligned address, not only
+        // aligned offsets inside the ELF file. include_bytes! alone promises 1.
+        #[repr(align(8))]
+        struct AlignedElf(
+            [u8; include_bytes!("../../../bin/bm/tests/fixtures/noop_aligned.so").len()],
+        );
+        static ELF: AlignedElf = AlignedElf(*include_bytes!(
+            "../../../bin/bm/tests/fixtures/noop_aligned.so"
+        ));
+        let elf = &ELF.0;
         // Turn the real no-op's entrypoint return value into Custom(1), using the
         // pinned ELF parser to locate text rather than guessing file offsets.
         let environment = driver
@@ -12260,6 +12273,291 @@ mod tests {
             driver.store.get(&a).unwrap().unwrap().account.lamports(),
             42
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn recurring_sysvar_rent_increase_then_decrease_preserves_live_fields_and_capitalization() {
+        let low = Rent {
+            lamports_per_byte: 1,
+            exemption_threshold: 1.0f64.to_le_bytes(),
+            burn_percent: 50,
+        };
+        let (mut driver, cache, worker, dir) =
+            stake_cache_test_driver_with_rent(EpochSchedule::default(), 0, &[], low);
+        let catalog = driver.epoch_stake_catalog();
+        driver.set_epoch_source(Arc::new(TestEpochSource {
+            catalog,
+            vote_pubkey: Pubkey::new_unique(),
+            published: AtomicBool::new(false),
+        }));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let ids = [
+            sysvar::slot_hashes::id(),
+            sysvar::clock::id(),
+            sysvar::slot_history::id(),
+            sysvar::recent_blockhashes::id(),
+        ];
+        let pending = || {
+            AccountSharedData::new(
+                1,
+                solana_feature_gate_interface::state::Feature::size_of(),
+                &solana_sdk_ids::feature::id(),
+            )
+        };
+        driver.prepare_slot(2, 1).unwrap();
+        for (index, id) in ids.iter().enumerate() {
+            let mut account = driver.active_view(id, 2).unwrap().unwrap().account;
+            account.set_lamports(account.lamports() + 17);
+            account.set_rent_epoch(100 + index as u64);
+            account.set_owner(Pubkey::new_unique());
+            account.set_executable(true);
+            driver.store_sysvar_account(2, *id, account).unwrap();
+        }
+        driver
+            .apply_writes(
+                2,
+                vec![(
+                    agave_feature_set::set_lamports_per_byte_to_6333::id(),
+                    pending(),
+                )],
+                None,
+            )
+            .unwrap();
+        driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+        let mut parent = 2;
+        let mut funded = Vec::new();
+        for slot in [32, 33, 96, 97] {
+            let cap_before = driver.capitalization();
+            if slot == 32 || slot == 96 {
+                assert!(driver.advance_epoch(slot).unwrap());
+            }
+            driver.prepare_slot(slot, parent).unwrap();
+            let gate = agave_feature_set::set_lamports_per_byte_to_696::id();
+            if slot == 33 {
+                driver
+                    .apply_writes(slot, vec![(gate, pending())], None)
+                    .unwrap();
+            }
+            driver
+                .finalize_slot(slot, parent, Hash::new_unique(), &pool)
+                .unwrap();
+            assert_eq!(
+                driver.epoch_ctx().rent.lamports_per_byte,
+                if slot < 96 { 6333 } else { 696 }
+            );
+            for (index, id) in ids.iter().enumerate() {
+                let account = driver.active_view(id, slot).unwrap().unwrap().account;
+                assert_eq!(account.rent_epoch(), 100 + index as u64);
+                assert_eq!(account.owner(), &sysvar::id());
+                assert!(!account.executable());
+                if slot == 32 {
+                    assert_eq!(
+                        account.lamports(),
+                        driver
+                            .epoch_ctx()
+                            .rent
+                            .minimum_balance(account.data().len())
+                    );
+                    funded.push(account.lamports());
+                } else {
+                    assert_eq!(account.lamports(), funded[index]);
+                }
+            }
+            let mut expected_cap = cap_before;
+            for (id, account) in driver.take_slot_write_delta(slot).unwrap() {
+                if slot == 33 && id == gate {
+                    continue; // Fixture gate insertion is not sysvar issuance.
+                }
+                let old = driver
+                    .store
+                    .get(&id)
+                    .unwrap()
+                    .map_or(0, |a| a.account.lamports());
+                expected_cap = expected_cap.wrapping_add(account.lamports().wrapping_sub(old));
+            }
+            assert_eq!(driver.capitalization(), expected_cap);
+            driver.promote_scratch(slot).unwrap();
+            driver.set_slot(slot);
+            parent = slot;
+        }
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sysvar_capitalization_wraps_and_hashes_only_the_net_account() {
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        driver.prepare_slot(2, 1).unwrap();
+        driver.begin_slot();
+        let id = sysvar::rent::id();
+        let old = driver.active_view(&id, 2).unwrap().unwrap().account;
+        let mut expected = lock_recover(&driver.branch.bankhash).accumulator.clone();
+        driver
+            .branch
+            .capitalization
+            .store(u64::MAX - 3, Ordering::Relaxed);
+        let mut account = old.clone();
+        account.set_lamports(old.lamports() + 10);
+        driver.store_sysvar_account(2, id, account.clone()).unwrap();
+        assert_eq!(driver.capitalization(), 6);
+        account.set_lamports(old.lamports() - 10);
+        driver.store_sysvar_account(2, id, account.clone()).unwrap();
+        assert_eq!(driver.capitalization(), (u64::MAX - 3).wrapping_sub(10));
+        {
+            let mut bh = lock_recover(&driver.branch.bankhash);
+            assert_eq!(bh.slot_initial[&id], Some(old.clone()));
+            assert_eq!(bh.slot_final[&id], account);
+            expected.apply(&id, Some(&old), Some(&account));
+            assert_eq!(ReplayDriver::mix_slot_delta(&mut bh, &pool).len(), 1);
+            assert_eq!(bh.accumulator.to_bytes(), expected.to_bytes());
+        }
+        // Ordinary account writes remain deliberately capitalization-neutral.
+        let cap = driver.capitalization();
+        driver
+            .apply_writes(
+                2,
+                vec![(
+                    Pubkey::new_unique(),
+                    AccountSharedData::new(99, 0, &sysvar::id()),
+                )],
+                None,
+            )
+            .unwrap();
+        assert_eq!(driver.capitalization(), cap);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn sysvar_rent_boundary_stages_intermediate_funding_and_net_hash() {
+        use agave_feature_set as fs;
+        for (rent, gates, expected_rate, final_rate) in [
+            (
+                Rent {
+                    lamports_per_byte: 1,
+                    exemption_threshold: 1.0f64.to_le_bytes(),
+                    burn_percent: 50,
+                },
+                vec![
+                    fs::set_lamports_per_byte_to_696::id(),
+                    fs::set_lamports_per_byte_to_6333::id(),
+                ],
+                6333,
+                696,
+            ),
+            (
+                Rent {
+                    lamports_per_byte: 1_000_000,
+                    exemption_threshold: 2.0f64.to_le_bytes(),
+                    burn_percent: 17,
+                },
+                vec![
+                    fs::set_lamports_per_byte_to_6960::id(),
+                    fs::deprecate_rent_exemption_threshold::id(),
+                ],
+                2_000_000,
+                6960,
+            ),
+        ] {
+            let (mut driver, cache, worker, dir) =
+                stake_cache_test_driver_with_rent(EpochSchedule::default(), 0, &[], rent.clone());
+            let catalog = driver.epoch_stake_catalog();
+            driver.set_epoch_source(Arc::new(TestEpochSource {
+                catalog,
+                vote_pubkey: Pubkey::new_unique(),
+                published: AtomicBool::new(false),
+            }));
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            driver.prepare_slot(2, 1).unwrap();
+            let id = sysvar::rent::id();
+            let mut old = crate::sysvars::sysvar_account(None, &rent, &rent);
+            old.set_lamports(1);
+            old.set_rent_epoch(123);
+            let mut writes = vec![(id, old.clone())];
+            writes.extend(gates.iter().map(|id| {
+                (
+                    *id,
+                    AccountSharedData::new(
+                        1,
+                        solana_feature_gate_interface::state::Feature::size_of(),
+                        &solana_sdk_ids::feature::id(),
+                    ),
+                )
+            }));
+            driver.apply_writes(2, writes, None).unwrap();
+            driver
+                .finalize_slot(2, 1, Hash::new_unique(), &pool)
+                .unwrap();
+            driver.promote_scratch(2).unwrap();
+            driver.set_slot(2);
+            let cap_before = driver.capitalization();
+            let mut expected_hash = lock_recover(&driver.branch.bankhash).accumulator.clone();
+            assert!(driver.advance_epoch(32).unwrap());
+            assert_eq!(driver.epoch_ctx().rent.lamports_per_byte, final_rate);
+            assert_eq!(driver.epoch_ctx().rent_updates.len(), 2);
+            driver.prepare_slot(32, 2).unwrap();
+            let account = driver.active_view(&id, 32).unwrap().unwrap().account;
+            let peak = Rent {
+                lamports_per_byte: expected_rate,
+                exemption_threshold: 1.0f64.to_le_bytes(),
+                burn_percent: 50,
+            };
+            assert_eq!(account.lamports(), peak.minimum_balance(solana_rent::SIZE));
+            assert_eq!(account.rent_epoch(), 123);
+            assert_eq!(
+                bincode::deserialize::<Rent>(account.data()).unwrap(),
+                driver.epoch_ctx().rent
+            );
+            {
+                let bh = lock_recover(&driver.branch.bankhash);
+                assert_eq!(bh.slot_initial[&id], Some(old));
+                assert_eq!(bh.slot_final[&id], account);
+            }
+            driver
+                .finalize_slot(32, 2, Hash::new_unique(), &pool)
+                .unwrap();
+            let writes = driver.take_slot_write_delta(32).unwrap();
+            assert_eq!(writes.iter().filter(|(key, _)| *key == id).count(), 1);
+            let mut expected_cap = cap_before;
+            for (key, account) in writes {
+                let old = driver.store.get(&key).unwrap().map(|a| a.account);
+                expected_cap = expected_cap.wrapping_add(
+                    account
+                        .lamports()
+                        .wrapping_sub(old.as_ref().map_or(0, |a| a.lamports())),
+                );
+                expected_hash.apply(&key, old.as_ref(), Some(&account));
+            }
+            assert_eq!(driver.capitalization(), expected_cap);
+            assert_eq!(
+                lock_recover(&driver.branch.bankhash).accumulator.to_bytes(),
+                expected_hash.to_bytes()
+            );
+            drop(driver);
+            drop(cache);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

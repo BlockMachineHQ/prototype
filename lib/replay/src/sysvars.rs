@@ -42,6 +42,9 @@ use solana_epoch_schedule::EpochSchedule;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_rent::Rent;
+use solana_runtime::sysvar_updates::{
+    adjust_sysvar_balance_for_rent, inherit_specially_retained_account_fields,
+};
 use solana_sdk_ids::sysvar;
 use solana_slot_hashes::SlotHashes;
 use solana_slot_history::SlotHistory;
@@ -56,8 +59,6 @@ use crate::timestamp::{
 /// length agave always allocates for each, zero-padding past the live bytes.
 const SLOT_HASHES_LEN: usize = solana_slot_hashes::SIZE;
 const SLOT_HISTORY_LEN: usize = solana_slot_history::SIZE;
-/// Clock has no `size_of` override; its serialized length is constant (40).
-const CLOCK_LEN: usize = 40;
 /// RecentBlockhashes golden `size_of`: `8` (vec len) + `MAX_RECENT_BLOCKHASHES`
 /// × `40` (32-byte hash + 8-byte lamports_per_signature) = 6008.
 pub(crate) const RECENT_BLOCKHASHES_LEN: usize = 6008;
@@ -74,20 +75,10 @@ pub struct SlotSysvars {
     /// epoch-boundary swap.
     slot_params: Arc<SlotParamsArchive>,
     clock: Clock,
-    /// Snapshot sysvar accounts kept as templates so each rewrite inherits the
-    /// real owner / rent-exempt lamports (agave's
-    /// `inherit_specially_retained_account_fields`). These fields are constant
-    /// intra-epoch (sysvar data sizes are fixed), so the snapshot value is the
-    /// correct inherited value for every slot.
-    clock_account: AccountSharedData,
+    // Logical data remains cached per branch. This does not claim native parity
+    // for malformed-present sysvar data; account fields come from the live view.
     slot_hashes: SlotHashes,
-    slot_hashes_account: AccountSharedData,
     slot_history: SlotHistory,
-    slot_history_account: AccountSharedData,
-    /// RecentBlockhashes account template (inherited owner / rent-exempt lamports)
-    /// plus the running newest-first `(blockhash, lamports_per_signature)` ring,
-    /// seeded from the snapshot account and extended one entry per slot.
-    recent_blockhashes_account: AccountSharedData,
     recent_blockhashes: VecDeque<(Hash, u64)>,
 }
 
@@ -99,26 +90,18 @@ impl Clone for SlotSysvars {
             epoch_schedule: self.epoch_schedule.clone(),
             slot_params: Arc::clone(&self.slot_params),
             clock: self.clock.clone(),
-            clock_account: self.clock_account.clone(),
             slot_hashes: self.slot_hashes_snapshot(),
-            slot_hashes_account: self.slot_hashes_account.clone(),
             slot_history: self.slot_history.clone(),
-            slot_history_account: self.slot_history_account.clone(),
-            recent_blockhashes_account: self.recent_blockhashes_account.clone(),
             recent_blockhashes: self.recent_blockhashes.clone(),
         }
     }
 }
 
 impl SlotSysvars {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         clock: Clock,
-        clock_account: AccountSharedData,
         slot_hashes: SlotHashes,
-        slot_hashes_account: AccountSharedData,
         slot_history: SlotHistory,
-        slot_history_account: AccountSharedData,
         recent_blockhashes_account: AccountSharedData,
         epoch_schedule: EpochSchedule,
         slot_params: Arc<SlotParamsArchive>,
@@ -129,12 +112,8 @@ impl SlotSysvars {
             epoch_schedule,
             slot_params,
             clock,
-            clock_account,
             slot_hashes,
-            slot_hashes_account,
             slot_history,
-            slot_history_account,
-            recent_blockhashes_account,
             recent_blockhashes,
         }
     }
@@ -153,6 +132,7 @@ impl SlotSysvars {
     ///
     /// `recent_timestamps` is each staked vote account's live `(last_voted_slot,
     /// timestamp)`; `epoch_stakes` is the frozen per-epoch stake weighting.
+    #[allow(clippy::too_many_arguments)]
     pub fn advance(
         &mut self,
         slot: Slot,
@@ -161,6 +141,7 @@ impl SlotSysvars {
         recent_timestamps: &HashMap<Pubkey, (Slot, UnixTimestamp)>,
         epoch_stakes: &HashMap<Pubkey, (u64, ())>,
         rent: &Rent,
+        current: [Option<&AccountSharedData>; 2],
     ) -> Vec<(Pubkey, AccountSharedData)> {
         // `SlotHashes::add` dedups by slot and keeps the newest 512 sorted, so a
         // re-add of an already-present parent is a no-op overwrite.
@@ -168,9 +149,9 @@ impl SlotSysvars {
 
         self.update_clock(slot, parent_slot, recent_timestamps, epoch_stakes);
 
-        let clock_account = sysvar_account(&self.clock_account, &self.clock, CLOCK_LEN, rent);
+        let clock_account = sysvar_account(current[1], &self.clock, rent);
         let slot_hashes_account = sysvar_account_from_bytes(
-            &self.slot_hashes_account,
+            current[0],
             &wincode::serialize(&self.slot_hashes).expect("serialize SlotHashes"),
             SLOT_HASHES_LEN,
             rent,
@@ -191,10 +172,11 @@ impl SlotSysvars {
         slot: Slot,
         blockhash: Hash,
         rent: &Rent,
+        current: [Option<&AccountSharedData>; 2],
     ) -> Vec<(Pubkey, AccountSharedData)> {
         self.slot_history.add(slot);
         let slot_history_account = sysvar_account_from_bytes(
-            &self.slot_history_account,
+            current[0],
             &wincode::serialize(&self.slot_history).expect("serialize SlotHistory"),
             SLOT_HISTORY_LEN,
             rent,
@@ -206,7 +188,7 @@ impl SlotSysvars {
             .push_front((blockhash, LAMPORTS_PER_SIGNATURE));
         self.recent_blockhashes.truncate(MAX_RECENT_BLOCKHASHES);
         let recent_blockhashes_account = sysvar_account_from_bytes(
-            &self.recent_blockhashes_account,
+            current[1],
             &serialize_recent_blockhashes(&self.recent_blockhashes),
             RECENT_BLOCKHASHES_LEN,
             rent,
@@ -305,27 +287,23 @@ impl SlotSysvars {
 /// `size_of` length, and its lamports are `max(rent_min(data_len),
 /// inherited_lamports)`. `rent_epoch` is inherited but is irrelevant — the
 /// lattice does not hash it.
-pub(crate) fn sysvar_account<T: serde::Serialize>(
-    template: &AccountSharedData,
+pub(crate) fn sysvar_account<T: solana_sysvar::SysvarSerialize>(
+    current: Option<&AccountSharedData>,
     value: &T,
-    size_of: usize,
     rent: &Rent,
 ) -> AccountSharedData {
-    // Serialize straight into the zero-filled golden-size buffer (bincode
-    // writes from offset 0, the tail stays zero), then MOVE the buffer into
-    // the account. The old serialize → copy-into-zeroed → set_data_from_slice
-    // chain paid three passes over the bytes (131 KB × 3 per slot for
-    // SlotHistory alone); the produced account bytes are identical.
-    let serialized_len = bincode::serialized_size(value).expect("serialize sysvar") as usize;
-    let mut data = vec![0u8; size_of.max(serialized_len)];
-    bincode::serialize_into(&mut data[..serialized_len], value).expect("serialize sysvar");
-    finish_sysvar_account(template, data, rent)
+    let mut account = solana_account::create_account_shared_data_with_fields(
+        value,
+        inherit_specially_retained_account_fields(current),
+    );
+    adjust_sysvar_balance_for_rent(rent, &mut account);
+    account
 }
 
 /// As `sysvar_account`, but for a value already serialized to bytes (the
 /// RecentBlockhashes account, whose agave-exact layout we build by hand).
-fn sysvar_account_from_bytes(
-    template: &AccountSharedData,
+pub(crate) fn sysvar_account_from_bytes(
+    current: Option<&AccountSharedData>,
     serialized: &[u8],
     size_of: usize,
     rent: &Rent,
@@ -333,29 +311,26 @@ fn sysvar_account_from_bytes(
     let data_len = size_of.max(serialized.len());
     let mut data = vec![0u8; data_len];
     data[..serialized.len()].copy_from_slice(serialized);
-    finish_sysvar_account(template, data, rent)
+    finish_sysvar_account(current, data, rent)
 }
 
 /// Shared tail of `create_account_with_fields`: wrap the finished data buffer
 /// (moved, not re-copied) with the rent-adjusted lamports + sysvar owner.
 fn finish_sysvar_account(
-    template: &AccountSharedData,
+    current: Option<&AccountSharedData>,
     data: Vec<u8>,
     rent: &Rent,
 ) -> AccountSharedData {
-    // A pre-existing account would never be missing here (the snapshot carries
-    // every sysvar), so the template's lamports/rent_epoch are the inherited
-    // fields; `1` is agave's RENT_UNADJUSTED_INITIAL_BALANCE fallback.
-    let inherited_lamports = template.lamports().max(1);
-    let lamports = rent.minimum_balance(data.len()).max(inherited_lamports);
-
-    AccountSharedData::from(solana_account::Account {
+    let (lamports, rent_epoch) = inherit_specially_retained_account_fields(current);
+    let mut account = AccountSharedData::from(solana_account::Account {
         lamports,
         data,
         owner: sysvar::id(),
         executable: false,
-        rent_epoch: template.rent_epoch(),
-    })
+        rent_epoch,
+    });
+    adjust_sysvar_balance_for_rent(rent, &mut account);
+    account
 }
 
 /// Parse the RecentBlockhashes sysvar account into a newest-first ring of
@@ -456,13 +431,7 @@ mod tests {
             unix_timestamp: 1_700_000_000,
         };
         let slot_hashes = SlotHashes::new(&[(seed_slot, Hash::new_unique())]);
-        // Rent-exempt template lamports for each fixed size.
         let rent = Rent::default();
-        let clock_account = AccountSharedData::new(rent.minimum_balance(CLOCK_LEN), 0, &owner);
-        let slot_hashes_account =
-            AccountSharedData::new(rent.minimum_balance(SLOT_HASHES_LEN), 0, &owner);
-        let slot_history_account =
-            AccountSharedData::new(rent.minimum_balance(SLOT_HISTORY_LEN), 0, &owner);
         let recent_blockhashes_account = AccountSharedData::new(
             rent.minimum_balance(RECENT_BLOCKHASHES_LEN),
             RECENT_BLOCKHASHES_LEN,
@@ -470,16 +439,105 @@ mod tests {
         );
         let sysvars = SlotSysvars::new(
             clock,
-            clock_account,
             slot_hashes,
-            slot_hashes_account,
             SlotHistory::default(),
-            slot_history_account,
             recent_blockhashes_account,
             epoch_schedule.clone(),
             legacy_archive(),
         );
         (sysvars, epoch_schedule, seed_slot)
+    }
+
+    #[test]
+    fn recurring_sysvars_retain_only_current_fields_and_never_defund() {
+        use solana_account::WritableAccount;
+        let (mut sysvars, _, slot) = seed();
+        let rent = Rent::default();
+        let current: Vec<_> = (0..4)
+            .map(|index| {
+                let mut account =
+                    AccountSharedData::new(10_000_000_000 + index, 7, &Pubkey::new_unique());
+                account.set_rent_epoch(73 + index);
+                account.set_executable(true);
+                account
+            })
+            .collect();
+        let mut writes = sysvars.advance(
+            slot + 1,
+            slot,
+            Hash::new_unique(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &rent,
+            [Some(&current[0]), Some(&current[1])],
+        );
+        writes.extend(sysvars.finalize(
+            slot + 1,
+            Hash::new_unique(),
+            &rent,
+            [Some(&current[2]), Some(&current[3])],
+        ));
+        for ((_, account), old) in writes.iter().zip(&current) {
+            assert_eq!(account.lamports(), old.lamports());
+            assert_eq!(account.rent_epoch(), old.rent_epoch());
+            assert_eq!(account.owner(), &sysvar::id());
+            assert!(!account.executable());
+            assert_ne!(account.data(), old.data());
+        }
+        let free = Rent::free();
+        let mut next = sysvars.advance(
+            slot + 2,
+            slot + 1,
+            Hash::new_unique(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &free,
+            [Some(&writes[0].1), Some(&writes[1].1)],
+        );
+        next.extend(sysvars.finalize(
+            slot + 2,
+            Hash::new_unique(),
+            &free,
+            [Some(&writes[2].1), Some(&writes[3].1)],
+        ));
+        for ((_, account), (_, old)) in next.iter().zip(&writes) {
+            assert_eq!(account.lamports(), old.lamports());
+            assert_eq!(account.rent_epoch(), old.rent_epoch());
+        }
+    }
+
+    #[test]
+    fn recurring_sysvars_absent_and_zero_balance_floor() {
+        use solana_account::WritableAccount;
+        let (mut sysvars, _, slot) = seed();
+        let mut zero = AccountSharedData::default();
+        zero.set_rent_epoch(91);
+        for current in [None, Some(&zero)] {
+            let mut writes = sysvars.advance(
+                slot + 1,
+                slot,
+                Hash::new_unique(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &Rent::free(),
+                [current; 2],
+            );
+            writes.extend(sysvars.finalize(
+                slot + 1,
+                Hash::new_unique(),
+                &Rent::free(),
+                [current; 2],
+            ));
+            for (_, account) in writes {
+                assert_eq!(account.lamports(), 1);
+                assert_eq!(
+                    account.rent_epoch(),
+                    current.map_or(solana_clock::INITIAL_RENT_EPOCH, |a| a.rent_epoch())
+                );
+                assert_eq!(account.owner(), &sysvar::id());
+                assert!(!account.executable());
+            }
+        }
     }
 
     #[test]
@@ -491,7 +549,15 @@ mod tests {
         let stakes = HashMap::new();
         let slot = seed_slot + 100;
         let parent_hash = Hash::new_unique();
-        let writes = sysvars.advance(slot, slot - 1, parent_hash, &recent, &stakes, &rent);
+        let writes = sysvars.advance(
+            slot,
+            slot - 1,
+            parent_hash,
+            &recent,
+            &stakes,
+            &rent,
+            [None; 2],
+        );
 
         assert_eq!(writes[1].0, sysvar::clock::id());
         let clock: Clock = bincode::deserialize(writes[1].1.data()).unwrap();
@@ -538,7 +604,15 @@ mod tests {
         stakes.insert(v0, (100u64, ()));
         stakes.insert(v1, (100u64, ()));
 
-        let writes = sysvars.advance(slot, slot - 1, Hash::new_unique(), &recent, &stakes, &rent);
+        let writes = sysvars.advance(
+            slot,
+            slot - 1,
+            Hash::new_unique(),
+            &recent,
+            &stakes,
+            &rent,
+            [None; 2],
+        );
         let clock: Clock = bincode::deserialize(writes[1].1.data()).unwrap();
         let ts1 = clock.unix_timestamp;
         // Stake-weighted median of two agreeing votes at the PoH estimate.
@@ -549,7 +623,15 @@ mod tests {
         let mut recent2 = HashMap::new();
         recent2.insert(v0, (slot, 1_600_000_000));
         recent2.insert(v1, (slot, 1_600_000_000));
-        let writes2 = sysvars.advance(slot + 1, slot, Hash::new_unique(), &recent2, &stakes, &rent);
+        let writes2 = sysvars.advance(
+            slot + 1,
+            slot,
+            Hash::new_unique(),
+            &recent2,
+            &stakes,
+            &rent,
+            [None; 2],
+        );
         let clock2: Clock = bincode::deserialize(writes2[1].1.data()).unwrap();
         assert!(clock2.unix_timestamp >= ts1, "clock moved backwards");
         assert_eq!(clock2.unix_timestamp, ts1);
@@ -561,7 +643,7 @@ mod tests {
         let rent = Rent::default();
         let slot = seed_slot + 5;
         let blockhash = Hash::new_unique();
-        let writes = sysvars.finalize(slot, blockhash, &rent);
+        let writes = sysvars.finalize(slot, blockhash, &rent, [None; 2]);
 
         // SlotHistory marks the slot present, padded to the golden length.
         assert_eq!(writes[0].0, sysvar::slot_history::id());
@@ -612,11 +694,8 @@ mod tests {
         let rent = Rent::default();
         let mut sysvars = SlotSysvars::new(
             clock,
-            AccountSharedData::new(rent.minimum_balance(CLOCK_LEN), 0, &owner),
             SlotHashes::new(&[(seed_slot, Hash::new_unique())]),
-            AccountSharedData::new(rent.minimum_balance(SLOT_HASHES_LEN), 0, &owner),
             SlotHistory::default(),
-            AccountSharedData::new(rent.minimum_balance(SLOT_HISTORY_LEN), 0, &owner),
             AccountSharedData::new(
                 rent.minimum_balance(RECENT_BLOCKHASHES_LEN),
                 RECENT_BLOCKHASHES_LEN,
@@ -641,6 +720,7 @@ mod tests {
             &recent,
             &stakes,
             &rent,
+            [None; 2],
         );
         let clock: Clock = bincode::deserialize(writes[1].1.data()).unwrap();
         assert_eq!(clock.unix_timestamp, 1_700_000_263);

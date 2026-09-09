@@ -79,86 +79,21 @@ pub(crate) fn compute_feature_set_from(
     (feature_set, pending)
 }
 
-/// agave's SIMD-0194 rent-exemption-threshold deprecation, ported verbatim
-/// from `RentCollector::deprecate_rent_exemption_threshold`
-/// (runtime/src/rent_collector.rs:50-58): fold the legacy f64 threshold into
-/// `lamports_per_byte`, pin the threshold bytes to 1.0, burn to 50.
-#[allow(deprecated)]
-fn deprecate_rent_exemption_threshold(rent: &solana_rent::Rent) -> solana_rent::Rent {
-    solana_rent::Rent {
-        lamports_per_byte: (rent.lamports_per_byte as f64
-            * f64::from_le_bytes(rent.exemption_threshold)) as u64,
-        exemption_threshold: 1.0f64.to_le_bytes(),
-        burn_percent: 50,
-    }
-}
-
-/// The verbatim SIMD-0437 gate table of bank.rs:5623-5644, in listed order.
-fn simd0437_rent_gates() -> [(Pubkey, u64); 5] {
-    use agave_feature_set as fs;
-    [
-        (
-            fs::set_lamports_per_byte_to_6333::id(),
-            fs::set_lamports_per_byte_to_6333::LAMPORTS_PER_BYTE,
-        ),
-        (
-            fs::set_lamports_per_byte_to_5080::id(),
-            fs::set_lamports_per_byte_to_5080::LAMPORTS_PER_BYTE,
-        ),
-        (
-            fs::set_lamports_per_byte_to_2575::id(),
-            fs::set_lamports_per_byte_to_2575::LAMPORTS_PER_BYTE,
-        ),
-        (
-            fs::set_lamports_per_byte_to_1322::id(),
-            fs::set_lamports_per_byte_to_1322::LAMPORTS_PER_BYTE,
-        ),
-        (
-            fs::set_lamports_per_byte_to_696::id(),
-            fs::set_lamports_per_byte_to_696::LAMPORTS_PER_BYTE,
-        ),
-    ]
-}
-
-/// Whether any rent feature gate (SIMD-0194, SIMD-0437, or SIMD-0438) is among the
-/// newly activating features — the boundary block must then rewrite the rent
-/// sysvar account (`update_rent`, bank.rs:2494-2501).
-pub fn activates_rent_gate(newly_activated: &[Pubkey]) -> bool {
-    newly_activated.contains(&agave_feature_set::deprecate_rent_exemption_threshold::id())
-        || newly_activated.contains(&agave_feature_set::set_lamports_per_byte_to_6960::id())
-        || simd0437_rent_gates()
-            .iter()
-            .any(|(feature_id, _)| newly_activated.contains(feature_id))
-}
-
 /// Apply the rent feature gates of agave
 /// `compute_and_apply_new_feature_activations` (bank.rs:5612-5650) for the
 /// features newly activating at this boundary: SIMD-0194 first, then the five
 /// SIMD-0437 `set_lamports_per_byte_*` gates in agave's listed order, then the
 /// SIMD-0438 safeguard reset to 6960. The safeguard must win if it activates in
 /// the same epoch as a reduction. Returns `Some(new_rent)` iff any gate fired.
+#[cfg(test)]
 pub fn rent_after_activations(
     current: &solana_rent::Rent,
     newly_activated: &[Pubkey],
 ) -> Option<solana_rent::Rent> {
-    use agave_feature_set as fs;
-    let mut rent: Option<solana_rent::Rent> = None;
-    if newly_activated.contains(&fs::deprecate_rent_exemption_threshold::id()) {
-        rent = Some(deprecate_rent_exemption_threshold(current));
-    }
-    for (feature_id, lamports_per_byte) in simd0437_rent_gates() {
-        if newly_activated.contains(&feature_id) {
-            let mut updated = rent.take().unwrap_or_else(|| current.clone());
-            updated.lamports_per_byte = lamports_per_byte;
-            rent = Some(updated);
-        }
-    }
-    if newly_activated.contains(&fs::set_lamports_per_byte_to_6960::id()) {
-        let mut updated = rent.take().unwrap_or_else(|| current.clone());
-        updated.lamports_per_byte = fs::set_lamports_per_byte_to_6960::LAMPORTS_PER_BYTE;
-        rent = Some(updated);
-    }
-    rent
+    solana_runtime::sysvar_updates::rent_activation_updates(current, |id| {
+        newly_activated.contains(id)
+    })
+    .pop()
 }
 
 /// Apply the inflation feature transitions of agave
@@ -311,9 +246,13 @@ mod tests {
             new_rent.lamports_per_byte,
             agave_feature_set::set_lamports_per_byte_to_6960::LAMPORTS_PER_BYTE
         );
-        assert!(activates_rent_gate(&[
-            agave_feature_set::set_lamports_per_byte_to_6960::id()
-        ]));
+        assert!(
+            rent_after_activations(
+                &current,
+                &[agave_feature_set::set_lamports_per_byte_to_6960::id()]
+            )
+            .is_some()
+        );
     }
 
     /// Inflation transition order (bank.rs:5652-5661): pico first, a

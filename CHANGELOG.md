@@ -1,5 +1,27 @@
 # bm — changelog
 
+## 2026-09-09 (sysvar, ordered rent and reward close-out corrections)
+
+- Published Agave `2299355959d9804610ba5c41dd0368660acee4bf`: shared sysvar
+  inheritance/funding and ordered rent-activation helpers. Native Bank stores
+  every intermediate rent transition; the native capitalization/store path is
+  unchanged. No dependency versions or additional packages changed.
+- Removed recurring snapshot account templates in bm. Current branch fields
+  feed sysvar construction; explicit sysvar stores account for capitalization
+  once. Rent, StakeHistory, LastRestartSlot and EpochRewards use that path,
+  separate from reward issuance, fee burns and migration accounting.
+- Preserve ordered rent account effects; fix block_revenue_sharing EpochRewards
+  close-out to burn actual account excess, and allow absent historical commission
+  maps to fall through while retaining malformed-present failures.
+- Full local gate passed on first invocation: 781 top-level tests, including
+  403 replay; two child subprocess executions are excluded from that total.
+  Added production-path balance/capitalization/hash/sibling/clean-reopen coverage.
+  Test-only aligned ELF storage fixes the previously observed fixture alignment
+  assumption without changing production loading or ELF bytes. Native tests and
+  normal-feature check passed; source review found no introduced defects.
+- No hosts or stores were touched; complete epoch parity and live acceptance
+  remain open. [Commands and limits](docs/reports/2026-09-09-sysvar-rent-reward-corrections.md).
+
 ## 2026-09-09 (pinned gossip admission contract)
 
 - Ported the pinned `SlotVoteTracker::add_optimistic_vote` admission kernel into

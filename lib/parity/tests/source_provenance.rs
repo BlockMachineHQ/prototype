@@ -114,6 +114,30 @@ fn selected_source_blobs_match_cargo_pin() {
 }
 
 #[test]
+fn native_bank_and_rent_collector_delegate_sysvar_updates() {
+    let root = source_root();
+    let exports = fs::read_to_string(root.join("runtime/src/lib.rs")).unwrap();
+    assert!(exports.contains("pub mod sysvar_updates;"));
+    let bank = fs::read_to_string(root.join("runtime/src/bank.rs")).unwrap();
+    assert_eq!(
+        compact(body(&bank, "inherit_specially_retained_account_fields", 0)),
+        "{crate::sysvar_updates::inherit_specially_retained_account_fields(old_account.as_ref())}"
+    );
+    assert_eq!(
+        compact(body(&bank, "adjust_sysvar_balance_for_rent", 0)),
+        "{crate::sysvar_updates::adjust_sysvar_balance_for_rent(&self.rent_collector.rent,account);}"
+    );
+    assert!(compact(&bank).contains(
+        "letrent_updates=crate::sysvar_updates::rent_activation_updates(&self.rent_collector.rent,|feature_id|new_feature_activations.contains(feature_id),);forrentinrent_updates{self.rent_collector.rent=rent;self.update_rent();}"
+    ));
+    let collector = fs::read_to_string(root.join("runtime/src/rent_collector.rs")).unwrap();
+    assert_eq!(
+        compact(body(&collector, "deprecate_rent_exemption_threshold", 0)),
+        "{self.rent=crate::sysvar_updates::deprecate_rent_exemption_threshold(&self.rent);}"
+    );
+}
+
+#[test]
 fn core_bpf_exports_share_bank_checks_and_rent_adapters() {
     let root = source_root();
     let exports = fs::read_to_string(root.join("runtime/src/lib.rs")).unwrap();

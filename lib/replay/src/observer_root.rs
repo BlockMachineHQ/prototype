@@ -581,6 +581,7 @@ fn path_to<'a>(
 
 #[cfg(test)]
 mod tests {
+    include!("reward_restart_integration_tests.rs");
     use super::*;
     use crate::driver::{
         BankHashSeed, DriverSeed, EpochSource, EpochStakes, ResumeSeed, SlotHistory,
