@@ -33,6 +33,14 @@ pub const VOTELISTENER_PARSE_FAILED: &str = "bm_votelistener_parse_failed_total"
 pub const VOTELISTENER_UNAUTHORIZED: &str = "bm_votelistener_unauthorized_total";
 /// Votes whose frozen epoch stake context is unavailable.
 pub const VOTELISTENER_UNSUPPORTED_EPOCH: &str = "bm_votelistener_unsupported_epoch_total";
+/// Verified gossip votes dropped by the pinned future bound: the LAST-VOTE
+/// slot exceeds root + 50,000 (`MAX_VOTE_SLOT_DISTANCE_FROM_ROOT`). The pin
+/// checks any named slot; the two coincide for well-formed ascending votes,
+/// where the last-vote slot is the maximum named slot.
+pub const VOTELISTENER_TOO_FAR_AHEAD: &str = "bm_votelistener_too_far_ahead_total";
+/// Verified gossip votes dropped because the bounded shadow-vote channel was
+/// full or disconnected (`try_send` pressure valve; the tick loop continues).
+pub const VOTELISTENER_SHADOW_SEND_DROPPED: &str = "bm_votelistener_shadow_send_dropped_total";
 /// Verified gossip vote listener loop heartbeat (100 ms nominal cadence).
 pub const VOTELISTENER_HEARTBEAT: &str = "bm_votelistener_heartbeat_total";
 
@@ -92,6 +100,14 @@ pub fn describe() {
     describe_counter!(
         VOTELISTENER_UNSUPPORTED_EPOCH,
         "Gossip votes rejected because their voted slot has no frozen epoch stake context"
+    );
+    describe_counter!(
+        VOTELISTENER_TOO_FAR_AHEAD,
+        "Verified gossip votes dropped because the last-vote slot exceeds the cluster root by MAX_VOTE_SLOT_DISTANCE_FROM_ROOT (50,000); the pinned check covers any named slot and coincides for well-formed ascending votes"
+    );
+    describe_counter!(
+        VOTELISTENER_SHADOW_SEND_DROPPED,
+        "Verified gossip votes dropped because the bounded shadow-vote forwarding channel was full or disconnected"
     );
     describe_counter!(
         VOTELISTENER_HEARTBEAT,

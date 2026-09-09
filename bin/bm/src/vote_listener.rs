@@ -4,8 +4,13 @@
 //! Every 100 ms (`GOSSIP_SLEEP_MILLIS`) it drains new CRDS vote transactions,
 //! performs full tx sigverify, then parses and checks that the voted epoch's
 //! authorized voter signed (`verify_votes` / `filter_verified_votes` in the
-//! pinned source). Verified `(voter, slot, bank hash)` evidence reaches the
-//! exact-hash commitment tracker and the feed's switch-proof input.
+//! pinned source), and drops votes whose last-vote slot lies beyond
+//! root + 50,000 at intake (`track_new_votes_and_notify`'s future bound).
+//! Verified `(voter, slot, bank hash)` evidence reaches the exact-hash
+//! commitment tracker and — through the pinned forwarding gate
+//! (`process_last_vote_for_optimistic_confirmation` :764-770: new vote,
+//! positive stake, exactly once per `(voter, slot, hash)`) — the feed's
+//! switch-proof input.
 //!
 //! Gossip NEVER supplies HSF subtree stake: Agave's
 //! `LatestValidatorVotesForFrozenBanks` dirties those weights for replay votes
@@ -13,6 +18,7 @@
 //! sig-verified, successfully executed replay votes. The parsed gossip root is
 //! diagnostic only, not selected-bank landed vote-account finalization evidence.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
@@ -22,7 +28,7 @@ use bm_bridge::Bridge;
 use bm_replay::commitment::CommitmentTracker;
 use bm_replay::shadow::GossipVoteBatch;
 use bm_shred::EpochStakeCatalog;
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use solana_clock::Slot;
 use solana_gossip::cluster_info::ClusterInfo;
 use solana_gossip::crds::Cursor;
@@ -34,11 +40,27 @@ use solana_vote::vote_parser;
 
 use crate::metrics::{
     VOTELISTENER_DRAINED, VOTELISTENER_HEARTBEAT, VOTELISTENER_PARSE_FAILED,
-    VOTELISTENER_SIGVERIFY_FAILED, VOTELISTENER_UNAUTHORIZED, VOTELISTENER_UNSUPPORTED_EPOCH,
+    VOTELISTENER_SHADOW_SEND_DROPPED, VOTELISTENER_SIGVERIFY_FAILED, VOTELISTENER_TOO_FAR_AHEAD,
+    VOTELISTENER_UNAUTHORIZED, VOTELISTENER_UNSUPPORTED_EPOCH,
 };
 
 /// agave `GOSSIP_SLEEP_MILLIS` (`gossip/src/cluster_info.rs:99`).
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// agave `MAX_VOTE_SLOT_DISTANCE_FROM_ROOT`
+/// (`core/src/cluster_info_vote_listener.rs:65`): a gossip vote naming a slot
+/// beyond root + 50,000 is rejected at intake
+/// (`track_new_votes_and_notify` :828-836).
+///
+/// bm's intake parse retains only the last-vote slot, so the bound is
+/// applied to THAT slot. The pin's check covers any named slot; the two
+/// coincide only for well-formed votes — legacy `Vote::slots` ascending,
+/// `VoteStateUpdate`/`TowerSync` lockouts ordered oldest-first with the
+/// newest/highest slot last (`vote_transaction.rs:103-116`) — where the
+/// last-vote slot is the maximum named slot. A malformed non-ascending vote
+/// naming a farther slot in an earlier position slips this bound (no
+/// behavior change: it is still ordinary tracker evidence).
+const MAX_VOTE_SLOT_DISTANCE_FROM_ROOT: Slot = 50_000;
 
 pub fn spawn(
     cluster_info: Arc<ClusterInfo>,
@@ -72,6 +94,7 @@ fn run(
     stop: Receiver<()>,
 ) {
     let mut cursor = Cursor::default();
+    let mut gate = ForwardGate::default();
     let contexts = epoch_stake_catalog.snapshot();
     let supported_epochs: Vec<_> = contexts.keys().copied().collect();
     let authorized_voters: usize = contexts
@@ -95,28 +118,27 @@ fn run(
                 drained: votes.len() as u64,
                 ..TickStats::default()
             };
+            // This tick's tracker snapshots: the supermajority root (the
+            // pinned `root_bank.slot()` role) bounds future votes, while the
+            // applied floor — the tracker stale gate's admission boundary —
+            // prunes the forwarding gate's exactly-once set. Pruning at the
+            // floor, not the root, keeps `[applied_floor, supermajority_root)`
+            // entries deduped: those slots are still admissible evidence.
+            let (root, floor) = {
+                let tracker = commitment.lock().unwrap();
+                (tracker.supermajority_root(), tracker.applied_floor())
+            };
+            gate.prune_to_floor(floor);
             // Keep crypto outside the commitment lock and retain exact hashes.
-            let verified: Vec<(Pubkey, Slot, Hash, Option<Slot>)> = votes
-                .iter()
-                .filter_map(|tx| match verify_vote(tx, &epoch_stake_catalog) {
-                    Ok(vote) => Some(vote),
-                    Err(reject) => {
-                        stats.count_reject(reject);
-                        None
-                    }
-                })
-                .collect();
-            apply_votes(&commitment, &bridge, &verified);
-            // The FULL verified stream also feeds the shadow selector's
+            let verified = verify_tick_votes(&votes, &epoch_stake_catalog, root, &mut stats);
+            let forwarded = apply_votes(&commitment, &bridge, &verified, &mut gate);
+            // The GATED verified stream feeds the shadow selector's
             // switch-proof input (the design's gossip rule: latest-votes
-            // evidence only, never subtree weights). The parking structure on the
-            // feed side decides what becomes frozen-bank evidence; a
-            // closed channel only means the feed stopped first.
-            let batch: GossipVoteBatch = verified
-                .iter()
-                .map(|&(voter, slot, hash, _root)| (voter, slot, hash))
-                .collect();
-            let _ = shadow_votes.send(batch);
+            // evidence only, never subtree weights). The parking structure on
+            // the feed side decides what becomes frozen-bank evidence; a
+            // closed channel only means the feed stopped first, and a full
+            // one drops counted votes rather than stalling the tick loop.
+            forward_shadow_batch(&shadow_votes, forwarded, &mut stats);
             stats.flush();
         }
         if !matches!(
@@ -139,6 +161,10 @@ enum VoteReject {
     UnsupportedEpoch,
     /// The voted epoch's authorized voter for the vote account did not sign.
     Unauthorized,
+    /// The vote's last-vote slot lies beyond root +
+    /// [`MAX_VOTE_SLOT_DISTANCE_FROM_ROOT`] (pinned gossip future bound,
+    /// `cluster_info_vote_listener.rs:828-836`).
+    TooFarAhead,
 }
 
 /// agave-order verification of one gossip vote tx: full sigverify
@@ -197,27 +223,120 @@ fn verify_vote(
     Ok((vote_pubkey, slot, hash, root))
 }
 
+/// One tick's verification pass: `verify_vote` on every drained vote, then
+/// the pinned gossip future bound. bm's parse retains only the last-vote
+/// slot (see [`MAX_VOTE_SLOT_DISTANCE_FROM_ROOT`]); the bound runs after
+/// the epoch/authorized-voter gates — like the pin, whose sigverify, parse
+/// and auth checks all happen inside the CRDS pull — so an over-bound vote
+/// in an unpublished epoch counts as unsupported epoch rather than
+/// too-far-ahead. It is dropped either way.
+fn verify_tick_votes(
+    votes: &[Transaction],
+    epoch_stake_catalog: &EpochStakeCatalog,
+    root: Slot,
+    stats: &mut TickStats,
+) -> Vec<(Pubkey, Slot, Hash, Option<Slot>)> {
+    votes
+        .iter()
+        .filter_map(|tx| match verify_vote(tx, epoch_stake_catalog) {
+            Ok((voter, slot, hash, gossip_root)) => {
+                if slot > root.saturating_add(MAX_VOTE_SLOT_DISTANCE_FROM_ROOT) {
+                    stats.count_reject(VoteReject::TooFarAhead);
+                    return None;
+                }
+                Some((voter, slot, hash, gossip_root))
+            }
+            Err(reject) => {
+                stats.count_reject(reject);
+                None
+            }
+        })
+        .collect()
+}
+
+/// Exactly-once state for the pinned verified-vote forwarding gate
+/// (`cluster_info_vote_listener.rs:764-770`): the pin one-shots each
+/// `(voter, slot, hash)` in its `VoteTracker` optimistic votes, which live
+/// until the root advances past the slot. bm's kernel `counted` flag is
+/// one-shot only while the slot's tally lives — a >2/3 crossing drops the
+/// tally, so a re-vote re-counts on the fresh tally — so the gate keeps its
+/// own set, pruned only when the tracker's applied floor advances strictly
+/// past a slot (`slot < applied_floor` is the tracker stale gate's own drop
+/// boundary). The supermajority root must NOT prune here: slots in
+/// `[applied_floor, supermajority_root)` are still admissible evidence —
+/// including confirmed slots whose dropped tally a late vote re-creates —
+/// so releasing their dedup entries would re-forward them.
+#[derive(Default)]
+struct ForwardGate {
+    forwarded: HashSet<(Pubkey, Slot, Hash)>,
+    floor_watermark: Slot,
+}
+
+impl ForwardGate {
+    fn prune_to_floor(&mut self, floor: Slot) {
+        if floor > self.floor_watermark {
+            self.floor_watermark = floor;
+            self.forwarded.retain(|&(_, slot, _)| slot >= floor);
+        }
+    }
+}
+
 /// Feed every verified exact hash to the commitment tracker. Its own root,
 /// frozen-bank and capacity rules govern admission; no replay-distance gate
-/// filters live-tip confirmation evidence during catch-up.
+/// filters live-tip confirmation evidence during catch-up. Returns the
+/// verified votes that pass the pinned forwarding gate
+/// (`cluster_info_vote_listener.rs:764-770`: `is_gossip_vote && is_new &&
+/// stake > 0`) — kernel-counted, not hash-capped, and exactly-once per
+/// `(voter, slot, hash)` (the resolved-stake gate is implied: the tracker
+/// never tallies a zero-stake vote).
 fn apply_votes(
     commitment: &Mutex<CommitmentTracker>,
     bridge: &Bridge,
     verified: &[(Pubkey, Slot, Hash, Option<Slot>)],
-) {
+    gate: &mut ForwardGate,
+) -> GossipVoteBatch {
     if verified.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut cluster_visible = Vec::new();
+    let mut forwarded = Vec::new();
     {
         let mut tracker = commitment.lock().unwrap();
         for &(voter, slot, hash, _gossip_root) in verified {
-            if let Some(visible) = tracker.observe_vote(voter, slot, hash) {
+            let (visible, outcome) = tracker.observe_vote_with_outcome(voter, slot, hash);
+            if let Some(visible) = visible {
                 cluster_visible.push(visible);
+            }
+            if outcome.counted && !outcome.hash_capped && gate.forwarded.insert((voter, slot, hash))
+            {
+                forwarded.push((voter, slot, hash));
             }
         }
     }
     bm_replay::publish_cluster_confirmed(bridge, &cluster_visible, commitment);
+    forwarded
+}
+
+/// Bounded-channel pressure valve (the channel is tens of MB, see main.rs):
+/// a FULL channel drops this batch's counted votes into the drop counter
+/// without failing the tick loop; a DISCONNECTED channel only means the
+/// feed stopped first — its votes are dropped-counted the same way, never
+/// fatal to the tick.
+fn forward_shadow_batch(
+    shadow_votes: &Sender<GossipVoteBatch>,
+    batch: GossipVoteBatch,
+    stats: &mut TickStats,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let dropped = batch.len() as u64;
+    match shadow_votes.try_send(batch) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            stats.shadow_send_dropped += dropped
+        }
+    }
 }
 
 #[derive(Default)]
@@ -227,6 +346,8 @@ struct TickStats {
     parse_failed: u64,
     unauthorized: u64,
     unsupported_epoch: u64,
+    too_far_ahead: u64,
+    shadow_send_dropped: u64,
 }
 
 impl TickStats {
@@ -236,6 +357,7 @@ impl TickStats {
             VoteReject::ParseFailed => self.parse_failed += 1,
             VoteReject::UnsupportedEpoch => self.unsupported_epoch += 1,
             VoteReject::Unauthorized => self.unauthorized += 1,
+            VoteReject::TooFarAhead => self.too_far_ahead += 1,
         }
     }
 
@@ -245,6 +367,8 @@ impl TickStats {
         counter!(VOTELISTENER_PARSE_FAILED).increment(self.parse_failed);
         counter!(VOTELISTENER_UNAUTHORIZED).increment(self.unauthorized);
         counter!(VOTELISTENER_UNSUPPORTED_EPOCH).increment(self.unsupported_epoch);
+        counter!(VOTELISTENER_TOO_FAR_AHEAD).increment(self.too_far_ahead);
+        counter!(VOTELISTENER_SHADOW_SEND_DROPPED).increment(self.shadow_send_dropped);
     }
 }
 
@@ -594,10 +718,11 @@ mod tests {
                 .map(|pk| (*pk, far_slot, far_hash, Some(far_slot - 31))),
         );
         let bridge = Bridge::new();
+        let mut gate = ForwardGate::default();
         // Model the startup seed (main.rs): the snapshot root is confirmed.
         bridge.view.advance_cluster_confirmed_slot(root);
         let sub = bridge.hub.subscribe_default();
-        apply_votes(&commitment, &bridge, &votes);
+        apply_votes(&commitment, &bridge, &votes, &mut gate);
         assert_eq!(commitment.lock().unwrap().confirmed_hash(101), None);
         assert_eq!(
             commitment.lock().unwrap().confirmed_hash(far_slot),
@@ -607,6 +732,7 @@ mod tests {
             &commitment,
             &bridge,
             &[(voters[6], 101, hash_101, Some(99))],
+            &mut gate,
         );
 
         // Both exact-hash crossings are retained, but no bank is frozen yet.
@@ -646,13 +772,354 @@ mod tests {
             .iter()
             .map(|pk| (*pk, frozen_slot, frozen_hash, Some(99)))
             .collect();
-        apply_votes(&commitment, &bridge, &votes);
+        apply_votes(&commitment, &bridge, &votes, &mut gate);
         assert_eq!(bridge.view.cluster_confirmed_slot(), frozen_slot);
         assert_eq!(
             sub.recv_timeout(Duration::from_millis(100)).unwrap(),
             BridgeEvent::Slot(SlotEvent::new(frozen_slot, SlotPhase::Confirmed))
         );
-        apply_votes(&commitment, &bridge, &votes);
+        apply_votes(&commitment, &bridge, &votes, &mut gate);
         assert!(sub.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    fn h(b: u8) -> Hash {
+        Hash::new_from_array([b; 32])
+    }
+
+    fn pk(b: u8) -> Pubkey {
+        Pubkey::new_from_array([b; 32])
+    }
+
+    /// Ten equally staked voters (stake 10 of 100): duplicate cutoff 52,
+    /// supermajority cutoff 66.
+    fn catalog_10_voters() -> bm_shred::EpochStakeCatalog {
+        let catalog =
+            bm_shred::EpochStakeCatalog::new(EpochSchedule::custom(Slot::MAX, Slot::MAX, false));
+        catalog
+            .publish(
+                EpochStakeContext::new(
+                    0,
+                    (0..10u8)
+                        .map(|b| EpochStakeRecord {
+                            vote_pubkey: pk(b),
+                            stake: 10,
+                            authorized_voter: pk(b),
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        catalog
+    }
+
+    #[test]
+    fn future_bound_admits_root_plus_50_000_and_drops_root_plus_50_001() {
+        // Single infinite epoch (epoch 0 covers every slot), so the bound —
+        // not epoch coverage — decides.
+        let epoch_schedule = EpochSchedule::custom(Slot::MAX, Slot::MAX, false);
+        let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
+        let catalog = catalog_with_context(&epoch_schedule, 0, &vote_account, &voter);
+        let root = 100;
+        let admitted = root + MAX_VOTE_SLOT_DISTANCE_FROM_ROOT;
+        let dropped = admitted + 1;
+        let votes = vec![
+            vote_tx(&node, &vote_account, &voter, admitted, slot_hash(admitted)),
+            vote_tx(&node, &vote_account, &voter, dropped, slot_hash(dropped)),
+        ];
+        let mut stats = TickStats::default();
+        let verified = verify_tick_votes(&votes, &catalog, root, &mut stats);
+        assert_eq!(
+            verified,
+            vec![(
+                vote_account.pubkey(),
+                admitted,
+                slot_hash(admitted),
+                Some(admitted - 31)
+            )]
+        );
+        assert_eq!(stats.too_far_ahead, 1, "root + 50,001 is dropped");
+        assert_eq!(stats.drained, 0);
+    }
+
+    #[test]
+    fn future_bound_drops_before_epoch_coverage_is_consulted_far_out() {
+        // The bound check runs after verify_vote's epoch lookup, so this
+        // documents the accounting order (unsupported epoch wins for
+        // unpublished far-future epochs): both votes are dropped either way.
+        let epoch_schedule = test_epoch_schedule();
+        let (node, vote_account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
+        let catalog = catalog_with_context(&epoch_schedule, 3, &vote_account, &voter);
+        let root = 100;
+        let dropped = root + MAX_VOTE_SLOT_DISTANCE_FROM_ROOT + 1;
+        let tx = vote_tx(&node, &vote_account, &voter, dropped, slot_hash(dropped));
+        let mut stats = TickStats::default();
+        let verified = verify_tick_votes(&[tx], &catalog, root, &mut stats);
+        assert!(verified.is_empty());
+        assert_eq!(stats.unsupported_epoch, 1);
+        assert_eq!(stats.too_far_ahead, 0);
+    }
+
+    #[test]
+    fn forwarding_gate_forwards_counted_votes_exactly_once() {
+        let catalog = catalog_10_voters();
+        let commitment = Mutex::new(CommitmentTracker::new(100, catalog));
+        let bridge = Bridge::new();
+        let mut gate = ForwardGate::default();
+
+        // First sight: kernel-counted, stake > 0 → forwarded.
+        let forwarded = apply_votes(&commitment, &bridge, &[(pk(0), 101, h(1), None)], &mut gate);
+        assert_eq!(forwarded, vec![(pk(0), 101, h(1))]);
+
+        // Same vote repeated on a later tick: a kernel re-vote (not counted)
+        // → forwarded exactly once per (voter, slot, hash).
+        let forwarded = apply_votes(&commitment, &bridge, &[(pk(0), 101, h(1), None)], &mut gate);
+        assert!(forwarded.is_empty());
+
+        // A second distinct hash from the same voter is within the kernel's
+        // two-distinct-hash budget → forwarded.
+        let forwarded = apply_votes(&commitment, &bridge, &[(pk(0), 101, h(2), None)], &mut gate);
+        assert_eq!(forwarded, vec![(pk(0), 101, h(2))]);
+
+        // A third distinct hash is hash-capped by the kernel → never
+        // forwarded.
+        let forwarded = apply_votes(&commitment, &bridge, &[(pk(0), 101, h(3), None)], &mut gate);
+        assert!(forwarded.is_empty());
+
+        // A zero-stake voter (absent from the epoch's stake table) is never
+        // tallied → never forwarded.
+        let stranger = Pubkey::new_unique();
+        let forwarded = apply_votes(
+            &commitment,
+            &bridge,
+            &[(stranger, 101, h(4), None)],
+            &mut gate,
+        );
+        assert!(forwarded.is_empty());
+    }
+
+    #[test]
+    fn forwarding_gate_survives_supermajority_tally_retirement() {
+        // 7 x 10 = 70 stake of 100 crosses the >2/3 cutoff (66): the
+        // confirmation latch drops the slot's tally, and a repeated vote
+        // re-counts on the fresh tally the next tick. The pinned VoteTracker
+        // would still one-shot each (voter, slot, hash) — so must bm's gate.
+        let catalog = catalog_10_voters();
+        let commitment = Mutex::new(CommitmentTracker::new(100, catalog));
+        let bridge = Bridge::new();
+        let mut gate = ForwardGate::default();
+        let votes: Vec<(Pubkey, Slot, Hash, Option<Slot>)> =
+            (0..7u8).map(|b| (pk(b), 101, h(1), None)).collect();
+        let forwarded = apply_votes(&commitment, &bridge, &votes, &mut gate);
+        assert_eq!(
+            forwarded,
+            votes
+                .iter()
+                .map(|&(v, s, h, _)| (v, s, h))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(commitment.lock().unwrap().confirmed_hash(101), Some(h(1)));
+        let forwarded = apply_votes(&commitment, &bridge, &votes, &mut gate);
+        assert!(
+            forwarded.is_empty(),
+            "post-crossing re-votes must not re-forward"
+        );
+    }
+
+    #[test]
+    fn forwarding_gate_prunes_only_below_the_advanced_floor() {
+        let mut gate = ForwardGate::default();
+        assert!(gate.forwarded.insert((pk(0), 101, h(1))));
+        assert!(gate.forwarded.insert((pk(1), 102, h(1))));
+        gate.prune_to_floor(102);
+        assert!(!gate.forwarded.contains(&(pk(0), 101, h(1))));
+        assert!(gate.forwarded.contains(&(pk(1), 102, h(1))));
+        // Repeated pruning at the same floor is a no-op.
+        gate.prune_to_floor(102);
+        assert!(gate.forwarded.contains(&(pk(1), 102, h(1))));
+    }
+
+    #[test]
+    fn forwarding_gate_holds_the_band_between_applied_floor_and_root() {
+        // Root aggregation advanced beyond the applied floor: slots in
+        // [applied_floor, supermajority_root) are still admissible tracker
+        // evidence (the stale gate drops only `slot < applied_floor`), so
+        // their dedup entries must survive — a re-vote there, e.g. a
+        // confirmed slot whose dropped tally a late vote re-creates and
+        // counts again, must not re-forward.
+        let catalog = catalog_10_voters();
+        let commitment = Mutex::new(CommitmentTracker::new(100, catalog));
+        let bridge = Bridge::new();
+        let mut gate = ForwardGate::default();
+
+        // First tick: the tracker's bootstrap floor seeds the watermark.
+        gate.prune_to_floor(100);
+
+        // Seven voters cross slot 101 on h(1): forwarded once each, tally
+        // dropped at the crossing.
+        let votes: Vec<(Pubkey, Slot, Hash, Option<Slot>)> =
+            (0..7u8).map(|b| (pk(b), 101, h(1), None)).collect();
+        let forwarded = apply_votes(&commitment, &bridge, &votes, &mut gate);
+        assert_eq!(forwarded.len(), 7);
+        assert_eq!(commitment.lock().unwrap().confirmed_hash(101), Some(h(1)));
+
+        // The root aggregates past 101 while the applied floor stays at 100.
+        {
+            let mut tracker = commitment.lock().unwrap();
+            tracker.note_committed(150);
+            assert_eq!(
+                tracker.observe_bank_roots((149, h(9)), vec![(140, 70)], 100),
+                Some(140)
+            );
+            assert_eq!(tracker.supermajority_root(), 140);
+            assert_eq!(tracker.applied_floor(), 100);
+        }
+
+        // Next tick prunes at the tracker's snapshot: the floor (still 100)
+        // retains the whole [100, 140) band. Pruning at the ROOT here would
+        // release (voter, 101, h(1)) — the bug this test pins.
+        gate.prune_to_floor(100);
+        assert!(gate.forwarded.contains(&(pk(0), 101, h(1))));
+
+        // The late re-votes (re-counted on the re-created tally for split
+        // detection) stay exactly-once.
+        let forwarded = apply_votes(&commitment, &bridge, &votes, &mut gate);
+        assert!(
+            forwarded.is_empty(),
+            "band entries must never re-forward after root-only advancement"
+        );
+
+        // The root is later applied: the floor advancing strictly past the
+        // slot releases the entry — below the floor the tracker's stale gate
+        // drops such votes outright. The floor's own slot stays retained.
+        assert!(gate.forwarded.insert((pk(1), 102, h(1))));
+        gate.prune_to_floor(102);
+        assert!(!gate.forwarded.contains(&(pk(0), 101, h(1))));
+        assert!(gate.forwarded.contains(&(pk(1), 102, h(1))));
+    }
+
+    #[test]
+    fn full_shadow_channel_counts_dropped_votes_without_failing() {
+        let (tx, _rx) = crossbeam_channel::bounded::<GossipVoteBatch>(1);
+        // Pre-fill the single capacity slot: the listener-side send must be
+        // Full (nobody receives).
+        let pre_filled = vec![(Pubkey::new_unique(), 1, Hash::new_unique())];
+        tx.try_send(pre_filled.clone()).unwrap();
+        let mut stats = TickStats::default();
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            forward_shadow_batch(&tx, vec![(pk(0), 2, h(1)), (pk(0), 3, h(1))], &mut stats);
+            stats.flush();
+        });
+        assert_eq!(stats.shadow_send_dropped, 2);
+        assert!(
+            collector
+                .render()
+                .contains("bm_votelistener_shadow_send_dropped_total 2")
+        );
+        // The queued batch is untouched; a drop never fails the caller.
+        assert_eq!(_rx.try_recv().unwrap(), pre_filled);
+        assert!(matches!(_rx.try_recv(), Err(TryRecvError::Empty)));
+        // A DISCONNECTED channel (feed stopped first) drops-counted the same
+        // way, without failing the tick.
+        drop(_rx);
+        let mut disconnected_stats = TickStats::default();
+        let disconnected_collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&disconnected_collector, || {
+            forward_shadow_batch(
+                &tx,
+                vec![(pk(0), 2, h(1)), (pk(0), 3, h(1))],
+                &mut disconnected_stats,
+            );
+            disconnected_stats.flush();
+        });
+        assert_eq!(disconnected_stats.shadow_send_dropped, 2);
+        assert!(
+            disconnected_collector
+                .render()
+                .contains("bm_votelistener_shadow_send_dropped_total 2")
+        );
+    }
+
+    #[test]
+    fn listener_keeps_ticking_while_the_shadow_channel_is_full() {
+        // End-to-end pressure: the bounded channel never drains while seven
+        // voters' attestations cross >2/3 at slot 101. Every try_send drops,
+        // yet the commitment path is unchanged (the crossing still latches)
+        // and the listener keeps ticking without panicking.
+        let epoch_schedule = EpochSchedule::custom(Slot::MAX, Slot::MAX, false);
+        let node = Arc::new(Keypair::new());
+        let mut voters = Vec::new();
+        for _ in 0..7 {
+            voters.push((Keypair::new(), Keypair::new()));
+        }
+        let catalog = bm_shred::EpochStakeCatalog::new(epoch_schedule.clone());
+        let mut records = Vec::new();
+        for (vote_account, voter) in &voters {
+            records.push(EpochStakeRecord {
+                vote_pubkey: vote_account.pubkey(),
+                stake: 10,
+                authorized_voter: voter.pubkey(),
+            });
+        }
+        // Three zero-participation fillers bring total stake to 100.
+        for b in 0..3u8 {
+            records.push(EpochStakeRecord {
+                vote_pubkey: Pubkey::new_from_array([0xB0 + b; 32]),
+                stake: 10,
+                authorized_voter: Pubkey::new_from_array([0xB0 + b; 32]),
+            });
+        }
+        catalog
+            .publish(EpochStakeContext::new(0, records).unwrap())
+            .unwrap();
+
+        let cluster_info = Arc::new(ClusterInfo::new(
+            solana_gossip::contact_info::ContactInfo::new(node.pubkey(), 0, 0),
+            node.clone(),
+            solana_net_utils::SocketAddrSpace::Unspecified,
+        ));
+        let slot = 101;
+        let hash = slot_hash(slot);
+        for (i, (vote_account, voter)) in voters.iter().enumerate() {
+            cluster_info.push_vote_at_index(
+                vote_tx(&node, vote_account, voter, slot, hash),
+                u8::try_from(i).unwrap(),
+                &node,
+            );
+        }
+        let root = 100;
+        let commitment = Arc::new(Mutex::new(CommitmentTracker::new(root, catalog.clone())));
+        let (shadow_tx, shadow_rx) = crossbeam_channel::bounded::<GossipVoteBatch>(1);
+        let pre_filled = vec![(Pubkey::new_unique(), 1, Hash::new_unique())];
+        shadow_tx.try_send(pre_filled.clone()).unwrap();
+        let (_lifetime, stop) = crossbeam_channel::bounded(0);
+        let listener = spawn(
+            cluster_info,
+            catalog,
+            commitment.clone(),
+            Bridge::new(),
+            shadow_tx,
+            stop,
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if commitment.lock().unwrap().confirmed_hash(slot) == Some(hash) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "commitment crossing must latch while the channel is full"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The listener is still alive and nothing but the pre-filled batch
+        // ever entered the channel: every gated batch was dropped.
+        assert!(!listener.is_finished());
+        assert_eq!(shadow_rx.try_recv().unwrap(), pre_filled);
+        assert!(matches!(shadow_rx.try_recv(), Err(TryRecvError::Empty)));
+        drop(_lifetime);
+        listener.join().unwrap();
     }
 }

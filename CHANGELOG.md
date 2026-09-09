@@ -1,5 +1,30 @@
 # bm — changelog
 
+## 2026-09-09 (pinned gossip admission contract)
+
+- Ported the pinned `SlotVoteTracker::add_optimistic_vote` admission kernel into
+  `SlotConfirm`: two-distinct-hashes-per-voter-per-slot budget (third hash
+  dropped pre-tally, verbatim), per-hash one-shot 52%/2/3 crossings computed
+  latch-independently with the pinned floor formula, budget charged on admitted
+  first (voter, hash) including zero-stake. Checkpoint serialization is
+  byte-identical; the parity differential now covers two-hash streams and exact
+  floor boundaries against the shared pinned tracker.
+- Conflicting duplicate-confirmed crossings (second distinct hash > 52% for a
+  latched slot, including post-2/3 flips) now record a sticky conflict and the
+  feed fails closed with a typed `RetainedInvariant` fatal quoting the pinned
+  split-tolerance rationale. Three tests that codified silent survival now
+  assert the fatal; local-vs-gossip precedence remains pinned parity.
+  Confirmed-slot re-observation no longer charges the terminal intake quota.
+- Listener: root+50,000 future bound on gossip intake, exactly-once
+  is_new+positive-stake shadow forwarding (gate pruned at the tracker's applied
+  floor), and a bounded(1024) shadow channel with full/disconnected drop
+  counters. Feed gossip drain raised to drain-until-empty (≤64 batches).
+- Full local gate passed 767 tests (390 replay, 96 shred, 51 bm) with zero
+  failures. Independent review's five findings (confirmed-slot intake exposure,
+  forward-gate band, disconnected accounting, two doc inaccuracies) were fixed
+  and re-gated. No Agave change was needed; Cargo.lock untouched.
+  [Commands, coverage, limits](docs/reports/2026-09-09-gossip-admission-contract.md).
+
 ## 2026-09-09 (account-lock admission and snapshot image verification)
 
 - Adopted the pinned `validate_account_locks` in replay entry admission after

@@ -832,7 +832,10 @@ fn run(
                     }
                 }
             }
-            for _ in 0..4 {
+            // Bounded drain-until-empty per iteration, mirroring the
+            // completion channel above: a later bounded channel is a pressure
+            // valve, not structural backlog.
+            for _ in 0..64 {
                 match shadow_votes.try_recv() {
                     Ok(batch) => ingest_shadow_votes(
                         batch,
@@ -1860,6 +1863,22 @@ fn publish_repair_selection(
     forks: &mut crate::observer::ObserverForks,
 ) -> Result<(), ReplayFeedError> {
     let tracker = commitment.lock().unwrap();
+    // The pinned fatal wins over any duplicate-confirmed consumption below:
+    // two distinct hashes both crossing 52% for one slot means the cluster
+    // was split without a massive turbine failure
+    // (core/src/replay_stage.rs:2660-2666 asserts; bm fails closed typed).
+    if let Some((slot, latched, crossed)) = tracker.conflicting_duplicate_confirmed() {
+        tracing::error!(
+            slot,
+            latched = %latched,
+            crossed = %crossed,
+            "conflicting duplicate-confirmed notification for an already-latched slot — not \
+             possible without a massive turbine failure"
+        );
+        return Err(ReplayFeedError::RetainedInvariant(
+            "conflicting duplicate-confirmed crossing",
+        ));
+    }
     let mut by_slot = BTreeMap::<Slot, Vec<(Slot, Hash)>>::new();
     for &key in frozen.banks.keys() {
         if key.0 > window.root() && shadow.contains(key) {
@@ -5422,6 +5441,13 @@ mod tests {
 
     #[test]
     fn local_inherited_vote_support_confirms_ancestor_before_conflicting_gossip() {
+        // Local-vs-gossip precedence only: bm's locally duplicate-confirmed
+        // version wins over a FIRST cluster latch naming another hash
+        // (cluster_slot_state_verifier.rs:756-786 logs and keeps local). The
+        // cluster-vs-cluster split — a second distinct hash crossing 52%
+        // against an existing tracker latch — is the separate pinned fatal
+        // covered by
+        // [`second_conflicting_crossing_fatals_the_feed_with_latch_unchanged`].
         let mut f = AdversarialReplay::new();
         let base = f.driver.pin_current_bank().unwrap();
         let a2 = f.freeze(2, &base, f.transfer(&base, 100));
@@ -5455,6 +5481,58 @@ mod tests {
         assert_eq!(f.commitment.lock().unwrap().confirmed_hash(2), None);
         assert_eq!(f.driver.applied_root(), 1);
         drop((base, a2, a3, a4));
+        f.finish();
+    }
+
+    #[test]
+    fn second_conflicting_crossing_fatals_the_feed_with_latch_unchanged() {
+        // Cluster-vs-cluster split: the tracker latches hash A at 52%, then a
+        // second DISTINCT hash crosses 52% for the same slot. The pin asserts
+        // fatal on that notification (replay_stage.rs:2660-2666 — not
+        // possible without a massive turbine failure); bm's feed fails
+        // closed typed from publish_repair_selection while the tracker latch
+        // stays on the first crossing.
+        let mut f = AdversarialReplay::new();
+        let base = f.driver.pin_current_bank().unwrap();
+        let latched = Hash::new_unique();
+        f.gossip((2, latched));
+        assert_eq!(
+            f.commitment.lock().unwrap().duplicate_hash(2),
+            Some(latched)
+        );
+        assert_eq!(
+            f.commitment
+                .lock()
+                .unwrap()
+                .conflicting_duplicate_confirmed(),
+            None
+        );
+        let crossed = Hash::new_unique();
+        f.gossip((2, crossed));
+        assert_eq!(
+            f.commitment.lock().unwrap().duplicate_hash(2),
+            Some(latched),
+            "the first 52% latch never moves"
+        );
+        assert_eq!(
+            f.commitment
+                .lock()
+                .unwrap()
+                .conflicting_duplicate_confirmed(),
+            Some((2, latched, crossed))
+        );
+        assert!(matches!(
+            f.adjudicate(),
+            Err(ReplayFeedError::RetainedInvariant(
+                "conflicting duplicate-confirmed crossing"
+            ))
+        ));
+        assert_eq!(
+            f.commitment.lock().unwrap().duplicate_hash(2),
+            Some(latched)
+        );
+        assert_eq!(f.commitment.lock().unwrap().confirmed_hash(2), None);
+        drop(base);
         f.finish();
     }
 

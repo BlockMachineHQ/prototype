@@ -658,8 +658,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // confirmation intake. The separate tip proxy starts earlier on the spool
     // path and retains its own cursor/heuristic role. The full verified stream
     // also flows to the replay feed's switch-proof evidence, never HSF weights.
+    // Bounded, not unbounded: at one batch per 100 ms listener tick this holds
+    // ~102 s of gossip-vote batches (tens of MB at mainnet vote rates) — a
+    // pressure valve if the feed stalls, not structural backlog. The listener
+    // try_sends and counts the dropped votes
+    // (`bm_votelistener_shadow_send_dropped_total`) instead of blocking its
+    // CRDS drain; the feed drains up to 64 batches per iteration.
     let (shadow_votes_tx, shadow_votes_rx) =
-        crossbeam_channel::unbounded::<bm_replay::shadow::GossipVoteBatch>();
+        crossbeam_channel::bounded::<bm_replay::shadow::GossipVoteBatch>(1024);
     // Independent of global exit: retain verified gossip through feed join,
     // including its root drain. Disconnection also stops the listener if setup
     // fails or main unwinds before the feed starts (cold or adopted spool).

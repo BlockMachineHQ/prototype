@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bm_shred::EpochStakeCatalog;
-use bm_shred::vote_tally::SlotConfirm;
+use bm_shred::vote_tally::{SlotConfirm, VoteOutcome};
 use solana_clock::Slot;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
@@ -105,6 +105,9 @@ pub struct CommitmentTracker {
     confirmed: BTreeMap<Slot, Hash>,
     /// Independent exact-hash 52% evidence. Never a confirmed pointer or root.
     duplicate_confirmed: BTreeMap<Slot, Hash>,
+    /// First pinned split observed by the tally — see
+    /// [`Self::conflicting_duplicate_confirmed`]. Sticky.
+    conflicting_duplicate_confirmed: Option<(Slot, Hash, Hash)>,
     /// Crossed but not yet frozen-at-slot; published (removed) when bm
     /// freezes a bank at the slot ([`Self::note_frozen`]) or commits that
     /// exact slot ([`Self::note_committed`]). Kept separately from
@@ -142,6 +145,7 @@ impl CommitmentTracker {
             tallies: HashMap::new(),
             confirmed: BTreeMap::new(),
             duplicate_confirmed: BTreeMap::new(),
+            conflicting_duplicate_confirmed: None,
             pending: BTreeSet::new(),
             // Only the bootstrap/checkpoint bank is known frozen on startup;
             // a snapshot does not establish banks for every earlier slot.
@@ -375,6 +379,26 @@ impl CommitmentTracker {
     /// Votes far behind the frontier are dropped-counted; an unknown-epoch
     /// slot credits zero stake (never crosses).
     pub fn observe_vote(&mut self, voter: Pubkey, slot: Slot, hash: Hash) -> Option<Slot> {
+        self.observe_vote_with_outcome(voter, slot, hash).0
+    }
+
+    /// [`Self::observe_vote`] plus the kernel tally outcome, so the gossip
+    /// listener can enforce the pinned verified-vote forwarding gate
+    /// (`cluster_info_vote_listener.rs:764-770`: `is_gossip_vote && is_new
+    /// && stake > 0`) without re-tallying. Early intake rejections report the
+    /// all-default outcome (`counted == false`): they never reached the
+    /// kernel, exactly the pin's "not new" there.
+    pub fn observe_vote_with_outcome(
+        &mut self,
+        voter: Pubkey,
+        slot: Slot,
+        hash: Hash,
+    ) -> (Option<Slot>, bm_shred::vote_tally::VoteOutcome) {
+        // Deliberate boundary deviation from the pinned admission gate:
+        // agave rejects `last_vote_slot <= root` outright
+        // (`cluster_info_vote_listener.rs:740`); bm admits a vote at exactly
+        // the applied floor (`slot == applied_floor`) so root advancement —
+        // not intake — adjudicates the boundary slot's evidence.
         if slot < self.applied_floor
             || (slot <= self.committed_frontier.saturating_sub(VOTE_RETENTION_SLOTS)
                 && !self.frozen.contains(&slot))
@@ -382,39 +406,51 @@ impl CommitmentTracker {
                 && !self.frozen.contains(&slot))
         {
             self.stats.stale_votes += 1;
-            return None;
+            return (None, VoteOutcome::default());
         }
-        if self.confirmed.contains_key(&slot) {
-            return None;
-        }
+        // No early-out on an already-supermajority-confirmed slot: late votes
+        // still tally so a second DISTINCT 52% crossing stays observable (the
+        // optimistic-stop must not mask the pinned split signal); only the
+        // publication side is gated below. That re-observation is
+        // admission-free — no intake charge, no tracked_slots/pending
+        // re-insertion — so the terminal intake cap is spent only on
+        // undecided slots. The re-created tally is bounded (voters ×
+        // MAX_VOTE_HASHES_PER_PUBKEY_PER_SLOT hashes) and retires with the
+        // applied root like every other retained map.
+        let already_confirmed = self.confirmed.contains_key(&slot);
         if !self.frozen.contains(&slot)
             && !self.tallies.contains_key(&slot)
             && self.tracked_slots.len() >= CONFIRMED_RETENTION
         {
             self.reject_capacity(slot, "slot_cap", None, None);
-            return None;
+            return (None, VoteOutcome::default());
         }
         let context = match self.stake_catalog.for_slot(slot) {
             Some(context) => context,
             None => {
                 self.stats.unknown_epoch_votes += 1;
-                return None;
+                return (None, VoteOutcome::default());
             }
         };
         let stake = context.stakes().get(&voter).copied().unwrap_or(0);
         if stake == 0 {
-            return None;
+            // Outcome-equivalent to the pin's budget-charged zero-stake tracking: voter stake cannot change within an epoch.
+            return (None, VoteOutcome::default());
         }
         let total = context.total_stake().get();
         let duplicate_threshold = bm_shred::vote_tally::threshold_stake(total);
         let supermajority_threshold = bm_shred::vote_tally::supermajority_stake(total);
-        let new_intake = !self
-            .vote_intake
-            .get(&slot)
-            .is_some_and(|votes| votes.contains_key(&(hash, voter)));
+        // Confirmed-slot re-observation never charges intake: it is split
+        // detection on already-adjudicated evidence, not new intake the
+        // terminal cap must govern.
+        let new_intake = !already_confirmed
+            && !self
+                .vote_intake
+                .get(&slot)
+                .is_some_and(|votes| votes.contains_key(&(hash, voter)));
         if new_intake && self.intake_len >= MAX_VOTE_INTAKE {
             self.reject_capacity(slot, "intake_cap", Some(context.records().len()), None);
-            return None;
+            return (None, VoteOutcome::default());
         }
         if new_intake && !self.frozen.contains(&slot) && self.intake_len >= OPTIONAL_VOTE_INTAKE {
             self.reject_capacity(
@@ -423,7 +459,7 @@ impl CommitmentTracker {
                 Some(context.records().len()),
                 None,
             );
-            return None;
+            return (None, VoteOutcome::default());
         }
         let intake_charge = match self
             .budget
@@ -440,7 +476,7 @@ impl CommitmentTracker {
                     Some(context.records().len()),
                     Some(&error),
                 );
-                return None;
+                return (None, VoteOutcome::default());
             }
         };
         if !self.tallies.contains_key(&slot)
@@ -457,7 +493,7 @@ impl CommitmentTracker {
                         Some(context.records().len()),
                         Some(&error),
                     );
-                    return None;
+                    return (None, VoteOutcome::default());
                 }
             }
         }
@@ -469,7 +505,9 @@ impl CommitmentTracker {
                 .insert((hash, voter), intake_charge);
             self.intake_len += 1;
         }
-        self.tracked_slots.insert(slot);
+        if !already_confirmed {
+            self.tracked_slots.insert(slot);
+        }
         let outcome = tally.add(
             voter,
             hash,
@@ -477,12 +515,34 @@ impl CommitmentTracker {
             duplicate_threshold,
             supermajority_threshold,
         );
+        if let Some(crossed) = outcome.newly_duplicate_crossed
+            && let Some(&latched) = self.duplicate_confirmed.get(&slot)
+            && latched != crossed
+        {
+            if self.conflicting_duplicate_confirmed.is_none() {
+                self.conflicting_duplicate_confirmed = Some((slot, latched, crossed));
+            }
+            tracing::error!(
+                slot,
+                latched = %latched,
+                crossed = %crossed,
+                "conflicting duplicate confirmation: a second distinct hash crossed the 52% \
+                 cutoff for an already-latched slot — the cluster cannot be split this way \
+                 without a massive turbine failure (pinned replay_stage.rs:2660-2666 asserts \
+                 fatal)"
+            );
+        }
+        if already_confirmed {
+            // The >2/3 latches stand; only the split check above ran for this
+            // late vote.
+            return (None, outcome);
+        }
         if outcome.newly_confirmed {
             self.duplicate_confirmed
                 .insert(slot, tally.confirmed().expect("52% crossing"));
         }
         if !outcome.newly_supermajority_confirmed {
-            return None;
+            return (None, outcome);
         }
         let crossing_hash = tally
             .optimistically_confirmed()
@@ -500,11 +560,11 @@ impl CommitmentTracker {
         if self.frozen.contains(&slot) {
             // This includes speculative siblings above the committed frontier.
             self.visible_tip = self.visible_tip.max(Some(slot));
-            return Some(slot);
+            return (Some(slot), outcome);
         }
         self.pending.insert(slot);
         self.stats.pending_publications += 1;
-        None
+        (None, outcome)
     }
 
     /// Record that bm FROZE a bank at `slot` — the canonical executed bank
@@ -592,6 +652,16 @@ impl CommitmentTracker {
         self.roots.source_bank
     }
 
+    /// The admission floor of the stale gate: votes with
+    /// `slot < applied_floor` are dropped outright in
+    /// [`Self::observe_vote_with_outcome`] ([`Self::note_applied_root`]'s
+    /// highest applied root). Slots in `[applied_floor, supermajority_root)`
+    /// are still admissible evidence, so exactly-once forwarding state must
+    /// be held through that band and pruned only at this floor.
+    pub fn applied_floor(&self) -> Slot {
+        self.applied_floor
+    }
+
     /// Retire adjudicated evidence and close its intake permanently. Keep the
     /// root's own attestation until the next root so delayed conflicts at that
     /// exact boundary can still be checked by the coordinator.
@@ -635,6 +705,19 @@ impl CommitmentTracker {
 
     pub(crate) fn duplicate_hash(&self, slot: Slot) -> Option<Hash> {
         self.duplicate_confirmed.get(&slot).copied()
+    }
+
+    /// The first conflicting duplicate confirmation observed by the tally: a
+    /// second DISTINCT hash crossed the 52% cutoff for a slot whose
+    /// `duplicate_confirmed` latch already holds a different hash. The pin
+    /// treats that notification as assert-fatal
+    /// (`core/src/replay_stage.rs:2660-2666`: the cluster cannot be split to
+    /// 52% on two versions without a massive turbine failure); bm records it
+    /// here and the feed fails closed on it. Returns
+    /// `(slot, latched hash, newly crossed hash)`; sticky — never cleared by
+    /// publication or root retirement. The tracker itself never panics.
+    pub(crate) fn conflicting_duplicate_confirmed(&self) -> Option<(Slot, Hash, Hash)> {
+        self.conflicting_duplicate_confirmed
     }
 
     /// Crossings awaiting an exact-slot freeze (observability).
@@ -778,6 +861,19 @@ mod tests {
         }
         assert_eq!(tracker.confirmed_hash(promoted), Some(h(1)));
         assert!(!tracker.evidence_failed());
+        // Confirmed-slot re-observation (the full crossing voter set, both
+        // hashes) is admission-free split detection: it must spend none of
+        // the terminal intake quota, so the negative control below still
+        // fills the quota to exactly the cap on undecided slots.
+        let quota_before = tracker.intake_len;
+        let capacity_before = tracker.stats.capacity_votes;
+        for hash in [h(1), h(2)] {
+            for &voter in &voters[..458] {
+                tracker.observe_vote(voter, promoted, hash);
+            }
+        }
+        assert_eq!(tracker.intake_len, quota_before);
+        assert_eq!(tracker.stats.capacity_votes, capacity_before);
 
         // Negative control: if protected evidence itself exhausts the unchanged
         // hard quota, the exact refusal remains terminal, even after retirement.
@@ -1066,10 +1162,23 @@ mod tests {
             Some(h(1)),
             "never reconstruct a new 52% winner"
         );
+        // The 60% second hash is a genuine pinned fatal: two distinct hashes
+        // cannot both cross 52% without a massive turbine failure
+        // (replay_stage.rs:2660-2666). The tracker records the split without
+        // panicking and keeps the first latch.
+        assert_eq!(
+            tracker.conflicting_duplicate_confirmed(),
+            Some((101, h(1), h(2)))
+        );
         assert_eq!(tracker.confirmed_hash(101), None);
         assert_eq!(tracker.observe_vote(pk(6), 101, h(1)), Some(101));
         tracker.note_applied_root(102);
         assert_eq!(tracker.duplicate_hash(101), None);
+        assert_eq!(
+            tracker.conflicting_duplicate_confirmed(),
+            Some((101, h(1), h(2))),
+            "root retirement never clears the recorded split"
+        );
         for voter in 0..10 {
             tracker.observe_vote(pk(voter), 101, h(2));
         }
@@ -1141,17 +1250,37 @@ mod tests {
             for i in 0..7u8 {
                 tracker.observe_vote(pk(i), 101, h(7));
             }
-            // Repeated source batches and even a conflicting hash cannot
-            // reconstruct a dropped tally or replace the first crossing hash.
+            // Repeated source batches cannot reconstruct the dropped tally or
+            // replace the first crossing hash; re-votes of the LATCHED hash
+            // re-cross a fresh tally without being a split. A conflicting
+            // hash that crosses 52% again is the pinned fatal: the flag
+            // records it while every latch stays put.
             for hash in [h(7), h(8)] {
                 for i in 0..10u8 {
                     assert_eq!(tracker.observe_vote(pk(i), 101, hash), None);
                 }
             }
+            assert_eq!(
+                tracker.conflicting_duplicate_confirmed(),
+                Some((101, h(7), h(8))),
+                "the second distinct 52% crossing is the pinned fatal"
+            );
             assert_eq!(tracker.stats().confirmed_total, 1);
             assert_eq!(tracker.confirmed_hash(101), Some(h(7)));
-            assert!(tracker.tallies.is_empty());
-            assert_eq!(tracker.pending_len(), usize::from(!freeze_first));
+            assert!(
+                tracker.tallies.contains_key(&101),
+                "late re-votes hold a fresh tally for split detection; latches unchanged"
+            );
+            assert_eq!(
+                tracker.intake_len, 0,
+                "confirmed-slot re-observation charges no intake"
+            );
+            assert!(!tracker.vote_intake.contains_key(&101));
+            assert_eq!(
+                tracker.pending_len(),
+                usize::from(!freeze_first),
+                "no pending churn from re-observation"
+            );
             assert_eq!(
                 tracker.stats().pending_publications,
                 u64::from(!freeze_first)
@@ -1167,6 +1296,128 @@ mod tests {
             assert!(tracker.note_frozen(101).is_empty());
             assert_eq!(tracker.stats().confirmed_total, 1);
         }
+    }
+
+    #[test]
+    fn post_supermajority_flip_still_records_the_conflicting_crossing() {
+        // Optimistic-stop must not mask the pinned split: after the >2/3
+        // latch (and tally drop) a second distinct hash crossing 52% is
+        // still detected — and the confirmed slot's re-observation is
+        // admission-free: no intake charge, no tracked_slots/pending churn.
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        tracker.note_frozen(101);
+        for i in 0..6u8 {
+            assert_eq!(tracker.observe_vote(pk(i), 101, h(1)), None);
+        }
+        assert_eq!(tracker.observe_vote(pk(6), 101, h(1)), Some(101));
+        assert_eq!(tracker.confirmed_hash(101), Some(h(1)));
+        assert_eq!(tracker.intake_len, 0, "the crossing released its intake");
+        for i in 0..6u8 {
+            assert_eq!(tracker.observe_vote(pk(i), 101, h(2)), None);
+        }
+        assert_eq!(
+            tracker.conflicting_duplicate_confirmed(),
+            Some((101, h(1), h(2)))
+        );
+        assert_eq!(tracker.confirmed_hash(101), Some(h(1)));
+        assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
+        assert_eq!(tracker.stats().confirmed_total, 1);
+        assert_eq!(tracker.pending_len(), 0);
+        assert_eq!(
+            tracker.intake_len, 0,
+            "confirmed-slot re-observation charges no intake"
+        );
+        assert!(!tracker.vote_intake.contains_key(&101));
+        assert_eq!(tracker.stats().capacity_votes, 0);
+        // Sustained re-observation (every voter, both hashes, repeatedly)
+        // still adds no intake, no tracking, no capacity pressure.
+        for _ in 0..100 {
+            for hash in [h(1), h(2)] {
+                for i in 0..10u8 {
+                    assert_eq!(tracker.observe_vote(pk(i), 101, hash), None);
+                }
+            }
+        }
+        assert_eq!(tracker.intake_len, 0);
+        assert_eq!(tracker.tracked_slots.len(), 1);
+        assert_eq!(tracker.pending_len(), 0);
+        assert_eq!(tracker.stats().capacity_votes, 0);
+        assert!(!tracker.evidence_failed());
+    }
+
+    #[test]
+    fn confirmed_slot_reobservation_cannot_exhaust_the_terminal_intake_cap() {
+        // A full intake quota is terminal BY DESIGN for undecided slots.
+        // Re-observing an already-confirmed slot must keep tallying (split
+        // detection) without spending quota or failing — while the same
+        // full quota still refuses an undecided slot.
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        tracker.note_frozen(101);
+        for i in 0..7u8 {
+            tracker.observe_vote(pk(i), 101, h(1));
+        }
+        assert_eq!(tracker.confirmed_hash(101), Some(h(1)));
+        tracker.intake_len = MAX_VOTE_INTAKE; // full quota: the terminal boundary
+        let (_, outcome) = tracker.observe_vote_with_outcome(pk(9), 101, h(2));
+        assert_eq!(tracker.stats().capacity_votes, 0);
+        assert_eq!(tracker.intake_len, MAX_VOTE_INTAKE);
+        assert!(!tracker.evidence_failed());
+        assert!(
+            !outcome.hash_capped,
+            "the re-created tally still admits the vote"
+        );
+        // Control: the same full quota refuses an undecided, unfrozen slot
+        // (counted refusal, not terminal).
+        assert_eq!(tracker.observe_vote(pk(0), 150, h(5)), None);
+        assert_eq!(tracker.stats().capacity_votes, 1);
+        assert!(!tracker.evidence_failed());
+    }
+
+    #[test]
+    fn hash_capped_third_hash_never_conflicts_and_never_changes_the_tally() {
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        for i in 0..6u8 {
+            tracker.observe_vote(pk(i), 101, h(1));
+        }
+        assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
+        // Voter 0's second distinct hash is admitted (no crossing at 10)…
+        assert_eq!(tracker.observe_vote(pk(0), 101, h(2)), None);
+        let before = bincode::serialize(&tracker.tallies).unwrap();
+        // …so its THIRD distinct hash is dropped entirely by the kernel cap
+        // (`MAX_VOTE_HASHES_PER_PUBKEY_PER_SLOT`): no tally mutation, no
+        // crossing, no fatal.
+        assert_eq!(tracker.observe_vote(pk(0), 101, h(3)), None);
+        assert_eq!(bincode::serialize(&tracker.tallies).unwrap(), before);
+        assert_eq!(tracker.conflicting_duplicate_confirmed(), None);
+        assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
+        // The budget is per voter: another voter's first h(3) vote still
+        // lands — and even three more h(3)/h(2) voters stay below 52%.
+        assert_eq!(tracker.observe_vote(pk(6), 101, h(3)), None);
+        assert_eq!(tracker.observe_vote(pk(7), 101, h(2)), None);
+        assert_eq!(tracker.observe_vote(pk(8), 101, h(2)), None);
+        assert_eq!(tracker.conflicting_duplicate_confirmed(), None);
+        assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
+    }
+
+    #[test]
+    fn identical_recross_of_the_latched_hash_is_not_a_conflict() {
+        // After the >2/3 latch drops the tally, the SAME voters re-voting the
+        // SAME latched hash rebuild a fresh tally and re-cross 52% — equal
+        // hashes are not a split.
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        tracker.note_frozen(101);
+        for i in 0..7u8 {
+            tracker.observe_vote(pk(i), 101, h(1));
+        }
+        assert_eq!(tracker.confirmed_hash(101), Some(h(1)));
+        for i in 0..7u8 {
+            assert_eq!(tracker.observe_vote(pk(i), 101, h(1)), None);
+        }
+        assert_eq!(tracker.conflicting_duplicate_confirmed(), None);
+        assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
+        assert_eq!(tracker.confirmed_hash(101), Some(h(1)));
+        assert_eq!(tracker.stats().confirmed_total, 1);
+        assert_eq!(tracker.pending_len(), 0);
     }
 
     #[test]
