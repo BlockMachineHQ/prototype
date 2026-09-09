@@ -1,4 +1,7 @@
-# BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
+# Original source origin: BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
+# Resolved revision: 1d43ffdf9c34c4dc9e75767c413c743d059a8810
+# Still-vendored source blobs below are unchanged in the resolved fork.
+# Original per-file vendoring origins remain in src/vendored file headers.
 # Git blob SHA-1 (not a local adapted-file hash), exact source path.
 e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
 0e073bee84a682ee2a130e9474cc0aa24d4cd773 core/src/consensus/fork_choice.rs

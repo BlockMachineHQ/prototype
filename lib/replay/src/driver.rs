@@ -4476,7 +4476,8 @@ impl ReplayDriver {
         let slot_params = &self.epoch_ctx().slot_params;
         let inflation_start_slot = self.inflation_start_slot_aligned_to_rewards(&feature_set);
         let inflation_num_slots = self.inflation_num_slots(&feature_set, current_epoch);
-        let slot_in_year = slot_params.slot_range_duration_in_years(
+        let slot_in_year = crate::slot_params::slot_range_duration_in_years(
+            slot_params,
             inflation_start_slot,
             inflation_start_slot + inflation_num_slots,
         );

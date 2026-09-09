@@ -1,39 +1,61 @@
 //! Run against the actual Cargo source, not a copied reference implementation.
 //! This verifies source identity and retained bodies; adapted assembly is
 //! algorithm-tested separately and still requires independent runtime evidence.
-use std::{collections::HashMap, env, fs, path::PathBuf, process::Command};
+use std::{collections::HashMap, fs, path::PathBuf, process::Command};
 
-const REVISION: &str = "3e516432e5d4029c16ee88c59a9bda02e997cb5a";
+const SOURCE_MANIFEST: &str = include_str!("../SOURCE_MANIFEST.txt");
 
 fn source_root() -> PathBuf {
-    let cargo = env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env::var_os("HOME").expect("HOME or CARGO_HOME")).join(".cargo")
-        });
-    for repo in fs::read_dir(cargo.join("git/checkouts")).expect("Cargo git checkouts") {
-        let repo = repo.unwrap().path();
-        if !repo.is_dir() {
-            continue;
-        }
-        for checkout in fs::read_dir(repo).unwrap() {
-            let checkout = checkout.unwrap().path();
-            if !checkout.join("core/src/consensus.rs").is_file() {
-                continue;
-            }
-            let revision = Command::new("git")
-                .current_dir(&checkout)
-                .args(["rev-parse", "HEAD"])
-                .output()
-                .unwrap();
-            if revision.status.success()
-                && String::from_utf8(revision.stdout).unwrap().trim() == REVISION
-            {
-                return checkout;
-            }
-        }
-    }
-    panic!("missing matching pinned Agave Cargo checkout {REVISION}");
+    let revision = SOURCE_MANIFEST
+        .lines()
+        .find_map(|line| line.strip_prefix("# Resolved revision: "))
+        .expect("resolved revision in source manifest");
+    // Unfiltered metadata also loads unrelated, potentially uncached target crates.
+    let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg("-vV")
+        .output()
+        .expect("rustc host identity");
+    assert!(rustc.status.success());
+    let rustc = String::from_utf8(rustc.stdout).unwrap();
+    let host = rustc
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .expect("rustc host triple");
+    let output = Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+        .args(["--filter-platform", host])
+        .output()
+        .expect("Cargo metadata");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let runtimes: Vec<_> = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|package| package["name"] == "solana-runtime")
+        .collect();
+    assert_eq!(runtimes.len(), 1, "exactly one resolved Agave runtime");
+    let runtime = runtimes[0];
+    assert_eq!(
+        runtime["source"].as_str().unwrap(),
+        format!("git+https://github.com/BlockMachineHQ/agave.git?rev={revision}#{revision}"),
+        "source manifest must track the selected Cargo dependency"
+    );
+    let manifest = PathBuf::from(runtime["manifest_path"].as_str().unwrap());
+    let root = manifest.parent().unwrap().parent().unwrap().to_path_buf();
+    let head = Command::new("git")
+        .current_dir(&root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), revision);
+    root
 }
 
 fn compact(source: &str) -> String {
@@ -75,10 +97,7 @@ fn body<'a>(source: &'a str, name: &str, occurrence: usize) -> &'a str {
 #[test]
 fn source_manifest_and_verbatim_leaf_bodies_match_cargo_pin() {
     let root = source_root();
-    for line in include_str!("../SOURCE_MANIFEST.txt")
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-    {
+    for line in SOURCE_MANIFEST.lines().filter(|l| !l.starts_with('#')) {
         let (hash, path) = line.split_once(' ').unwrap();
         let output = Command::new("git")
             .current_dir(&root)

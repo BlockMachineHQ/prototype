@@ -1,109 +1,19 @@
-//! Stake-weighted timestamp estimate, ported verbatim from agave 4.2.1
-//! `runtime/src/stake_weighted_timestamp.rs` (verified at the pinned fork
-//! revision `3e516432e5`). Used to compute `Clock.unix_timestamp` exactly as a
-//! validator does, so the Clock sysvar account bytes — and therefore the bank
-//! hash — match.
-//!
-//! The 4.2.1 signature takes `elapsed_slot_duration: Fn(Slot, Slot) ->
-//! Duration` instead of a constant slot duration, so the PoH offset is
-//! integrated piecewise across historical slot-time regimes; the obsolete
-//! `fix_estimate_into_u64` flag is gone (the u64 fix is unconditional). The
-//! function body is a byte-for-byte port; a representative subset of agave's
-//! own unit tests is reproduced below (median, PoH drift bounding, and the
-//! early-fix), each asserting the same values agave does.
+//! Pinned Agave stake-weighted timestamp estimate for the Clock sysvar.
+//! The retained tests exercise the imported implementation.
 
-use solana_clock::{Slot, UnixTimestamp};
-use solana_pubkey::Pubkey;
-use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
-
-pub const MAX_ALLOWABLE_DRIFT_PERCENTAGE_FAST: u32 = 25;
-pub const MAX_ALLOWABLE_DRIFT_PERCENTAGE_SLOW_V2: u32 = 150;
-
-#[derive(Copy, Clone)]
-pub struct MaxAllowableDrift {
-    pub fast: u32, // Max allowable drift percentage faster than poh estimate
-    pub slow: u32, // Max allowable drift percentage slower than poh estimate
-}
-
-pub fn calculate_stake_weighted_timestamp<I, K, V, T>(
-    unique_timestamps: I,
-    stakes: &HashMap<Pubkey, (u64, T)>,
-    slot: Slot,
-    elapsed_slot_duration: impl Fn(Slot, Slot) -> Duration,
-    epoch_start_timestamp: Option<(Slot, UnixTimestamp)>,
-    max_allowable_drift: MaxAllowableDrift,
-) -> Option<UnixTimestamp>
-where
-    I: IntoIterator<Item = (K, V)>,
-    K: Borrow<Pubkey>,
-    V: Borrow<(Slot, UnixTimestamp)>,
-{
-    let mut stake_per_timestamp: BTreeMap<UnixTimestamp, u128> = BTreeMap::new();
-    let mut total_stake: u128 = 0;
-    for (vote_pubkey, slot_timestamp) in unique_timestamps {
-        let (timestamp_slot, timestamp) = slot_timestamp.borrow();
-        let offset = elapsed_slot_duration(*timestamp_slot, slot);
-        let estimate = timestamp.saturating_add(offset.as_secs() as i64);
-        let stake = stakes
-            .get(vote_pubkey.borrow())
-            .map(|(stake, _account)| stake)
-            .unwrap_or(&0);
-        stake_per_timestamp
-            .entry(estimate)
-            .and_modify(|stake_sum| *stake_sum = stake_sum.saturating_add(*stake as u128))
-            .or_insert(*stake as u128);
-        total_stake = total_stake.saturating_add(*stake as u128);
-    }
-    if total_stake == 0 {
-        return None;
-    }
-    let mut stake_accumulator: u128 = 0;
-    let mut estimate = 0;
-    // Populate `estimate` with stake-weighted median timestamp
-    for (timestamp, stake) in stake_per_timestamp.into_iter() {
-        stake_accumulator = stake_accumulator.saturating_add(stake);
-        if stake_accumulator > total_stake / 2 {
-            estimate = timestamp;
-            break;
-        }
-    }
-    // Bound estimate by `max_allowable_drift` since the start of the epoch
-    if let Some((epoch_start_slot, epoch_start_timestamp)) = epoch_start_timestamp {
-        let poh_estimate_offset = elapsed_slot_duration(epoch_start_slot, slot);
-        let estimate_offset =
-            Duration::from_secs((estimate as u64).saturating_sub(epoch_start_timestamp as u64));
-        let max_allowable_drift_fast =
-            poh_estimate_offset.saturating_mul(max_allowable_drift.fast) / 100;
-        let max_allowable_drift_slow =
-            poh_estimate_offset.saturating_mul(max_allowable_drift.slow) / 100;
-        if estimate_offset > poh_estimate_offset
-            && estimate_offset.saturating_sub(poh_estimate_offset) > max_allowable_drift_slow
-        {
-            // estimate offset since the start of the epoch is higher than
-            // `max_allowable_drift_slow`
-            estimate = epoch_start_timestamp
-                .saturating_add(poh_estimate_offset.as_secs() as i64)
-                .saturating_add(max_allowable_drift_slow.as_secs() as i64);
-        } else if estimate_offset < poh_estimate_offset
-            && poh_estimate_offset.saturating_sub(estimate_offset) > max_allowable_drift_fast
-        {
-            // estimate offset since the start of the epoch is lower than
-            // `max_allowable_drift_fast`
-            estimate = epoch_start_timestamp
-                .saturating_add(poh_estimate_offset.as_secs() as i64)
-                .saturating_sub(max_allowable_drift_fast.as_secs() as i64);
-        }
-    }
-    Some(estimate)
-}
+pub use solana_runtime::stake_weighted_timestamp::{
+    MAX_ALLOWABLE_DRIFT_PERCENTAGE_FAST, MAX_ALLOWABLE_DRIFT_PERCENTAGE_SLOW_V2, MaxAllowableDrift,
+    calculate_stake_weighted_timestamp,
+};
 
 #[cfg(test)]
 mod tests {
     // agave runtime/src/stake_weighted_timestamp.rs tests, ported (T = () since
     // the account payload is unused by the function — only the stake matters).
     use super::*;
+    use solana_clock::{Slot, UnixTimestamp};
+    use solana_pubkey::Pubkey;
+    use std::{collections::HashMap, time::Duration};
 
     const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 

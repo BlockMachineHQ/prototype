@@ -6,7 +6,37 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-09 04:31Z host wrap; five gate-green core fixes pushed, A1 quota diagnostic clean-stopped with 3,829 matches, sustained throughput still below tip. All bm hosts idle; sahil healthy. No further reopen selected.
+**Last updated:** 2026-09-09, first runtime export/import slice gate-green locally. Historical host observations below are not current host clearance.
+
+### Runtime imports branch note (2026-09-09)
+
+The operator approved the paired full exports/imports plan:
+[Agave runtime imports](docs/design/agave-runtime-imports.md). bm branch
+`v0.1-agave-runtime-imports` starts at `eb3e388`; Agave branch
+`bm-4.2.1-runtime-exports` starts at `3e516432`. Published export revision is
+`1d43ffdf9c34c4dc9e75767c413c743d059a8810`; bm now imports its timestamp and
+slot-parameter implementations, preserving snapshot/year-duration adapters.
+Baseline and integrated full local gates each passed 712 top-level tests (372
+replay). All 75 Agave patch sources move coherently; no package versions change
+and the production runtime dependency enables no dev-context features. Source
+provenance checks inspect the selected dependency, not the old cached source.
+This completes the first Phase 1 slice only. Rewards/stake/consensus exports,
+behavioral fixes, performance work and runtime acceptance remain pending.
+[Validation and paired-source evidence](docs/reports/2026-09-09-runtime-imports-first-slice.md).
+
+**A1 remains protected.** The latest original worktree
+`prototype-v0.1-fanout/STATUS.md` records A1 resumed on `7525bef` at
+**2026-09-09 04:48Z**. We have not live-verified that state. Its uncommitted resume
+documentation is operator-owned and has not been copied into this branch. The
+04:31Z idle observations below are historical and do not authorize host work.
+This local branch session performs no host work, stop, pull, build, restart or
+store operation; leave the running A1 leg and original worktree untouched.
+
+Current target: publish immutable tested export/import SHA pairs, replace local
+protocol copies with shared production Agave functions, then address correctness
+and measured throughput under unchanged caps. STRAND, deployment/restart
+reproduction, status/commitment growth, late-oracle coverage, pressure liveness,
+independent same-input parity, at-tip hold and 48-hour acceptance remain open.
 
 ## Current state
 

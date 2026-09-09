@@ -1,18 +1,20 @@
 # bm-parity source cut and dependency findings
 
-Current implementation cut, audited 2026-09-07 against the matching Cargo git
-checkout. This records source identity and allowable adaptations, not runtime
-parity acceptance or a gate-6/S6/S7 approval. Source: BlockMachineHQ/agave
+Implementation cut originally audited 2026-09-07. This records source identity
+and allowable adaptations, not runtime parity acceptance or a gate-6/S6/S7
+approval. Original source: BlockMachineHQ/agave
 `3e516432e5d4029c16ee88c59a9bda02e997cb5a` (upstream `v4.2.1 @ c4b48df`
 plus the Bank-free shred recovery export).
 
 [`SOURCE_MANIFEST.txt`](SOURCE_MANIFEST.txt) owns exact source paths and Git
-blob SHA-1 identities at that revision, including nonvendored wrapper sources.
+blob SHA-1 identities at that origin, including nonvendored wrapper sources,
+and the separately identified currently resolved fork revision.
 `tests/source_provenance.rs` verifies these against actual Cargo checkout
 contents, five complete modules against explicit adaptations, every retained
 HSF function body, and threshold/topology source bodies. It fails rather than
-silently skipping a missing/mismatched checkout. The source root is discovered
-under `CARGO_HOME/git/checkouts` (or `HOME/.cargo/git/checkouts`) by full revision.
+silently skipping a missing/mismatched checkout. The source root is obtained
+from locked offline Cargo metadata filtered to the rustc host platform; both
+the resolved source identity and checkout HEAD must match the manifest.
 
 ## Included Source
 

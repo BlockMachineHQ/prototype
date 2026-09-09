@@ -1,5 +1,28 @@
 # bm — changelog
 
+## 2026-09-09 (first paired runtime export/import slice)
+
+- Recorded the operator-approved [paired runtime plan](docs/design/agave-runtime-imports.md)
+  for bm `v0.1-agave-runtime-imports` at base `eb3e388` and Agave
+  `bm-4.2.1-runtime-exports` at base `3e516432` in isolated worktrees.
+- Baseline result: `/usr/bin/time -l make gate` passed in 434.33 s,
+  712 top-level tests including 372 replay tests.
+- Published Agave export `1d43ffdf9c34c4dc9e75767c413c743d059a8810` makes 15
+  visibility changes with no function-body changes. Four external tests, five
+  upstream timestamp tests, one slot test and the normal-feature library check
+  passed. Native LTO required invocation-only overrides recorded in the report.
+- Imported timestamp and slot-parameter algorithms; retained bm snapshot and
+  year-duration adapters and all existing tests. All 75 Agave patch sources now
+  resolve to the export SHA. Lockfile changes are source identities and one
+  direct runtime dependency edge only, without version or checksum changes.
+- Integrated `make gate` passed 712 tests, including 372 replay tests. Selected
+  source provenance and production feature checks passed; independent source
+  review found no defects. This is not a live performance or full parity pass.
+  [Commands, failures and evidence](docs/reports/2026-09-09-runtime-imports-first-slice.md).
+- Added the branch-local A1 protection warning from the original worktree's
+  04:48Z resume on `7525bef`. No live host verification or host work was performed;
+  original-worktree uncommitted operator documentation remains untouched.
+
 ## 2026-09-09 (A1 quota diagnostic and night close-out)
 
 - Exact `7525bef` passed A1's full gate and fresh self-check. Approximately 31 min
