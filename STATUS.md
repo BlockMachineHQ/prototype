@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-09, verified compiled rediscovery gate-green locally (802 top-level tests, 422 replay); charged older allocations can be reused after parent-seed expiry, throughput acceptance remains open. Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-09, native transaction scheduling gate-green locally (813 top-level tests, 433 replay); entry-wide scheduling barriers removed, throughput acceptance remains open. Historical host observations below are not current host clearance.
 
 ### Runtime imports branch note (2026-09-09)
 
@@ -14,14 +14,14 @@ The operator approved the paired full exports/imports plan:
 [Agave runtime imports](docs/design/agave-runtime-imports.md). bm branch
 `v0.1-agave-runtime-imports` starts at `eb3e388`; Agave branch
 `bm-4.2.1-runtime-exports` starts at `3e516432`. Published export revision is
-`fb561e6d0bebee926f49593dd8c0fee9f392092c`; bm imports timestamp/slot parameters,
+`f03c7c3521c2fea0ca44507739ad7b1bf0afd374`; bm imports timestamp/slot parameters,
 Tower reward points/redemption, rent adjustment, stake dispatch, native VAT and
 shared consensus/HSF. Six local consensus copies (2,480 lines) are deleted;
 native core and bm use the same runtime implementations without adding core's
 validator-service dependencies. Core-BPF checked inputs/synthesis and snapshot
 archive admission now also use shared native implementations. Shared sysvar
 inheritance/funding and ordered rent transitions are integrated; the latest full
-local gate passed 802 top-level tests (422 replay). The prior consensus slice's
+local gate passed 813 top-level tests (433 replay). The prior consensus slice's
 14 leaf tests moved upstream and nine grouped consumer tests replace their public
 coverage; that slice's native tests passed separately. All 75 Agave patch
 sources move coherently; no package versions change and the production runtime
@@ -68,7 +68,8 @@ performance gates remain open. Evidence:
 [sysvar/rent/rewards](docs/reports/2026-09-09-sysvar-rent-reward-corrections.md),
 [fee/environment and rejection repair](docs/reports/2026-09-09-admission-migration-rejection-repair.md),
 [useful-idle cache retention](docs/reports/2026-09-09-useful-idle-cache-retention.md),
-[verified compiled rediscovery](docs/reports/2026-09-09-verified-compiled-rediscovery.md).
+[verified compiled rediscovery](docs/reports/2026-09-09-verified-compiled-rediscovery.md),
+[native transaction scheduling](docs/reports/2026-09-09-native-transaction-scheduling.md).
 
 **Correctness closures (local):** transaction admission now enforces the pinned
 account-lock limit/uniqueness (block-rejecting, pinned first-error order) after
@@ -161,6 +162,30 @@ not retain never-admitted payloads, revoke old bank pins, persist code across
 restart, or discover deployment-only entries without verified load provenance.
 Identity hashing and bounded registry locking add work; resource accounting is
 conservative rather than an exact allocator/RSS proof.
+
+**Native transaction scheduling (local):** the copied entry FIFO is replaced by
+Agave's transaction scheduler. Original-entry duplicate-message and resolved-key
+validation still precede dispatch; same-entry account conflicts are admitted
+unconditionally as in this exact pin, removing bm's obsolete feature-off rejection.
+A fresh scoped coordinator initializes native tokens once; per-address queues
+start with zero blocked capacity and are not shared between coordinators. Workers
+commit before returning the same task for descheduling; failures stop dispatch,
+join workers and drain/clear native state before candidate restoration.
+
+Ten-task real-SVM tests demonstrate A-dependent progress while an independent
+same-entry B completion is held, ordered votes under reverse completion, and
+matching serial/parallel accounts, statuses, fees and bank hashes. Program/stake
+cache effects before a later same-entry outer failure roll back, and the parent
+and sibling remain usable. Task/entry/within-entry failure coordinates are visible
+at INFO through explicit WARN fields. Transaction-specific DAG metrics and the
+repository dashboard avoid mixing historical entry-granularity series.
+
+No throughput gain is inferred: singleton SVM calls, additional coordinator
+spawn/join and metadata work are measured as work, not assumed free. Reservations
+are conservative metadata allowances, not RSS/thread-stack limits. Whole-slot ALT
+sanitation, bank-boundary shutdown and existing actual-cost error timing remain;
+OS spawn/channel failures are source-reviewed but not fault-injected. Independent
+same-input native execution and live at-tip/48-hour acceptance remain open.
 
 Current target: publish immutable tested export/import SHA pairs, replace local
 protocol copies with shared production Agave functions, then address correctness

@@ -1,471 +1,384 @@
-//! Continuous-dataflow execution scheduler for replay, a
-//! faithful port of agave's `unified-scheduler-logic` **Fifo** path
-//! (`unified-scheduler-logic/src/lib.rs`, the `SchedulingStateMachine` +
-//! `UsageQueueInner::Fifo`) at bm's **entry granularity**.
-//!
-//! ## Scheduling model
-//!
-//! An entry-task becomes runnable the instant its last conflicting predecessor
-//! finishes (agave's
-//! `blocked_usage_count` hits 0), exactly the continuous-dataflow dispatch the
-//! unified scheduler performs. The fundamental limit is the longest
-//! write-conflict chain, measured by `locks::critical_path_dag_ns`.
-//!
-//! ## Entry granularity vs agave's transaction granularity
-//!
-//! agave's tasks are single transactions; bm's execute/commit unit is an
-//! **entry** (`EntryLocks`, `driver::execute_entry`/`commit_group`). The measured
-//! DAG critical path is computed at entry granularity, so dispatching entry-tasks
-//! continuously matches that model while keeping the
-//! execute/commit path — and therefore the bank hash — byte-identical. This is a
-//! faithful analog, not a deviation: the unified scheduler is about *dispatch
-//! discipline* (continuous vs barrier), independent of task granularity, and
-//! bm's "concurrently-running entries are write-disjoint, commit in any order"
-//! fidelity argument (`docs/design/multicore-replay.md`) is unchanged.
-//!
-//! ## The load-bearing fidelity invariant
-//!
-//! bm's lattice capture (`driver::apply_writes`) is first-write-wins for an
-//! account's pre-slot value and last-write-wins for its post-slot value, keyed by
-//! overlay state at commit time. That stays byte-identical **iff conflicting
-//! writers commit in slot order**, which two properties guarantee:
-//!
-//!   1. Tasks are **buffered in slot/entry order** (`buffer`), so each address's
-//!      FIFO `blocked` queue serializes its writers in slot order (agave
-//!      `prepare_lock` rejects a new locker whenever anyone is already queued,
-//!      `lib.rs:919-929`).
-//!   2. A finished task is **committed before `finish`** (deschedule). Since S2
-//!      the handler that executed the task commits it (off the feed thread) before
-//!      signalling done; the feed calls `finish` only on receiving that signal, so
-//!      commit still happens-before `finish`. A dependent reader is unblocked only
-//!      by `finish`, so it always observes the committed write. Concurrently-
-//!      committing tasks touch disjoint accounts (they are non-conflicting by
-//!      dispatch), so the parallel commits stay order-equivalent to a serial one.
-//!
-//! Only the Fifo path is ported: replay is block *verification*, never block
-//! production, so agave's `Priority`/reblocking machinery is intentionally
-//! omitted.
+//! Slot-local ownership around the pinned native transaction FIFO scheduler.
+//! The coordinator is a fresh scoped thread: native tokens may be initialized
+//! exactly once per thread lifetime, not once per slot on the feed thread.
 
-use std::collections::{HashMap, VecDeque};
+use std::{collections::HashMap, sync::Arc};
 
 use solana_pubkey::Pubkey;
+pub(crate) use solana_unified_scheduler_logic::Task;
+use solana_unified_scheduler_logic::{SchedulingStateMachine, TaskInner, UsageQueue};
 
-use crate::locks::EntryLocks;
+use crate::{ReplayTransaction, overlay::RetainedCharge};
 
-/// How a task requests to use one address — agave `RequestedUsage`
-/// (`lib.rs:662-667`). A pubkey that an entry both reads and writes is a
-/// `Writable`; a key in both sets is treated as a write.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Req {
-    Readonly,
-    Writable,
+/// Conservative metadata allowance, excluding the moved transaction payload.
+/// Native private layout at the source-manifest pin: LockContext=16,
+/// TokenCell<UsageQueueInner>=56, UsageFromTask=(RequestedUsage, Task)=16.
+/// Four queue cells per request cover VecDeque's minimum/geometric growth;
+/// four map buckets cover HashMap slack. Shared keys are deliberately overcharged
+/// per request, but no address pays for the native default 128 blocked cells.
+pub(crate) fn retained_bytes(transactions: usize, requests: usize) -> u64 {
+    // Two crossbeam channels allocate blocks, even for a tiny slot. Reserve
+    // fixed block slack here rather than pretending it scales down to one task.
+    let baseline = size_of::<SchedulingStateMachine>() + 1024 * size_of::<Task>() + 2 * 32 * 512;
+    let per_task = size_of::<TaskInner>() + 2 * size_of::<usize>() + 512;
+    let per_request =
+        16 + 4 * 16 + 56 + 2 * size_of::<usize>() + 4 * (size_of::<(Pubkey, UsageQueue)>() + 1);
+    (baseline as u64)
+        .saturating_add((transactions as u64).saturating_mul(per_task as u64))
+        .saturating_add((requests as u64).saturating_mul(per_request as u64))
 }
 
-/// The current hold on one address — agave `FifoUsage` (`lib.rs:613`). Readonly
-/// carries the count of concurrent readers; Writable is exclusive.
-#[derive(Clone, Copy, Debug)]
-enum CurUsage {
-    Readonly(u32),
-    Writable,
-}
-
-/// Per-address scheduling state — agave `UsageQueueInner::Fifo` (`lib.rs:699-727`):
-/// the current hold plus a FIFO queue of `(requested usage, task id)` blocked
-/// behind it, in arrival (= slot) order.
-#[derive(Default)]
-struct AddrQueue {
-    current: Option<CurUsage>,
-    blocked: VecDeque<(Req, usize)>,
-}
-
-impl AddrQueue {
-    /// agave `prepare_lock` (Fifo, `lib.rs:919-929`): a fresh locker may proceed
-    /// only when nobody is already queued on this address — the rule that keeps
-    /// the global ordering FIFO (a later task never jumps ahead of an
-    /// already-blocked earlier one, even when it could otherwise lock).
-    fn prepare_lock(&self) -> bool {
-        self.blocked.is_empty()
-    }
-
-    /// agave `try_lock` (Fifo, `lib.rs:751-762`): acquire the address if the
-    /// usages are compatible (reader joins readers; everything else conflicts
-    /// with a held lock). Returns whether the lock was acquired.
-    fn try_lock(&mut self, req: Req) -> bool {
-        match (self.current, req) {
-            (None, Req::Readonly) => {
-                self.current = Some(CurUsage::Readonly(1));
-                true
-            }
-            (None, Req::Writable) => {
-                self.current = Some(CurUsage::Writable);
-                true
-            }
-            (Some(CurUsage::Readonly(count)), Req::Readonly) => {
-                self.current = Some(CurUsage::Readonly(count + 1));
-                true
-            }
-            (Some(CurUsage::Readonly(_)), Req::Writable) => false,
-            (Some(CurUsage::Writable), _) => false,
-        }
-    }
-
-    /// agave `unlock` (Fifo, `lib.rs:784-808`): release one hold of `req`. When
-    /// that frees the address (last reader, or the writer), clear it and pop the
-    /// FIFO-front blocked task so the caller can relock it for that task. Returns
-    /// the popped `(usage, task id)`, or `None` if the address is still held.
-    fn unlock(&mut self, req: Req) -> Option<(Req, usize)> {
-        let newly_lockable = match (self.current, req) {
-            (Some(CurUsage::Readonly(count)), Req::Readonly) => {
-                if count == 1 {
-                    true
-                } else {
-                    self.current = Some(CurUsage::Readonly(count - 1));
-                    false
+/// The closure must join all of its workers before returning or unwinding.
+/// Own dispatch senders *inside* its worker scope so unwinding disconnects
+/// idle workers before scope join. Cleanup runs after that join, never in Drop.
+pub(crate) fn with_scheduler<R: Send>(
+    width: usize,
+    charge: RetainedCharge,
+    run: impl FnOnce(&mut Scheduler) -> R + Send,
+) -> std::thread::Result<R> {
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let _dispatch = tracing::dispatcher::set_default(&dispatch);
+                let _charge = charge;
+                // SAFETY: this fresh dedicated thread initializes native tokens only
+                // here, once in its lifetime. The !Send state machine and queue cache
+                // stay here; no queue is reused by another coordinator. None disables
+                // the native active-hash cap and its silent dropping/deduplication.
+                let state = unsafe {
+                    SchedulingStateMachine::exclusively_initialize_current_thread_for_scheduling(
+                        Some(width.max(1)),
+                        None,
+                    )
+                };
+                let mut scheduler = Scheduler {
+                    state,
+                    queues: HashMap::new(),
+                    dispatched: Vec::new(),
+                };
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut scheduler)));
+                scheduler.clear_after_worker_join();
+                match result {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
                 }
-            }
-            (Some(CurUsage::Writable), Req::Writable) => true,
-            _ => unreachable!("unlock of an address not held with the matching usage"),
-        };
-        if newly_lockable {
-            self.current = None;
-            self.blocked.pop_front()
-        } else {
-            None
-        }
-    }
-
-    /// agave `pop_lockable_readonly` (Fifo, `lib.rs:842-848`): when the just-
-    /// unblocked task took a read lock and the next blocked task also reads, pop
-    /// it too so multiple readers run concurrently (the readonly-run parallelism
-    /// optimization).
-    fn pop_lockable_readonly(&mut self) -> Option<(Req, usize)> {
-        if matches!(self.blocked.front(), Some((Req::Readonly, _))) {
-            debug_assert!(matches!(self.current, Some(CurUsage::Readonly(_))));
-            self.blocked.pop_front()
-        } else {
-            None
-        }
-    }
+            })
+            .join()
+    })
 }
 
-/// Per-task scheduling state. `contexts` is the task's deduped per-address lock
-/// set, retained until `finish` so the locks can be released; `blocked_count` is
-/// agave's `TaskInner::blocked_usage_count` (`lib.rs:474-477`) — the number of
-/// addresses still occupied by earlier tasks. A task is runnable when it hits 0.
-struct TaskState {
-    contexts: Vec<(Pubkey, Req)>,
-    blocked_count: u32,
-}
-
-/// Entry-granularity continuous-dataflow scheduler — bm's port of agave
-/// `SchedulingStateMachine` (Fifo path, `lib.rs:1039-1276`).
-///
-/// Single-threaded by construction (driven by the replay feed thread): agave's
-/// `TokenCell`/`Token` interior-mutability machinery — which proves single-
-/// threaded access to `Arc`-shared `UsageQueue`s — collapses to plain owned
-/// `HashMap` entries here, since the one scheduler thread owns all the queues.
-pub struct Scheduler {
-    queues: HashMap<Pubkey, AddrQueue>,
-    tasks: Vec<TaskState>,
-    /// Runnable task ids (`blocked_count == 0`), in the order they unblocked —
-    /// agave `unblocked_task_queue` (`lib.rs:1040`).
-    unblocked: VecDeque<usize>,
-    /// Tasks dispatched to a handler and not yet finished — agave
-    /// `running_task_count` (`lib.rs:1051`).
-    running: usize,
-    /// Tasks buffered and not yet finished (running or blocked) — agave
-    /// `active_task_count` (`lib.rs:1045`).
-    active: usize,
-    /// Max concurrently-dispatched tasks — agave `max_running_task_count`
-    /// (`lib.rs:1056`). Set to the handler-thread count: agave defaults handlers
-    /// to `cores/4`, which would cap parallelism at ~3x and regress bm's exec
-    /// pool, so the caller passes its full auto-sized pool width instead.
-    max_running: usize,
+pub(crate) struct Scheduler {
+    state: SchedulingStateMachine,
+    queues: HashMap<Pubkey, UsageQueue>,
+    dispatched: Vec<Option<Task>>,
 }
 
 impl Scheduler {
-    pub fn new(max_running: usize) -> Self {
-        Self {
-            queues: HashMap::new(),
-            tasks: Vec::new(),
-            unblocked: VecDeque::new(),
-            running: 0,
-            active: 0,
-            max_running: max_running.max(1),
-        }
-    }
-
-    /// Buffer one entry-task — agave `schedule_or_buffer_task(.., force_buffering
-    /// = true)` (`lib.rs:1160-1190`) on the block-verification path. Acquires
-    /// every address it can and queues on the rest; a task that gets all its
-    /// locks immediately joins `unblocked`.
-    ///
-    /// **Must be called in slot/entry order** (task id = call order) — that is
-    /// what makes the per-address FIFO queues serialize conflicting writers in
-    /// slot order, the invariant the lattice pre/post capture relies on.
-    pub fn buffer(&mut self, locks: &EntryLocks) {
-        let id = self.tasks.len();
-        let contexts: Vec<(Pubkey, Req)> = locks
-            .contexts()
-            .into_iter()
-            .map(|(pubkey, writable)| {
-                (
-                    pubkey,
-                    if writable {
-                        Req::Writable
-                    } else {
-                        Req::Readonly
-                    },
-                )
-            })
-            .collect();
-        self.active += 1;
-
-        // agave `try_lock_usage_queues` (`lib.rs:1225-1248`): lock what's free,
-        // block on (and FIFO-queue behind) the rest.
-        let mut blocked_count = 0u32;
-        for (pubkey, req) in &contexts {
-            let queue = self.queues.entry(*pubkey).or_default();
-            let locked = queue.prepare_lock() && queue.try_lock(*req);
-            if !locked {
-                blocked_count += 1;
-                queue.blocked.push_back((*req, id));
-            }
-        }
-
-        self.tasks.push(TaskState {
-            contexts,
-            blocked_count,
+    /// Caller admits original entries and reserves all metadata before this.
+    /// Buffer singleton transactions in ledger order, with dense u128 native IDs.
+    pub(crate) fn buffer(&mut self, transaction: ReplayTransaction) {
+        let id = self.dispatched.len();
+        let task = SchedulingStateMachine::create_task(transaction, id as u128, &mut |key| {
+            self.queues
+                .entry(key)
+                .or_insert_with(|| UsageQueue::new_fifo(0))
+                .clone()
         });
-        if blocked_count == 0 {
-            self.unblocked.push_back(id);
-        }
+        self.dispatched.push(None);
+        self.state.buffer_task(task);
     }
 
-    /// agave `has_no_active_task` negated (`lib.rs:1070-1072`): true until every
-    /// buffered task has finished. The caller's dispatch loop runs while this is
-    /// true.
-    pub fn has_active(&self) -> bool {
-        self.active > 0
+    pub(crate) fn has_active(&self) -> bool {
+        !self.state.has_no_active_task()
     }
 
-    /// agave `schedule_next_unblocked_task` (`lib.rs:1193-1202`): the next
-    /// runnable task id if a handler slot is free, marking it running. The caller
-    /// dispatches it to a handler.
-    pub fn pop_runnable(&mut self) -> Option<usize> {
-        if self.running >= self.max_running {
-            return None;
-        }
-        let id = self.unblocked.pop_front()?;
-        self.running += 1;
-        Some(id)
+    pub(crate) fn has_running(&self) -> bool {
+        !self.state.has_no_running_task()
     }
 
-    /// agave `deschedule_task` (`lib.rs:1214-1222`): release the finished task's
-    /// locks, surfacing any tasks that thereby become runnable into `unblocked`.
-    ///
-    /// **The caller must commit the task's writes before calling this** — `finish`
-    /// is what unblocks dependents, and a dependent must observe the committed
-    /// state when it runs.
-    pub fn finish(&mut self, id: usize) {
-        self.running -= 1;
-        self.active -= 1;
-        // Take the contexts out to release the queue borrow during unlock; the
-        // task is finished, so it never needs them again.
-        let contexts = std::mem::take(&mut self.tasks[id].contexts);
-        for (pubkey, req) in &contexts {
-            self.unlock(*pubkey, *req);
-        }
+    pub(crate) fn pop_runnable(&mut self) -> Option<Task> {
+        let task = self.state.schedule_next_unblocked_task()?;
+        assert!(
+            self.dispatched[task.task_id() as usize]
+                .replace(task.clone())
+                .is_none()
+        );
+        Some(task)
     }
 
-    /// agave `unlock_usage_queues` (`lib.rs:1250-1276`): release one address, pop
-    /// the FIFO-front blocked task(s) it frees, relock the address for them, and
-    /// move any that thereby reach `blocked_count == 0` onto `unblocked`. The
-    /// readonly-run optimization unblocks a run of consecutive readers at once.
-    fn unlock(&mut self, pubkey: Pubkey, req: Req) {
-        let mut unblocked_ids: Vec<usize> = Vec::new();
-        {
-            let queue = self
-                .queues
-                .get_mut(&pubkey)
-                .expect("unlock of an address with no queue");
-            let mut newly = queue.unlock(req);
-            while let Some((lockable_req, lockable_task)) = newly {
-                // The popped task is at the FIFO front, so relocking it always
-                // succeeds (the address was just freed / is read-shared).
-                let relocked = queue.try_lock(lockable_req);
-                debug_assert!(relocked, "relock of a freed address must succeed");
-                unblocked_ids.push(lockable_task);
-                newly = if matches!(lockable_req, Req::Readonly) {
-                    queue.pop_lockable_readonly()
-                } else {
-                    None
-                };
-            }
+    /// Receive the SAME task only after every execution/commit effect is complete.
+    pub(crate) fn finish(&mut self, task: Task) {
+        let saved = self.dispatched[task.task_id() as usize]
+            .take()
+            .expect("task dispatched once");
+        assert!(Arc::ptr_eq(&saved, &task));
+        self.state.deschedule_task(&task);
+    }
+
+    fn clear_after_worker_join(&mut self) {
+        // Handles survive a coordinator receive/spawn panic. All workers have
+        // joined before this fallback releases their native locks.
+        for task in self.dispatched.iter_mut().filter_map(Option::take) {
+            self.state.deschedule_task(&task);
         }
-        // agave `try_unblock` (`lib.rs:534-540`): each freed usage decrements the
-        // dependent's blocked count; at 0 the task is runnable.
-        for id in unblocked_ids {
-            let task = &mut self.tasks[id];
-            task.blocked_count -= 1;
-            if task.blocked_count == 0 {
-                self.unblocked.push_back(id);
-            }
-        }
+        assert!(self.state.has_no_running_task());
+        self.state.clear_and_reinitialize();
+        assert!(self.state.has_no_active_task());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::RetainedBudget;
+    use solana_accounts_db::account_locks::validate_account_locks;
+    use solana_hash::Hash;
+    use solana_keypair::Keypair;
+    use solana_signer::Signer;
+    use solana_svm_transaction::svm_message::SVMMessage;
+    use solana_transaction::Transaction;
     use std::collections::HashSet;
 
-    use solana_keypair::Keypair;
-    use solana_message::Message;
-    use solana_signer::Signer;
-    use solana_system_interface::instruction as system_instruction;
-    use solana_transaction::Transaction;
-    use solana_transaction::sanitized::SanitizedTransaction;
-
-    // A system-transfer: payer (writable signer) -> `to` (writable); the system
-    // program id is read-only and shared across all transfers.
-    fn transfer(payer: &Keypair, to: &Pubkey) -> SanitizedTransaction {
-        let ix = system_instruction::transfer(&payer.pubkey(), to, 1);
-        let message = Message::new(&[ix], Some(&payer.pubkey()));
-        let tx = Transaction::new(&[payer], message, solana_hash::Hash::default());
-        SanitizedTransaction::try_from_legacy_transaction(tx, &HashSet::new())
-            .expect("sanitize legacy transfer")
+    fn transfer(payer: &Keypair) -> ReplayTransaction {
+        let tx = Transaction::new_signed_with_payer(
+            &[solana_system_interface::instruction::transfer(
+                &payer.pubkey(),
+                &Pubkey::new_unique(),
+                1,
+            )],
+            Some(&payer.pubkey()),
+            &[payer],
+            Hash::default(),
+        );
+        ReplayTransaction::try_create(
+            tx.into(),
+            solana_transaction::sanitized::MessageHash::Compute,
+            None,
+            solana_message::SimpleAddressLoader::Disabled,
+            &HashSet::new(),
+            false,
+        )
+        .unwrap()
     }
 
-    fn entry(txs: &[SanitizedTransaction]) -> EntryLocks {
-        EntryLocks::from_entry(txs, false).expect("entry locks")
-    }
-
-    fn contexts(locks: &EntryLocks) -> Vec<(Pubkey, Req)> {
-        locks
-            .contexts()
-            .into_iter()
-            .map(|(k, w)| (k, if w { Req::Writable } else { Req::Readonly }))
-            .collect()
-    }
-
-    fn conflicts(a: &[(Pubkey, Req)], b: &[(Pubkey, Req)]) -> bool {
-        a.iter().any(|(ka, ra)| {
-            b.iter().any(|(kb, rb)| {
-                ka == kb && (matches!(ra, Req::Writable) || matches!(rb, Req::Writable))
+    fn drive(txs: Vec<ReplayTransaction>, width: usize) -> (Vec<usize>, usize) {
+        let contexts: Vec<Vec<_>> = txs
+            .iter()
+            .map(|tx| {
+                validate_account_locks(tx.account_keys(), 128).unwrap();
+                tx.account_keys()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (*k, tx.is_writable(i)))
+                    .collect()
             })
-        })
-    }
-
-    /// Drive the scheduler to completion under a simple execution model: pop all
-    /// currently-runnable tasks (capped by `max_running`), then finish the
-    /// oldest. Asserts the scheduler never runs two conflicting tasks at once and
-    /// every task eventually finishes. Returns the order tasks finished in.
-    fn drive(locks: &[EntryLocks], max_running: usize) -> (Vec<usize>, usize) {
-        let ctx: Vec<Vec<(Pubkey, Req)>> = locks.iter().map(contexts).collect();
-        let mut sched = Scheduler::new(max_running);
-        for l in locks {
-            sched.buffer(l);
-        }
-
-        let mut finish_order = Vec::new();
-        let mut running: Vec<usize> = Vec::new();
-        let mut peak_concurrency = 0;
-        while sched.has_active() {
-            while let Some(id) = sched.pop_runnable() {
-                for &other in &running {
-                    assert!(
-                        !conflicts(&ctx[id], &ctx[other]),
-                        "scheduled conflicting tasks {id} and {other} concurrently"
-                    );
-                }
-                running.push(id);
+            .collect();
+        let budget = Arc::new(RetainedBudget::default());
+        let charge = budget
+            .reserve(retained_bytes(
+                txs.len(),
+                contexts.iter().map(Vec::len).sum(),
+            ))
+            .unwrap();
+        let result = with_scheduler(width, charge, |sched| {
+            for tx in txs {
+                sched.buffer(tx);
             }
-            peak_concurrency = peak_concurrency.max(running.len());
-            assert!(
-                !running.is_empty(),
-                "no progress: active tasks but nothing runnable (deadlock)"
-            );
-            let id = running.remove(0);
-            finish_order.push(id);
-            sched.finish(id);
-        }
-        assert!(running.is_empty());
-        (finish_order, peak_concurrency)
+            let mut running: Vec<Task> = Vec::new();
+            let mut order = Vec::new();
+            let mut peak = 0;
+            while sched.has_active() {
+                while let Some(task) = sched.pop_runnable() {
+                    for other in &running {
+                        assert!(!contexts[task.task_id() as usize].iter().any(|(k, w)| {
+                            contexts[other.task_id() as usize]
+                                .iter()
+                                .any(|(k2, w2)| k == k2 && (*w || *w2))
+                        }));
+                    }
+                    running.push(task);
+                }
+                peak = peak.max(running.len());
+                assert!(!running.is_empty(), "active scheduler must make progress");
+                let task = running.remove(0);
+                order.push(task.task_id() as usize);
+                sched.finish(task);
+            }
+            assert!(!sched.has_running());
+            (order, peak)
+        })
+        .unwrap();
+        assert_eq!(budget.used(), 0);
+        result
     }
 
     #[test]
     fn disjoint_tasks_run_concurrently() {
-        // Three independent transfers share only the read-only system program, so
-        // all three run at once.
-        let locks: Vec<EntryLocks> = (0..3)
-            .map(|_| entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]))
-            .collect();
-        let (order, peak) = drive(&locks, 3);
-        assert_eq!(peak, 3);
-        assert_eq!(order.len(), 3);
+        assert_eq!(
+            drive((0..3).map(|_| transfer(&Keypair::new())).collect(), 3).1,
+            3
+        );
     }
 
     #[test]
     fn write_conflict_serializes_in_fifo_order() {
-        // Three transfers from the SAME payer (write/write on the payer) can never
-        // be concurrent and must finish in slot (FIFO) order — the invariant the
-        // lattice last-write-wins capture depends on.
         let payer = Keypair::new();
-        let locks: Vec<EntryLocks> = (0..3)
-            .map(|_| entry(&[transfer(&payer, &Pubkey::new_unique())]))
-            .collect();
-        let (order, peak) = drive(&locks, 8);
-        assert_eq!(peak, 1, "write-conflicting tasks ran concurrently");
-        assert_eq!(order, vec![0, 1, 2], "writers committed out of slot order");
+        assert_eq!(
+            drive((0..3).map(|_| transfer(&payer)).collect(), 8),
+            (vec![0, 1, 2], 1)
+        );
     }
 
     #[test]
     fn independent_task_between_conflict_stays_parallel() {
-        // e0 and e2 share a payer (serialize); e1 is independent and can run
-        // alongside e0 before e2 is unblocked.
-        let shared = Keypair::new();
-        let e0 = entry(&[transfer(&shared, &Pubkey::new_unique())]);
-        let e1 = entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]);
-        let e2 = entry(&[transfer(&shared, &Pubkey::new_unique())]);
-        let (order, peak) = drive(&[e0, e1, e2], 8);
-        assert_eq!(peak, 2, "the independent entry did not run in parallel");
-        // e2 (the second writer of `shared`) must land after e0.
-        let p0 = order.iter().position(|&x| x == 0).unwrap();
-        let p2 = order.iter().position(|&x| x == 2).unwrap();
-        assert!(
-            p0 < p2,
-            "second writer of the shared account ran before the first"
+        let payer = Keypair::new();
+        assert_eq!(
+            drive(
+                vec![
+                    transfer(&payer),
+                    transfer(&Keypair::new()),
+                    transfer(&payer)
+                ],
+                8
+            ),
+            (vec![0, 1, 2], 2)
         );
     }
 
     #[test]
     fn shared_readonly_runs_concurrently() {
-        // Two entries that only READ the same account (here via the read-only
-        // system program, plus an explicitly shared read account) run together —
-        // the readonly-run path must not serialize readers.
-        let a = entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]);
-        let b = entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]);
-        let (_, peak) = drive(&[a, b], 8);
-        assert_eq!(peak, 2);
+        assert_eq!(
+            drive(
+                vec![transfer(&Keypair::new()), transfer(&Keypair::new())],
+                8
+            )
+            .1,
+            2
+        );
     }
 
     #[test]
     fn single_handler_serializes_everything_but_completes() {
-        // With one handler slot, even disjoint tasks run one at a time, and the
-        // run still completes (no deadlock).
-        let locks: Vec<EntryLocks> = (0..5)
-            .map(|_| entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())]))
-            .collect();
-        let (order, peak) = drive(&locks, 1);
-        assert_eq!(peak, 1);
-        assert_eq!(order.len(), 5);
+        assert_eq!(
+            drive((0..5).map(|_| transfer(&Keypair::new())).collect(), 1).1,
+            1
+        );
     }
 
     #[test]
     fn empty_schedule_is_immediately_done() {
-        let mut sched = Scheduler::new(4);
-        assert!(!sched.has_active());
-        assert!(sched.pop_runnable().is_none());
+        assert_eq!(drive(vec![], 4), (vec![], 0));
+    }
+
+    #[test]
+    fn repeated_slots_do_not_reinitialize_thread_tokens() {
+        for width in [1, 2, 1, 2] {
+            assert_eq!(
+                drive((0..10).map(|_| transfer(&Keypair::new())).collect(), width)
+                    .0
+                    .len(),
+                10
+            );
+        }
+    }
+
+    #[test]
+    fn coordinator_unwind_clears_running_and_buffered_cycles_after_join() {
+        let budget = Arc::new(RetainedBudget::default());
+        let charge = budget.reserve(retained_bytes(10, 30)).unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        assert!(
+            with_scheduler(2, charge, |sched| {
+                let payer = Keypair::new();
+                for _ in 0..10 {
+                    sched.buffer(transfer(&payer));
+                }
+                let task = sched.pop_runnable().unwrap();
+                send.send(Arc::downgrade(&task)).unwrap();
+                std::thread::scope(|scope| {
+                    scope.spawn(move || drop(task));
+                    panic!("coordinator failure with a running task");
+                });
+            })
+            .is_err()
+        );
+        assert!(recv.recv().unwrap().upgrade().is_none());
+        assert_eq!(budget.used(), 0);
+        drive(vec![transfer(&Keypair::new())], 1);
+    }
+
+    #[test]
+    fn readers_never_jump_a_queued_writer() {
+        let shared = Pubkey::new_unique();
+        let txs = [
+            false, false, true, false, false, true, false, true, false, false,
+        ]
+        .into_iter()
+        .map(|writable| {
+            let payer = Keypair::new();
+            let instruction = solana_instruction::Instruction::new_with_bytes(
+                solana_sdk_ids::system_program::id(),
+                &[],
+                vec![solana_instruction::AccountMeta {
+                    pubkey: shared,
+                    is_signer: false,
+                    is_writable: writable,
+                }],
+            );
+            ReplayTransaction::try_create(
+                Transaction::new_signed_with_payer(
+                    &[instruction],
+                    Some(&payer.pubkey()),
+                    &[&payer],
+                    Hash::default(),
+                )
+                .into(),
+                solana_transaction::sanitized::MessageHash::Compute,
+                None,
+                solana_message::SimpleAddressLoader::Disabled,
+                &HashSet::new(),
+                false,
+            )
+            .unwrap()
+        })
+        .collect();
+        let (order, peak) = drive(txs, 4);
+        assert_eq!(order, (0..10).collect::<Vec<_>>());
+        assert_eq!(peak, 2);
+    }
+
+    #[test]
+    fn native_scheduler_never_silently_deduplicates_tasks() {
+        let transaction = transfer(&Keypair::new());
+        let duplicate = ReplayTransaction::try_create(
+            transaction.to_versioned_transaction(),
+            solana_transaction::sanitized::MessageHash::Compute,
+            None,
+            solana_message::SimpleAddressLoader::Disabled,
+            &HashSet::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(drive(vec![duplicate, transaction], 2), (vec![0, 1], 1));
+    }
+
+    #[test]
+    fn metadata_refusal_refunds_without_a_coordinator_or_partial_native_tasks() {
+        let budget = Arc::new(RetainedBudget::default());
+        let bytes = retained_bytes(10, 30);
+        budget.set_limit(bytes - 1);
+        assert!(budget.reserve(bytes).is_err());
+        assert_eq!(budget.used(), 0);
+        budget.set_limit(bytes);
+        let charge = budget.reserve(bytes).unwrap();
+        with_scheduler(2, charge, |sched| {
+            for _ in 0..10 {
+                sched.buffer(transfer(&Keypair::new()));
+            }
+        })
+        .unwrap();
+        assert_eq!(budget.used(), 0);
     }
 }

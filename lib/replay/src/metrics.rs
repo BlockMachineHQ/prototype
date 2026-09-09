@@ -81,7 +81,7 @@ pub const REPLAY_STAGED_WRITES: &str = "bm_replay_staged_writes_total";
 // The true-DAG critical path (longest weighted write-conflict chain) is the
 // execute floor the dataflow scheduler approaches. True-DAG ceiling =
 // rate(execute_svm_ns)/rate(critical_path_dag_ns).
-pub const REPLAY_CRITICAL_PATH_DAG_NS: &str = "bm_replay_critical_path_dag_ns_total";
+pub const REPLAY_CRITICAL_PATH_DAG_NS: &str = "bm_replay_transaction_critical_path_dag_ns_total";
 // Phase 0: load fraction of SVM execution. rate(svm_load_ns)/rate(execute_svm_ns)
 // is the share of execute time spent in the store load path — the hinge for
 // whether the W2 read cache is a major lever or a rounding error.
@@ -99,8 +99,8 @@ pub const PROGRAM_CACHE_REFUSED: &str = "bm_replay_program_cache_reservation_ref
 // T0: previously-untimed feed-thread-serial residue, itemized. Together with
 // the existing take/prepare/sanitize/execute/finalize counters these should
 // account for ~the whole per-slot wall; what remains is idle/input wait.
-pub const REPLAY_ENTRY_LOCKS_NS: &str = "bm_replay_entry_locks_ns_total";
-pub const REPLAY_DAG_CALC_NS: &str = "bm_replay_dag_calc_ns_total";
+pub const REPLAY_TRANSACTION_LOCKS_NS: &str = "bm_replay_transaction_locks_ns_total";
+pub const REPLAY_DAG_CALC_NS: &str = "bm_replay_transaction_dag_calc_ns_total";
 pub const REPLAY_ORACLE_RECONCILE_NS: &str = "bm_replay_oracle_reconcile_ns_total";
 pub const REPLAY_PROMOTE_SCRATCH_NS: &str = "bm_replay_promote_scratch_ns_total";
 pub const REPLAY_HOUSEKEEPING_NS: &str = "bm_replay_housekeeping_ns_total";
@@ -407,7 +407,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_EXECUTE_NS,
-        "Nanoseconds spent executing entry batches across all replayed slots"
+        "Transaction execution wall nanoseconds, including coordinator spawn/join, native buffering/cleanup and scoped handlers"
     );
     describe_counter!(
         REPLAY_EXECUTE_CHECK_NS,
@@ -431,19 +431,22 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_FEED_DISPATCH_NS,
-        "Nanoseconds of feed-thread-serial dispatch-loop work (recv-excluded: profile \
+        "Nanoseconds of coordinator-serial dispatch-loop work (recv-excluded: profile \
          accumulation + scheduler finish + dispatch) on the dataflow path. \
          feed_dispatch_fraction = rate(feed_dispatch_ns)/rate(execute_ns) is the slot-wall \
-         fraction the single feed thread still serializes after S2 (the S4 pipeline target)"
+         fraction serialized by the slot coordinator"
     );
     describe_counter!(
         REPLAY_FINALIZE_SLOT_NS,
         "Nanoseconds spent finalizing slot fees/sysvars and computing bank hash"
     );
-    describe_counter!(REPLAY_EXECUTE_BATCHES, "Entry batches executed by SVM");
+    describe_counter!(
+        REPLAY_EXECUTE_BATCHES,
+        "Singleton transaction batches executed by SVM"
+    );
     describe_counter!(
         REPLAY_EXEC_GROUPS,
-        "Entries committed by dataflow replay handlers"
+        "Transactions committed by dataflow replay handlers"
     );
     describe_counter!(
         REPLAY_APPLY_WRITES_CALLS,
@@ -455,7 +458,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_CRITICAL_PATH_DAG_NS,
-        "Nanoseconds on the entry-granularity true-DAG critical path (longest weighted write-conflict chain); dataflow parallelism ceiling = rate(execute_svm_ns)/rate(critical_path_dag_ns)"
+        "Nanoseconds on the transaction-lock DAG's SVM-weighted critical path; an SVM-work floor, not the complete wall critical path (commit, scheduling and verification excluded)"
     );
     describe_counter!(
         REPLAY_SVM_LOAD_NS,
@@ -466,12 +469,12 @@ pub fn describe() {
         "Account loads serviced through the SVM callback (PromQL: svm_load_ns/svm_load_count = avg load latency)"
     );
     describe_counter!(
-        REPLAY_ENTRY_LOCKS_NS,
-        "Nanoseconds building per-entry account-lock sets in the serial Phase-1 prefix (T0 residue itemization)"
+        REPLAY_TRANSACTION_LOCKS_NS,
+        "Nanoseconds admitting original entries and building transaction account-lock sets before dispatch"
     );
     describe_counter!(
         REPLAY_DAG_CALC_NS,
-        "Nanoseconds computing the entry-granularity DAG critical path after execute; bmReplayStats worker time with inline fallback on spawn failure, queue saturation, or disconnect"
+        "Nanoseconds computing the transaction-lock SVM-weighted DAG after execute; bmReplayStats worker time with inline fallback on spawn failure, queue saturation, or disconnect"
     );
     describe_counter!(
         REPLAY_ORACLE_RECONCILE_NS,

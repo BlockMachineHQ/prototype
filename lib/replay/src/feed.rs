@@ -29,7 +29,7 @@ use crate::ReplayTransaction;
 use crate::alt::StoreAddressLoader;
 use crate::commitment::CommitmentTracker;
 use crate::driver::{EntryExec, ReplayDriver, SanitizeParams};
-use crate::locks::{EntryLocks, LockError, critical_path_dag_ns};
+use crate::locks::{TransactionLocks, critical_path_dag_ns};
 use crate::metrics::{
     APPLIED_ROOT_LEAD_SLOTS, BANKHASH_CLUSTER_ONLY, BANKHASH_COMPUTED,
     BANKHASH_COMPUTED_UNRECONCILED, BANKHASH_DISAGREEMENTS, BANKHASH_MATCHED, BANKHASH_MISMATCHED,
@@ -46,15 +46,15 @@ use crate::metrics::{
     REPLAY_APPLY_WRITES_NS, REPLAY_BUFFERED_DROPPED, REPLAY_BUFFERED_SLOTS,
     REPLAY_COMMIT_COLLECT_NS, REPLAY_COMPLETED_SEEN, REPLAY_COST_ACTUAL_REJECTED,
     REPLAY_COST_ADMISSION_REJECTED, REPLAY_CRITICAL_PATH_DAG_NS, REPLAY_DAG_CALC_NS,
-    REPLAY_ENTRIES, REPLAY_ENTRY_LOCKS_NS, REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS,
-    REPLAY_EXECUTE_BATCHES, REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS,
-    REPLAY_EXECUTE_SVM_NS, REPLAY_EXECUTED_FRONTIER, REPLAY_FEED_DISPATCH_NS,
-    REPLAY_FINALIZE_SLOT_NS, REPLAY_FRONTIER_STALL_SECONDS, REPLAY_HEARTBEAT,
-    REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS, REPLAY_ORACLE_RECONCILE_NS,
-    REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS,
-    REPLAY_PROMOTE_SCRATCH_NS, REPLAY_SANITIZE_VERIFY_NS, REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS,
-    REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT,
-    REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
+    REPLAY_ENTRIES, REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES,
+    REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS,
+    REPLAY_EXECUTED_FRONTIER, REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS,
+    REPLAY_FRONTIER_STALL_SECONDS, REPLAY_HEARTBEAT, REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS,
+    REPLAY_ORACLE_RECONCILE_NS, REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL,
+    REPLAY_PREPARE_SLOT_NS, REPLAY_PROMOTE_SCRATCH_NS, REPLAY_SANITIZE_VERIFY_NS,
+    REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
+    REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
+    REPLAY_TRANSACTION_LOCKS_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
     REPLAY_VOTE_TIMESTAMP_NS, ROOT_APPLIED_SUPERMAJORITY_TOTAL, ROOT_APPLIED_TOWER_TOTAL,
     SHADOW_HSF_BEST_SLOT, SHADOW_HSF_TRANSITIONS, SHADOW_PROCESSED_SELECTED, SHADOW_PROCESSED_SLOT,
     SHADOW_SWITCH_PROOFS, SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT, SHADOW_VETO_RECENT,
@@ -62,7 +62,8 @@ use crate::metrics::{
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
-use crate::scheduler::Scheduler;
+use crate::scheduler::{Scheduler, Task, retained_bytes, with_scheduler};
+use solana_svm_transaction::svm_message::SVMMessage;
 
 /// Idle retry cadence. Busy retained execution polls mandatory inputs every batch.
 const RECV_TIMEOUT: Duration = Duration::from_millis(100);
@@ -179,12 +180,13 @@ const MIN_FORWARD_SLOTS: Slot = 1024;
 const ROOT_DRAIN_TIMEOUT_SECS: u64 = 840;
 
 struct DagJob {
-    entry_locks: Vec<EntryLocks>,
-    svm_ns_by_entry: Vec<u64>,
+    transaction_locks: Vec<TransactionLocks>,
+    svm_ns_by_transaction: Vec<u64>,
+    _charge: crate::overlay::RetainedCharge,
 }
 
 struct DagResult {
-    entry_ns: u64,
+    transaction_ns: u64,
     calc_ns: u64,
 }
 
@@ -195,9 +197,9 @@ struct DagWork {
 
 fn calculate_dag(job: DagJob) -> DagResult {
     let start = Instant::now();
-    let entry_ns = critical_path_dag_ns(&job.entry_locks, &job.svm_ns_by_entry);
+    let transaction_ns = critical_path_dag_ns(&job.transaction_locks, &job.svm_ns_by_transaction);
     DagResult {
-        entry_ns,
+        transaction_ns,
         calc_ns: elapsed_ns(start),
     }
 }
@@ -215,7 +217,7 @@ impl DagWorker {
         let thread = Builder::new().name("bmReplayStats".into()).spawn(move || {
             while let Ok(mut work) = job_rx.recv() {
                 let result = calculate_dag(work.job);
-                work.profile.critical_path_dag_ns = result.entry_ns;
+                work.profile.critical_path_dag_ns = result.transaction_ns;
                 work.profile.dag_calc_ns = result.calc_ns;
                 if result_tx.send(work.profile).is_err() {
                     break;
@@ -278,7 +280,7 @@ impl DagState {
                 Ok(()) => return None,
                 Err(TrySendError::Full(mut work)) => {
                     let result = calculate_dag(work.job);
-                    work.profile.critical_path_dag_ns = result.entry_ns;
+                    work.profile.critical_path_dag_ns = result.transaction_ns;
                     work.profile.dag_calc_ns = result.calc_ns;
                     return Some(work.profile);
                 }
@@ -288,7 +290,7 @@ impl DagState {
                     );
                     self.worker.take();
                     let result = calculate_dag(work.job);
-                    work.profile.critical_path_dag_ns = result.entry_ns;
+                    work.profile.critical_path_dag_ns = result.transaction_ns;
                     work.profile.dag_calc_ns = result.calc_ns;
                     return Some(work.profile);
                 }
@@ -296,7 +298,7 @@ impl DagState {
         }
         let result = calculate_dag(job);
         let mut profile = profile;
-        profile.critical_path_dag_ns = result.entry_ns;
+        profile.critical_path_dag_ns = result.transaction_ns;
         profile.dag_calc_ns = result.calc_ns;
         Some(profile)
     }
@@ -370,10 +372,6 @@ pub(crate) enum ReplayFeedError {
     RootDrainInputFailed(&'static str),
     #[error(transparent)]
     Transaction(#[from] solana_transaction_error::TransactionError),
-    /// An entry's transactions conflict among themselves (a dead block). Fatal,
-    /// matching the fidelity discipline: bm does not guess an execution order.
-    #[error(transparent)]
-    Locks(#[from] LockError),
     #[error(transparent)]
     Overlay(#[from] OverlayError),
     #[error(transparent)]
@@ -419,9 +417,9 @@ struct SlotProfile {
     critical_path_dag_ns: u64,
     /// T0: previously-untimed feed-thread-serial residue, itemized so the
     /// timed stages sum to ~the whole slot wall (what's left is genuine idle /
-    /// gate wait). entry_locks_ns: Phase-1 per-entry lock-set builds.
-    /// dag_calc_ns: computing the entry DAG critical path after execute.
-    entry_locks_ns: u64,
+    /// gate wait). transaction_locks_ns: admission and transaction lockset builds.
+    /// dag_calc_ns: computing the transaction DAG after execute.
+    transaction_locks_ns: u64,
     dag_calc_ns: u64,
     /// T0: per-pass feed-loop residue outside `replay_slot`. harvest_votes_ns
     /// accumulates across selection passes (including Wait passes), so per-slot
@@ -465,7 +463,9 @@ impl SlotProfile {
         self.critical_path_dag_ns = self
             .critical_path_dag_ns
             .saturating_add(other.critical_path_dag_ns);
-        self.entry_locks_ns = self.entry_locks_ns.saturating_add(other.entry_locks_ns);
+        self.transaction_locks_ns = self
+            .transaction_locks_ns
+            .saturating_add(other.transaction_locks_ns);
         self.dag_calc_ns = self.dag_calc_ns.saturating_add(other.dag_calc_ns);
         self.oracle_reconcile_ns = self
             .oracle_reconcile_ns
@@ -1036,7 +1036,6 @@ fn fatal_reason(error: &ReplayFeedError) -> &'static str {
         ReplayFeedError::RootDrainTimeout { .. } => "root_drain_timeout",
         ReplayFeedError::RootDrainInputFailed(reason) => reason,
         ReplayFeedError::Transaction(_) => "transaction",
-        ReplayFeedError::Locks(_) => "entry_locks",
         ReplayFeedError::Overlay(_) => "overlay",
         ReplayFeedError::Window(_) => "window",
     }
@@ -2596,11 +2595,7 @@ pub(crate) fn run_speculative_step(
                 return Ok(Some(outcome));
             }
         }
-        Err(
-            error @ (ReplayFeedError::BlockVerify { .. }
-            | ReplayFeedError::Transaction(_)
-            | ReplayFeedError::Locks(_)),
-        ) => {
+        Err(error @ (ReplayFeedError::BlockVerify { .. } | ReplayFeedError::Transaction(_))) => {
             confirmed_chain.frozen.reject_candidate(
                 metadata,
                 crate::observer::DeadClass::ExecutionFailed,
@@ -2906,16 +2901,13 @@ pub(crate) fn replay_slot(
     // Per-slot execution constants (parent blockhash + validity window), snapshot
     // once and shared by reference across the group's parallel executors.
     let exec_env = driver.slot_exec_env();
-    // SIMD-83 gate is per-FeatureSet (stable across the slot): when active an
-    // entry may legally write the same account from two transactions, sequenced
-    // by the SVM, so the intra-entry conflict guard must not reject it.
-    let relax_intrabatch_locks = driver.relax_intrabatch_locks();
 
     // Phase 1 — sanitize transactions and derive account locks after prepare_slot
     // populated the child SlotHashes needed for dynamic ALT loading.
     let mut votes = Vec::new();
     let mut entry_txs: Vec<Vec<ReplayTransaction>> = Vec::new();
-    let mut entry_locks: Vec<EntryLocks> = Vec::new();
+    let mut positions = Vec::new();
+    let mut transaction_locks: Vec<TransactionLocks> = Vec::new();
     let mut unverified = Vec::new();
     for (entry_index, entry) in entries.iter().enumerate() {
         if entry.transactions.is_empty() {
@@ -2938,11 +2930,37 @@ pub(crate) fn replay_slot(
         // (TooManyAccountLocks/AccountLoadedTwice,
         // accounts-db/src/accounts.rs:467) — before any execution.
         driver.check_entry_batch(txs)?;
-        entry_locks.push(EntryLocks::from_entry(txs, relax_intrabatch_locks)?);
-        profile.entry_locks_ns = profile
-            .entry_locks_ns
+        profile.transaction_locks_ns = profile
+            .transaction_locks_ns
             .saturating_add(elapsed_ns(locks_start));
     }
+
+    // The asynchronous DAG job owns its locksets beyond the coordinator's life.
+    let request_count = entry_txs
+        .iter()
+        .flatten()
+        .map(|tx| tx.account_keys().len())
+        .sum::<usize>();
+    let dag_charge = driver.store.reserve_retained_bytes(
+        (request_count as u64)
+            .saturating_mul(512)
+            .saturating_add(tx_count.saturating_mul(256)),
+    )?;
+    for ((entry_index, _), txs) in entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.transactions.is_empty())
+        .zip(&entry_txs)
+    {
+        positions.extend((0..txs.len()).map(|tx_index| (entry_index, tx_index)));
+    }
+    let locks_start = Instant::now();
+    for tx in entry_txs.iter().flatten() {
+        transaction_locks.push(TransactionLocks::from_transaction(tx));
+    }
+    profile.transaction_locks_ns = profile
+        .transaction_locks_ns
+        .saturating_add(elapsed_ns(locks_start));
 
     // Per-slot block-cost admission (Phase 2 item): estimated
     // `CostModel::calculate_cost` per sanitized transaction against the
@@ -2973,7 +2991,7 @@ pub(crate) fn replay_slot(
     // block.
     let (ticks_per_slot, hashes_per_tick) = driver.tick_params(slot);
     let poh_start_hash = exec_env.poh_start_hash();
-    let mut svm_ns_by_entry = vec![0u64; entry_locks.len()];
+    let mut svm_ns_by_transaction = vec![0u64; transaction_locks.len()];
     std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
         let entries_ref: &[Entry] = &entries;
         let verify_handle = scope.spawn(move || {
@@ -2989,17 +3007,16 @@ pub(crate) fn replay_slot(
             )
         });
 
-        // Dispatch entries continuously. An entry runs as soon as its last
-        // conflicting predecessor commits. Per-entry svm_ns in original order is
-        // retained as the weight vector for the entry-DAG critical path.
+        // Admit original entries first, then dispatch singleton transactions.
+        // Keep transaction SVM weights in ledger order for the measured DAG.
         execute_slot_dataflow(
             slot,
             driver,
             &exec_env,
             exec_threads,
             entry_txs,
-            &entry_locks,
-            &mut svm_ns_by_entry,
+            &positions,
+            &mut svm_ns_by_transaction,
             &mut profile,
             &mut votes,
         )?;
@@ -3013,8 +3030,9 @@ pub(crate) fn replay_slot(
         Ok(())
     })?;
     let dag_job = DagJob {
-        entry_locks,
-        svm_ns_by_entry,
+        _charge: dag_charge,
+        transaction_locks,
+        svm_ns_by_transaction,
     };
 
     // Freeze the slot: distribute fees, run incinerator, mark SlotHistory, then
@@ -3064,18 +3082,19 @@ fn final_entry_hash(slot: Slot, entries: &[Entry]) -> Result<Hash, ReplayFeedErr
         })
 }
 
-/// One entry handed to a dataflow handler thread for execution.
+/// One native transaction task handed to a handler.
 struct ExecJob {
-    /// The entry's index in slot order — its scheduler task id and its slot in
-    /// `svm_ns_by_entry`.
+    /// Dense transaction index, separate from original raw-entry coordinates.
     id: usize,
-    txs: Vec<ReplayTransaction>,
+    task: Task,
+    entry_index: usize,
+    transaction_index: usize,
 }
 
-/// A handler's result for one entry: the profile deltas from executing AND
+/// A handler's result for one transaction: deltas from executing AND
 /// committing it (S2 — the handler commits before signalling done, so commit runs
 /// off the feed critical path). The feed only accumulates these + descheduling.
-struct EntryDone {
+struct TransactionDone {
     check_ns: u64,
     svm_ns: u64,
     load_ns: u64,
@@ -3089,10 +3108,11 @@ struct EntryDone {
     votes: Vec<(Pubkey, Slot, Hash)>,
 }
 
-/// A handler's result for one entry.
+/// A handler's result and the identical native task handle.
 struct ExecDone {
     id: usize,
-    outcome: Result<EntryDone, ExecFail>,
+    task: Task,
+    outcome: Result<TransactionDone, ExecFail>,
 }
 
 /// Typed handler failure. Optional speculation can refuse capacity, but every
@@ -3101,6 +3121,7 @@ struct ExecDone {
 enum ExecFail {
     Replay(ReplayFeedError),
     Panicked,
+    Cancelled,
 }
 
 #[cfg(test)]
@@ -3112,31 +3133,13 @@ thread_local! {
     static TEST_COMPLETION_HOOK: std::cell::RefCell<Option<CompletionHook>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Execute a slot's entries with the continuous-dataflow scheduler.
-///
-/// A [`Scheduler`] (port of agave's unified scheduler, Fifo path) tracks per-
-/// address conflicts and yields an entry as runnable the instant its last
-/// conflicting predecessor finishes. `exec_threads` handler threads pull runnable
-/// entries off a channel, execute them with `driver.execute_entry`, then
-/// **commit them on the handler itself** (S2) before signalling done. The feed
-/// only accumulates the returned profile deltas and calls `Scheduler::finish`,
-/// which unblocks dependents — so a dependent is dispatched only after the
-/// writer's commit (the writes are staged before `done` is sent, which
-/// happens-before the feed's `finish`).
-///
-/// Committing on the handlers (agave commits on its scheduler handler threads in
-/// relaxed order, `unified-scheduler-pool`) takes commit off the feed critical
-/// path: measured, serial feed-thread commit was ~51% of the realized-vs-DAG-
-/// ceiling gap. It is byte-identical because concurrently-committing entries touch
-/// disjoint accounts and same-account writers commit in slot order (the
-/// scheduler's dispatch discipline) — the exact invariant
-/// `driver::apply_writes`' first-/last-write-wins capture needs. See
-/// docs/design/wip-replay-execute-path.md (S2).
-///
-/// Handler threads are scoped to this slot (`std::thread::scope`): they borrow
-/// `&driver`/`&exec_env` directly (no `Arc` plumbing) and are joined before the
-/// slot freezes. Per-slot spawn cost is negligible against the slot's execute
-/// wall.
+/// Execute admitted transactions with the native FIFO on one fresh scoped
+/// coordinator thread per slot, in addition to the scoped handler threads.
+/// Handlers borrow the native task transaction and finish every commit effect
+/// before returning the same Task. Only then does the coordinator deschedule it.
+/// On failure dispatch stops, queued work cancels, and all dispatched tasks drain
+/// before native buffered tasks are cleared after worker join. Thread spawning
+/// adds work; this is not a claim that the additional coordinator is free.
 #[allow(clippy::too_many_arguments)]
 fn execute_slot_dataflow(
     slot: Slot,
@@ -3144,8 +3147,8 @@ fn execute_slot_dataflow(
     exec_env: &crate::driver::SlotExecEnv,
     exec_threads: usize,
     entry_txs: Vec<Vec<ReplayTransaction>>,
-    entry_locks: &[EntryLocks],
-    svm_ns_by_entry: &mut [u64],
+    positions: &[(usize, usize)],
+    svm_ns_by_transaction: &mut [u64],
     profile: &mut SlotProfile,
     votes: &mut Vec<(Pubkey, Slot, Hash)>,
 ) -> Result<(), ReplayFeedError> {
@@ -3153,57 +3156,90 @@ fn execute_slot_dataflow(
         return Ok(());
     }
 
-    // Buffer every entry-task in slot order so the per-address FIFO queues
-    // serialize conflicting writers in slot order (the lattice-capture invariant).
-    let mut sched = Scheduler::new(exec_threads);
-    for locks in entry_locks {
-        sched.buffer(locks);
+    // Admission still sees each original entry, before flattening or native task
+    // creation. Keep the same per-index duplicate-message/key-validation order.
+    for txs in &entry_txs {
+        driver.check_entry_batch(txs)?;
     }
-    // Payloads indexed by task id; moved out of the Vec when an entry dispatches.
-    let mut payloads = entry_txs;
-    let mut votes_by_entry: Vec<Option<Vec<(Pubkey, Slot, Hash)>>> =
-        (0..payloads.len()).map(|_| None).collect();
-
-    let (job_tx, job_rx) = unbounded::<ExecJob>();
-    let (done_tx, done_rx) = unbounded::<ExecDone>();
-
-    // Capture the independent waiter while the cache is healthy. A loader can
-    // unwind with its write lock held before Agave reaches waiter.notify().
-    let program_cache = driver
-        .processor
-        .read()
-        .unwrap()
-        .global_program_cache
-        .clone();
-    let loading_waiter = program_cache.read().unwrap().loading_task_waiter.clone();
-    let panicked = AtomicBool::new(false);
-
+    let task_count = entry_txs.iter().map(Vec::len).sum::<usize>();
+    let request_count = entry_txs
+        .iter()
+        .flatten()
+        .map(|tx| tx.account_keys().len())
+        .sum();
+    let charge = driver
+        .store
+        .reserve_retained_bytes(retained_bytes(task_count, request_count))?;
+    assert_eq!(positions.len(), task_count);
+    #[cfg(test)]
+    let completion_hook = TEST_COMPLETION_HOOK.with(|hook| hook.borrow().clone());
     let execute_start = Instant::now();
-    let mut result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
-        for handler in 0..exec_threads.max(1) {
-            let job_rx = job_rx.clone();
-            let done_tx = done_tx.clone();
-            let program_cache = &program_cache;
-            let loading_waiter = &loading_waiter;
-            let panicked = &panicked;
-            #[cfg(test)]
-            let completion_hook = TEST_COMPLETION_HOOK.with(|hook| hook.borrow().clone());
-            std::thread::Builder::new()
+    let result = with_scheduler(exec_threads, charge, |sched| {
+        for tx in entry_txs.into_iter().flatten() {
+            sched.buffer(tx);
+        }
+        let mut votes_by_transaction: Vec<Option<Vec<(Pubkey, Slot, Hash)>>> =
+            (0..task_count).map(|_| None).collect();
+
+        let (job_tx, job_rx) = unbounded::<ExecJob>();
+        let (done_tx, done_rx) = unbounded::<ExecDone>();
+
+        // Capture the independent waiter while the cache is healthy. A loader can
+        // unwind with its write lock held before Agave reaches waiter.notify().
+        let program_cache = driver
+            .processor
+            .read()
+            .unwrap()
+            .global_program_cache
+            .clone();
+        let loading_waiter = program_cache.read().unwrap().loading_task_waiter.clone();
+        let panicked = AtomicBool::new(false);
+        let cancelled = AtomicBool::new(false);
+        struct CancelOnExit<'a>(&'a AtomicBool);
+        impl Drop for CancelOnExit<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let mut result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
+            // Owned here, so any return/spawn/receive unwind disconnects idle workers
+            // BEFORE the scope joins them.
+            let job_tx = job_tx;
+            let _cancel_on_exit = CancelOnExit(&cancelled);
+            for handler in 0..exec_threads.max(1) {
+                let job_rx = job_rx.clone();
+                let done_tx = done_tx.clone();
+                let program_cache = &program_cache;
+                let loading_waiter = &loading_waiter;
+                let panicked = &panicked;
+                let cancelled = &cancelled;
+                let dispatch = tracing::dispatcher::get_default(Clone::clone);
+                #[cfg(test)]
+                let completion_hook = completion_hook.clone();
+                std::thread::Builder::new()
                 .name(format!("bmReplayFlow{handler:02}"))
-                .spawn_scoped(scope, move || {
-                    while let Ok(ExecJob { id, txs }) = job_rx.recv() {
+                    .spawn_scoped(scope, move || {
+                        let _dispatch = tracing::dispatcher::set_default(&dispatch);
+                    while let Ok(ExecJob { id, task, entry_index, transaction_index }) = job_rx.recv() {
                         // A handler runs on its own thread, outside the feed's
                         // outer catch_unwind, so catch SVM panics here and report
                         // them as fatal (never a silent skip). The handler both
-                        // EXECUTES and COMMITS the entry (S2), so commit runs off
+                        // EXECUTES and COMMITS the transaction, so commit runs off
                         // the feed critical path; the commit is staged before
                         // `done` is sent, which the feed observes before it
                         // `finish`es the task and unblocks any dependent.
                         let outcome = if panicked.load(Ordering::Acquire) {
                             Err(ExecFail::Panicked)
+                        } else if cancelled.load(Ordering::Acquire) {
+                            Err(ExecFail::Cancelled)
                         } else {
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                execute_and_commit_entry(driver, exec_env, slot, &txs)
+                                let result = execute_and_commit_entry(driver, exec_env, slot, std::slice::from_ref(task.transaction()), Some(crate::driver::TransactionPosition { task_id: id, entry_index, transaction_index }));
+                                if let Err(error) = &result {
+                                    tracing::warn!(slot, entry_index, transaction_index, task_id = id, %error, "transaction execution/commit failed");
+                                }
+                                result
                             })) {
                                 Ok(Ok(done)) => Ok(done),
                                 Ok(Err(error)) => Err(ExecFail::Replay(error)),
@@ -3231,7 +3267,7 @@ fn execute_slot_dataflow(
                         if let Some(hook) = &completion_hook {
                             hook(id, false);
                         }
-                        if done_tx.send(ExecDone { id, outcome }).is_err() {
+                        if done_tx.send(ExecDone { id, task, outcome }).is_err() {
                             break;
                         }
                         #[cfg(test)]
@@ -3241,101 +3277,112 @@ fn execute_slot_dataflow(
                     }
                 })
                 .expect("spawn replay handler thread");
-        }
-        // Drop the feed's spare clones so workers observe disconnect once the
-        // dispatch `job_tx` is dropped at slot end (and `done_rx` below is the
-        // sole receiver).
-        drop(job_rx);
-        drop(done_tx);
+            }
+            // Drop the feed's spare clones so workers observe disconnect once the
+            // dispatch `job_tx` is dropped at slot end (and `done_rx` below is the
+            // sole receiver).
+            drop(job_rx);
+            drop(done_tx);
 
-        // Initial dispatch: fill the handler slots with runnable entries.
-        dispatch_runnable(&mut sched, &mut payloads, &job_tx);
+            // Initial dispatch: fill the handler slots with runnable transactions.
+            dispatch_runnable(sched, positions, &job_tx);
 
-        while sched.has_active() {
-            let ExecDone { id, outcome } = done_rx.recv().expect("replay handler result channel");
-            // Everything from here to the next `recv` is feed-thread-serial work
-            // (S5): profile accumulation + finish + dispatch. The `recv` block
-            // itself is parallel handler time and is deliberately excluded.
-            let dispatch_start = Instant::now();
-            let done = match outcome {
-                Ok(done) => done,
-                Err(ExecFail::Replay(error)) => return Err(error),
-                Err(ExecFail::Panicked) => {
-                    return Err(ReplayFeedError::SlotReplayPanicked { slot });
-                }
-            };
-
-            // Accumulate the per-entry execute + commit profile (the handler
-            // already did both). `execute_commit_ns` / `apply_writes_ns` are now
-            // summed across the parallel handlers — vs `execute_ns` (the slot wall)
-            // they show how much commit overlaps rather than serializing.
-            profile.execute_check_ns = profile.execute_check_ns.saturating_add(done.check_ns);
-            profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(done.svm_ns);
-            profile.svm_load_ns = profile.svm_load_ns.saturating_add(done.load_ns);
-            profile.svm_load_count = profile.svm_load_count.saturating_add(done.load_count);
-            profile.commit_collect_ns = profile.commit_collect_ns.saturating_add(done.collect_ns);
-            profile.execute_commit_ns = profile.execute_commit_ns.saturating_add(done.commit_ns);
-            profile.apply_writes_ns = profile.apply_writes_ns.saturating_add(done.apply_ns);
-            profile.apply_writes_calls =
-                profile.apply_writes_calls.saturating_add(done.apply_calls);
-            profile.staged_writes = profile.staged_writes.saturating_add(done.staged_writes);
-            profile.vote_scan_ns = profile.vote_scan_ns.saturating_add(done.vote_scan_ns);
-            assert!(votes_by_entry[id].replace(done.votes).is_none());
-            profile.execute_batches = profile.execute_batches.saturating_add(1);
-            profile.exec_groups = profile.exec_groups.saturating_add(1);
-            svm_ns_by_entry[id] = done.svm_ns;
-
-            // Deschedule now that the handler has committed — this unblocks any
-            // dependent, which the writer's now-staged writes make safe to run.
-            sched.finish(id);
-            dispatch_runnable(&mut sched, &mut payloads, &job_tx);
-            profile.feed_dispatch_ns = profile
-                .feed_dispatch_ns
-                .saturating_add(elapsed_ns(dispatch_start));
-        }
-        // All entries done — drop the sender so handlers exit and the scope joins.
-        drop(job_tx);
-        Ok(())
-    });
-    // `execute_ns` is the parallel wall of the whole slot's execute (a single
-    // measurement, not a sum), so realized parallelism is execute_svm_ns /
-    // execute_ns.
-    profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
-    // A concurrent capacity error may have reached the feed first. Once every
-    // handler has joined, any panic must win over a recoverable slot refusal.
-    if panicked.load(Ordering::Acquire) {
-        return Err(ReplayFeedError::SlotReplayPanicked { slot });
-    }
-    // Match pinned unified-scheduler-pool::abort_or_accumulate_result_with_timings:
-    // retain the first OBSERVED transaction error, not Rayon's input-order batch
-    // reduction. bm-only precedence: shared faults > proven invalidity > pressure.
-    for done in done_rx.try_iter() {
-        if let Err(ExecFail::Replay(error)) = done.outcome {
-            match error {
-                error @ ReplayFeedError::Transaction(_) => {
-                    if matches!(
-                        &result,
-                        Err(ReplayFeedError::Overlay(
-                            OverlayError::RetentionExceeded { .. }
-                        ))
-                    ) {
-                        result = Err(error);
+            while sched.has_active() {
+                let ExecDone { id, task, outcome } =
+                    done_rx.recv().expect("replay handler result channel");
+                // Everything from here to the next `recv` is feed-thread-serial work
+                // (S5): profile accumulation + finish + dispatch. The `recv` block
+                // itself is parallel handler time and is deliberately excluded.
+                let dispatch_start = Instant::now();
+                sched.finish(task);
+                let done = match outcome {
+                    Ok(done) => done,
+                    Err(ExecFail::Replay(error)) => {
+                        cancelled.store(true, Ordering::Release);
+                        return Err(error);
                     }
+                    Err(ExecFail::Panicked) => {
+                        return Err(ReplayFeedError::SlotReplayPanicked { slot });
+                    }
+                    Err(ExecFail::Cancelled) => {
+                        unreachable!("cancellation follows observed failure")
+                    }
+                };
+
+                // Accumulate the transaction execute + commit profile (the handler
+                // already did both). `execute_commit_ns` / `apply_writes_ns` are now
+                // summed across the parallel handlers — vs `execute_ns` (the slot wall)
+                // they show how much commit overlaps rather than serializing.
+                profile.execute_check_ns = profile.execute_check_ns.saturating_add(done.check_ns);
+                profile.execute_svm_ns = profile.execute_svm_ns.saturating_add(done.svm_ns);
+                profile.svm_load_ns = profile.svm_load_ns.saturating_add(done.load_ns);
+                profile.svm_load_count = profile.svm_load_count.saturating_add(done.load_count);
+                profile.commit_collect_ns =
+                    profile.commit_collect_ns.saturating_add(done.collect_ns);
+                profile.execute_commit_ns =
+                    profile.execute_commit_ns.saturating_add(done.commit_ns);
+                profile.apply_writes_ns = profile.apply_writes_ns.saturating_add(done.apply_ns);
+                profile.apply_writes_calls =
+                    profile.apply_writes_calls.saturating_add(done.apply_calls);
+                profile.staged_writes = profile.staged_writes.saturating_add(done.staged_writes);
+                profile.vote_scan_ns = profile.vote_scan_ns.saturating_add(done.vote_scan_ns);
+                assert!(votes_by_transaction[id].replace(done.votes).is_none());
+                profile.execute_batches = profile.execute_batches.saturating_add(1);
+                profile.exec_groups = profile.exec_groups.saturating_add(1);
+                svm_ns_by_transaction[id] = done.svm_ns;
+
+                // Descheduling above made committed writes visible to dependents.
+                dispatch_runnable(sched, positions, &job_tx);
+                profile.feed_dispatch_ns = profile
+                    .feed_dispatch_ns
+                    .saturating_add(elapsed_ns(dispatch_start));
+            }
+            // All tasks done: disconnect handlers before scope join.
+            drop(job_tx);
+            Ok(())
+        });
+        // A concurrent capacity error may have reached the feed first. Once every
+        // handler has joined, any panic must win over a recoverable slot refusal.
+        // Match pinned unified-scheduler-pool::abort_or_accumulate_result_with_timings:
+        // retain the first OBSERVED transaction error, not Rayon's input-order batch
+        // reduction. bm-only precedence: shared faults > proven invalidity > pressure.
+        for done in done_rx.try_iter() {
+            sched.finish(done.task);
+            if let Err(ExecFail::Replay(error)) = done.outcome {
+                match error {
+                    error @ ReplayFeedError::Transaction(_) => {
+                        if matches!(
+                            &result,
+                            Err(ReplayFeedError::Overlay(
+                                OverlayError::RetentionExceeded { .. }
+                            ))
+                        ) {
+                            result = Err(error);
+                        }
+                    }
+                    ReplayFeedError::Overlay(OverlayError::RetentionExceeded { .. }) => {}
+                    error => result = Err(error),
                 }
-                ReplayFeedError::Overlay(OverlayError::RetentionExceeded { .. }) => {}
-                error => return Err(error),
             }
         }
-    }
-    driver.store.check_flush_worker()?;
-    result?;
-    // Handlers complete out of order. Agave scans replayed entries in ledger
-    // order; preserve that order so an equivocation cannot make first-threshold
-    // hash latching scheduler-timing-dependent.
-    for entry_votes in votes_by_entry {
-        votes.extend(entry_votes.expect("every scheduled entry completed"));
-    }
-    Ok(())
+        assert!(!sched.has_running());
+        if panicked.load(Ordering::Acquire) {
+            return Err(ReplayFeedError::SlotReplayPanicked { slot });
+        }
+        driver.store.check_flush_worker()?;
+        result?;
+        // Handlers complete out of order. Agave scans replayed entries in ledger
+        // order; preserve that order so an equivocation cannot make first-threshold
+        // hash latching scheduler-timing-dependent.
+        for transaction_votes in votes_by_transaction {
+            votes.extend(transaction_votes.expect("every scheduled transaction completed"));
+        }
+        Ok(())
+    });
+    // Include the extra coordinator spawn/join, native buffering, worker scope,
+    // and native cleanup in the execution wall rather than treating them as free.
+    profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(execute_start));
+    result.map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })?
 }
 
 /// Execute one entry and COMMIT it, on the handler thread (S2). Returns the
@@ -3348,8 +3395,9 @@ fn execute_and_commit_entry(
     exec_env: &crate::driver::SlotExecEnv,
     slot: Slot,
     txs: &[ReplayTransaction],
-) -> Result<EntryDone, ReplayFeedError> {
-    let exec = driver.execute_entry(exec_env, slot, txs)?;
+    position: Option<crate::driver::TransactionPosition>,
+) -> Result<TransactionDone, ReplayFeedError> {
+    let exec = driver.execute_entry_at(exec_env, slot, txs, position)?;
     let (check_ns, svm_ns, load_ns, load_count, collect_ns) = (
         exec.check_ns,
         exec.svm_ns,
@@ -3363,7 +3411,7 @@ fn execute_and_commit_entry(
     let vote_scan_ns = elapsed_ns(vote_start);
     let commit_start = Instant::now();
     let applied = driver.commit_group(slot, vec![exec])?;
-    Ok(EntryDone {
+    Ok(TransactionDone {
         check_ns,
         svm_ns,
         load_ns,
@@ -3395,18 +3443,23 @@ fn collect_successful_votes(
     }
 }
 
-/// Dispatch every currently-runnable entry to a handler, up to the scheduler's
-/// concurrency cap. Moves each entry's transactions out of `payloads` (retaining
-/// its lock contexts inside the scheduler for the later deschedule).
+/// Dispatch native transaction tasks up to the concurrency cap. The scheduler
+/// retains the same handles for descheduling, including unwind cleanup.
 fn dispatch_runnable(
     sched: &mut Scheduler,
-    payloads: &mut [Vec<ReplayTransaction>],
+    positions: &[(usize, usize)],
     job_tx: &Sender<ExecJob>,
 ) {
-    while let Some(id) = sched.pop_runnable() {
-        let txs = std::mem::take(&mut payloads[id]);
+    while let Some(task) = sched.pop_runnable() {
+        let id = task.task_id() as usize;
+        let (entry_index, transaction_index) = positions[id];
         job_tx
-            .send(ExecJob { id, txs })
+            .send(ExecJob {
+                id,
+                task,
+                entry_index,
+                transaction_index,
+            })
             .expect("replay handler job channel");
     }
 }
@@ -3843,7 +3896,7 @@ fn emit_log(
     counter!(REPLAY_APPLY_WRITES_CALLS).increment(stats.profile.apply_writes_calls);
     counter!(REPLAY_STAGED_WRITES).increment(stats.profile.staged_writes);
     counter!(REPLAY_CRITICAL_PATH_DAG_NS).increment(stats.profile.critical_path_dag_ns);
-    counter!(REPLAY_ENTRY_LOCKS_NS).increment(stats.profile.entry_locks_ns);
+    counter!(REPLAY_TRANSACTION_LOCKS_NS).increment(stats.profile.transaction_locks_ns);
     counter!(REPLAY_DAG_CALC_NS).increment(stats.profile.dag_calc_ns);
     counter!(REPLAY_ORACLE_RECONCILE_NS).increment(stats.profile.oracle_reconcile_ns);
     counter!(REPLAY_PROMOTE_SCRATCH_NS).increment(stats.profile.promote_scratch_ns);
@@ -3926,7 +3979,7 @@ fn emit_log(
         critical_path_dag_ms = ns_to_ms(stats.profile.critical_path_dag_ns),
         dag_ceiling = (stats.profile.execute_svm_ns as f64
             / (stats.profile.critical_path_dag_ns.max(1) as f64)),
-        entry_locks_ms = ns_to_ms(stats.profile.entry_locks_ns),
+        transaction_locks_ms = ns_to_ms(stats.profile.transaction_locks_ns),
         dag_calc_ms = ns_to_ms(stats.profile.dag_calc_ns),
         oracle_reconcile_ms = ns_to_ms(stats.profile.oracle_reconcile_ns),
         housekeeping_ms = ns_to_ms(stats.profile.housekeeping_ns),
@@ -7367,6 +7420,527 @@ mod tests {
     }
 
     #[test]
+    fn transaction_failure_warns_at_info_with_original_ledger_coordinates() {
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let payer = Keypair::new();
+        let absent = Keypair::new();
+        let sink = Pubkey::new_unique();
+        let system = solana_sdk_ids::system_program::id();
+        let accounts = vec![
+            (
+                payer.pubkey(),
+                AccountSharedData::new(50_000_000, 0, &system),
+            ),
+            (sink, AccountSharedData::new(1_000_000, 0, &system)),
+            (
+                system,
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"system".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+            (
+                solana_sdk_ids::address_lookup_table::id(),
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"alt".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 3);
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let hash = driver.last_blockhash().unwrap();
+        let transfer = |amount| {
+            Transaction::new_signed_with_payer(
+                &[solana_system_interface::instruction::transfer(
+                    &payer.pubkey(),
+                    &sink,
+                    amount,
+                )],
+                Some(&payer.pubkey()),
+                &[&payer],
+                hash,
+            )
+        };
+        let preceding = Entry::new(&hash, 1, (1..4).map(transfer).collect());
+        let tick = Entry::new(&preceding.hash, 2, vec![]);
+        let rejected = Transaction::new_signed_with_payer(
+            &[Instruction::new_with_bytes(
+                solana_sdk_ids::address_lookup_table::id(),
+                &[],
+                vec![solana_instruction::AccountMeta::new_readonly(
+                    payer.pubkey(),
+                    false,
+                )],
+            )],
+            Some(&absent.pubkey()),
+            &[&absent],
+            hash,
+        );
+        let last = Entry::new(&tick.hash, 1, vec![transfer(4), rejected]);
+        let final_tick = Entry::new(&last.hash, 2, vec![]);
+        let entries = vec![preceding, tick, last, final_tick];
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = bytes.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || LogWriter(output.clone()))
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, || {
+            driver.with_retained_parent(
+                &anchor,
+                retained_metadata(4, 2, anchor.metadata.block_id),
+                || replay_slot(4, 2, entries, &driver, &pool, &pool, 2, 0),
+            )
+        });
+        assert!(matches!(
+            result,
+            Err(ReplayFeedError::Transaction(
+                solana_transaction_error::TransactionError::AccountNotFound
+            ))
+        ));
+        let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("DEBUG"));
+        for message in [
+            "transaction execution/commit failed",
+            "missing-view probe on failed ALT-program tx",
+            "ALT-program transaction not processed (check error)",
+        ] {
+            let line = log
+                .lines()
+                .find(|line| line.contains(message))
+                .unwrap_or_else(|| panic!("missing INFO-visible WARN {message}: {log}"));
+            for field in [
+                "WARN",
+                "slot=4",
+                "task_id=4",
+                "entry_index=2",
+                "transaction_index=1",
+            ] {
+                assert!(line.contains(field), "missing {field}: {line}");
+            }
+        }
+        assert_retained_checkpoint_unchanged(&driver, &before);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_transaction_dataflow_unblocks_a_while_same_entry_b_is_held() {
+        let a = Keypair::new();
+        let b = Keypair::new();
+        let wallet = Keypair::new();
+        let sink = Pubkey::new_unique();
+        let other_sink = Pubkey::new_unique();
+        let system = solana_sdk_ids::system_program::id();
+        let accounts = vec![
+            (a.pubkey(), AccountSharedData::new(50_000_000, 0, &system)),
+            (b.pubkey(), AccountSharedData::new(50_000_000, 0, &system)),
+            (sink, AccountSharedData::new(1_000_000, 0, &system)),
+            (other_sink, AccountSharedData::new(1_000_000, 0, &system)),
+            (
+                system,
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"system".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 4);
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let hash = driver.last_blockhash().unwrap();
+        let transfer = |payer: &Keypair, recipient: &Pubkey, amount| {
+            Transaction::new_signed_with_payer(
+                &[solana_system_interface::instruction::transfer(
+                    &payer.pubkey(),
+                    recipient,
+                    amount,
+                )],
+                Some(&payer.pubkey()),
+                &[payer],
+                hash,
+            )
+        };
+        let first = Entry::new(
+            &hash,
+            1,
+            vec![
+                transfer(&a, &wallet.pubkey(), 2_000_000),
+                transfer(&b, &other_sink, 100),
+            ],
+        );
+        let mut read_wallet = solana_system_interface::instruction::transfer(&a.pubkey(), &sink, 1);
+        read_wallet
+            .accounts
+            .push(solana_instruction::AccountMeta::new_readonly(
+                wallet.pubkey(),
+                false,
+            ));
+        let second = Entry::new(
+            &first.hash,
+            1,
+            vec![
+                // This must load A's committed funding while B's completion is held.
+                transfer(&wallet, &sink, 500_000),
+                Transaction::new_signed_with_payer(&[read_wallet], Some(&a.pubkey()), &[&a], hash),
+                transfer(&wallet, &sink, 100_000),
+                transfer(&b, &other_sink, 101),
+                transfer(&a, &wallet.pubkey(), 200_000),
+                transfer(&wallet, &sink, 100_001),
+                // Processed instruction failure and FeesOnly must retain their fees.
+                transfer(&a, &sink, u64::MAX),
+                Transaction::new_signed_with_payer(
+                    &[solana_instruction::Instruction::new_with_bytes(
+                        Pubkey::new_unique(),
+                        &[],
+                        vec![],
+                    )],
+                    Some(&b.pubkey()),
+                    &[&b],
+                    hash,
+                ),
+            ],
+        );
+        let tick = Entry::new(&second.hash, 2, vec![]);
+        let entries = vec![first, second, tick];
+        let mut banks = Vec::new();
+        let metadata = retained_metadata(3, 2, anchor.metadata.block_id);
+        let mut status_sections = Vec::new();
+        for width in [1, 2] {
+            let (send, recv) = bounded(1);
+            if width == 2 {
+                TEST_COMPLETION_HOOK.with(|hook| {
+                    *hook.borrow_mut() = Some(Arc::new(move |id, sent| {
+                        if id == 1 && !sent {
+                            recv.recv_timeout(Duration::from_secs(10))
+                                .expect("A-dependent must finish before B is released");
+                        }
+                        if id == 2 && sent {
+                            send.send(()).unwrap();
+                        }
+                    }))
+                });
+            }
+            let result = driver.with_retained_parent(&anchor, metadata, || {
+                replay_slot(3, 2, entries.clone(), &driver, &pool, &pool, width, 0)
+            });
+            TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
+            let result = result.unwrap().unwrap();
+            assert_eq!(result.outcome.entry_count, 3);
+            assert_eq!(result.outcome.tx_count, 10);
+            assert_eq!(result.outcome.profile.exec_groups, 10);
+            assert_eq!(result.outcome.profile.execute_batches, 10);
+            let bank = result.bank.unwrap();
+            status_sections.push(driver.status_checkpoint_sections(&bank).unwrap());
+            banks.push(bank);
+            assert_retained_checkpoint_unchanged(&driver, &before);
+        }
+        assert_eq!(banks[0].hash, banks[1].hash);
+        assert_eq!(status_sections[0], status_sections[1]);
+        assert_eq!(
+            banks[0].bank_snapshot().unwrap().capitalization(),
+            banks[1].bank_snapshot().unwrap().capitalization()
+        );
+        let keys: std::collections::BTreeSet<_> = accounts
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(
+                banks
+                    .iter()
+                    .flat_map(|bank| bank.accounts.root_delta().keys().copied()),
+            )
+            .chain([wallet.pubkey()])
+            .collect();
+        for key in keys {
+            assert_eq!(
+                banks[0].accounts.get(&key).unwrap().map(|v| v.account),
+                banks[1].accounts.get(&key).unwrap().map(|v| v.account),
+            );
+        }
+        assert_eq!(
+            banks[1]
+                .accounts
+                .get(&wallet.pubkey())
+                .unwrap()
+                .unwrap()
+                .account
+                .lamports(),
+            1_484_999
+        );
+        // Original PoH, signature, and tick fences must still prevent freeze.
+        for case in 0..3 {
+            let mut invalid = entries.clone();
+            match case {
+                0 => invalid[0].hash = Hash::new_unique(),
+                1 => {
+                    invalid[0].transactions[0].signatures[0] =
+                        solana_signature::Signature::default();
+                    // Signature bytes participate in PoH. Rebuild the ORIGINAL
+                    // entry boundaries so this case fails only signature verification.
+                    let mut previous = hash;
+                    for entry in &mut invalid {
+                        entry.hash =
+                            entry::next_hash(&previous, entry.num_hashes, &entry.transactions);
+                        previous = entry.hash;
+                    }
+                    assert!(invalid.verify(&hash, &pool).status());
+                }
+                _ => {
+                    invalid.pop();
+                }
+            }
+            let result = driver.with_retained_parent(
+                &anchor,
+                retained_metadata(3, 2, anchor.metadata.block_id),
+                || replay_slot(3, 2, invalid, &driver, &pool, &pool, 2, 0),
+            );
+            if case == 1 {
+                assert!(matches!(
+                    result,
+                    Err(ReplayFeedError::BlockVerify {
+                        slot: 3,
+                        reason: "transaction signature"
+                    })
+                ));
+            } else if case == 0 {
+                assert!(matches!(
+                    result,
+                    Err(ReplayFeedError::BlockVerify {
+                        slot: 3,
+                        reason: "PoH entry-hash chain"
+                    })
+                ));
+            } else {
+                assert!(result.is_err());
+            }
+            assert_retained_checkpoint_unchanged(&driver, &before);
+            assert_eq!(banks[0].hash, banks[1].hash);
+        }
+        drop(banks);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_dataflow_reverse_completions_preserve_ledger_vote_order() {
+        let (driver, worker, dir, _payer, signer, voters) = voter_fixture();
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let hash = driver.last_blockhash().unwrap();
+        let txs = voters
+            .iter()
+            .enumerate()
+            .map(|(index, voter)| {
+                let payer = Keypair::new_from_array([100 + index as u8; 32]);
+                Transaction::new_signed_with_payer(
+                    &[solana_vote_program::vote_instruction::tower_sync(
+                        voter,
+                        &signer.pubkey(),
+                        solana_vote_program::vote_state::TowerSync::new_from_slot(2, anchor.hash),
+                    )],
+                    Some(&payer.pubkey()),
+                    &[&payer, &signer],
+                    hash,
+                )
+            })
+            .collect();
+        let entry = Entry::new(&hash, 1, txs);
+        let tick = Entry::new(&entry.hash, 1, vec![]);
+        let gates: Vec<_> = (0..voters.len()).map(|_| bounded::<()>(1)).collect();
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = order.clone();
+        TEST_COMPLETION_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Arc::new(move |id, sent| {
+                if !sent && id + 1 < gates.len() {
+                    gates[id + 1]
+                        .1
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
+                if sent {
+                    observed.lock().unwrap().push(id);
+                    gates[id].0.send(()).unwrap();
+                }
+            }))
+        });
+        let result = driver.with_retained_parent(
+            &anchor,
+            retained_metadata(3, 2, anchor.metadata.block_id),
+            || {
+                replay_slot(
+                    3,
+                    2,
+                    vec![entry, tick],
+                    &driver,
+                    &pool,
+                    &pool,
+                    voters.len(),
+                    0,
+                )
+            },
+        );
+        TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
+        let result = result.unwrap().unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            (0..voters.len()).rev().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            result.outcome.votes,
+            voters
+                .iter()
+                .map(|&voter| (voter, 2, anchor.hash))
+                .collect::<Vec<_>>()
+        );
+        drop(result);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_dataflow_partial_entry_failure_drains_and_restores_candidate() {
+        let payer = Keypair::new();
+        let absent = Keypair::new();
+        let sink = Pubkey::new_unique();
+        let system = solana_sdk_ids::system_program::id();
+        let accounts = vec![
+            (
+                payer.pubkey(),
+                AccountSharedData::new(50_000_000, 0, &system),
+            ),
+            (sink, AccountSharedData::new(1_000_000, 0, &system)),
+            (
+                system,
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"system".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let hash = driver.last_blockhash().unwrap();
+        let transfer = |payer: &Keypair, amount| {
+            Transaction::new_signed_with_payer(
+                &[solana_system_interface::instruction::transfer(
+                    &payer.pubkey(),
+                    &sink,
+                    amount,
+                )],
+                Some(&payer.pubkey()),
+                &[payer],
+                hash,
+            )
+        };
+        // Same entry: first commit succeeds; the absent payer then fails; eight
+        // buffered successors sharing the sink must never be dispatched.
+        let mut txs = vec![transfer(&payer, 1), transfer(&absent, 2)];
+        txs.extend((3..11).map(|amount| transfer(&payer, amount)));
+        let entry = Entry::new(&hash, 1, txs);
+        let tick = Entry::new(&entry.hash, 1, vec![]);
+        let completed = Arc::new(AtomicU64::new(0));
+        let observed = completed.clone();
+        TEST_COMPLETION_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Arc::new(move |id, sent| {
+                if sent {
+                    observed.fetch_or(1 << id, Ordering::SeqCst);
+                }
+            }))
+        });
+        let result = driver.with_retained_parent(
+            &anchor,
+            retained_metadata(3, 2, anchor.metadata.block_id),
+            || replay_slot(3, 2, vec![entry, tick], &driver, &pool, &pool, 2, 0),
+        );
+        TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(matches!(
+            result,
+            Err(ReplayFeedError::Transaction(
+                solana_transaction_error::TransactionError::AccountNotFound
+            ))
+        ));
+        assert_eq!(completed.load(Ordering::SeqCst), 0b11);
+        assert_retained_checkpoint_unchanged(&driver, &before);
+        assert_eq!(
+            anchor
+                .accounts
+                .get(&sink)
+                .unwrap()
+                .unwrap()
+                .account
+                .lamports(),
+            1_000_000
+        );
+        // A subsequent clean candidate on the same calling thread remains usable.
+        let entries = retained_entries(hash, Some(transfer(&payer, 20)));
+        let next = driver
+            .with_retained_parent(
+                &anchor,
+                retained_metadata(3, 2, anchor.metadata.block_id),
+                || replay_slot(3, 2, entries, &driver, &pool, &pool, 2, 0),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next.bank
+                .as_ref()
+                .unwrap()
+                .accounts
+                .get(&sink)
+                .unwrap()
+                .unwrap()
+                .account
+                .lamports(),
+            1_000_020
+        );
+        assert_retained_checkpoint_unchanged(&driver, &before);
+        drop(next);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn retained_transaction_rejection_matches_pinned_block_verification() {
         use solana_account::WritableAccount;
         use solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta};
@@ -8051,80 +8625,119 @@ mod tests {
             (&a, blockhash, u64::MAX, true),
             (&b, b_hash, 1_000_000, false),
         ] {
-            let tx = Transaction::new_signed_with_payer(
-                &[
-                    solana_system_interface::instruction::advance_nonce_account(
-                        &nonce.pubkey(),
-                        &payer.pubkey(),
-                    ),
-                    solana_system_interface::instruction::transfer(&payer.pubkey(), &sink, amount),
-                ],
-                Some(&payer.pubkey()),
-                &[&payer],
-                nonce_hash,
-            );
-            let payload = retained_entries(parent_hash, Some(tx));
-            let result = driver.with_retained_parent(
-                parent,
-                retained_metadata(4, 3, parent.metadata.block_id),
-                || replay_slot(4, 3, payload, &driver, &pool, &pool, 1, 0),
-            );
-            if !processed {
-                assert!(matches!(
-                    result,
-                    Err(ReplayFeedError::Transaction(
-                        solana_transaction_error::TransactionError::BlockhashNotFound
-                    ))
-                ));
-                assert_retained_checkpoint_unchanged(&driver, &before);
-                continue;
-            }
-            let bank = result.unwrap().unwrap().bank.unwrap();
-            let payer_before = parent
-                .accounts
-                .get(&payer.pubkey())
-                .unwrap()
-                .unwrap()
-                .account
-                .lamports();
-            let transferred = if processed && amount != u64::MAX {
-                amount
-            } else {
-                0
-            };
-            assert_eq!(
-                bank.accounts
+            let metadata = retained_metadata(4, 3, parent.metadata.block_id);
+            let mut previous = None;
+            for width in [1, 2] {
+                let tx = Transaction::new_signed_with_payer(
+                    &[
+                        solana_system_interface::instruction::advance_nonce_account(
+                            &nonce.pubkey(),
+                            &payer.pubkey(),
+                        ),
+                        solana_system_interface::instruction::transfer(
+                            &payer.pubkey(),
+                            &sink,
+                            amount,
+                        ),
+                    ],
+                    Some(&payer.pubkey()),
+                    &[&payer],
+                    nonce_hash,
+                );
+                // Same-entry shared payer: the normal transaction must see the
+                // nonce transaction's fee/rollback effects after singleton splitting.
+                let normal = Transaction::new_signed_with_payer(
+                    &[],
+                    Some(&payer.pubkey()),
+                    &[&payer],
+                    parent_hash,
+                );
+                let entry = Entry::new(&parent_hash, 1, vec![tx, normal]);
+                let tick = Entry::new(&entry.hash, 1, vec![]);
+                let payload = vec![entry, tick];
+                let result = driver.with_retained_parent(parent, metadata, || {
+                    replay_slot(4, 3, payload, &driver, &pool, &pool, width, 0)
+                });
+                if !processed {
+                    assert!(matches!(
+                        result,
+                        Err(ReplayFeedError::Transaction(
+                            solana_transaction_error::TransactionError::BlockhashNotFound
+                        ))
+                    ));
+                    assert_retained_checkpoint_unchanged(&driver, &before);
+                    continue;
+                }
+                let bank = result.unwrap().unwrap().bank.unwrap();
+                let payer_before = parent
+                    .accounts
                     .get(&payer.pubkey())
                     .unwrap()
                     .unwrap()
                     .account
-                    .lamports(),
-                payer_before - transferred - if processed { 5000 } else { 0 }
-            );
-            assert_eq!(
-                bank.accounts
-                    .get(&sink)
-                    .unwrap()
-                    .map(|a| a.account.lamports()),
-                (transferred > 0).then_some(transferred)
-            );
-            if processed {
-                let advanced = bank.accounts.get(&nonce.pubkey()).unwrap().unwrap().account;
-                assert!(
-                    solana_nonce_account::verify_nonce_account(
-                        &advanced,
-                        DurableNonce::from_blockhash(&parent_hash).as_hash()
-                    )
-                    .is_some(),
-                    "success AND executed failure advance the nonce"
+                    .lamports();
+                let transferred = if processed && amount != u64::MAX {
+                    amount
+                } else {
+                    0
+                };
+                assert_eq!(
+                    bank.accounts
+                        .get(&payer.pubkey())
+                        .unwrap()
+                        .unwrap()
+                        .account
+                        .lamports(),
+                    payer_before - transferred - if processed { 10_000 } else { 0 }
                 );
-                assert!(
-                    solana_nonce_account::verify_nonce_account(&advanced, &nonce_hash).is_none()
+                assert_eq!(
+                    bank.accounts
+                        .get(&sink)
+                        .unwrap()
+                        .map(|a| a.account.lamports()),
+                    (transferred > 0).then_some(transferred)
                 );
-            } else {
-                assert!(bank.accounts.get(&nonce.pubkey()).unwrap().is_none());
+                if processed {
+                    let advanced = bank.accounts.get(&nonce.pubkey()).unwrap().unwrap().account;
+                    assert!(
+                        solana_nonce_account::verify_nonce_account(
+                            &advanced,
+                            DurableNonce::from_blockhash(&parent_hash).as_hash()
+                        )
+                        .is_some(),
+                        "success AND executed failure advance the nonce"
+                    );
+                    assert!(
+                        solana_nonce_account::verify_nonce_account(&advanced, &nonce_hash)
+                            .is_none()
+                    );
+                } else {
+                    assert!(bank.accounts.get(&nonce.pubkey()).unwrap().is_none());
+                }
+                assert_retained_checkpoint_unchanged(&driver, &before);
+                let images: std::collections::BTreeMap<_, _> = bank
+                    .accounts
+                    .root_delta()
+                    .keys()
+                    .chain([payer.pubkey(), nonce.pubkey(), sink].iter())
+                    .map(|key| {
+                        (
+                            *key,
+                            bank.accounts.get(key).unwrap().map(|value| value.account),
+                        )
+                    })
+                    .collect();
+                let comparison = (
+                    bank.hash,
+                    images,
+                    driver.status_checkpoint_sections(&bank).unwrap(),
+                    bank.bank_snapshot().unwrap().capitalization(),
+                );
+                if let Some(previous) = &previous {
+                    assert_eq!(previous, &comparison);
+                }
+                previous = Some(comparison);
             }
-            assert_retained_checkpoint_unchanged(&driver, &before);
         }
         assert!(driver.store.get(&nonce.pubkey()).unwrap().is_none());
         drop(a);
@@ -8346,6 +8959,16 @@ mod tests {
 
     #[test]
     fn retained_svm_program_upgrade_close_and_same_slot_sibling_isolation() {
+        retained_svm_program_fixture(false);
+    }
+
+    #[test]
+    fn same_entry_program_and_stake_commits_roll_back_on_outer_failure() {
+        retained_svm_program_fixture(true);
+    }
+
+    fn retained_svm_program_fixture(reject_after_mutations: bool) {
+        use solana_account::WritableAccount;
         use solana_loader_v3_interface::{
             get_program_data_address, instruction, state::UpgradeableLoaderState,
         };
@@ -8399,7 +9022,7 @@ mod tests {
             },
         )
         .unwrap();
-        let accounts = vec![
+        let mut accounts = vec![
             (
                 payer.pubkey(),
                 AccountSharedData::new(500_000_000, 0, &system),
@@ -8426,7 +9049,33 @@ mod tests {
             (future_program, account(future_program_bytes, loader, true)),
             (future_programdata, account(future_data, loader, false)),
         ];
+        let stake_key = Pubkey::new_unique();
+        if reject_after_mutations {
+            use solana_stake_interface::{
+                stake_flags::StakeFlags,
+                state::{Delegation, Meta, Stake, StakeStateV2},
+            };
+            #[allow(deprecated)] // Real serialized legacy reserve at the pinned rent.
+            let meta = Meta {
+                rent_exempt_reserve: Rent::default().minimum_balance(StakeStateV2::size_of()),
+                ..Meta::default()
+            };
+            let mut data = bincode::serialize(&StakeStateV2::Stake(
+                meta,
+                Stake {
+                    delegation: Delegation::new(&Pubkey::new_unique(), 42, u64::MAX),
+                    credits_observed: 0,
+                },
+                StakeFlags::empty(),
+            ))
+            .unwrap();
+            data.resize(StakeStateV2::size_of(), 0);
+            let mut stake = account(data, solana_sdk_ids::stake::id(), false);
+            stake.set_lamports(stake.lamports() + 42);
+            accounts.push((stake_key, stake));
+        }
         let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 3);
+        let driver = Arc::new(driver);
         let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let anchor = retained_anchor(&driver, &pool);
         let before = driver.shutdown_checkpoint(2);
@@ -8456,6 +9105,222 @@ mod tests {
                 blockhash,
             )
         };
+        if reject_after_mutations {
+            use solana_svm_type_overrides::sync::Arc as SvmArc;
+            let hash = driver.last_blockhash().unwrap();
+            let entry = Entry::new(&hash, 1, vec![invoke(hash)]);
+            let tick = Entry::new(&entry.hash, 2, vec![]);
+            let parent = driver
+                .with_retained_parent(
+                    &anchor,
+                    retained_metadata(3, 2, anchor.metadata.block_id),
+                    || replay_slot(3, 2, vec![entry, tick], &driver, &pool, &pool, 1, 0),
+                )
+                .unwrap()
+                .unwrap()
+                .bank
+                .unwrap();
+            let original_program = parent.compiled_program_for_test(&program).unwrap().0;
+            let parent_status = driver.status_checkpoint_sections(&parent).unwrap();
+            let parent_capitalization = parent.bank_snapshot().unwrap().capitalization();
+            let original_stake = driver
+                .cached_stake_for_test(&stake_key)
+                .expect("valid cached stake");
+            let original_accounts: Vec<_> = [
+                program,
+                programdata,
+                buffer,
+                stake_key,
+                payer.pubkey(),
+                sink,
+            ]
+            .into_iter()
+            .map(|key| {
+                (
+                    key,
+                    parent
+                        .accounts
+                        .get(&key)
+                        .unwrap()
+                        .map(|value| value.account),
+                )
+            })
+            .collect();
+            let hash =
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash);
+            for width in [1, 2] {
+                let absent = Keypair::new();
+                let txs = vec![
+                    Transaction::new_signed_with_payer(
+                        &[instruction::upgrade(
+                            &program,
+                            &buffer,
+                            &payer.pubkey(),
+                            &payer.pubkey(),
+                        )],
+                        Some(&payer.pubkey()),
+                        &[&payer],
+                        hash,
+                    ),
+                    Transaction::new_signed_with_payer(
+                        &[solana_system_interface::instruction::transfer(
+                            &payer.pubkey(),
+                            &stake_key,
+                            1000,
+                        )],
+                        Some(&payer.pubkey()),
+                        &[&payer],
+                        hash,
+                    ),
+                    // The stake write lock orders this OUTER failure after both
+                    // singleton commits, even when two handlers are available.
+                    Transaction::new_signed_with_payer(
+                        &[solana_system_interface::instruction::transfer(
+                            &absent.pubkey(),
+                            &stake_key,
+                            1,
+                        )],
+                        Some(&absent.pubkey()),
+                        &[&absent],
+                        hash,
+                    ),
+                ];
+                let entry = Entry::new(&hash, 1, txs);
+                let tick = Entry::new(&entry.hash, 2, vec![]);
+                let committed = Arc::new(AtomicU64::new(0));
+                let observed = committed.clone();
+                let active_driver = driver.clone();
+                let old_program = original_program.clone();
+                let old_stake = original_stake.clone();
+                TEST_COMPLETION_HOOK.with(|hook| {
+                    *hook.borrow_mut() = Some(Arc::new(move |id, sent| {
+                        if sent {
+                            return;
+                        }
+                        let scratch = active_driver.active_scratch().unwrap();
+                        if id == 0 {
+                            let data = scratch.get(&programdata, 4).unwrap().unwrap().account;
+                            assert!(matches!(
+                                bincode::deserialize::<UpgradeableLoaderState>(data.data())
+                                    .unwrap(),
+                                UpgradeableLoaderState::ProgramData { slot: 4, .. }
+                            ));
+                            assert!(scratch.get(&buffer, 4).unwrap().is_none());
+                            let cache = active_driver
+                                .processor
+                                .read()
+                                .unwrap()
+                                .global_program_cache
+                                .clone();
+                            assert!(
+                                cache.read().unwrap().get_flattened_entries().iter().any(
+                                    |(key, _, entry)| {
+                                        *key == program
+                                            && entry.deployment_slot == 4
+                                            && !SvmArc::ptr_eq(entry, &old_program)
+                                    }
+                                ),
+                                "upgrade must reach the private compiled cache before failure"
+                            );
+                            observed.fetch_or(1, Ordering::SeqCst);
+                        } else if id == 1 {
+                            let cached = active_driver.cached_stake_for_test(&stake_key).unwrap();
+                            assert_eq!(cached.lamports(), old_stake.lamports() + 1000);
+                            assert_eq!(cached.data(), old_stake.data());
+                            assert_eq!(
+                                scratch.get(&stake_key, 4).unwrap().unwrap().account,
+                                cached
+                            );
+                            observed.fetch_or(2, Ordering::SeqCst);
+                        } else {
+                            assert_eq!(observed.load(Ordering::SeqCst), 3);
+                        }
+                    }))
+                });
+                let result = driver.with_retained_parent(
+                    &parent,
+                    retained_metadata(4, 3, parent.metadata.block_id),
+                    || replay_slot(4, 3, vec![entry, tick], &driver, &pool, &pool, width, 0),
+                );
+                TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
+                assert!(matches!(
+                    result,
+                    Err(ReplayFeedError::Transaction(
+                        solana_transaction_error::TransactionError::AccountNotFound
+                    ))
+                ));
+                assert_eq!(committed.load(Ordering::SeqCst), 3);
+                assert_retained_checkpoint_unchanged(&driver, &before);
+                assert!(driver.bank_hash_at(4).is_none());
+                assert_eq!(
+                    driver.cached_stake_for_test(&stake_key).unwrap(),
+                    original_stake
+                );
+                assert_eq!(
+                    driver.status_checkpoint_sections(&parent).unwrap(),
+                    parent_status
+                );
+                assert_eq!(
+                    parent.bank_snapshot().unwrap().capitalization(),
+                    parent_capitalization
+                );
+                for (key, original) in &original_accounts {
+                    assert_eq!(
+                        &parent.accounts.get(key).unwrap().map(|value| value.account),
+                        original
+                    );
+                }
+                assert!(SvmArc::ptr_eq(
+                    &original_program,
+                    &parent.compiled_program_for_test(&program).unwrap().0
+                ));
+                assert!(Arc::ptr_eq(
+                    &canonical_cache,
+                    &driver.processor.read().unwrap().global_program_cache
+                ));
+                assert_eq!(
+                    cache_before,
+                    format!("{:?}", canonical_cache.read().unwrap())
+                );
+                let entry = Entry::new(&hash, 1, vec![invoke(hash)]);
+                let tick = Entry::new(&entry.hash, 2, vec![]);
+                let sibling = driver
+                    .with_retained_parent(
+                        &parent,
+                        retained_metadata(4, 3, parent.metadata.block_id),
+                        || replay_slot(4, 3, vec![entry, tick], &driver, &pool, &pool, width, 0),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .bank
+                    .unwrap();
+                assert_eq!(
+                    sibling
+                        .accounts
+                        .get(&sink)
+                        .unwrap()
+                        .unwrap()
+                        .account
+                        .lamports(),
+                    2_000_000
+                );
+                assert!(SvmArc::ptr_eq(
+                    &original_program,
+                    &sibling.compiled_program_for_test(&program).unwrap().0
+                ));
+                assert_eq!(
+                    driver.status_checkpoint_sections(&parent).unwrap(),
+                    parent_status
+                );
+                assert_retained_checkpoint_unchanged(&driver, &before);
+            }
+            drop(parent);
+            drop(anchor);
+            drop(driver);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
         let mut parents = Vec::new();
         for action in 0..3 {
             let blockhash = driver.last_blockhash().unwrap();
@@ -8877,6 +9742,7 @@ mod tests {
                         for (signer, hash) in [
                             (&payer, if pressure { hash } else { Hash::new_unique() }),
                             (&absent, hash),
+                            (&payer, Hash::new_unique()),
                         ] {
                             let entry = Entry::new(
                                 &hash,
@@ -8896,27 +9762,48 @@ mod tests {
                                 &driver,
                             )?;
                             signatures.verify()?;
-                            locks.push(EntryLocks::from_entry(
-                                &txs,
-                                driver.relax_intrabatch_locks(),
-                            )?);
+                            locks.push((locks.len(), 0));
                             batches.push(txs);
                         }
                         let exhausted = if pressure {
-                            Some(driver.store.reserve_retained_bytes(
-                                crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes(),
-                            )?)
+                            Some(
+                                driver.store.reserve_retained_bytes(
+                                    crate::overlay::MAX_RETAINED_BYTES
+                                        - driver.store.retained_bytes()
+                                        - retained_bytes(
+                                            3,
+                                            batches
+                                                .iter()
+                                                .flatten()
+                                                .map(|tx| tx.account_keys().len())
+                                                .sum(),
+                                        ),
+                                )?,
+                            )
                         } else {
                             None
                         };
                         let (sent, received) = crossbeam_channel::bounded(1);
+                        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+                        let completed = Arc::new(AtomicU64::new(0));
+                        let observed = completed.clone();
                         TEST_COMPLETION_HOOK.with(|hook| {
                             *hook.borrow_mut() = Some(Arc::new(move |id, after_send| {
+                                assert!(id < 2, "buffered successor dispatched after failure");
+                                // Both handlers have completed execute/commit before
+                                // either error becomes observable to the coordinator.
+                                if id == first && !after_send {
+                                    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                                }
                                 if id == first && after_send {
                                     sent.send(()).unwrap();
                                 }
                                 if id != first && !after_send {
+                                    ready_tx.send(()).unwrap();
                                     received.recv_timeout(Duration::from_secs(5)).unwrap();
+                                }
+                                if after_send {
+                                    observed.fetch_or(1 << id, Ordering::SeqCst);
                                 }
                             }))
                         });
@@ -8927,11 +9814,12 @@ mod tests {
                             2,
                             batches,
                             &locks,
-                            &mut [0, 0],
+                            &mut [0, 0, 0],
                             &mut SlotProfile::default(),
                             &mut Vec::new(),
                         );
                         TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
+                        assert_eq!(completed.load(Ordering::SeqCst), 0b11);
                         drop(exhausted);
                         result
                     },
@@ -9002,7 +9890,6 @@ mod tests {
                     &pool,
                     &driver,
                 )?;
-                let locks = EntryLocks::from_entry(&txs, driver.relax_intrabatch_locks())?;
                 let cache = driver
                     .processor
                     .read()
@@ -9014,7 +9901,12 @@ mod tests {
                 // Exhaust after prepare, so the ordinary typed capacity refusal
                 // comes from an actual SVM handler commit, not slot construction.
                 let exhausted = driver.store.reserve_retained_bytes(
-                    crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes(),
+                    crate::overlay::MAX_RETAINED_BYTES
+                        - driver.store.retained_bytes()
+                        - retained_bytes(
+                            txs.len(),
+                            txs.iter().map(|tx| tx.account_keys().len()).sum(),
+                        ),
                 )?;
                 let result = execute_slot_dataflow(
                     3,
@@ -9022,7 +9914,7 @@ mod tests {
                     &driver.slot_exec_env(),
                     2,
                     vec![txs],
-                    &[locks],
+                    &[(0, 0)],
                     &mut [0],
                     &mut SlotProfile::default(),
                     &mut Vec::new(),
@@ -9683,7 +10575,7 @@ mod tests {
                 scope
                     .spawn(|| {
                         ::metrics::with_local_recorder(&collector, || {
-                            execute_and_commit_entry(&driver, &env, 2, &txs)
+                            execute_and_commit_entry(&driver, &env, 2, &txs, None)
                         })
                     })
                     .join()

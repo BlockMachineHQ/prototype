@@ -1,13 +1,5 @@
-//! Account-lock conflict detection for dataflow replay, porting agave's
-//! `try_lock_accounts` semantics (`accounts-db/src/accounts.rs`,
-//! `runtime/src/bank.rs::try_lock_accounts`) to the entry granularity
-//! `process_entries` accumulates at (`ledger/src/blockstore_processor.rs`).
-//!
-//! Two transactions conflict when one **writes** an account the other touches
-//! (write or read); two reads of the same account never conflict. The replay
-//! scheduler runs mutually non-conflicting entries concurrently and releases a
-//! dependent only after its predecessor commits, preserving slot-order account
-//! observations.
+//! Measurement-only transaction locksets and SVM-weighted conflict DAG.
+//! Scheduling itself is exclusively owned by the native FIFO wrapper.
 //!
 //! The writable/readonly classification comes straight from the sanitized
 //! transaction (`is_writable`), which already applies the active
@@ -18,104 +10,36 @@ use std::collections::{HashMap, HashSet};
 
 use solana_pubkey::Pubkey;
 use solana_svm_transaction::svm_message::SVMMessage;
-use thiserror::Error;
-
-#[derive(Debug, Error)]
-pub enum LockError {
-    /// Two transactions within the SAME entry conflict on an account (one writes
-    /// it, another touches it) while SIMD-83 (`relax_intrabatch_account_locks`)
-    /// is INACTIVE. Pre-SIMD-83, a valid PoH entry's transactions are mutually
-    /// non-conflicting by construction, so this is a dead block — agave's
-    /// `queue_batches_with_lock_retry` returns the lock error and the block is
-    /// marked dead. With SIMD-83 active this is legal and never raised.
-    #[error("intra-entry account lock conflict on {pubkey} (dead block)")]
-    SelfConflict { pubkey: Pubkey },
-}
-
-/// One entry's combined account-lock set, built with intra-entry conflict
-/// detection.
+/// One admitted transaction's resolved account-lock set.
 #[derive(Debug)]
-pub struct EntryLocks {
+pub struct TransactionLocks {
     writes: HashSet<Pubkey>,
     reads: HashSet<Pubkey>,
 }
 
-impl EntryLocks {
-    /// Derive an entry's combined lock set from its sanitized transactions.
-    ///
-    /// `relax_intrabatch_locks` mirrors agave's SIMD-83 feature gate
-    /// (`relax_intrabatch_account_locks`). When it is **inactive**, two
-    /// transactions in the same entry touching the same account (write/write or
-    /// write/read) is a self-conflict — a dead block in agave — so we error.
-    /// When it is **active**, such intra-entry conflicts are legal (the SVM
-    /// sequences the transactions in order), so we never error and simply union
-    /// the touched accounts. The unioned set is still exactly what the
-    /// cross-entry group guard needs to keep parallel groups write-disjoint.
-    ///
-    /// Transaction account-key uniqueness is enforced upstream, before this
-    /// runs: `check_entry_batch` applies the pinned
-    /// `account_locks::validate_account_locks` (`AccountLoadedTwice`), so a
-    /// conflict can only arise *across* the entry's transactions.
-    pub fn from_entry<T: SVMMessage>(
-        txs: &[T],
-        relax_intrabatch_locks: bool,
-    ) -> Result<Self, LockError> {
+impl TransactionLocks {
+    pub fn from_transaction(tx: &impl SVMMessage) -> Self {
         let mut writes: HashSet<Pubkey> = HashSet::new();
         let mut reads: HashSet<Pubkey> = HashSet::new();
-        for tx in txs {
-            // Pre-SIMD-83 only: reject an intra-entry conflict. Checked before
-            // inserting this tx's keys so two reads of the same account across
-            // transactions don't false-fire.
-            if !relax_intrabatch_locks {
-                for (index, key) in tx.account_keys().iter().enumerate() {
-                    if tx.is_writable(index) {
-                        if writes.contains(key) || reads.contains(key) {
-                            return Err(LockError::SelfConflict { pubkey: *key });
-                        }
-                    } else if writes.contains(key) {
-                        return Err(LockError::SelfConflict { pubkey: *key });
-                    }
-                }
-            }
-            for (index, key) in tx.account_keys().iter().enumerate() {
-                if tx.is_writable(index) {
-                    writes.insert(*key);
-                } else {
-                    reads.insert(*key);
-                }
+        for (index, key) in tx.account_keys().iter().enumerate() {
+            if tx.is_writable(index) {
+                writes.insert(*key);
+            } else {
+                reads.insert(*key);
             }
         }
-        Ok(Self { writes, reads })
-    }
-
-    /// The entry's per-address lock contexts for the dataflow scheduler: every
-    /// writable account (`true`) plus every read-only account it does **not** also
-    /// write (`false`). A key in both sets is reported once, as a write because a
-    /// writer supersedes a reader of the same account. The scheduler maps
-    /// `true`/`false` to Writable/Readonly usage.
-    pub fn contexts(&self) -> Vec<(Pubkey, bool)> {
-        let mut out = Vec::with_capacity(self.writes.len() + self.reads.len());
-        for w in &self.writes {
-            out.push((*w, true));
-        }
-        for r in &self.reads {
-            if !self.writes.contains(r) {
-                out.push((*r, false));
-            }
-        }
-        out
+        Self { writes, reads }
     }
 }
 
 /// The true-DAG critical path: the longest **weighted** write-conflict chain
-/// through the slot, where `weights[i]` is entry `i`'s measured execution time
-/// (`svm_ns`). This is the execute-time floor the dataflow scheduler approaches:
-/// each entry starts when its last conflicting predecessor has finished. The
+/// through the slot, where `weights[i]` is transaction `i`'s SVM time.
+/// This excludes commit, scheduling, sanitation and verification wall time. The
 /// ratio `sum(weights) / critical_path_dag_ns` is the available parallelism.
 ///
 /// Tracks RAW/WAW/WAR hazards using finish times. Measurement-only: it does not
 /// affect execution or the bank hash.
-pub fn critical_path_dag_ns(entries: &[EntryLocks], weights: &[u64]) -> u64 {
+pub fn critical_path_dag_ns(entries: &[TransactionLocks], weights: &[u64]) -> u64 {
     debug_assert_eq!(entries.len(), weights.len());
     // Per account: finish time of the last writer, and the max finish among
     // readers since that write.
@@ -145,7 +69,7 @@ pub fn critical_path_dag_ns(entries: &[EntryLocks], weights: &[u64]) -> u64 {
         }
 
         let finish = start.saturating_add(weight);
-        // Publish this entry's accesses at its finish time. A write supersedes
+        // Publish this transaction's accesses at its finish time. A write supersedes
         // earlier readers (their WAR hazard is now resolved), so reset the read
         // tracker.
         for w in &locks.writes {
@@ -186,50 +110,98 @@ mod tests {
     }
 
     #[test]
-    fn intra_entry_conflict_errors_without_simd83() {
-        // Two transfers from the SAME payer in one entry both write the payer.
-        // Pre-SIMD-83 this is a self-conflicting (dead) entry → hard error.
+    fn native_same_batch_writers_have_separate_transaction_profiles() {
         let payer = Keypair::new();
         let txs = [
             transfer(&payer, &Pubkey::new_unique()),
             transfer(&payer, &Pubkey::new_unique()),
         ];
-        let err = EntryLocks::from_entry(&txs, false).unwrap_err();
-        assert!(matches!(err, LockError::SelfConflict { .. }));
+        let mut native = solana_accounts_db::account_locks::AccountLocks::default();
+        let results = native.try_lock_transaction_batch(
+            txs.iter()
+                .map(|tx| {
+                    Ok(tx
+                        .account_keys()
+                        .iter()
+                        .enumerate()
+                        .map(move |(i, k)| (k, tx.is_writable(i))))
+                })
+                .collect(),
+        );
+        assert_eq!(results, vec![Ok(()), Ok(())]);
+        assert!(txs.iter().all(|tx| {
+            TransactionLocks::from_transaction(tx)
+                .writes
+                .contains(&payer.pubkey())
+        }));
     }
 
     #[test]
-    fn intra_entry_conflict_allowed_with_simd83() {
-        // Self-conflicting entries are legal under SIMD-83.
+    fn native_same_batch_read_write_has_separate_transaction_profiles() {
         let payer = Keypair::new();
+        let reader = Keypair::new();
+        let instruction = solana_instruction::Instruction {
+            program_id: solana_sdk_ids::system_program::id(),
+            accounts: vec![solana_instruction::AccountMeta::new_readonly(
+                payer.pubkey(),
+                false,
+            )],
+            data: vec![],
+        };
+        let read_tx = Transaction::new(
+            &[&reader],
+            Message::new(&[instruction], Some(&reader.pubkey())),
+            solana_hash::Hash::default(),
+        );
         let txs = [
             transfer(&payer, &Pubkey::new_unique()),
-            transfer(&payer, &Pubkey::new_unique()),
+            SanitizedTransaction::try_from_legacy_transaction(read_tx, &HashSet::new()).unwrap(),
         ];
-        EntryLocks::from_entry(&txs, true).expect("simd83 allows intra-entry conflict");
+        let mut native = solana_accounts_db::account_locks::AccountLocks::default();
+        let results = native.try_lock_transaction_batch(
+            txs.iter()
+                .map(|tx| {
+                    Ok(tx
+                        .account_keys()
+                        .iter()
+                        .enumerate()
+                        .map(move |(i, k)| (k, tx.is_writable(i))))
+                })
+                .collect(),
+        );
+        assert_eq!(results, vec![Ok(()), Ok(())]);
+        assert!(
+            TransactionLocks::from_transaction(&txs[0])
+                .writes
+                .contains(&payer.pubkey())
+        );
+        assert!(
+            TransactionLocks::from_transaction(&txs[1])
+                .reads
+                .contains(&payer.pubkey())
+        );
     }
 
     #[test]
     fn dag_chain_sums_weights() {
-        // Three entries all spending the same payer serialize into one chain, so
+        // Three transactions spending the same payer serialize into one chain, so
         // the true-DAG critical path is the sum of their weights.
         let payer = Keypair::new();
-        let entries: Vec<EntryLocks> = (0..3)
-            .map(|_| {
-                EntryLocks::from_entry(&[transfer(&payer, &Pubkey::new_unique())], false).unwrap()
-            })
+        let entries: Vec<TransactionLocks> = (0..3)
+            .map(|_| TransactionLocks::from_transaction(&transfer(&payer, &Pubkey::new_unique())))
             .collect();
         assert_eq!(critical_path_dag_ns(&entries, &[10, 20, 30]), 60);
     }
 
     #[test]
     fn dag_disjoint_is_max_weight() {
-        // Disjoint entries run fully in parallel, so the critical path is the
-        // single heaviest entry, not the sum.
-        let entries: Vec<EntryLocks> = (0..3)
+        // Disjoint transactions have the single heaviest weight as their floor.
+        let entries: Vec<TransactionLocks> = (0..3)
             .map(|_| {
-                EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())], false)
-                    .unwrap()
+                TransactionLocks::from_transaction(&transfer(
+                    &Keypair::new(),
+                    &Pubkey::new_unique(),
+                ))
             })
             .collect();
         assert_eq!(critical_path_dag_ns(&entries, &[10, 50, 30]), 50);
@@ -241,12 +213,10 @@ mod tests {
         // heavy (100). The true-DAG critical path is the heavier of the two
         // disjoint paths: 100.
         let shared = Keypair::new();
-        let e0 =
-            EntryLocks::from_entry(&[transfer(&shared, &Pubkey::new_unique())], false).unwrap();
-        let e1 = EntryLocks::from_entry(&[transfer(&Keypair::new(), &Pubkey::new_unique())], false)
-            .unwrap();
-        let e2 =
-            EntryLocks::from_entry(&[transfer(&shared, &Pubkey::new_unique())], false).unwrap();
+        let e0 = TransactionLocks::from_transaction(&transfer(&shared, &Pubkey::new_unique()));
+        let e1 =
+            TransactionLocks::from_transaction(&transfer(&Keypair::new(), &Pubkey::new_unique()));
+        let e2 = TransactionLocks::from_transaction(&transfer(&shared, &Pubkey::new_unique()));
         let entries = [e0, e1, e2];
         assert_eq!(critical_path_dag_ns(&entries, &[10, 100, 30]), 100);
         // And it never exceeds the total work nor undercuts the heaviest entry.

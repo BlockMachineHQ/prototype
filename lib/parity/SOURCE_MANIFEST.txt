@@ -1,5 +1,5 @@
 # Original source origin: BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
-# Resolved revision: fb561e6d0bebee926f49593dd8c0fee9f392092c
+# Resolved revision: f03c7c3521c2fea0ca44507739ad7b1bf0afd374
 # Original Tower source blob: e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
 # Current Tower source differs from origin only by removal of an unused import.
 # Original repair reference blob: 63f8ebcd75194b75c5a564e6c6d11786642ff27c core/src/repair/cluster_slot_state_verifier.rs
@@ -51,3 +51,6 @@ fc5199514486a9fd24c7f6332b5fed9d50d751ae snapshots/tests/validated_visitor.rs
 1d0563c523b3138a5d70e017c077f6142e9b24e0 svm/src/transaction_processor.rs
 af6f24b45e5c742c7dcaa69079f2f0489569a83f program-runtime/src/program_metrics.rs
 8d8fbe8bac1edc0b8c849887cc41459a94d5da9b svm/Cargo.toml
+# Native FIFO capacity constructor and unconditional preexisting-lock batch check.
+d73cf59f1bf37e362d8f9c1dbf42d9a8e9eb7ca3 unified-scheduler-logic/src/lib.rs
+558bbee054f69dd53fa4bdde7a39ad18242fc332 accounts-db/src/account_locks.rs

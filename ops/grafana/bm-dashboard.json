@@ -1475,7 +1475,7 @@
     {
       "type": "timeseries",
       "title": "Replay bottleneck ratios",
-      "description": "Store-load, feed-serial, cache, and execution-utilization fractions. The retained entry-DAG ceiling uses the right multiplier axis.",
+      "description": "Store-load, feed-serial, cache, and execution-utilization fractions. The retained transaction-lock SVM-weighted DAG ceiling uses the right multiplier axis; this excludes commit, scheduling and verification work.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1596,8 +1596,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_critical_path_dag_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "entry DAG ceiling",
+          "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_transaction_critical_path_dag_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "transaction DAG ceiling",
           "refId": "E"
         }
       ]
@@ -6118,8 +6118,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum(rate(bm_replay_entry_locks_ns_total{instance=\"$instance\"}[$__rate_interval])) / 1e6",
-              "legendFormat": "entry_locks",
+              "expr": "sum(rate(bm_replay_transaction_locks_ns_total{instance=\"$instance\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "transaction_locks",
               "refId": "L"
             },
             {
@@ -6255,8 +6255,8 @@
         },
         {
           "type": "timeseries",
-          "title": "Execution parallelism: realized \u00d7 vs entry-DAG ceiling \u00d7",
-          "description": "realized = summed SVM handler work / execute wall. entry-DAG ceiling = summed SVM handler work / retained entry-granularity critical path.",
+          "title": "Execution parallelism: realized \u00d7 vs transaction-DAG ceiling \u00d7",
+          "description": "realized = summed SVM handler work / execute wall. transaction-DAG ceiling = summed SVM handler work / transaction-lock SVM-weighted critical path. This is not the complete wall critical path: commit, scheduling and verification are excluded.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -6325,8 +6325,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_critical_path_dag_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
-              "legendFormat": "entry_dag_ceiling_x",
+              "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_transaction_critical_path_dag_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
+              "legendFormat": "transaction_dag_ceiling_x",
               "refId": "B"
             }
           ]
@@ -6594,7 +6594,7 @@
         {
           "type": "timeseries",
           "title": "Replay worker cost per slot",
-          "description": "Elapsed milliseconds per replayed slot for entry-DAG-stat work. Work normally runs on a bounded worker and may overlap feed wall time; fallback is inline on worker failure or saturation.",
+          "description": "Elapsed milliseconds per replayed slot for transaction-DAG-stat work. Work normally runs on a bounded worker and may overlap feed wall time; fallback is inline on worker failure or saturation.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -6653,7 +6653,7 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum(rate(bm_replay_dag_calc_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e6",
+              "expr": "sum(rate(bm_replay_transaction_dag_calc_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e6",
               "legendFormat": "dag_calc",
               "refId": "B"
             }

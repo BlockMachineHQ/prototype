@@ -6,7 +6,7 @@ use std::time::Instant;
 use ::metrics::counter;
 use agave_feature_set::{
     FeatureSet, limit_instruction_accounts, raise_block_limits_to_100m,
-    raise_cpi_nesting_limit_to_8, relax_intrabatch_account_locks,
+    raise_cpi_nesting_limit_to_8,
 };
 use agave_reserved_account_keys::ReservedAccountKeys;
 use bm_shred::{CompletedSlotVersion, EpochStakeCatalog, EpochStakeContext};
@@ -250,6 +250,14 @@ impl crate::core_bpf_migration::AccountReader for MigrationStoreReader<'_> {
             .map(|overlay| overlay.account)
     }
 }
+/// Ledger coordinates for diagnostics, never indices into an SVM result slice.
+#[derive(Clone, Copy)]
+pub(crate) struct TransactionPosition {
+    pub task_id: usize,
+    pub entry_index: usize,
+    pub transaction_index: usize,
+}
+
 /// Checkpoint section carrying the RUNNING inflation curve (the bank value,
 /// post any boundary pico/full transition — bank.rs:5652-5661). A resume
 /// restores it from here; a legacy checkpoint without the section is exact on
@@ -2644,6 +2652,14 @@ impl ReplayDriver {
             .map(|cache| (cache.vote_account_count(), cache.stake_account_count()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn cached_stake_for_test(&self, key: &Pubkey) -> Option<AccountSharedData> {
+        self.ready_stakes_cache()?
+            .stake_accounts()
+            .get(key)
+            .map(|(account, _)| account.clone())
+    }
+
     /// Agave does not serialize its million-entry partitioned reward plan in a
     /// snapshot. It reconstructs the remaining stake rewards from the durable
     /// active EpochRewards sysvar, the restored StakesCache, and frozen epoch
@@ -5035,17 +5051,12 @@ impl ReplayDriver {
         processor.fill_missing_sysvar_cache_entries(&cb);
     }
 
-    /// Whether SIMD-83 (`relax_intrabatch_account_locks`) is active at this
-    /// replay slot. When active, two transactions in the SAME entry may
-    /// read/write or write/write the same account (agave
-    /// `accounts.rs::lock_accounts` skips the intra-batch `AccountInUse` check),
-    /// and the SVM sequences them in order via its in-batch `AccountLoader`
-    /// cache. The feed's intra-entry conflict guard must therefore not reject
-    /// such entries when this is on.
+    /// Fixture feature state only. Native batch admission is unconditional.
+    #[cfg(test)]
     pub(crate) fn relax_intrabatch_locks(&self) -> bool {
         self.epoch_ctx()
             .feature_set
-            .is_active(&relax_intrabatch_account_locks::id())
+            .is_active(&agave_feature_set::relax_intrabatch_account_locks::id())
     }
 
     /// Pinned `Bank::get_transaction_account_lock_limit`
@@ -5189,12 +5200,32 @@ impl ReplayDriver {
     /// lock; account reads come from the overlay's pre-group state, which is safe
     /// because the group's writable sets are disjoint). The feed must validate
     /// every entry with `check_entry_batch` before starting these handlers.
+    #[cfg(test)]
     pub(crate) fn execute_entry(
         &self,
         env: &SlotExecEnv,
         slot: Slot,
         txs: &[ReplayTransaction],
     ) -> Result<EntryExec, TransactionError> {
+        self.execute_entry_at(env, slot, txs, None)
+    }
+
+    /// Production supplies singleton slices plus original raw-entry/transaction
+    /// coordinates. Batch-local result indices remain local to `txs`.
+    pub(crate) fn execute_entry_at(
+        &self,
+        env: &SlotExecEnv,
+        slot: Slot,
+        txs: &[ReplayTransaction],
+        position: Option<TransactionPosition>,
+    ) -> Result<EntryExec, TransactionError> {
+        let _position = tracing::debug_span!(
+            "replay_transaction",
+            task_id = position.map(|p| p.task_id),
+            entry_index = position.map(|p| p.entry_index),
+            transaction_index = position.map(|p| p.transaction_index),
+        )
+        .entered();
         #[cfg(test)]
         TEST_ENTRY_PAYER.set(txs.first().map(|tx| *tx.fee_payer()));
         let ec = self.epoch_ctx();
@@ -5418,7 +5449,10 @@ impl ReplayDriver {
                     for key in &writable_static_keys {
                         tracing::warn!(
                             slot,
-                            tx_index,
+                            task_id = position.map(|p| p.task_id),
+                            entry_index = position.map(|p| p.entry_index),
+                            transaction_index = position.map_or(tx_index, |p| p.transaction_index + tx_index),
+                            tx_index = position.map_or(tx_index, |p| p.transaction_index + tx_index),
                             key = %key,
                             view = %self.store.probe(key),
                             "missing-view probe on failed ALT-program tx"
@@ -5427,7 +5461,8 @@ impl ReplayDriver {
                 }
                 crate::alt::record_alt_program_outcome(
                     slot,
-                    tx_index,
+                    position.map_or(tx_index, |p| p.transaction_index + tx_index),
+                    position,
                     tx.signature(),
                     outcome,
                     &table_writes,
@@ -10532,6 +10567,96 @@ mod tests {
     }
 
     #[test]
+    fn same_entry_ww_wr_admission_matches_native_with_feature_on_and_off() {
+        use solana_accounts_db::account_locks::AccountLocks;
+        use solana_keypair::Keypair;
+        use solana_signer::Signer;
+        use solana_transaction::{Transaction, sanitized::MessageHash};
+        for relaxed in [false, true] {
+            let (driver, stakes, worker, dir) = stake_cache_test_driver();
+            if relaxed {
+                let mut epoch = driver.epoch.write().unwrap();
+                let epoch = Arc::get_mut(&mut epoch).unwrap();
+                Arc::make_mut(&mut epoch.feature_set)
+                    .activate(&agave_feature_set::relax_intrabatch_account_locks::id(), 0);
+                epoch.svm_feature_set = epoch.feature_set.runtime_features();
+            }
+            assert_eq!(driver.relax_intrabatch_locks(), relaxed);
+            let a = Keypair::new();
+            let b = Keypair::new();
+            for writable in [false, true] {
+                let shared = Pubkey::new_unique();
+                let txs: Vec<_> = [&a, &b]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, payer)| {
+                        let instruction = solana_instruction::Instruction::new_with_bytes(
+                            solana_system_program::id(),
+                            &[],
+                            vec![solana_instruction::AccountMeta {
+                                pubkey: shared,
+                                is_signer: false,
+                                is_writable: index == 0 || writable,
+                            }],
+                        );
+                        ReplayTransaction::try_create(
+                            Transaction::new_signed_with_payer(
+                                &[instruction],
+                                Some(&payer.pubkey()),
+                                &[*payer],
+                                Hash::default(),
+                            )
+                            .into(),
+                            MessageHash::Compute,
+                            None,
+                            solana_message::SimpleAddressLoader::Disabled,
+                            &HashSet::new(),
+                            false,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                let mut native = AccountLocks::default();
+                let native_results = native.try_lock_transaction_batch(
+                    txs.iter()
+                        .map(|tx| {
+                            Ok(tx
+                                .account_keys()
+                                .iter()
+                                .enumerate()
+                                .map(move |(index, key)| (key, tx.is_writable(index))))
+                        })
+                        .collect(),
+                );
+                assert_eq!(native_results, vec![Ok(()), Ok(())]);
+                assert!(driver.check_entry_batch(&txs).is_ok());
+                // These locks become PREEXISTING for a second batch, which native
+                // correctly refuses. Admission above does not waive real hazards.
+                assert!(
+                    native
+                        .try_lock_transaction_batch(
+                            txs.iter()
+                                .map(|tx| {
+                                    Ok(tx
+                                        .account_keys()
+                                        .iter()
+                                        .enumerate()
+                                        .map(move |(index, key)| (key, tx.is_writable(index))))
+                                })
+                                .collect()
+                        )
+                        .iter()
+                        .all(Result::is_err)
+                );
+            }
+            drop(driver);
+            drop(stakes);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn same_entry_duplicate_rejects_before_execution_with_one_or_many_handlers() {
         use solana_entry::entry::Entry;
         use solana_keypair::Keypair;
@@ -10551,7 +10676,7 @@ mod tests {
                         let mut epoch = driver.epoch.write().unwrap();
                         let epoch = Arc::get_mut(&mut epoch).unwrap();
                         Arc::make_mut(&mut epoch.feature_set)
-                            .activate(&relax_intrabatch_account_locks::id(), 0);
+                            .activate(&agave_feature_set::relax_intrabatch_account_locks::id(), 0);
                         epoch.svm_feature_set = epoch.feature_set.runtime_features();
                     }
                     assert_eq!(driver.relax_intrabatch_locks(), relaxed);

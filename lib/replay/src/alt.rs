@@ -297,6 +297,7 @@ pub(crate) struct TableSummary {
 pub(crate) fn record_alt_program_outcome(
     slot: Slot,
     tx_index: usize,
+    position: Option<crate::driver::TransactionPosition>,
     signature: &solana_signature::Signature,
     outcome: AltTxAuditOutcome,
     table_writes: &[(solana_pubkey::Pubkey, Option<TableSummary>)],
@@ -305,6 +306,9 @@ pub(crate) fn record_alt_program_outcome(
     match outcome {
         AltTxAuditOutcome::ExecutedOk => tracing::info!(
             slot,
+            task_id = position.map(|p| p.task_id),
+            entry_index = position.map(|p| p.entry_index),
+            transaction_index = tx_index,
             tx_index,
             %signature,
             ?table_writes,
@@ -313,6 +317,9 @@ pub(crate) fn record_alt_program_outcome(
         ),
         AltTxAuditOutcome::ExecutedFailed(error) => tracing::warn!(
             slot,
+            task_id = position.map(|p| p.task_id),
+            entry_index = position.map(|p| p.entry_index),
+            transaction_index = tx_index,
             tx_index,
             %signature,
             error,
@@ -321,6 +328,9 @@ pub(crate) fn record_alt_program_outcome(
         ),
         AltTxAuditOutcome::FeesOnly(error) => tracing::warn!(
             slot,
+            task_id = position.map(|p| p.task_id),
+            entry_index = position.map(|p| p.entry_index),
+            transaction_index = tx_index,
             tx_index,
             %signature,
             error,
@@ -329,6 +339,9 @@ pub(crate) fn record_alt_program_outcome(
         ),
         AltTxAuditOutcome::NotProcessed(error) => tracing::warn!(
             slot,
+            task_id = position.map(|p| p.task_id),
+            entry_index = position.map(|p| p.entry_index),
+            transaction_index = tx_index,
             tx_index,
             %signature,
             error,

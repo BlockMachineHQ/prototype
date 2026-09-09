@@ -55,6 +55,7 @@ solana-pubkey = { workspace = true }
 solana-rent = { workspace = true }
 solana-runtime = { workspace = true }
 solana-runtime-transaction = { workspace = true }
+solana-unified-scheduler-logic = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-slot-hashes = { workspace = true }
 solana-slot-history = { workspace = true }
@@ -93,6 +94,7 @@ tracing = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true }
 # Local Collector for asserting fatal-path metric emission (Backlog #5) via
 # `metrics::with_local_recorder` — no global recorder, tests stay independent.
 bm-metrics = { workspace = true }

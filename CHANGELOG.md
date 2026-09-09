@@ -1,5 +1,27 @@
 # bm — changelog
 
+## 2026-09-09 (native transaction-granularity scheduling)
+
+- Published Agave `f03c7c3521c2fea0ca44507739ad7b1bf0afd374`: public FIFO
+  initial-capacity constructor, retaining native default 128 and priority behavior.
+  bm uses zero initial blocked capacity and the existing native scheduling engine;
+  no full scheduler pool/core dependency or copied unsafe token implementation.
+- Replaced local entry FIFO with transaction tasks, scoped per-slot coordinator,
+  commit-before-deschedule handoff and joined failure cleanup. Preserve original
+  entry admission/raw verification and whole-candidate rollback. Correct the old
+  conditional same-entry conflict rejection to this pin's unconditional relaxation.
+- Transaction lock/DAG metrics have new names and dashboard queries/legends.
+  WARN failure diagnostics include slot-global task and raw-entry/local indices.
+  Added real-SVM ten-task concurrency/vote order, signature-only rejection, and
+  same-entry program/stake-cache rollback coverage at widths 1 and 2.
+- Final full gate passed 813 top-level tests (433 replay); native queue suite
+  passed 47 tests. One earlier gate stopped on existing CLI DNS resolution and
+  passed isolated retry, followed by the complete gate, without a code change.
+  Reviews found no remaining actionable issues after diagnostic/fixture fixes.
+  No hosts, checkpoint schemas or package versions changed. Performance and
+  independent native-runtime acceptance remain unproved.
+  [Commands, metric changes and limits](docs/reports/2026-09-09-native-transaction-scheduling.md).
+
 ## 2026-09-09 (native verified compiled-load rediscovery)
 
 - Published Agave `fb561e6d0bebee926f49593dd8c0fee9f392092c`: optional per-call
