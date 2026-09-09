@@ -91,6 +91,8 @@ pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
 /// overlap; these are summed handler elapsed times, not disjoint CPU or slot wall.
 pub const REPLAY_SVM_TIMING_NS: &str = "bm_replay_svm_timing_ns_total";
 pub const REPLAY_SVM_TIMING_BATCHES: &str = "bm_replay_svm_timing_batches_total";
+pub const PROGRAM_CACHE_QUOTA: &str = "bm_replay_program_cache_quota_bytes";
+pub const PROGRAM_CACHE_REFUSED: &str = "bm_replay_program_cache_reservation_refused_total";
 // T0: previously-untimed feed-thread-serial residue, itemized. Together with
 // the existing take/prepare/sanitize/execute/finalize counters these should
 // account for ~the whole per-slot wall; what remains is idle/input wait.
@@ -368,6 +370,14 @@ pub fn describe() {
         "Buffered reorder hints dropped past the cap (replay permanently behind)"
     );
     describe_counter!(REPLAY_HEARTBEAT, "Replay feed loop iterations (liveness)");
+    describe_gauge!(
+        PROGRAM_CACHE_QUOTA,
+        "Optional cache lifetime subquota by owner: compiled payload 7/64, metadata 1/64 of the unchanged global retained limit; usage is in retained_bytes_owner"
+    );
+    describe_counter!(
+        PROGRAM_CACHE_REFUSED,
+        "Optional cache reservations refused by lifetime subquota or global high water, by owner; cold fallback, not dead-bank rejection"
+    );
     describe_counter!(
         REPLAY_SVM_TIMING_NS,
         "Returned SVM batch handler nanoseconds by fixed stage and mode; includes rejected/retried work, excludes panics; execute includes program_cache, filtering and execution; program_cache includes loading/compilation/locks/cooperative waits; load measures transaction-account loading and account_lookup overlaps multiple stages; not additive CPU/slot wall or a pure wait measurement; upstream microseconds scaled to nanoseconds"

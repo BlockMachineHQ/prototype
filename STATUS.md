@@ -10,6 +10,34 @@ behavior is defined by Rust code and tests.
 
 ## Current state
 
+### 2026-09-09 cache benchmark failure, quota fix and A1 selection
+
+D1 `4869d4c` passed710 tests but wedged before first root after31 banks:
+optional compiled retention drove total8.14GB above high water, then the
+one-root-progress valve waited for a root that required another bank. The typed
+180s fatal fired02:24:48Z. **The core-5d9d4c7-d1 ledger is now terminal/dirty;
+the unchanged old checkpoint hash does NOT authorize reuse.** Full store, logs,
+61-transition incomplete capture and67.7MB quarantine remain preserved.
+
+Same-bank handler comparison showed1.87x speedup for warm banks11-30, but ZERO
+new durable roots/oracle matches. This is not sustained throughput acceptance.
+The fix bounds all optional cache ownership to1/8 of global retained limit:
+7/64 payload and1/64 metadata (896/128MiB at8GiB), atomically lifetime-charged
+separately from bank state. Unused inherited entries stop propagating; hot exact
+parent entries retain shared code/charge. Cold fallback and all global/wedge
+limits remain. A40-bank real-ELF regression saturates quota, retains hot code,
+and reaches durable root10. Source review and full local gate passed372 replay
+tests; live validation pending.
+
+Operator explicitly selected A1 fresh validation WITHOUT CLEANUP, superseding
+the conservative700GiB starting allowance with measured530-537GiB prior-leg
+sizing against~673GiB available. Preserve all existing stores/evidence; use a
+new candidate-qualified root,64GiB evidence/shutdown reserve and bounded growth
+checks. Recheck actual disk/inodes/idle revision before launch; no fresh leg if
+measured headroom no longer fits. Use supported stop during replay on reserve
+breach; no forced bootstrap stop, restart loop, failed-store reuse or deletion.
+The failed lsof cleanup decision remains unexecuted, not silently waived.
+
 ### 2026-09-09 00:40Z: clean diagnostic; compiled-cache bottleneck measured
 
 D1 `debd533` passed709 tests, reopened the selected checkpoint, added915 exact

@@ -593,6 +593,20 @@ impl bm_bridge::BankAccountReader for FrozenSnapshotReader {
 }
 
 impl FrozenBank {
+    #[cfg(test)]
+    pub(crate) fn compiled_program_for_test(
+        &self,
+        key: &Pubkey,
+    ) -> Option<(SvmArc<ProgramCacheEntry>, RetainedCharge)> {
+        let cache = self.state.program_cache.as_ref()?;
+        let index = cache
+            .entries
+            .binary_search_by_key(key, |(key, _)| *key)
+            .ok()?;
+        let program = &cache.entries[index].1;
+        Some((program.entry.clone(), program._charge.clone()))
+    }
+
     pub(crate) fn parent_hash(&self) -> Option<Hash> {
         self.state.parent_hash
     }
@@ -6219,7 +6233,10 @@ impl ReplayDriver {
             let bytes = std::mem::size_of_val(&*processor.global_program_cache.read().unwrap())
                 as u64
                 + retained.entries.len() as u64 * 512;
-            let charge = match self.reserve_program_cache_bytes(bytes) {
+            let charge = match self.reserve_program_cache_bytes(
+                crate::overlay::RetainedOwner::ProgramCacheMetadata,
+                bytes,
+            ) {
                 Ok(charge) => charge,
                 Err(OverlayError::RetentionExceeded { .. }) => return None,
                 Err(error) => panic!("compiled cache metadata reservation: {error}"),
@@ -6515,15 +6532,22 @@ impl ReplayDriver {
 
     /// Optional reuse only: inability to retain code must not reject a bank that
     /// otherwise fits. All workers have joined before this snapshot is taken.
-    fn reserve_program_cache_bytes(&self, bytes: u64) -> Result<RetainedCharge, OverlayError> {
+    fn reserve_program_cache_bytes(
+        &self,
+        owner: crate::overlay::RetainedOwner,
+        bytes: u64,
+    ) -> Result<RetainedCharge, OverlayError> {
         let budget = self.store.retention_budget();
         let limit = budget.limit();
-        // Preserve the feed's 1/16 high-water headroom for required publication.
-        budget.reserve_below_as(
-            crate::overlay::RetainedOwner::BankState,
-            bytes,
-            limit - (limit >> 4),
-        )
+        ::metrics::gauge!(crate::metrics::PROGRAM_CACHE_QUOTA, "owner" => owner.key())
+            .set(owner.cache_quota(limit).expect("cache owner") as f64);
+        // The owner subquota applies across retained lifetimes, in addition to
+        // preserving the feed's global 1/16 required-publication headroom.
+        let result = budget.reserve_below_as(owner, bytes, limit - (limit >> 4));
+        if matches!(&result, Err(OverlayError::RetentionExceeded { .. })) {
+            counter!(crate::metrics::PROGRAM_CACHE_REFUSED, "owner" => owner.key()).increment(1);
+        }
+        result
     }
 
     fn retain_program_cache(
@@ -6552,7 +6576,10 @@ impl ReplayDriver {
             + 2 * std::mem::size_of::<usize>()
             + candidates.len() * std::mem::size_of::<(Pubkey, Arc<RetainedCompiledProgram>)>())
             as u64;
-        let metadata_charge = match self.reserve_program_cache_bytes(metadata_bytes) {
+        let metadata_charge = match self.reserve_program_cache_bytes(
+            crate::overlay::RetainedOwner::ProgramCacheMetadata,
+            metadata_bytes,
+        ) {
             Ok(charge) => charge,
             Err(OverlayError::RetentionExceeded { .. }) => return Ok(None),
             Err(error) => return Err(error),
@@ -6574,6 +6601,12 @@ impl ReplayDriver {
             };
             if entry.program.get_environment() != Some(&processor.program_runtime_environment)
                 || entry.deployment_slot > bank.slot
+                // Reuse policy, not protocol visibility: keep fresh deployments
+                // and entries accessed at/after this slot (shared stats may
+                // include a sibling). Otherwise stop carrying unused code; old
+                // pins keep its charged payload only until their retirement.
+                || (entry.latest_access_slot.load(Ordering::Relaxed) < bank.slot
+                    && entry.deployment_slot != bank.slot)
                 || (entry.deployment_slot > cache.latest_root_slot
                     && !matches!(
                         graph.relation(entry.deployment_slot, bank.slot),
@@ -6602,7 +6635,9 @@ impl ReplayDriver {
                     .saturating_add(std::mem::size_of::<RetainedCompiledProgram>())
                     .saturating_add(6 * std::mem::size_of::<usize>())
                     as u64;
-                let charge = match self.reserve_program_cache_bytes(bytes) {
+                let charge = match self
+                    .reserve_program_cache_bytes(crate::overlay::RetainedOwner::ProgramCache, bytes)
+                {
                     Ok(charge) => charge,
                     Err(OverlayError::RetentionExceeded { .. }) => continue,
                     Err(error) => return Err(error),
@@ -9157,6 +9192,12 @@ mod tests {
         assert!(control.outcome.1 > 0);
         assert_eq!(reused.hash, control.outcome.0);
         drop(control);
+        let idle = execute(&reused, metadata(&reused, 5), vec![]);
+        assert!(
+            idle.bank.as_ref().unwrap().state.program_cache.is_none(),
+            "unused inherited code must stop propagating through frozen seeds"
+        );
+        drop(idle);
 
         let mut siblings = Vec::new();
         for (action, buffer) in [Some(buffers[0]), Some(buffers[1]), None]

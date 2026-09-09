@@ -1,5 +1,18 @@
 # bm — changelog
 
+## 2026-09-09 (cache warmup wedge and optional lifetime quota)
+
+- D1 `4869d4c` passed710 tests and showed1.87x same-bank warm handler speedup,
+  but optional cache retention blocked the first root after31 banks. Typed wedge
+  fatal preserved a terminal store; no new root/match or clean checkpoint passed.
+- Added separate lifetime payload/metadata cache subquotas totaling1/8 of retained
+  limit, bounded hot-seed propagation and owner/quota/refusal metrics. Global
+  cap/high-water/wedge behavior unchanged; optional refusal cold-loads.
+- Full local gate and source review passed. Forty real-ELF banks under quota
+  pressure retain hot code and make durable Tower-root progress.
+- Operator selected A1 fresh diagnostic with measured disk sizing and64GiB
+  reserve, no cleanup. [Evidence](docs/reports/2026-09-08-core-replayer-night.md).
+
 ## 2026-09-09 (clean reopen attribution and bounded compiled-cache reuse)
 
 - D1 `debd533` passed709 tests, added915 exact matches after the named clean

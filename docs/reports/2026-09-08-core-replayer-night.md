@@ -343,3 +343,65 @@ Operator selected one15-30-minute benchmark reopen of the new clean checkpoint
 445459033 above on the gate-green cache candidate, same ledger/new logs/capture,
 default caps and no fresh snapshot, followed by supported clean stop. Failure ends
 the leg without reuse. No further host cleanup or reference mutation was selected.
+
+## Cache benchmark terminal result
+
+D1 exact4869d4cba1d23e183c20e1edf956fb610d66ad8d gated02:16:22-02:17:37Z
+(710 top-level tests), launched02:19:05Z PID235946. Reopen51325ms, ready02:21:00Z,
+last freeze445459064 at02:21:48Z, retained_wedge fatal02:24:48Z, bm exit1/pane2
+by02:24:54Z. No signal/retry or live checkout mutation.
+
+At bank30 retained8056100762 exceeded highwater8053063680. One root-progress
+admission froze bank31, retained8144420025; subsequent work waited for root
+advance, but no first tower eviction had occurred.180s guard failed closed.
+This was not hard-cap exhaustion/OOM/ENOSPC/hash mismatch. BankState including
+compiled code4933334827B, selection1806106624B, other717885738B, scratch599546596B,
+status74988544B, gossip1475072B, anchor preimages0. Cold fallback refused new
+reservations but could not reclaim earlier optional owners.
+
+All31 exact slot/version/hash identities match banks from the preceding debd533
+leg. Same-bank handler means: first10 old527.8/new424.8ms; banks11-30
+old514.7/new274.8ms (1.87x); pressured31 old503/new676ms; all31 old518.5/new336.1ms.
+This is handler timing, not root throughput. Across36266 calls cache17.71%,
+JIT9.43%, ELF5.12%, verify1.09% of23.462s summed SVM time; no steady interval.
+Zero new roots/oracle matches. Restored3128=3125matched+3pending remained unchanged.
+Capture61 contiguous transitions has begin but no end, correctly incomplete.
+
+Ledger core-5d9d4c7-d1/ledger is TERMINAL: delta/dirty present. Existing state.bin
+hash33edb6e is historical and cannot authorize reuse. Quarantine:
+`ledger/extracted/fatal-evidence-slot-445459033.txt`,67715313B. New evidence root
+`/home/bm/.blockmachine/core-4869d4c-d1`, runtime
+`logs/bm-20260909T021904Z.log`, gate.log, logs/metrics/proc/rpc samples,
+capture/reopen.ndjson. Free420629954560B, no data removed.
+
+| Artifact | SHA-256 |
+|---|---|
+| Executable | 68dfbe059688bcbec25cfa713b675793760a8c16d6d21a1a5a2d4ed7648a1885 |
+| Gate log | 7e53020b512c32b261ca2109e796ee40de639efc6a639706e4ae5f19f6938dd9 |
+| Runtime log | a49da550391ade4d9a59c98c02d398427923c56358eb20d32f7cc1330c575e87 |
+| Quarantine | 43e171563dc468b06c5808f2d33231bf12c411c300e6304ebe97a3fdd1a850a4 |
+
+## Optional lifetime quota fix and A1 decision
+
+All optional retained-cache owners now share a lifetime quota: payload7/64 and
+metadata1/64 of global limit, totaling at most1/8. Default896+128MiB leaves6.5GiB
+non-cache room before unchanged7.5GiB high water. Atomic owner/global reservation
+enforces both ceilings, refunds on global failure, shares charge clones and
+releases only at final owner. Metrics expose both owners, quotas and refusals.
+Unused inherited entries stop propagating unless freshly deployed; entry access
+stats may conservatively retain a shared hot entry but cannot cross provenance.
+No global cap increase, wedge relaxation or content-based speculative dedup.
+
+Production40-bank regression with160MiB global budget invokes a hot and a distinct
+real ELF each bank. Payload quota binds, hot compiled Arc persists across roots,
+metadata remains available, highwater is not crossed and durable Tower root reaches10.
+Independent review found no blocker; full local make gate passed372 replay tests.
+This bounds optional ownership, not transient compilation RSS or arbitrary
+mandatory-state growth. Live quota validation remains open.
+
+Operator approved A1 fresh diagnostic without deletion, superseding700GiB planning
+allowance based on measured530-537GiB prior extractions against~673GiB free. New
+isolated candidate root, actual preflight capacity verification,64GiB evidence/
+shutdown reserve and bounded disk slope checks required. Stop via unchanged
+checkout during replay on reserve breach; no bootstrap force/retry. All existing
+stores and copies remain; no waiver of the blocked deletion reference check.

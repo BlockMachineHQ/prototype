@@ -64,8 +64,8 @@ pub enum OverlayError {
 
 type Result<T> = std::result::Result<T, OverlayError>;
 
-/// Diagnostic owner for one retained-budget reservation (breakdown gauges
-/// only; admission arithmetic is identical for every owner). Untagged sites
+/// Owner for one retained-budget reservation. Optional program cache owners
+/// have lifetime subquotas; other owners share the global limit. Untagged sites
 /// report as [`RetainedOwner::Other`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -76,6 +76,8 @@ pub enum RetainedOwner {
     ScratchWrite,
     FrozenView,
     BankState,
+    ProgramCache,
+    ProgramCacheMetadata,
     Selection,
     StatusBank,
     Registry,
@@ -86,7 +88,7 @@ pub enum RetainedOwner {
 }
 
 impl RetainedOwner {
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 15;
     pub const ALL: [RetainedOwner; Self::COUNT] = [
         RetainedOwner::AnchorMeta,
         RetainedOwner::AnchorPreimage,
@@ -94,6 +96,8 @@ impl RetainedOwner {
         RetainedOwner::ScratchWrite,
         RetainedOwner::FrozenView,
         RetainedOwner::BankState,
+        RetainedOwner::ProgramCache,
+        RetainedOwner::ProgramCacheMetadata,
         RetainedOwner::Selection,
         RetainedOwner::StatusBank,
         RetainedOwner::Registry,
@@ -110,6 +114,8 @@ impl RetainedOwner {
             RetainedOwner::ScratchWrite => "scratch_write",
             RetainedOwner::FrozenView => "frozen_view",
             RetainedOwner::BankState => "bank_state",
+            RetainedOwner::ProgramCache => "program_cache",
+            RetainedOwner::ProgramCacheMetadata => "program_cache_metadata",
             RetainedOwner::Selection => "selection",
             RetainedOwner::StatusBank => "status_bank",
             RetainedOwner::Registry => "registry",
@@ -117,6 +123,17 @@ impl RetainedOwner {
             RetainedOwner::Evidence => "evidence",
             RetainedOwner::Gossip => "gossip",
             RetainedOwner::Other => "other",
+        }
+    }
+
+    /// Cache ownership may consume at most 1/8 of the global budget across ALL
+    /// frozen banks, root pins and active maps. Keep metadata separate so a full
+    /// compiled quota cannot prevent a child from inheriting its hot seed.
+    pub(crate) fn cache_quota(self, global_limit: u64) -> Option<u64> {
+        match self {
+            Self::ProgramCache => Some((global_limit / 64) * 7),
+            Self::ProgramCacheMetadata => Some(global_limit / 64),
+            _ => None,
         }
     }
 }
@@ -191,7 +208,20 @@ impl RetainedBudget {
         ceiling: u64,
     ) -> Result<RetainedCharge> {
         let limit = ceiling.min(self.limit());
-        self.used
+        let quota = owner.cache_quota(self.limit());
+        if let Some(quota) = quota {
+            self.owners[owner as usize]
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    used.checked_add(bytes).filter(|&next| next <= quota)
+                })
+                .map_err(|used| OverlayError::RetentionExceeded {
+                    requested: bytes,
+                    used,
+                    limit: quota,
+                })?;
+        }
+        let reservation = self
+            .used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|&next| next <= limit)
             })
@@ -199,8 +229,16 @@ impl RetainedBudget {
                 requested: bytes,
                 used,
                 limit,
-            })?;
-        self.owners[owner as usize].fetch_add(bytes, Ordering::AcqRel);
+            });
+        if let Err(error) = reservation {
+            if quota.is_some() {
+                self.owners[owner as usize].fetch_sub(bytes, Ordering::AcqRel);
+            }
+            return Err(error);
+        }
+        if quota.is_none() {
+            self.owners[owner as usize].fetch_add(bytes, Ordering::AcqRel);
+        }
         Ok(RetainedCharge(Arc::new(RetainedReservation {
             budget: self.clone(),
             bytes,
@@ -1514,6 +1552,66 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn cache_lifetime_subquotas_are_atomic_separate_and_refunded() {
+        assert_eq!(
+            RetainedOwner::ProgramCache.cache_quota(8 << 30),
+            Some(896 << 20)
+        );
+        assert_eq!(
+            RetainedOwner::ProgramCacheMetadata.cache_quota(8 << 30),
+            Some(128 << 20)
+        );
+        let budget = Arc::new(RetainedBudget::default());
+        budget.set_limit(64 * 1024);
+        let start = Arc::new(std::sync::Barrier::new(17));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let budget = budget.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    budget.reserve_as(RetainedOwner::ProgramCache, 1024)
+                })
+            })
+            .collect();
+        start.wait();
+        let charges: Vec<_> = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap().ok())
+            .collect();
+        assert_eq!(charges.len(), 7);
+        assert_eq!(budget.owner_bytes(RetainedOwner::ProgramCache), 7 * 1024);
+        let metadata = budget
+            .reserve_as(RetainedOwner::ProgramCacheMetadata, 1024)
+            .unwrap();
+        assert!(
+            budget
+                .reserve_as(RetainedOwner::ProgramCacheMetadata, 1)
+                .is_err()
+        );
+        let mandatory = budget.reserve(56 * 1024).unwrap();
+        assert_eq!(budget.used(), budget.limit());
+        let clone = charges[0].clone();
+        drop(charges);
+        assert_eq!(budget.owner_bytes(RetainedOwner::ProgramCache), 1024);
+        // Owner room exists, but global room does not: refund the owner claim.
+        let rest = budget.reserve(6 * 1024).unwrap();
+        assert!(
+            budget
+                .reserve_as(RetainedOwner::ProgramCache, 1024)
+                .is_err()
+        );
+        assert_eq!(budget.owner_bytes(RetainedOwner::ProgramCache), 1024);
+        drop((clone, metadata, mandatory, rest));
+        assert_eq!(budget.used(), 0);
+        assert!(
+            RetainedOwner::ALL
+                .iter()
+                .all(|&owner| budget.owner_bytes(owner) == 0)
+        );
+    }
 
     #[test]
     fn concurrent_optional_reservations_preserve_required_byte_headroom() {

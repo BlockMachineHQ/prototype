@@ -1867,6 +1867,274 @@ mod tests {
     }
 
     #[test]
+    fn compiled_cache_subquota_preserves_first_root_runway_and_hot_seed() {
+        use crate::overlay::RetainedOwner;
+        use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+        let mut fixture = Fixture::new(1024);
+        let loader = solana_sdk_ids::bpf_loader::id();
+        let mut native = AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
+        native.set_executable(true);
+        fixture.accounts.insert(loader, native);
+        fixture.accounts.insert(
+            fixture.sink,
+            AccountSharedData::new(1_000_000, 0, &solana_sdk_ids::system_program::id()),
+        );
+        // Genuine executable ELF allocations, not fabricated cache charges.
+        // ELF trailing padding makes the payload quota bind deterministically
+        // on both interpreter and JIT hosts without expensive instruction loops.
+        let mut elf = include_bytes!("../../../bin/bm/tests/fixtures/noop_aligned.so").to_vec();
+        elf.resize(2 << 20, 0);
+        let executable = AccountSharedData::from(Account {
+            lamports: solana_rent::Rent::default().minimum_balance(elf.len()),
+            data: elf,
+            owner: loader,
+            executable: true,
+            rent_epoch: 0,
+        });
+        let programs: Vec<_> = (0..41).map(|_| Pubkey::new_unique()).collect();
+        for key in &programs {
+            fixture.accounts.insert(*key, executable.clone());
+        }
+        let mut lt = crate::bankhash::AccountsLtHash::from_seed([0; 1024]);
+        for (key, account) in &fixture.accounts {
+            lt.apply(key, None, Some(account));
+        }
+        for (word, bytes) in fixture
+            .lt_hash
+            .iter_mut()
+            .zip(lt.to_bytes().as_chunks::<2>().0)
+        {
+            *word = u16::from_le_bytes(*bytes);
+        }
+        fixture.root_hash = crate::bankhash::bank_hash(
+            &fixture.parent_hash,
+            0,
+            &fixture.last_hash,
+            &lt,
+            &solana_hard_forks::HardForks::default(),
+            1,
+            0,
+        );
+        fixture.write_base();
+        let (mut driver, worker, _) = fixture.open();
+        // Scaled global contract: ~32 mandatory bank reservations fit, but 32
+        // independent 2-MiB compiled payloads cannot consume remaining high water.
+        let limit = 160 << 20;
+        driver.store.set_retained_limit(limit);
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let bridge = bm_bridge::Bridge::new();
+        for level in [
+            bm_bridge::Commitment::Processed,
+            bm_bridge::Commitment::Confirmed,
+            bm_bridge::Commitment::Finalized,
+        ] {
+            bridge
+                .publish_bank(level, writer.root().bank_snapshot().unwrap(), None)
+                .unwrap();
+        }
+        let window = bm_shred::ShredWindow::open(
+            fixture.dir.join("cache-warmup-window"),
+            bm_shred::WindowConfig {
+                ram_slots: 256,
+                ram_bytes: 0,
+            },
+            1,
+        )
+        .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let mut chain = crate::confirmed::ConfirmedChain::new();
+        chain.frozen.root = Some((writer.root().id.slot, writer.root().hash));
+        chain.frozen.root_id = Some(writer.root().id);
+        let mut forks = crate::observer::ObserverForks::new();
+        let mut shadow =
+            crate::shadow::ShadowSelector::new(1, writer.root().hash, fixture.schedule.clone());
+        let mut tower = crate::shadow::ShadowTower::new(1);
+        let commitment = Mutex::new(CommitmentTracker::new(
+            1,
+            writer.driver().epoch_stake_catalog(),
+        ));
+        let mut mirror = bm_parity::vendored::tower_vote_state::TowerVoteState {
+            votes: Default::default(),
+            root_slot: Some(1),
+        };
+        let mut slots = BTreeMap::new();
+        let mut parent = writer.root().clone();
+        let mut hot = None;
+        let metrics = bm_metrics::Collector::default();
+        for slot in 2..=41 {
+            let hash =
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash);
+            let call = solana_transaction::Transaction::new_signed_with_payer(
+                &[
+                    solana_instruction::Instruction::new_with_bytes(programs[0], &[], vec![]),
+                    solana_instruction::Instruction::new_with_bytes(
+                        programs[(slot - 1) as usize],
+                        &[],
+                        vec![],
+                    ),
+                    solana_system_interface::instruction::transfer(
+                        &fixture.payer.pubkey(),
+                        &fixture.sink,
+                        1,
+                    ),
+                ],
+                Some(&fixture.payer.pubkey()),
+                &[&fixture.payer],
+                hash,
+            );
+            let mut transactions = vec![call];
+            if slot > 2 {
+                mirror.process_next_vote_slot(parent.id.slot);
+                let mut sync = TowerSync::new_from_slot(parent.id.slot, parent.hash);
+                sync.root = mirror.root_slot;
+                sync.lockouts = mirror.votes.clone();
+                transactions.push(solana_vote::vote_transaction::new_tower_sync_transaction(
+                    sync,
+                    hash,
+                    &fixture.node,
+                    &fixture.vote,
+                    &fixture.voter,
+                    None,
+                ));
+            }
+            let entry = solana_entry::entry::Entry::new(&hash, 1, transactions);
+            let tick = solana_entry::entry::Entry::new(&entry.hash, 1, vec![]);
+            let (data, _) = Shredder::new(slot, parent.id.slot, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &fixture.node,
+                    &[entry, tick],
+                    true,
+                    parent.id.block_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                );
+            let id = data.last().unwrap().merkle_root().unwrap();
+            for shred in data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+            slots.insert(slot, parent.id.slot);
+            let mut next = None;
+            for _ in 0..64 {
+                ::metrics::with_local_recorder(&metrics, || {
+                    crate::feed::run_speculative_step(
+                        &slots,
+                        &window,
+                        writer.driver(),
+                        &pool,
+                        &pool,
+                        2,
+                        &mut forks,
+                        &mut shadow,
+                        &mut tower,
+                        &commitment,
+                        &bridge,
+                        &mut chain,
+                        &mut crate::feed::RetentionGuard::default(),
+                    )
+                })
+                .unwrap();
+                next = chain
+                    .frozen
+                    .banks
+                    .values()
+                    .filter_map(|bank| bank.state.as_ref())
+                    .find(|bank| bank.id.slot == slot && bank.id.block_id == id)
+                    .cloned();
+                if next.is_some() {
+                    break;
+                }
+            }
+            parent = next.expect("optional cache must not strand first-root execution");
+            assert_eq!(
+                parent
+                    .accounts
+                    .get(&fixture.sink)
+                    .unwrap()
+                    .unwrap()
+                    .account
+                    .lamports(),
+                1_000_000 + slot - 1,
+                "both real programs must execute before the transfer"
+            );
+            let retained_hot = parent
+                .compiled_program_for_test(&programs[0])
+                .expect("hot seed retained despite full compiled quota");
+            if let Some((entry, _)) = &hot {
+                assert!(
+                    Arc::ptr_eq(entry, &retained_hot.0),
+                    "same environment/payload must not be charged as a new compilation each bank"
+                );
+            } else {
+                hot = Some(retained_hot);
+            }
+            for owner in [
+                RetainedOwner::ProgramCache,
+                RetainedOwner::ProgramCacheMetadata,
+            ] {
+                assert!(
+                    writer.driver().store.retained_owner_bytes(owner)
+                        <= owner.cache_quota(limit).unwrap()
+                );
+            }
+            assert!(
+                writer.driver().store.retained_bytes() < limit - (limit >> 4),
+                "mandatory warmup runway exhausted at {slot}"
+            );
+            if slot <= 32 {
+                assert_eq!(writer.root().id.slot, 1);
+            }
+            crate::feed::apply_cluster_roots(
+                &mut writer,
+                &bridge,
+                &commitment,
+                &mut chain,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                None,
+            )
+            .unwrap();
+            parent = chain.frozen.banks[&(slot, parent.hash)]
+                .state
+                .clone()
+                .unwrap();
+        }
+        assert_eq!(tower.selected_total, 40);
+        assert_eq!(
+            writer.root().id.slot,
+            10,
+            "real tower evictions applied beyond first root"
+        );
+        assert_eq!(
+            writer.driver().store.base().bank_slot(),
+            10,
+            "durability progressed, not just simulated votes"
+        );
+        fixture.assert_root_accounts_hash(writer.driver());
+        let text = metrics.render();
+        assert!(
+            text.contains(
+                "bm_replay_program_cache_reservation_refused_total{owner=\"program_cache\"}"
+            ),
+            "payload quota must actually bind: {text}"
+        );
+        assert!(!text.contains(
+            "bm_replay_program_cache_reservation_refused_total{owner=\"program_cache_metadata\"}"
+        ));
+        drop(hot);
+        drop(parent);
+        writer.finish().unwrap();
+        drop((chain, forks, bridge, window));
+        Fixture::persist_clean_shutdown(driver, worker);
+    }
+
+    #[test]
     fn tower_root_application_leads_cluster_finality_and_releases_the_span() {
         // Split-root contract: after 31-lockout evictions the simulated
         // tower roots ahead of the (lagging) cluster supermajority root;
