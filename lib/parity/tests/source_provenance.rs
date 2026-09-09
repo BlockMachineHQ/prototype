@@ -1,7 +1,7 @@
 //! Run against the actual Cargo source, not a copied reference implementation.
 //! This verifies source identity and retained bodies; adapted assembly is
 //! algorithm-tested separately and still requires independent runtime evidence.
-use std::{collections::HashMap, fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf, process::Command};
 
 const SOURCE_MANIFEST: &str = include_str!("../SOURCE_MANIFEST.txt");
 
@@ -95,7 +95,7 @@ fn body<'a>(source: &'a str, name: &str, occurrence: usize) -> &'a str {
 }
 
 #[test]
-fn source_manifest_and_verbatim_leaf_bodies_match_cargo_pin() {
+fn selected_source_blobs_match_cargo_pin() {
     let root = source_root();
     for line in SOURCE_MANIFEST.lines().filter(|l| !l.starts_with('#')) {
         let (hash, path) = line.split_once(' ').unwrap();
@@ -111,7 +111,12 @@ fn source_manifest_and_verbatim_leaf_bodies_match_cargo_pin() {
             "source changed: {path}"
         );
     }
-    let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/vendored");
+}
+
+#[test]
+fn runtime_exports_and_native_core_share_consensus() {
+    let root = source_root();
+    let exports = fs::read_to_string(root.join("runtime/src/consensus/mod.rs")).unwrap();
     for (name, source_path) in [
         ("tree_diff", "core/src/consensus/tree_diff.rs"),
         ("tower_vote_state", "core/src/consensus/tower_vote_state.rs"),
@@ -128,50 +133,41 @@ fn source_manifest_and_verbatim_leaf_bodies_match_cargo_pin() {
             "core/src/unfrozen_gossip_verified_vote_hashes.rs",
         ),
     ] {
-        let mut upstream = fs::read_to_string(root.join(source_path))
-            .unwrap()
-            .replace("crate::consensus::", "crate::vendored::");
-        if name == "unfrozen_gossip_verified_vote_hashes" {
-            upstream = upstream.replace("pub(crate) fn add_vote(", "pub fn add_vote(");
-        }
-        let vendored = fs::read_to_string(local.join(format!("{name}.rs"))).unwrap();
-        let body_start = vendored.find("\nuse ").unwrap() + 1;
+        assert!(exports.contains(&format!("pub mod {name};")));
+        let reexport = fs::read_to_string(root.join(source_path)).unwrap();
         assert_eq!(
-            &vendored[body_start..],
-            upstream,
-            "unrecorded adaptation in {name}"
+            compact(&reexport),
+            format!("pubusesolana_runtime::consensus::{name}::*;"),
+            "native core must reexport runtime's {name}, not a second body"
         );
     }
-}
-
-#[test]
-fn every_retained_hsf_function_body_matches_pinned_source() {
-    let root = source_root();
-    let upstream =
+    let adapter =
         fs::read_to_string(root.join("core/src/consensus/heaviest_subtree_fork_choice.rs"))
             .unwrap();
-    let local = include_str!("../src/vendored/heaviest_subtree_fork_choice.rs");
-    let mut occurrences = HashMap::new();
-    for line in local
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("fn ") || l.starts_with("pub fn "))
-    {
-        let name = line
-            .split_once("fn ")
-            .unwrap()
-            .1
-            .split(['(', '<'])
-            .next()
+    assert!(compact(&adapter).starts_with(
+        "pubusesolana_runtime::consensus::{SlotHashKey,heaviest_subtree_fork_choice::{ForkWeight,GetSlotHash,HeaviestSubtreeForkChoice},};"
+    ));
+    assert!(adapter.contains("impl ForkChoice for HeaviestSubtreeForkChoice"));
+    assert!(!adapter.contains("struct HeaviestSubtreeForkChoice"));
+    let runtime =
+        fs::read_to_string(root.join("runtime/src/consensus/heaviest_subtree_fork_choice.rs"))
             .unwrap();
-        let occurrence = occurrences.entry(name).or_insert(0);
-        assert_eq!(
-            compact(body(local, name, *occurrence)),
-            compact(body(&upstream, name, *occurrence)),
-            "HSF::{name}"
-        );
-        *occurrence += 1;
-    }
+    assert!(exports.contains("pub mod heaviest_subtree_fork_choice;"));
+    // Structural delegation check, not a claim that imports are algorithm bodies.
+    assert_eq!(
+        compact(body(&runtime, "add_votes", 0)),
+        compact(
+            r#"{
+        self.add_votes_with_stake_lookup(pubkey_votes, epoch_schedule, |epoch, pubkey| {
+            epoch_stakes.get(&epoch).map(|stakes| stakes.vote_account_stake(pubkey)).unwrap_or(0)
+        })
+    }"#
+        )
+    );
+    assert!(
+        body(&runtime, "add_votes_with_stake_lookup", 0)
+            .contains("generate_update_operations_with_stake_lookup")
+    );
 }
 
 #[test]

@@ -1,5 +1,27 @@
 # bm — changelog
 
+## 2026-09-09 (shared native consensus and HSF)
+
+- Published Agave `47e42d3d47ba25766ac04046246e62fab591553b`: moved HSF and
+  five consensus leaves into runtime, with core reexporting the same types and
+  retaining its ForkChoice/Bank/Tower adapter. Native map-based vote updates
+  delegate to the shared epoch-stake lookup kernel. Existing algorithm ordering
+  and failure behavior remain; no private HSF fields were exposed.
+- Deleted six bm implementations (2,480 lines), replacing them with runtime
+  reexports. Shadow and fixtures supply actual bm stake tables; pending-epoch
+  deferral, max-slot/min-hash normalization and adapted Tower selection remain.
+  No solana-core/validator packages or package versions were added. Removed
+  unused direct log/trees edges; runtime's trees helper stays dev-only.
+- Full local gate passed 710 tests, including 375 replay. Count transition:
+  715 minus 14 moved leaf tests plus nine grouped consumer-contract tests.
+  Native validation passed 264 tests across runtime, core consensus, repair and
+  selected replay cases; one pre-existing replay test remained ignored. Normal
+  core/runtime library checks passed. Reviews found no defects.
+- Updated selected-source provenance to distinguish runtime implementations,
+  native core adapters and remaining local Tower adaptation. No host/store work,
+  live speedup or independent whole-replayer parity is claimed.
+  [Validation and scope](docs/reports/2026-09-09-runtime-imports-consensus.md).
+
 ## 2026-09-09 (native reward/stake import slice)
 
 - Published Agave `500035cd1f45f9ec7c29e5b962beae12563922f3`: explicit Tower

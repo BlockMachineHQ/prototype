@@ -7,11 +7,14 @@ approval. Original source: BlockMachineHQ/agave
 plus the Bank-free shred recovery export).
 
 [`SOURCE_MANIFEST.txt`](SOURCE_MANIFEST.txt) owns exact source paths and Git
-blob SHA-1 identities at that origin, including nonvendored wrapper sources,
-and the separately identified currently resolved fork revision.
+blob SHA-1 identities at the currently selected revision, including runtime
+implementations and native core reexports/adapters. The original origin and
+original Tower blob remain separately recorded; the current native Tower blob
+changes only an unused test import (`ForkChoice`).
 `tests/source_provenance.rs` verifies these against actual Cargo checkout
-contents, five complete modules against explicit adaptations, every retained
-HSF function body, and threshold/topology source bodies. It fails rather than
+contents, runtime exports/core sharing structurally, the native HSF map API's
+delegation to the lookup kernel, and retained Tower threshold/topology bodies.
+It does not compare reexports as though they were implementation bodies. It fails rather than
 silently skipping a missing/mismatched checkout. The source root is obtained
 from locked offline Cargo metadata filtered to the rustc host platform; both
 the resolved source identity and checkout HEAD must match the manifest.
@@ -22,23 +25,30 @@ All paths in this table are relative to the manifest's Agave revision.
 
 | Local module | Exact source path and cut | Allowed adaptations |
 |---|---|---|
-| `tree_diff` | `core/src/consensus/tree_diff.rs`, complete | Provenance header only; no upstream test module exists |
-| `vote_stake_tracker` | `core/src/consensus/vote_stake_tracker.rs`, complete including test | Provenance header only |
-| `tower_vote_state` | `core/src/consensus/tower_vote_state.rs`, complete including tests | Provenance header only |
-| `latest_validator_votes_for_frozen_banks` | `core/src/consensus/latest_validator_votes_for_frozen_banks.rs`, complete including tests | Provenance header and `SlotHashKey` import relocation; former local replay-map accessor removed |
-| `unfrozen_gossip_verified_vote_hashes` | `core/src/unfrozen_gossip_verified_vote_hashes.rs`, complete including test | Provenance header, latest-votes import relocation, `add_vote` visibility widened from `pub(crate)` to `pub` |
-| `heaviest_subtree_fork_choice` | `core/src/consensus/heaviest_subtree_fork_choice.rs`, production region 1-1417 with cuts below | Imports, local epoch-stake projection, logging import, inherent public duplicate-validity methods, `ancestors` ungated for runtime, test-only dead-code allowances, comments/formatting; retained function bodies source-checked |
+| `tree_diff` | `runtime/src/consensus/tree_diff.rs` (moved from core consensus) | Runtime module reexport; no local body |
+| `vote_stake_tracker` | `runtime/src/consensus/vote_stake_tracker.rs` (moved from core consensus) | Runtime module reexport; no local body |
+| `tower_vote_state` | `runtime/src/consensus/tower_vote_state.rs` (moved from core consensus) | Runtime module reexport; no local body |
+| `latest_validator_votes_for_frozen_banks` | `runtime/src/consensus/latest_validator_votes_for_frozen_banks.rs` (moved from core consensus) | Runtime module reexport; no local body |
+| `unfrozen_gossip_verified_vote_hashes` | `runtime/src/consensus/unfrozen_gossip_verified_vote_hashes.rs` (moved from `core/src/`) | Runtime module reexport; public native `add_vote`; no local body |
+| `heaviest_subtree_fork_choice` | `runtime/src/consensus/heaviest_subtree_fork_choice.rs` (kernel moved from core consensus) | Runtime module reexport; bm supplies local epoch stake lookup; native core retains ForkChoice/Tower adapter |
+| `SlotHashKey` | `runtime/src/consensus/mod.rs` | Runtime type alias reexport, including historical HSF module path |
 | `tower_selection` leaves | `core/src/consensus.rs`: recency, voted, lockout, vote-threshold/optimistic bypass, switching-proof vote validity, descendant/GCA helpers, constants and decision enums | Free functions and explicit Tower fields; diagnostics omitted; comment typo fixes; simulated stack renamed to preserve PRE-vote bypass input; not verbatim source |
 | `tower_selection` switch assembly | `core/src/consensus.rs:959-1275`, `Tower::make_check_switch_threshold_decision` | Explicit Tower inputs, borrowed progress projection, candidate epoch stake projection; diagnostics/first-check logging omitted; algorithm order retained |
 | `tower_selection` progress projection | `core/src/consensus/progress_map.rs`: interval types, `ForkStats::{computed,bank_hash,lockout_intervals}`, `ProgressMap::get_hash` | Interval shape copied with equality derives; `SwitchBankStats`/`SwitchProgress` are local borrowed projections, NOT the full ProgressMap |
-| `VOTE_THRESHOLD_SIZE` | `runtime/src/commitment.rs` | Constant redeclared without a production runtime import |
+| `VOTE_THRESHOLD_SIZE` | `runtime/src/commitment.rs` | Constant remains redeclared in adapted Tower selection |
 | `stake_table` | Consumed surface of `runtime/src/epoch_stakes.rs` | Local `{vote account -> stake, total_stake}` projection, not the upstream struct |
 
-The old blanket "mechanical-only" and "bodies verbatim" descriptions were
-incorrect for Tower assembly and the local wrapper. The old gossip header also
-omitted the visibility widening. Source checks now pin these distinctions.
-The former `solana-runtime/src/commitment.rs` citation was not a source path;
-the correct path is `runtime/src/commitment.rs`.
+The six former complete local copies are deleted. `vendored/mod.rs` preserves
+consumer paths with runtime reexports; Tower selection and stake_table remain
+local adaptations. `tests/runtime_consensus.rs` checks bm/runtime type identity
+and public behavior, not a copied algorithm. Native core type sharing is checked
+structurally from the selected source without adding a solana-core dependency.
+The 54 original native tests (40 HSF, 14 leaves) are upstream and were reported
+passed separately by the export owner, not run by bm's gate. The 14 leaf unit
+tests formerly compiled inside bm disappear from its denominator; their public
+contracts are covered by grouped integration cases (Tower lockouts/rooting,
+replay/gossip latest-vote and dirty-set isolation, stake thresholds and parking).
+HSF public fixtures also cover epoch lookup, ties, filtering and invalidation.
 
 ## Switch And Capture
 
@@ -81,14 +91,10 @@ transition comparator remains unchanged; no polling substitute is authorized.
 
 ## Excluded Source
 
-- HSF `new_from_frozen_banks`/`new_from_bank_forks` (232-271), which require
-  Bank/BankForks; `new` and `add_new_leaf_slot` supply the owned local topology.
-- HSF `heaviest_slot_on_same_voted_fork` (1139-1212), which requires Tower.
-- HSF `impl ForkChoice`'s Bank-coupled `compute_bank_stats`/`select_forks`
-  (1247-1328). The two pure validity methods (1329-1380) move unchanged into
-  the inherent impl; TreeDiff's impl moves after it without body changes.
-- HSF upstream test module (1418-4688), which requires VoteSimulator and
-  Bank/BankForks fixtures. Retained production-region test helpers remain.
+- Native core's ForkChoice/Tower adapter is not imported. bm calls runtime
+  `new`/`add_new_leaf_slot` with owned topology, not Bank constructors. Validity
+  methods and `ancestors` are inherent public runtime methods. Native tests
+  remain upstream; bm enables no runtime dev-context features to run them.
 - Full Tower storage, timestamp refresh, persisted/stray restoration, Bank
   construction/vote recording, root reconciliation and switch-log bookkeeping.
   Pure switch assembly accepts a stray flag for source semantics; the runtime
@@ -101,20 +107,24 @@ transition comparator remains unchanged; no polling substitute is authorized.
 
 ## Dependency Boundary
 
-`Cargo.toml`/`Cargo.lock` own exact dependencies and features. This update adds
-no dependencies, Bank/validator imports, feature flags, Cargo pins or lock edits.
-The stake projection avoids enabling `solana-runtime/dev-context-only-utils`,
-whose constructor/test infrastructure adds dependencies through multiple crates.
-Accepting this projection for the final runtime cut still requires gate review;
-constructor convenience is not proof that input stakes were captured correctly.
+`Cargo.toml`/`Cargo.lock` own exact dependencies and features. All 75 Agave
+patches move coherently to the selected export revision. Runtime moves from a
+bm-parity dev dependency to the normal workspace dependency with only
+`agave-unstable-api`, not `dev-context-only-utils`. No solana-core dependency or
+validator package is added. The HSF lookup closure uses current bm tables with
+zero on missing stake; pending new-epoch deferral and max-slot/min-hash pubkey
+collapse remain in Shadow. Explicit Tower total stakes are unchanged.
+Unused direct `trees` (dev) and `log` dependencies are removed. Native runtime's
+`trees` dependency is optional and is not enabled in the production graph;
+the preexisting `solana-ledger -> trees` edge remains, so the package stays locked.
+`solana-vote-program` stays: adapted Tower selection uses Lockout and the gossip
+decode integration fixture uses TowerSync. No unrelated package versions change.
 
 The existing gossip capture decoder uses `solana-gossip/conformance` because
 Protocol/CRDS decoding is otherwise private. Its historical cost includes
 `protosol 9.0.1` and `prost`/`prost-derive 0.11.9`; this was not a lock change
 limited to the bm-parity package entry. Feature unification applies workspace
 wide. Removing the decode path/features is a separate dependency decision.
-The existing default-feature `solana-runtime` dev dependency supplies the
-upstream vote-stake-tracker test's commitment constant, not Bank services.
 
 Cost admission consumes `cost-model/src/cost_tracker.rs` directly from the same
 pinned dependency behind `agave-unstable-api`; no local cost-tracker copy exists.

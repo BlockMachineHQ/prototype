@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-09, reward/stake export/import slice gate-green locally (715 tests). Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-09, shared consensus/HSF import gate-green locally (710 tests, 375 replay). Historical host observations below are not current host clearance.
 
 ### Runtime imports branch note (2026-09-09)
 
@@ -14,22 +14,32 @@ The operator approved the paired full exports/imports plan:
 [Agave runtime imports](docs/design/agave-runtime-imports.md). bm branch
 `v0.1-agave-runtime-imports` starts at `eb3e388`; Agave branch
 `bm-4.2.1-runtime-exports` starts at `3e516432`. Published export revision is
-`500035cd1f45f9ec7c29e5b962beae12563922f3`; bm imports timestamp/slot parameters,
-Tower reward points/redemption, rent adjustment, stake dispatch and native VAT
-filtering. The latest full local gate passed 715 top-level tests (375 replay).
-All 75 Agave patch sources move coherently; no package versions change and the
-production runtime dependency enables no dev-context features. Source provenance
-checks inspect the selected dependency, not the old cached source.
+`47e42d3d47ba25766ac04046246e62fab591553b`; bm imports timestamp/slot parameters,
+Tower reward points/redemption, rent adjustment, stake dispatch, native VAT and
+shared consensus/HSF. Six local consensus copies (2,480 lines) are deleted;
+native core and bm use the same runtime implementations without adding core's
+validator-service dependencies. The latest full local gate passed 710 top-level
+tests (375 replay): 14 leaf tests moved upstream and nine grouped consumer tests
+replace their public-contract coverage. All 54 original runtime consensus tests
+and retained native core Tower tests passed separately. All 75 Agave patch
+sources move coherently; no package versions change and the production runtime
+dependency enables no dev-context features. Source provenance checks inspect the
+selected dependency, not the old cached source.
 
 The reward import adopts native migration-credit marker termination, fixing a
 source-level difference in the removed copy; it is not an Alpenglow-support or
 historical-incident claim. Fresh/restored plans pass real feature/rent inputs;
 CCC payout and checkpoint ownership remain local and tested. Native VAT filtering
 adds an O(N) shallow map clone at the existing boundary; no speedup is claimed.
-The two Phase 1 slices are locally validated. Consensus exports/extractions,
-the remaining correctness fixes, cache/scheduler work and runtime acceptance are
-pending. Evidence: [first slice](docs/reports/2026-09-09-runtime-imports-first-slice.md),
-[reward/stake slice](docs/reports/2026-09-09-runtime-imports-rewards-stakes.md).
+The shared HSF lookup preserves epoch selection, missing-stake behavior and
+update order; bm retains pending-epoch deferral, pubkey normalization and its
+adapted Tower/progress projection. This is implementation sharing, not closure of
+gossip admission or duplicate/dead-bank recovery gaps. Core-BPF/archive and
+remaining Tower/transition extractions, correctness fixes, cache/scheduler work
+and runtime acceptance are pending. Evidence:
+[first slice](docs/reports/2026-09-09-runtime-imports-first-slice.md),
+[reward/stake slice](docs/reports/2026-09-09-runtime-imports-rewards-stakes.md),
+[shared consensus](docs/reports/2026-09-09-runtime-imports-consensus.md).
 
 **A1 remains protected.** The latest original worktree
 `prototype-v0.1-fanout/STATUS.md` records A1 resumed on `7525bef` at

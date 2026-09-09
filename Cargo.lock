@@ -57,7 +57,7 @@ dependencies = [
 [[package]]
 name = "agave-bls-cert-verify"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-votor-messages",
  "bitvec",
@@ -72,7 +72,7 @@ dependencies = [
 [[package]]
 name = "agave-cpu-utils"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "libc",
 ]
@@ -80,7 +80,7 @@ dependencies = [
 [[package]]
 name = "agave-feature-set"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "ahash 0.8.12",
  "solana-epoch-schedule",
@@ -94,7 +94,7 @@ dependencies = [
 [[package]]
 name = "agave-fs"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-io-uring",
  "io-uring",
@@ -109,7 +109,7 @@ dependencies = [
 [[package]]
 name = "agave-io-uring"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "io-uring",
  "libc",
@@ -121,7 +121,7 @@ dependencies = [
 [[package]]
 name = "agave-logger"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "env_logger",
  "libc",
@@ -132,7 +132,7 @@ dependencies = [
 [[package]]
 name = "agave-precompiles"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "bincode",
@@ -152,7 +152,7 @@ dependencies = [
 [[package]]
 name = "agave-random"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "rand 0.9.5",
 ]
@@ -160,7 +160,7 @@ dependencies = [
 [[package]]
 name = "agave-reserved-account-keys"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "solana-pubkey 4.2.0",
@@ -170,7 +170,7 @@ dependencies = [
 [[package]]
 name = "agave-snapshots"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-fs",
  "bincode",
@@ -200,7 +200,7 @@ dependencies = [
 [[package]]
 name = "agave-transaction-view"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "solana-hash",
  "solana-message",
@@ -216,7 +216,7 @@ dependencies = [
 [[package]]
 name = "agave-votor-messages"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "crossbeam-channel",
@@ -237,7 +237,7 @@ dependencies = [
 [[package]]
 name = "agave-xdp"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-cpu-utils",
  "agave-xdp-ebpf",
@@ -256,7 +256,7 @@ dependencies = [
 [[package]]
 name = "agave-xdp-ebpf"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "aya",
  "aya-ebpf",
@@ -1178,7 +1178,6 @@ dependencies = [
  "ahash 0.8.12",
  "bm-carve",
  "bm-shred",
- "log",
  "protosol",
  "serde",
  "serde_json",
@@ -1198,7 +1197,6 @@ dependencies = [
  "solana-vote",
  "solana-vote-interface",
  "solana-vote-program",
- "trees",
  "wincode",
 ]
 
@@ -5554,7 +5552,7 @@ dependencies = [
 [[package]]
 name = "solana-account-decoder"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "Inflector",
  "base64 0.22.1",
@@ -5597,7 +5595,7 @@ dependencies = [
 [[package]]
 name = "solana-account-decoder-client-types"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -5622,7 +5620,7 @@ dependencies = [
 [[package]]
 name = "solana-accounts-db"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-fs",
  "ahash 0.8.12",
@@ -5753,7 +5751,7 @@ dependencies = [
 [[package]]
 name = "solana-bloom"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "bv",
  "fnv",
@@ -5831,7 +5829,7 @@ dependencies = [
 [[package]]
 name = "solana-bpf-loader-program"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "bincode",
  "qualifier_attr",
@@ -5857,7 +5855,7 @@ dependencies = [
 [[package]]
 name = "solana-bucket-map"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "ahash 0.8.12",
  "bv",
@@ -5876,7 +5874,7 @@ dependencies = [
 [[package]]
 name = "solana-builtins"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "solana-bpf-loader-program",
@@ -5894,7 +5892,7 @@ dependencies = [
 [[package]]
 name = "solana-builtins-default-costs"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "ahash 0.8.12",
@@ -5905,7 +5903,7 @@ dependencies = [
 [[package]]
 name = "solana-client"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "async-trait",
  "bincode",
@@ -5997,7 +5995,7 @@ dependencies = [
 [[package]]
 name = "solana-compute-budget"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "solana-fee-structure",
  "solana-program-runtime",
@@ -6006,7 +6004,7 @@ dependencies = [
 [[package]]
 name = "solana-compute-budget-instruction"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "solana-borsh",
@@ -6035,7 +6033,7 @@ dependencies = [
 [[package]]
 name = "solana-compute-budget-program"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "solana-program-runtime",
 ]
@@ -6060,7 +6058,7 @@ dependencies = [
 [[package]]
 name = "solana-connection-cache"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "async-trait",
  "crossbeam-channel",
@@ -6078,7 +6076,7 @@ dependencies = [
 [[package]]
 name = "solana-cost-model"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "ahash 0.8.12",
@@ -6153,7 +6151,7 @@ dependencies = [
 [[package]]
 name = "solana-download-utils"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-snapshots",
  "log",
@@ -6178,7 +6176,7 @@ dependencies = [
 [[package]]
 name = "solana-entry"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-votor-messages",
  "crossbeam-channel",
@@ -6278,7 +6276,7 @@ dependencies = [
 [[package]]
 name = "solana-fee"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "solana-fee-structure",
@@ -6351,7 +6349,7 @@ dependencies = [
 [[package]]
 name = "solana-genesis-utils"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-snapshots",
  "log",
@@ -6376,7 +6374,7 @@ dependencies = [
 [[package]]
 name = "solana-gossip"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-logger",
  "agave-random",
@@ -6585,7 +6583,7 @@ dependencies = [
 [[package]]
 name = "solana-lattice-hash"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -6596,7 +6594,7 @@ dependencies = [
 [[package]]
 name = "solana-leader-schedule"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-random",
  "itertools 0.14.0",
@@ -6609,7 +6607,7 @@ dependencies = [
 [[package]]
 name = "solana-ledger"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "agave-reserved-account-keys",
@@ -6744,12 +6742,12 @@ dependencies = [
 [[package]]
 name = "solana-measure"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 
 [[package]]
 name = "solana-merkle-tree"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "fast-math",
  "solana-hash",
@@ -6778,7 +6776,7 @@ dependencies = [
 [[package]]
 name = "solana-metrics"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "crossbeam-channel",
  "gethostname",
@@ -6808,7 +6806,7 @@ checksum = "ae8dd4c280dca9d046139eb5b7a5ac9ad10403fbd64964c7d7571214950d758f"
 [[package]]
 name = "solana-net-utils"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-xdp",
  "bincode",
@@ -6891,7 +6889,7 @@ dependencies = [
 [[package]]
 name = "solana-perf"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-transaction-view",
  "ahash 0.8.12",
@@ -7001,7 +6999,7 @@ dependencies = [
 [[package]]
 name = "solana-program-runtime"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -7066,7 +7064,7 @@ dependencies = [
 [[package]]
 name = "solana-pubsub-client"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "crossbeam-channel",
  "futures-util",
@@ -7089,7 +7087,7 @@ dependencies = [
 [[package]]
 name = "solana-quic-client"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -7114,7 +7112,7 @@ dependencies = [
 [[package]]
 name = "solana-rayon-threadlimit"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "log",
  "num_cpus",
@@ -7148,7 +7146,7 @@ dependencies = [
 [[package]]
 name = "solana-rpc-client"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-votor-messages",
  "async-trait",
@@ -7190,7 +7188,7 @@ dependencies = [
 [[package]]
 name = "solana-rpc-client-api"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "anyhow",
  "jsonrpc-core",
@@ -7209,7 +7207,7 @@ dependencies = [
 [[package]]
 name = "solana-rpc-client-nonce-utils"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "solana-account 4.3.1",
  "solana-commitment-config",
@@ -7225,7 +7223,7 @@ dependencies = [
 [[package]]
 name = "solana-rpc-client-types"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -7249,7 +7247,7 @@ dependencies = [
 [[package]]
 name = "solana-runtime"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-bls-cert-verify",
  "agave-feature-set",
@@ -7379,7 +7377,7 @@ dependencies = [
 [[package]]
 name = "solana-runtime-transaction"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "agave-transaction-view",
@@ -7685,7 +7683,7 @@ dependencies = [
 [[package]]
 name = "solana-storage-bigtable"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-reserved-account-keys",
  "base64 0.22.1",
@@ -7722,7 +7720,7 @@ dependencies = [
 [[package]]
 name = "solana-storage-proto"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "bs58",
  "prost 0.14.4",
@@ -7747,7 +7745,7 @@ dependencies = [
 [[package]]
 name = "solana-streamer"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-xdp",
  "bytes",
@@ -7784,7 +7782,7 @@ dependencies = [
 [[package]]
 name = "solana-svm"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "ahash 0.8.12",
  "log",
@@ -7826,7 +7824,7 @@ dependencies = [
 [[package]]
 name = "solana-svm-callback"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "solana-account 4.3.1",
  "solana-clock",
@@ -7837,12 +7835,12 @@ dependencies = [
 [[package]]
 name = "solana-svm-feature-set"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 
 [[package]]
 name = "solana-svm-log-collector"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "log",
 ]
@@ -7850,12 +7848,12 @@ dependencies = [
 [[package]]
 name = "solana-svm-measure"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 
 [[package]]
 name = "solana-svm-timings"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "eager",
  "enum-iterator",
@@ -7879,7 +7877,7 @@ dependencies = [
 [[package]]
 name = "solana-svm-type-overrides"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "rand 0.9.5",
 ]
@@ -7887,7 +7885,7 @@ dependencies = [
 [[package]]
 name = "solana-syscalls"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "bincode",
  "libsecp256k1",
@@ -7959,7 +7957,7 @@ dependencies = [
 [[package]]
 name = "solana-system-program"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "bincode",
  "log",
@@ -8047,7 +8045,7 @@ checksum = "0ced92c60aa76ec4780a9d93f3bd64dfa916e1b998eacc6f1c110f3f444f02c9"
 [[package]]
 name = "solana-tls-utils"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "quinn",
  "rustls",
@@ -8060,7 +8058,7 @@ dependencies = [
 [[package]]
 name = "solana-tpu-client"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "futures-util",
  "indicatif",
@@ -8111,7 +8109,7 @@ dependencies = [
 [[package]]
 name = "solana-transaction-context"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "bincode",
  "serde",
@@ -8141,7 +8139,7 @@ dependencies = [
 [[package]]
 name = "solana-transaction-status"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "Inflector",
  "agave-reserved-account-keys",
@@ -8184,7 +8182,7 @@ dependencies = [
 [[package]]
 name = "solana-transaction-status-client-types"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -8207,7 +8205,7 @@ dependencies = [
 [[package]]
 name = "solana-udp-client"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "async-trait",
  "solana-connection-cache",
@@ -8220,7 +8218,7 @@ dependencies = [
 [[package]]
 name = "solana-unified-scheduler-logic"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "assert_matches",
  "solana-clock",
@@ -8235,7 +8233,7 @@ dependencies = [
 [[package]]
 name = "solana-version"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "rand 0.9.5",
@@ -8250,7 +8248,7 @@ dependencies = [
 [[package]]
 name = "solana-vote"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "log",
  "serde",
@@ -8301,7 +8299,7 @@ dependencies = [
 [[package]]
 name = "solana-vote-program"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "agave-feature-set",
  "bincode",
@@ -8362,7 +8360,7 @@ dependencies = [
 [[package]]
 name = "solana-zk-elgamal-proof-program"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "bytemuck",
  "solana-instruction",
@@ -8422,7 +8420,7 @@ dependencies = [
 [[package]]
 name = "solana-zk-token-proof-program"
 version = "4.2.1"
-source = "git+https://github.com/BlockMachineHQ/agave.git?rev=500035cd1f45f9ec7c29e5b962beae12563922f3#500035cd1f45f9ec7c29e5b962beae12563922f3"
+source = "git+https://github.com/BlockMachineHQ/agave.git?rev=47e42d3d47ba25766ac04046246e62fab591553b#47e42d3d47ba25766ac04046246e62fab591553b"
 dependencies = [
  "solana-program-runtime",
 ]

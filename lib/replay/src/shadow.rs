@@ -420,7 +420,12 @@ impl ShadowSelector {
             }
         });
         self.hsf
-            .add_votes(votes.iter(), &self.epoch_stakes, &self.epoch_schedule)
+            .add_votes_with_stake_lookup(votes.iter(), &self.epoch_schedule, |epoch, pubkey| {
+                self.epoch_stakes
+                    .get(&epoch)
+                    .map(|stakes| stakes.vote_account_stake(pubkey))
+                    .unwrap_or(0)
+            })
     }
 
     /// Feed one gossip-listener tick of verified votes into the vendored
@@ -1067,15 +1072,21 @@ mod tests {
     fn votes_without_stakes_credit_zero() {
         let schedule = EpochSchedule::default();
         let mut shadow = ShadowSelector::new(1, Hash::new_unique(), schedule);
-        // No ensure_epoch call: votes for an unknown epoch credit nothing.
+        // No ensure_epoch call: votes for an unknown epoch defer.
         let root = shadow.hsf.tree_root();
         let h2 = Hash::new_unique();
         shadow.on_frozen_bank(2, h2, root);
-        let best = shadow.add_replayed_votes(&[(Pubkey::new_unique(), 2, h2)]);
+        let voter = Pubkey::new_unique();
+        let best = shadow.add_replayed_votes(&[(voter, 2, h2)]);
         // The zero-weight tie-break still picks the higher slot, but the
         // subtree weight stays zero — the vote credited nothing.
         assert_eq!(best, (2, h2));
         assert_eq!(shadow.hsf.stake_voted_subtree(&(2, h2)), Some(0));
+        shadow.ensure_epoch(0, |_| Some((HashMap::from([(voter, 7)]), 100)));
+        shadow.add_replayed_votes(&[]);
+        assert_eq!(shadow.hsf.stake_voted_subtree(&(2, h2)), Some(7));
+        shadow.add_replayed_votes(&[]);
+        assert_eq!(shadow.hsf.stake_voted_subtree(&(2, h2)), Some(7));
     }
 
     #[test]

@@ -164,6 +164,8 @@ The timestamp/slot-parameter slice and its baseline, upstream and integrated
 validation are recorded in the [first report](../reports/2026-09-09-runtime-imports-first-slice.md).
 The [reward/stake report](../reports/2026-09-09-runtime-imports-rewards-stakes.md)
 records the next import, including its native marker behavior correction.
+The [consensus report](../reports/2026-09-09-runtime-imports-consensus.md) records
+runtime ownership of HSF/leaves with core adapters, avoiding a new core dependency.
 `STATUS.md` owns current progress and remaining blockers. No complete Phase 1,
 independent parity, live throughput or 48-hour pass is implied by this slice.
 

@@ -1,25 +1,24 @@
 //! # bm-parity - pinned consensus algorithms and transition evidence
 //!
 //! Implements the algorithm tier of the [Agave observer-bank parity design]
-//! (docs/design/agave-observer-bank-parity.md, "Phase 0"): vendored
-//! pinned-Agave consensus modules run their upstream unit tests where
-//! interfaces permit. Synthetic HSF fixtures cover sibling banks, exact-hash
+//! (docs/design/agave-observer-bank-parity.md, "Phase 0"): shared pinned-Agave
+//! runtime consensus and locally adapted Tower selection. Public-contract
+//! integration tests and synthetic HSF fixtures cover sibling banks, exact-hash
 //! votes and duplicate versions. Vote-tally differential tests compare bm's
 //! `SlotConfirm` with the pinned `VoteStakeTracker`.
 //!
-//! The replay shadow selector consumes the vendored HSF and Tower leaves;
+//! The replay shadow selector consumes runtime HSF and adapted Tower selection;
 //! this crate also provides algorithm and transition-evidence harnesses.
 //! Source-cut and runtime acceptance are separate: `DEPENDENCIES.md` records
 //! the implemented cut and adaptations, and `SOURCE_MANIFEST.txt` pins the
 //! exact upstream source identities. Neither document claims a gate pass.
 //!
-//! ## Vendoring policy
+//! ## Source policy
 //!
-//! Every file under [`vendored`] carries a provenance header naming the
-//! pinned BlockMachineHQ/Agave revision (`3e51643`) and source path, plus the
-//! adaptations from upstream (see [`vendored`] for the common rules).
-//! Complete-module bodies and adapted progress/assembly projections have
-//! distinct provenance guarantees, enforced by source and algorithm tests.
+//! [`vendored`] preserves historical consumer paths through runtime reexports.
+//! Only Tower selection retains an adapted local body and origin header.
+//! Current runtime implementations, native core reexports and adapted Tower
+//! projections have distinct provenance checks. Native unit tests stay upstream.
 //!
 //! ## Differential contract
 //!
@@ -28,7 +27,7 @@
 //! replay-selection gate.
 //!
 //! HSF fixtures declare a topology, stake table and ordered vote stream, then
-//! assert explicit vendored-algorithm expectations. There is no separate bm
+//! assert explicit native-algorithm expectations. There is no separate bm
 //! fork-choice implementation or BM-vs-Agave HSF baseline in this harness.
 //! These synthetic tests do not establish independent runtime parity acceptance.
 

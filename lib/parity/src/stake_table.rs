@@ -1,15 +1,9 @@
 //! Parity-local stand-in for `solana_runtime::epoch_stakes::VersionedEpochStakes`.
 //!
-//! [bm-parity] The vendored `heaviest_subtree_fork_choice` consumes exactly
-//! one method of the upstream type: `vote_account_stake(&Pubkey) -> u64`
-//! (upstream: `self.stakes().vote_accounts().get_delegated_stake(pubkey)`).
-//! The upstream type cannot be constructed outside `solana-runtime` without
-//! the `dev-context-only-utils` feature, which cascades through six crates
-//! and would add Cargo.lock entries as a side effect of a test-only harness
-//! (forbidden by dependency discipline; see DEPENDENCIES.md). This mirror
-//! preserves the consumed method surface exactly so the vendored logic body
-//! stays verbatim; the differential harness feeds both it and bm's
-//! `EpochStakeCatalog` from the same fixture stake table.
+//! Runtime HSF's stake-lookup closure reads `vote_account_stake`; adapted Tower
+//! selection also receives the explicit `total_stake`. Keeping these captured
+//! bm tables local avoids native Bank construction and dev-context utilities.
+//! Missing vote-account stake resolves to zero, as in native epoch stakes.
 
 use std::collections::HashMap;
 

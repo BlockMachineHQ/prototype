@@ -136,10 +136,15 @@ pub fn run(fixture: &Fixture) -> RunOutcome {
     let mut hsf_steps = Vec::new();
     for vote in &fixture.votes {
         let voter = voter_pk(&vote.voter);
-        hsf.add_votes(
+        hsf.add_votes_with_stake_lookup(
             std::iter::once((voter, (vote.slot, version_hash(vote.hash)))),
-            &epoch_stakes,
             &schedule,
+            |epoch, pubkey| {
+                epoch_stakes
+                    .get(&epoch)
+                    .map(|stakes| stakes.vote_account_stake(pubkey))
+                    .unwrap_or(0)
+            },
         );
         let hsf_snapshot: BTreeMap<String, u64> = hsf
             .all_slots_stake_voted_subtree()
