@@ -1282,6 +1282,7 @@ dependencies = [
  "solana-svm",
  "solana-svm-callback",
  "solana-svm-feature-set",
+ "solana-svm-timings",
  "solana-svm-transaction",
  "solana-svm-type-overrides",
  "solana-syscalls",

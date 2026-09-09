@@ -1311,9 +1311,9 @@ pub(crate) fn select_processed_bank(
 /// observers — because rooting needs only a votable bank and rooting frees
 /// memory; `highest_super_majority_root` is a read-side ancestor floor).
 /// The served finalized pin, cluster-finalized view and its gauges advance
-/// only with the supermajority root found ON the applied path. This keeps
-/// the unrooted span at ~lockout depth instead of the catch-up lag while
-/// `finalized` serving keeps cluster-finality semantics.
+/// only with an exact supermajority-root snapshot on authenticated ancestry.
+/// Unlike Agave's BankForks, the registry does not retain a historical serving
+/// floor below its root; unavailable older finality preserves the last valid pin.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_cluster_roots(
     writer: &mut crate::observer_root::ObserverRootWriter<'_>,
@@ -1343,6 +1343,25 @@ pub(crate) fn apply_cluster_roots(
     let from = writer.root().id.slot;
     let supermajority = tracker.supermajority_root();
     let frozen = &confirmed_chain.frozen;
+    let prior = (from, writer.root().hash);
+    // Finality can catch up to the already applied root without another tower
+    // eviction. Authenticate the evidence source before retiring this snapshot.
+    // Older roots absent from the registry cannot be reconstructed from current
+    // bytes: retain the last valid served pin rather than guessing a history.
+    if supermajority == from
+        && bridge
+            .pin_bank(bm_bridge::Commitment::Finalized)
+            .map_or(true, |pin| pin.bank.slot() < supermajority)
+        && tracker
+            .root_source_bank()
+            .is_some_and(|source| frozen.path(source, prior).is_some())
+    {
+        publish_rooted_finalized(
+            bridge,
+            writer.root().bank_snapshot()?,
+            shadow_tower.processed_slot(),
+        )?;
+    }
     // Local-root parity: apply at the tower's eviction root when it leads
     // cluster finality (the common case during catch-up, where the
     // supermajority root observed in replayed vote accounts trails the
@@ -1365,7 +1384,6 @@ pub(crate) fn apply_cluster_roots(
     if target <= from {
         return Ok(());
     }
-    let prior = (from, writer.root().hash);
     let source_key = match authorization {
         crate::observer_root::RootAuthorization::Tower { voted } => Some(voted),
         crate::observer_root::RootAuthorization::Supermajority => tracker.root_source_bank(),
@@ -1421,16 +1439,22 @@ pub(crate) fn apply_cluster_roots(
     if let Some(obligation) = obligation {
         obligation.rooted |= path.contains(&obligation.key);
     }
-    // Serving split: Rooted events, account updates and the view root slot
-    // follow the APPLIED root (agave ROOTED = local-root cadence). The
-    // served finalized pin advances only with the supermajority root found
-    // ON the applied path — agave keeps ancestors down to
-    // `highest_super_majority_root` for exactly this serving role.
-    let served = if supermajority > from {
-        path.iter().copied().find(|key| key.0 == supermajority)
-    } else {
-        None
-    };
+    if let Some(served) = path.iter().copied().find(|key| key.0 == supermajority) {
+        // Publish the final representation once. Bridge deliberately ignores
+        // same-identity replacements, so publishing the old root delta first
+        // would keep its old anchor alive despite a later rebase/republish.
+        let snapshot = if served == key {
+            writer.root().bank_snapshot()?
+        } else {
+            frozen.banks[&served]
+                .snapshot
+                .clone()
+                .ok_or(ReplayFeedError::RetainedInvariant(
+                    "finalized ancestor has no immutable snapshot",
+                ))?
+        };
+        publish_rooted_finalized(bridge, snapshot, shadow_tower.processed_slot())?;
+    }
     // Publish the exact submitted winner deltas, including zero-lamport deletes.
     // The driver's canonical publication stash is deliberately not consulted.
     for bank in &path {
@@ -1456,15 +1480,6 @@ pub(crate) fn apply_cluster_roots(
             updates.sort_unstable_by_key(|update| update.pubkey);
             bridge.publish_account_updates(bank.0, &mut updates);
         }
-        if served.is_some_and(|served| bank.0 <= served.0) {
-            publish_selected_bank(
-                bridge,
-                frozen,
-                bm_bridge::Commitment::Finalized,
-                *bank,
-                None,
-            )?;
-        }
         bridge.view.set_root_slot(bank.0);
         bridge.hub.publish(BridgeEvent::Slot(SlotEvent::with_parent(
             bank.0,
@@ -1477,24 +1492,6 @@ pub(crate) fn apply_cluster_roots(
     }
     shadow_tower.set_root(target);
     writer.driver().fork_graph.write().unwrap().set_root(target);
-    if let Some(served) = served {
-        bridge.view.advance_cluster_finalized_slot(served.0);
-        gauge!(CLUSTER_FINALIZED_TIP).set(served.0 as f64);
-        gauge!(CLUSTER_FINALIZED_LAG_SLOTS)
-            .set(shadow_tower.processed_slot().saturating_sub(served.0) as f64);
-        if bridge
-            .pin_bank(bm_bridge::Commitment::Confirmed)
-            .map_or(true, |pin| pin.bank.slot() < served.0)
-        {
-            publish_selected_bank(
-                bridge,
-                frozen,
-                bm_bridge::Commitment::Confirmed,
-                served,
-                None,
-            )?;
-        }
-    }
     if bridge
         .pin_bank(bm_bridge::Commitment::Processed)
         .map_or(true, |pin| {
@@ -1529,15 +1526,6 @@ pub(crate) fn apply_cluster_roots(
     forks.refresh_rebased_execution(key, None);
     retire_rooted_execution(writer.driver(), forks, &mut confirmed_chain.frozen)?;
     writer.rebase_descendants(&mut confirmed_chain.frozen, forks)?;
-    if let Some(served) = served {
-        publish_selected_bank(
-            bridge,
-            &confirmed_chain.frozen,
-            bm_bridge::Commitment::Finalized,
-            served,
-            None,
-        )?;
-    }
     confirmed_chain.retire_below(target);
     tracker.note_applied_root(target);
     match authorization {
@@ -1549,6 +1537,37 @@ pub(crate) fn apply_cluster_roots(
         }
     }
     gauge!(APPLIED_ROOT_LEAD_SLOTS).set(target.saturating_sub(supermajority) as f64);
+    Ok(())
+}
+
+/// Caller supplies an authenticated, durably applied bank, never a slot-only
+/// watermark. External readers keep their original immutable snapshot.
+fn publish_rooted_finalized(
+    bridge: &Bridge,
+    snapshot: Arc<bm_bridge::BankSnapshot>,
+    processed_slot: Slot,
+) -> Result<(), ReplayFeedError> {
+    let slot = snapshot.slot();
+    if bridge
+        .pin_bank(bm_bridge::Commitment::Finalized)
+        .is_ok_and(|pin| pin.bank.slot() >= slot)
+    {
+        return Ok(());
+    }
+    bridge
+        .publish_bank(bm_bridge::Commitment::Finalized, snapshot.clone(), None)
+        .map_err(|_| ReplayFeedError::RetainedInvariant("invalid finalized selection"))?;
+    bridge.view.advance_cluster_finalized_slot(slot);
+    gauge!(CLUSTER_FINALIZED_TIP).set(slot as f64);
+    gauge!(CLUSTER_FINALIZED_LAG_SLOTS).set(processed_slot.saturating_sub(slot) as f64);
+    if bridge
+        .pin_bank(bm_bridge::Commitment::Confirmed)
+        .map_or(true, |pin| pin.bank.slot() < slot)
+    {
+        bridge
+            .publish_bank(bm_bridge::Commitment::Confirmed, snapshot, None)
+            .map_err(|_| ReplayFeedError::RetainedInvariant("invalid confirmed selection"))?;
+    }
     Ok(())
 }
 

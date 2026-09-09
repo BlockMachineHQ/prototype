@@ -2199,10 +2199,30 @@ mod tests {
         let historical = parent.bank_snapshot().unwrap();
         let historical_account = parent.accounts.get(&fixture.loser).unwrap().unwrap();
         let historical_view = Arc::downgrade(&parent.accounts);
+        let stale_finalized = Arc::downgrade(
+            &bridge
+                .pin_bank(bm_bridge::Commitment::Finalized)
+                .unwrap()
+                .bank,
+        );
+        let mut distinct_writes = BTreeMap::new();
         let mut retired_views = Vec::new();
         let mut steady_bytes = None;
         for slot in 63..=190 {
             let vote = vote_chain(&mut mirror, &parent);
+            let (recipient, amount) = if slot <= 142 {
+                let recipient = Pubkey::new_unique();
+                distinct_writes.insert(slot, recipient);
+                (recipient, 1_000_000)
+            } else {
+                (fixture.loser, 1)
+            };
+            let payer = if slot % 2 == 0 {
+                &fixture.payer
+            } else {
+                &fixture.drain
+            };
+            let transfer = fixture.transfer(payer, recipient, amount, &parent);
             parent = execute_slot(
                 &fixture,
                 &window,
@@ -2212,7 +2232,7 @@ mod tests {
                 &writer,
                 &parent,
                 slot,
-                vec![vote],
+                vec![vote, transfer],
                 &mut chain,
                 &mut shadow,
                 &mut tower,
@@ -2268,6 +2288,33 @@ mod tests {
             assert_eq!(forks.bank_count(), 32);
             assert_eq!(parent.anchor, (writer.root().id.slot, writer.root().hash));
             assert_eq!(parent.accounts.depth, 31);
+            let finalized = bridge
+                .pin_bank(bm_bridge::Commitment::Finalized)
+                .unwrap()
+                .bank;
+            assert_eq!(
+                finalized.slot(),
+                commitment.lock().unwrap().supermajority_root(),
+                "one-slot root application must publish the previous applied root"
+            );
+            assert_eq!(bridge.view.cluster_finalized_slot(), finalized.slot());
+            assert!(stale_finalized.upgrade().is_none());
+            if let Some(key) = distinct_writes.get(&finalized.slot()) {
+                assert_eq!(
+                    finalized
+                        .account(&key.to_bytes())
+                        .unwrap()
+                        .unwrap()
+                        .lamports,
+                    1_000_000
+                );
+            }
+            if let Some(key) = distinct_writes.get(&(finalized.slot() + 1)) {
+                assert!(
+                    finalized.account(&key.to_bytes()).unwrap().is_none(),
+                    "finalized must not serve the newer applied root's bytes"
+                );
+            }
         }
         assert_eq!(
             historical
@@ -2278,7 +2325,20 @@ mod tests {
             historical_account.account.lamports(),
         );
         assert!(historical_view.upgrade().is_some());
+        let pinned_preimages = writer
+            .driver()
+            .store
+            .retained_owner_bytes(crate::overlay::RetainedOwner::AnchorPreimage);
         drop(historical);
+        drop(root);
+        assert!(
+            writer
+                .driver()
+                .store
+                .retained_owner_bytes(crate::overlay::RetainedOwner::AnchorPreimage,)
+                < pinned_preimages,
+            "dropping external historical readers releases old-anchor preimages"
+        );
         let remaining: Vec<_> = retired_views
             .iter()
             .filter(|(slot, view)| *slot < writer.root().id.slot - 1 && view.upgrade().is_some())
@@ -2348,11 +2408,235 @@ mod tests {
         }
         writer.finish().unwrap();
         let base = driver.store.base().clone();
-        drop((root, parent));
+        drop(parent);
         drop((driver, chain, forks, bridge));
         worker.join().unwrap();
         base.persist_on_shutdown().unwrap();
         drop(base);
+    }
+
+    #[test]
+    fn finalized_uses_root_anchor_and_catches_up_without_another_root_step() {
+        for applied_first in [false, true] {
+            let fixture = Fixture::new(1024);
+            let (mut driver, worker, _) = fixture.open();
+            let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+            let base = writer.root().clone();
+            let bridge = bm_bridge::Bridge::new();
+            let historical = base.bank_snapshot().unwrap();
+            for level in [
+                bm_bridge::Commitment::Processed,
+                bm_bridge::Commitment::Confirmed,
+                bm_bridge::Commitment::Finalized,
+            ] {
+                bridge
+                    .publish_bank(level, historical.clone(), None)
+                    .unwrap();
+            }
+            let middle = fixture.execute(
+                writer.driver(),
+                &base,
+                2,
+                vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+            );
+            let root = fixture.execute(
+                writer.driver(),
+                &middle,
+                4,
+                vec![fixture.transfer(&fixture.winner_signer, fixture.sink, 1_000_000, &middle)],
+            );
+            let older_source =
+                fixture.execute(writer.driver(), &root, 5, vec![fixture.vote_root(&root, 2)]);
+            let lagging = Mutex::new(fixture.evidence(writer.driver(), &older_source, 2));
+            let source = fixture.execute(
+                writer.driver(),
+                &older_source,
+                7,
+                vec![fixture.vote_root(&older_source, 4)],
+            );
+            let evidence = Mutex::new(fixture.evidence(writer.driver(), &source, 4));
+            let old_root_view = Arc::downgrade(&root.accounts);
+            if applied_first {
+                writer
+                    .apply_root(
+                        &root,
+                        &source,
+                        &[middle.clone(), older_source.clone()],
+                        &evidence.lock().unwrap(),
+                    )
+                    .unwrap();
+            }
+            let mut chain = crate::confirmed::ConfirmedChain::new();
+            let key = (writer.root().id.slot, writer.root().hash);
+            chain.frozen.root = Some(key);
+            chain.frozen.root_id = Some(writer.root().id);
+            for (bank, parent) in [
+                (&middle, &base),
+                (&root, &middle),
+                (&older_source, &root),
+                (&source, &older_source),
+            ] {
+                if bank.id.slot < key.0 {
+                    continue;
+                }
+                let bank = if bank.id.slot == key.0 {
+                    writer.root()
+                } else {
+                    bank
+                };
+                let key = (bank.id.slot, bank.hash);
+                chain
+                    .frozen
+                    .record(
+                        key,
+                        (parent.id.slot, parent.hash),
+                        false,
+                        &writer.driver().store,
+                    )
+                    .unwrap();
+                let record = chain.frozen.banks.get_mut(&key).unwrap();
+                record.parent_id = Some(parent.id);
+                record.state = Some(bank.clone());
+                record.snapshot = Some(bank.bank_snapshot().unwrap());
+            }
+            let mut forks = crate::observer::ObserverForks::new();
+            let mut shadow =
+                crate::shadow::ShadowSelector::new(key.0, key.1, fixture.schedule.clone());
+            let mut tower = crate::shadow::ShadowTower::new(key.0);
+            let events = bridge.hub.subscribe_default();
+            if applied_first {
+                // Real but older evidence names a bank already outside the
+                // retained serving floor. Never label current bytes as slot 2.
+                crate::feed::apply_cluster_roots(
+                    &mut writer,
+                    &bridge,
+                    &lagging,
+                    &mut chain,
+                    &mut forks,
+                    &mut shadow,
+                    &mut tower,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    bridge
+                        .pin_bank(bm_bridge::Commitment::Finalized)
+                        .unwrap()
+                        .bank
+                        .slot(),
+                    1
+                );
+                let missing_source = Mutex::new(CommitmentTracker::new(
+                    1,
+                    writer.driver().epoch_stake_catalog(),
+                ));
+                missing_source.lock().unwrap().observe_bank_roots(
+                    (7, Hash::new_unique()),
+                    vec![(4, 1)],
+                    1,
+                );
+                crate::feed::apply_cluster_roots(
+                    &mut writer,
+                    &bridge,
+                    &missing_source,
+                    &mut chain,
+                    &mut forks,
+                    &mut shadow,
+                    &mut tower,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    bridge
+                        .pin_bank(bm_bridge::Commitment::Finalized)
+                        .unwrap()
+                        .bank
+                        .slot(),
+                    1
+                );
+            }
+            crate::feed::apply_cluster_roots(
+                &mut writer,
+                &bridge,
+                &evidence,
+                &mut chain,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                None,
+            )
+            .unwrap();
+            let finalized = bridge
+                .pin_bank(bm_bridge::Commitment::Finalized)
+                .unwrap()
+                .bank;
+            assert_eq!(finalized.identity().bank_hash, root.hash.to_bytes());
+            assert_eq!(finalized.slot(), 4);
+            assert_eq!(bridge.view.cluster_finalized_slot(), 4);
+            assert_eq!(
+                bridge
+                    .pin_bank(bm_bridge::Commitment::Confirmed)
+                    .unwrap()
+                    .bank
+                    .slot(),
+                4
+            );
+            assert_eq!(writer.root().id, root.id);
+            assert_eq!(
+                finalized
+                    .account(&fixture.sink.to_bytes())
+                    .unwrap()
+                    .unwrap()
+                    .lamports,
+                1_000_000
+            );
+            assert!(
+                historical
+                    .account(&fixture.sink.to_bytes())
+                    .unwrap()
+                    .is_none()
+            );
+            if applied_first {
+                assert!(
+                    events
+                        .recv_timeout(std::time::Duration::from_millis(1))
+                        .is_err(),
+                    "finality-only progress must not emit a fake root or processed transition"
+                );
+                writer
+                    .rebase_descendants(&mut chain.frozen, &mut forks)
+                    .unwrap();
+            }
+            crate::feed::apply_cluster_roots(
+                &mut writer,
+                &bridge,
+                &evidence,
+                &mut chain,
+                &mut forks,
+                &mut shadow,
+                &mut tower,
+                None,
+            )
+            .unwrap();
+            assert!(Arc::ptr_eq(
+                &finalized,
+                &bridge
+                    .pin_bank(bm_bridge::Commitment::Finalized)
+                    .unwrap()
+                    .bank
+            ));
+            drop((root, middle, source, older_source, base));
+            // The processed fallback may still own its pre-rebase snapshot;
+            // isolate the finalized reader's ownership for this assertion.
+            drop(bridge);
+            assert!(
+                old_root_view.upgrade().is_none(),
+                "finalized must own the writer anchor, not the retired root delta"
+            );
+            writer.finish().unwrap();
+            drop((driver, chain, forks, finalized, historical));
+            worker.join().unwrap();
+        }
     }
 
     #[test]

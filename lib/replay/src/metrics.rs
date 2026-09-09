@@ -1,7 +1,7 @@
 //! Replay-pipeline metric names + descriptions (feed frontier, vote oracle,
 //! overlay write path). The backend + `/metrics` server live in `bm-metrics`;
-//! emission happens via the `metrics` facade at the feed's existing log cadence
-//! and the flush worker's commit path.
+//! emission happens via the `metrics` facade at the feed's existing log cadence,
+//! returned SVM batches, and the flush worker's commit path.
 //!
 //! NB: this module is `crate::metrics`, which collides with the `metrics`
 //! facade crate name — sibling modules import the macros as
@@ -87,6 +87,10 @@ pub const REPLAY_CRITICAL_PATH_DAG_NS: &str = "bm_replay_critical_path_dag_ns_to
 // whether the W2 read cache is a major lever or a rounding error.
 pub const REPLAY_SVM_LOAD_NS: &str = "bm_replay_svm_load_ns_total";
 pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
+/// Returned SVM calls, including subsequently rejected/unretained banks. Stages
+/// overlap; these are summed handler elapsed times, not disjoint CPU or slot wall.
+pub const REPLAY_SVM_TIMING_NS: &str = "bm_replay_svm_timing_ns_total";
+pub const REPLAY_SVM_TIMING_BATCHES: &str = "bm_replay_svm_timing_batches_total";
 // T0: previously-untimed feed-thread-serial residue, itemized. Together with
 // the existing take/prepare/sanitize/execute/finalize counters these should
 // account for ~the whole per-slot wall; what remains is idle/input wait.
@@ -364,6 +368,14 @@ pub fn describe() {
         "Buffered reorder hints dropped past the cap (replay permanently behind)"
     );
     describe_counter!(REPLAY_HEARTBEAT, "Replay feed loop iterations (liveness)");
+    describe_counter!(
+        REPLAY_SVM_TIMING_NS,
+        "Returned SVM batch handler nanoseconds by fixed stage and mode; includes rejected/retried work, excludes panics; execute includes program_cache, filtering and execution; program_cache includes loading/compilation/locks/cooperative waits; load measures transaction-account loading and account_lookup overlaps multiple stages; not additive CPU/slot wall or a pure wait measurement; upstream microseconds scaled to nanoseconds"
+    );
+    describe_counter!(
+        REPLAY_SVM_TIMING_BATCHES,
+        "Returned SVM calls by mode, including later transaction rejection and retention refusal; denominator for svm_timing stages; excludes panicking calls"
+    );
     describe_counter!(
         REPLAY_TAKE_SLOT_NS,
         "Nanoseconds spent taking and decoding completed slots from the shred window"

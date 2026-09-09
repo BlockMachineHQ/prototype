@@ -1,5 +1,19 @@
 # bm — changelog
 
+## Core night (D1 live CCC validation; finalized pin and timing follow-up)
+
+- `5d9d4c7` gated on D1, passed fresh self-check/startup and clean-stopped after
+  2,210 exact matches. Bank/view counts remained bounded, but throughput and
+  overall retained-byte stability failed the diagnostic target.
+- Fixed finalized publication when supermajority equals the previous applied
+  root, including no-new-root catch-up, monotone publication and exact historical
+  snapshot/preimage-release regressions.
+- Added bounded pinned-SVM timing labels for returned handler calls, including
+  rejected work. Exposes existing overlapping cache/load/JIT/execute scopes;
+  no cache behavior changes. Direct timings dependency keeps the existing pin.
+- Operator selected the exact clean D1 checkpoint for a diagnostic reopen.
+  [Measurements, checkpoint and limits](docs/reports/2026-09-08-core-replayer-night.md).
+
 ## 2026-09-08 (core night: active inflation collector fix-forward)
 
 - `6476b3f` passed P1/D1 full gates. P1 extracted epoch-1031 snapshot 445447490

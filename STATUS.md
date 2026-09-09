@@ -6,9 +6,41 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-08 ~17:10Z (tower-split roots landed and live-validated: span collapses to 32 banks, applications per eviction, serving stays supermajority; two ratchet layers root-caused live — the registry-tag leak is FIXED (default-cap life 2 -> 18 min) and the residual is exactly +1 FrozenAccountView (~25-35 MB) per root application, registry exonerated).
+**Last updated:** core night after the 2026-09-08 23:37Z D1 clean stop; live collector startup passed, account-view count bounded, throughput failed, finalized-pin fix and SVM attribution diagnostic selected.
 
 ## Current state
+
+### Core night: D1 live result and selected diagnostic reopen
+
+`5d9d4c7` passed the local/D1 full gates (707 tests), fresh snapshot self-check,
+and epoch-1031 startup with CCC active. D1 replayed about 31 minutes, then
+clean-stopped at `445458117`: **2,212 computed = 2,210 matched + 2 pending**,
+zero mismatches, age-outs, prefetch faults or flush failures. Frozen banks/views
+stayed 32/66, closing the old view-count ratchet in this leg. Tip hold FAILED:
+about 1.19 slots/s versus 3.15 tip cadence; lag grew 3,311 to 6,778. Retained
+bytes grew 3.86 to 5.90 GB, including preimages and future gossip. Not acceptance.
+
+Measured handler time consumed 83.36% of wall; root/inter-bank work is at most
+16.24%. Entry-conflict critical path explains 86.81% of execute wall. Cold
+private-program-cache cost is a hypothesis, not measured attribution yet.
+New pinned-SVM timing counters split existing load/JIT/cache/execute scopes;
+the direct svm-timings dependency adds only an edge to the already pinned crate.
+
+Source review found finalized serving excluded supermajority == previous applied
+root, stranding an old bridge pin while tower advanced. The follow-up fixes exact
+previous-root publication, including catch-up without another tower eviction,
+with rolling distinct-write/preimage-release tests. Greater finality lag requiring
+already-retired historical banks remains a serving-floor parity gap; old valid
+bytes are preserved instead of guessing current-root state.
+
+Operator selected ONE diagnostic reopen of the clean D1 checkpoint on the next
+gate-green finalized-pin/timing revision, explicitly waiving near-tip prerequisite
+for this diagnostic only. Path `/home/bm/.blockmachine/core-5d9d4c7-d1/ledger`,
+state SHA-256 `b0034e7d0aa9c55a16e0ef2b0edbe9e7d1fff714155580962888ac078482362a`.
+Recheck identity/clean state before opening; new logs/capture, no fresh snapshot,
+then at least 128 new matches/timing samples and supported clean stop. No
+failed-store reuse, new format, automatic restart or A1 launch is selected.
+P1 failed extraction, A1 protected state and sahil reference remain untouched.
 
 ### 2026-09-08 core night follow-up (active CCC initialization blocker ported)
 

@@ -110,6 +110,7 @@ solana-syscalls = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-svm = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-svm-callback = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-svm-feature-set = { version = "=4.2.1", features = ["agave-unstable-api"] }
+solana-svm-timings = { version = "=4.2.1", features = ["agave-unstable-api"] }
 # This type boundary moved to the Solana SDK repository in Agave 4.2.1.
 solana-svm-transaction = "=4.2.0"
 solana-svm-type-overrides = "=4.2.1"

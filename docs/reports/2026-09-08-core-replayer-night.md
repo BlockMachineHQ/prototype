@@ -192,3 +192,82 @@ free, while P1's failed extraction and A1's protected state are preserved. This
 explicitly substitutes the diagnostic host; it does not waive runtime gates or
 claim that P1 passed. D1 clean-only checkpoint/reopen is selected only after a
 healthy leg and supported verified clean stop.
+
+## D1 fresh collector canary and clean stop
+
+Revision `5d9d4c72b1363530e4584d81e899cf661e9a502e`, gate 22:46:36-22:47:51Z,
+707 top-level tests plus two nested subprocess passes. Fresh launch 22:48:57Z,
+PID 184444, tmux `bm-core-5d9d4c7-d1`, isolated root
+`/home/bm/.blockmachine/core-5d9d4c7-d1`. Default flags/caps, F1/gossip, no peer
+pin; snapshot445455898 self-check passed 23:06:28Z. CCC startup blocker did not
+recur. Supported stop 23:37:23Z, checkpoint 23:37:50Z, bm/stop exit0. No escalation.
+
+| Measurement | 23:07:50Z | Pre-stop (~23:37:23Z) |
+|---|---:|---:|
+| Computed / matched / pending | 62 / 62 / 0 | 2166 / 2164 / 2 |
+| Rooted workspace frontier | 445455959 | 445458071 |
+| Estimated tip | 445459270 | 445464849 |
+| Gap | 3311 | 6778 |
+| Retained bytes | 3859354491 | 5896212046 |
+| Banks / live views | 32 / 66 | 32 / 66 |
+| Anchor preimage bytes | 178394417 | 931093925 |
+| Gossip bytes | 11545600 | 181830144 |
+
+Final accounting: 2212 computed = 2210 matched + 2 pending, zero mismatch or
+computed age-out. 2207 root applications, mostly path_len1, last root445458117
+tower-authorized with supermajority445458116. No execution death, panic, prefetch
+or flush failure. Estimated-cost warnings were non-fatal estimates, not actual
+overcost deaths. bm capture has 4492 contiguous transitions, begin/end present;
+this is not an independent-reference parity pass. No reopen occurred in this leg.
+
+Ledger ~537GiB; final available disk421122945024 bytes. Verified state.bin/resume
+marker nonempty, dirty/tmp markers absent, no remaining runtime and clean checkout.
+Checkpoint SHA-256 `b0034e7d0aa9c55a16e0ef2b0edbe9e7d1fff714155580962888ac078482362a`.
+Executable SHA-256 `1e3358f3b4014d3a40d4f62b43fe603b2aba4665de6e18e30706c7efccf3bc65`.
+Gate log SHA-256 `da45d9101b90c905f99e16fce5c1829c6e5ecf2edb9008095884f3311ecbb862`.
+Artifacts: gate.log, stop.log, logs/bm-20260908T224856Z.log, logs/metrics-*.prom,
+logs/metrics-prestop.prom, capture/fresh.ndjson, ledger/extracted/db/state.bin.
+
+## Performance attribution and follow-up
+
+Closed-log analysis: 1876.708s wall, 2242 frozen banks (not identical to oracle
+computed accounting), 1564.406s handler time (83.36% wall), 1405.919s execute
+wall (74.91%), 1220.457s conflict-DAG critical path (86.81% execute), summed SVM
+3191.673s and account lookup640.446s. Realized parallelism2.270x versus measured
+DAG ceiling2.615x with10handlers. Root-start to next-handler-start totals304.731s
+(16.24% upper bound including selection/retirement/flush). Eliminating that entire
+interval would only reach ~1.43banks/s, below tip3.15slots/s. Do not attribute the
+throughput failure primarily to rebase or hardware without further measurement.
+
+No archived process fault/reclaim counters exist; application prefetch faults=0
+does not establish absence of Linux faults. RSS samples20.2-22.8GiB do not prove
+or exclude reclaim. 342669 TRACE-labelled WARN lines were emitted despite INFO
+configuration; their cost is not isolated. Existing evidence logging is unchanged.
+
+New diagnostic exports bm_replay_svm_timing_ns_total{stage,mode} and returned
+batch count. Existing pinned timings distinguish ELF/verify/JIT/cache/load/execute,
+VM/message/serialization and account lookup scopes. These overlap and are summed
+handler elapsed times, not additive CPU categories or pure cooperative-wait time.
+An exact4.2.1 direct dependency uses the existing Agave patch; only the bm-replay
+lockfile dependency edge changes. Private cache reuse remains unimplemented pending
+measurement and exact sibling/program-ancestry semantics.
+
+All D1 root-start records had supermajority <= prior applied root. Source review
+identified the >from publication check excluding the previous root. Fixed exact
+previous-root publication before retirement, including evidence catching up with
+no further root change, and first publication of the fresh writer anchor where
+applicable. Regression reproduced finalized30 versus expected31, now tracks128
+one-slot applications with80 distinct writes and releases stale preimages.
+No bridge identity semantics were loosened. Already-retired history under greater
+cluster lag remains a known gap; do not fabricate older account state.
+
+The operator then explicitly selected the above clean checkpoint for one diagnostic
+reopen on the next gate-green pin/timing candidate, new logs/capture, no fresh
+snapshot, >=128 new matches and timing samples followed by supported clean stop.
+This is a diagnostic exception to the failed near-tip prerequisite, not acceptance
+or permission to reopen any future failure.
+
+Finalized/timing candidate full local `make gate` passed (369 replay tests).
+The first tool invocation hit its 120-second wrapper deadline during doc tests,
+after unit/integration suites passed; the unchanged full gate was rerun with a
+300-second wrapper deadline and completed successfully. No tests were skipped.
