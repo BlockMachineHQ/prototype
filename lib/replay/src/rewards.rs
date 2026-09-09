@@ -1,21 +1,9 @@
-//! Partitioned epoch-reward math — a verbatim port of agave's (ported at
-//! 4.0.0-beta.7, running baseline 4.1.1)
-//! `pub(crate)` inflation-reward functions (not callable from outside
-//! `solana-runtime`, so re-ported here), plus the SDK-backed partition hasher +
-//! inflation total. Cross-referenced to agave `file:line` throughout; the
-//! arithmetic (u128 mul/div, integer truncation, the commission split's
-//! independent rounding) is byte-identical, since a single wrong lamport fails
-//! the accounts-lattice bank-hash check.
-//!
-//! Sources:
-//!   - `runtime/src/inflation_rewards/points.rs` (points + credits)
-//!   - `runtime/src/inflation_rewards/mod.rs` (rewards + commission split)
-//!   - `runtime/src/bank.rs:2465-2534` (inflation total)
-//!   - `runtime/src/bank/partitioned_epoch_rewards/epoch_rewards_hasher.rs`
-//!
-//! The observational `inflation_point_calc_tracer` (RPC/geyser only — it never
-//! affects a computed value) is intentionally dropped; every value-producing
-//! line is preserved exactly.
+//! Partitioned epoch rewards with native Agave Tower points, redemption and rent
+//! adjustment. Driver initialization and epoch-transition Alpenglow guards keep
+//! Tower as the supported mode, including active-plan restoration. The native
+//! credit loop stops at the migration marker, unlike the former bm copy.
+//! Borrowed calculation inputs are not persisted; reward-plan ownership and
+//! checkpoint representation remain local. The observational tracer is disabled.
 //!
 //! The pure, offline-unit-tested math lives here; the orchestration that
 //! consumes it (boundary begin + per-block distribution + the E2b commission
@@ -31,10 +19,17 @@ use solana_hash::Hash;
 use solana_inflation::Inflation;
 use solana_pubkey::Pubkey;
 use solana_stake_interface::stake_history::StakeHistory;
-use solana_stake_interface::state::{Delegation, Stake, StakeActivationStatus, StakeStateV2};
+use solana_stake_interface::state::{Stake, StakeStateV2};
 use solana_vote::vote_state_view::VoteStateView;
 
-use crate::stakes::delegation_activation_status;
+pub use solana_runtime::inflation_rewards::{
+    adjust_delegation_for_rent, delegation_may_need_adjustment,
+    points::{CalculationEnvironment, DelegatedVoteState, PointValue},
+};
+use solana_runtime::inflation_rewards::{
+    points::{InflationPointCalculationEvent, calculate_points_for_tower},
+    redeem_rewards_for_tower,
+};
 
 /// Pinned Agave 3e51643 partitioned_epoch_rewards::{RewardCommission,
 /// accumulate_lamports}. This plan is boundary-local, not checkpoint data.
@@ -135,242 +130,6 @@ pub(crate) fn load_and_reward_commission_accounts<E>(
     Ok(result)
 }
 
-/// agave `inflation_rewards/points.rs:19-23` — a rewards round as lamports to be
-/// awarded (`rewards`) over the total `points` they're split across.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PointValue {
-    pub rewards: u64,
-    pub points: u128,
-}
-
-/// agave `points.rs:73-85` `DelegatedVoteState` — the vote-side inputs to the
-/// points calc, read from a `VoteStateView`. The `epoch_credits_iter` yields
-/// `(epoch, final_epoch_credits, initial_epoch_credits)` exactly as agave's
-/// `From<&EpochCreditsItem> for (Epoch, u64, u64)` (vote `field_frames.rs:332`).
-pub struct DelegatedVoteState<'a> {
-    credits: u64,
-    epoch_credits_iter: Box<dyn Iterator<Item = (Epoch, u64, u64)> + 'a>,
-}
-
-#[inline]
-fn delegation_effective_stake(
-    delegation: &Delegation,
-    epoch: Epoch,
-    stake_history: &StakeHistory,
-    new_rate_activation_epoch: Option<Epoch>,
-    use_fixed_point_stake_math: bool,
-) -> u64 {
-    if use_fixed_point_stake_math {
-        delegation.stake_v2(epoch, stake_history, new_rate_activation_epoch)
-    } else {
-        #[allow(deprecated)]
-        delegation.stake(epoch, stake_history, new_rate_activation_epoch)
-    }
-}
-
-impl<'a> From<&'a VoteStateView> for DelegatedVoteState<'a> {
-    fn from(vote_state: &'a VoteStateView) -> Self {
-        DelegatedVoteState {
-            credits: vote_state.credits(),
-            epoch_credits_iter: Box::new(vote_state.epoch_credits_iter().map(Into::into)),
-        }
-    }
-}
-
-/// agave `points.rs:25-30`.
-#[derive(Debug, PartialEq, Eq)]
-struct CalculatedStakePoints {
-    points: u128,
-    new_credits_observed: u64,
-    force_credits_update_with_skipped_reward: bool,
-}
-
-/// Verbatim port of agave `points.rs:126-227`
-/// `calculate_stake_points_and_credits`: points earned (`credits * stake`) and
-/// the new `credits_observed`.
-fn calculate_stake_points_and_credits(
-    stake: &Stake,
-    vote_state: DelegatedVoteState,
-    stake_history: &StakeHistory,
-    new_rate_activation_epoch: Option<Epoch>,
-    use_fixed_point_stake_math: bool,
-) -> CalculatedStakePoints {
-    use std::cmp::Ordering;
-
-    let credits_in_stake = stake.credits_observed;
-    let credits_in_vote = vote_state.credits;
-    // if there is no newer credits since observed, return no point
-    match credits_in_vote.cmp(&credits_in_stake) {
-        Ordering::Less => {
-            // rewound vote credits: advance observed to the vote's, no points,
-            // and hint the caller (force update) — agave points.rs:137-164.
-            return CalculatedStakePoints {
-                points: 0,
-                new_credits_observed: credits_in_vote,
-                force_credits_update_with_skipped_reward: true,
-            };
-        }
-        Ordering::Equal => {
-            // delinquent: unchanged credits, no points, no hint (points.rs:165-175).
-            return CalculatedStakePoints {
-                points: 0,
-                new_credits_observed: credits_in_stake,
-                force_credits_update_with_skipped_reward: false,
-            };
-        }
-        Ordering::Greater => {}
-    }
-
-    let mut points = 0;
-    let mut new_credits_observed = credits_in_stake;
-
-    for (epoch, final_epoch_credits, initial_epoch_credits) in vote_state.epoch_credits_iter {
-        let stake_amount = u128::from(delegation_effective_stake(
-            &stake.delegation,
-            epoch,
-            stake_history,
-            new_rate_activation_epoch,
-            use_fixed_point_stake_math,
-        ));
-
-        // how much of this epoch's credits this stake actually observed
-        let earned_credits = if credits_in_stake < initial_epoch_credits {
-            // the staker observed the entire epoch
-            final_epoch_credits - initial_epoch_credits
-        } else if credits_in_stake < final_epoch_credits {
-            // registered mid-epoch, partial credit
-            final_epoch_credits - new_credits_observed
-        } else {
-            // already observed/redeemed this epoch, or activated after it
-            0
-        };
-        let earned_credits = u128::from(earned_credits);
-
-        // don't assume iterator order
-        new_credits_observed = new_credits_observed.max(final_epoch_credits);
-
-        points += stake_amount * earned_credits;
-    }
-
-    CalculatedStakePoints {
-        points,
-        new_credits_observed,
-        force_credits_update_with_skipped_reward: false,
-    }
-}
-
-/// agave `mod.rs:19-24`.
-#[derive(Debug, PartialEq, Eq)]
-struct CalculatedStakeRewards {
-    staker_rewards: u64,
-    voter_rewards: u64,
-    new_credits_observed: u64,
-}
-
-/// Verbatim port of agave `mod.rs:135-235` `calculate_stake_rewards`. Returns
-/// `None` when there is no payout, or any deserved payout is < 1 lamport.
-#[allow(clippy::too_many_arguments)]
-fn calculate_stake_rewards(
-    rewarded_epoch: Epoch,
-    stake: &Stake,
-    point_value: &PointValue,
-    voter_commission_bps: u16,
-    vote_state: DelegatedVoteState,
-    stake_history: &StakeHistory,
-    new_rate_activation_epoch: Option<Epoch>,
-    use_fixed_point_stake_math: bool,
-) -> Option<CalculatedStakeRewards> {
-    let CalculatedStakePoints {
-        points,
-        new_credits_observed,
-        mut force_credits_update_with_skipped_reward,
-    } = calculate_stake_points_and_credits(
-        stake,
-        vote_state,
-        stake_history,
-        new_rate_activation_epoch,
-        use_fixed_point_stake_math,
-    );
-
-    // Drive credits_observed forward unconditionally when rewards are disabled or
-    // this is the stake's activation epoch (agave mod.rs:158-171).
-    if point_value.rewards == 0 || stake.delegation.activation_epoch == rewarded_epoch {
-        force_credits_update_with_skipped_reward = true;
-    }
-
-    if force_credits_update_with_skipped_reward {
-        return Some(CalculatedStakeRewards {
-            staker_rewards: 0,
-            voter_rewards: 0,
-            new_credits_observed,
-        });
-    }
-
-    if points == 0 {
-        return None;
-    }
-    if point_value.points == 0 {
-        return None;
-    }
-
-    // integer reward = floor(points * total_rewards / total_points); the final
-    // unwrap is safe since point_value.points != 0 above (agave mod.rs:194-201).
-    let rewards = points
-        .checked_mul(u128::from(point_value.rewards))
-        .expect("Rewards intermediate calculation should fit within u128")
-        .checked_div(point_value.points)
-        .unwrap();
-    let rewards = u64::try_from(rewards).expect("Rewards should fit within u64");
-
-    // don't split if fractional lamports got truncated to zero
-    if rewards == 0 {
-        return None;
-    }
-    let (voter_rewards, staker_rewards, is_split) = commission_split(voter_commission_bps, rewards);
-
-    if (voter_rewards == 0 || staker_rewards == 0) && is_split {
-        // is_split means both sides should be paid; if one loses a whole lamport,
-        // don't move credits_observed (agave mod.rs:220-228).
-        return None;
-    }
-
-    Some(CalculatedStakeRewards {
-        staker_rewards,
-        voter_rewards,
-        new_credits_observed,
-    })
-}
-
-/// Verbatim port of agave `mod.rs:243-272` `commission_split`. Returns
-/// `(voter_portion, staker_portion, was_split)`. The two portions are computed
-/// independently in u128 then integer-divided by 10_000 — residual fractional
-/// lamports are intentionally discarded (both may drop a sub-lamport remainder).
-fn commission_split(commission_bps: u16, on: u64) -> (u64, u64, bool) {
-    const MAX_BPS: u16 = 10_000;
-    const MAX_BPS_U128: u128 = MAX_BPS as u128;
-    match commission_bps.min(MAX_BPS) {
-        0 => (0, on, false),
-        MAX_BPS => (on, 0, false),
-        split => {
-            let on = u128::from(on);
-            let mine = on
-                .checked_mul(u128::from(split))
-                .expect("multiplication of a u64 and u16 should not overflow")
-                / MAX_BPS_U128;
-            let theirs = on
-                .checked_mul(u128::from(
-                    MAX_BPS
-                        .checked_sub(split)
-                        .expect("commission cannot be greater than MAX_BPS"),
-                ))
-                .expect("multiplication of a u64 and u16 should not overflow")
-                / MAX_BPS_U128;
-
-            (mine as u64, theirs as u64, true)
-        }
-    }
-}
-
 /// The outcome of redeeming one stake account's rewards.
 pub struct RedeemedRewards {
     /// Staker portion (added to `delegation.stake`, paid at distribution).
@@ -382,152 +141,43 @@ pub struct RedeemedRewards {
     pub stake: Stake,
 }
 
-/// Verbatim port of agave `mod.rs:31-126` `redeem_rewards` + `redeem_stake_rewards`
-/// (as of the 4.2.1 pin, which adds SIMD-0392 `adjust_delegations_for_rent`).
-/// Returns `None` when agave returns `Err(StakeError::NoCreditsToRedeem)`, else
-/// the split + the mutated `Stake`.
-///
-/// SIMD-0392 branch (agave mod.rs:114-168): when `adjust_delegations_for_rent`
-/// is active, the delegation is advanced by a SATURATING add and left UNCAPPED —
-/// the rent cap is applied at DISTRIBUTION time against the account's then-
-/// current lamports (distribution.rs:55-76). An item is emitted when the
-/// delegation may need adjustment even with no payout (credits then stay
-/// unadvanced); a payout emits an item even when no adjustment is needed.
-/// The pre-feature branch keeps the legacy `+=` and payout-only emission.
-#[allow(clippy::too_many_arguments)]
+/// Preserve bm's non-stake/no-credits omission; all other native errors are fatal.
+/// Fresh and restored plans supply the actual feature flags in the environment.
 pub fn redeem_rewards(
-    rewarded_epoch: Epoch,
     stake_state: &StakeStateV2,
     voter_commission_bps: u16,
     vote_state: DelegatedVoteState,
-    point_value: &PointValue,
-    stake_history: &StakeHistory,
-    new_rate_activation_epoch: Option<Epoch>,
-    use_fixed_point_stake_math: bool,
+    calculation_environment: CalculationEnvironment<'_>,
     current_lamports: u64,
     minimum_lamports: u64,
-    adjust_delegations_for_rent: bool,
 ) -> Option<RedeemedRewards> {
     let StakeStateV2::Stake(_meta, stake, _flags) = stake_state else {
         return None;
     };
-    let mut stake = *stake;
-    // agave mod.rs:116-122: the activation status of the REWARDED epoch feeds
-    // the adjustment predicate (fully-inactive stake is never adjusted).
-    let status = delegation_activation_status(
-        &stake.delegation,
-        rewarded_epoch,
-        stake_history,
-        new_rate_activation_epoch,
-        use_fixed_point_stake_math,
-    );
-    let maybe_rewards = calculate_stake_rewards(
-        rewarded_epoch,
-        &stake,
-        point_value,
+    match redeem_rewards_for_tower(
+        *stake,
         voter_commission_bps,
         vote_state,
-        stake_history,
-        new_rate_activation_epoch,
-        use_fixed_point_stake_math,
-    );
-    // agave mod.rs:132-144: credits advance exactly when a payout item exists.
-    if let Some(calculated) = &maybe_rewards {
-        stake.credits_observed = calculated.new_credits_observed;
-    }
-
-    let staker_rewards = maybe_rewards
-        .as_ref()
-        .map(|c| c.staker_rewards)
-        .unwrap_or(0);
-    if adjust_delegations_for_rent {
-        // agave mod.rs:146-164.
-        let new_delegation_with_rewards = stake.delegation.stake.saturating_add(staker_rewards);
-        let needs_adjustment = delegation_may_need_adjustment(
-            stake.delegation.stake,
-            new_delegation_with_rewards,
-            current_lamports.saturating_add(staker_rewards),
-            minimum_lamports,
-            status,
-        );
-        if needs_adjustment || maybe_rewards.is_some() {
-            stake.delegation.stake = new_delegation_with_rewards;
-            let voter_rewards = maybe_rewards.map(|c| c.voter_rewards).unwrap_or(0);
-            Some(RedeemedRewards {
-                staker_rewards,
-                voter_rewards,
-                stake,
-            })
-        } else {
+        calculation_environment,
+        None::<fn(&InflationPointCalculationEvent)>,
+        current_lamports,
+        minimum_lamports,
+    ) {
+        Ok((staker_rewards, voter_rewards, stake)) => Some(RedeemedRewards {
+            staker_rewards,
+            voter_rewards,
+            stake,
+        }),
+        Err(error)
+            if error == solana_stake_interface::error::StakeError::NoCreditsToRedeem.into() =>
+        {
             None
         }
-    } else {
-        // agave mod.rs:165-168: legacy behavior — only a payout produces an item.
-        let calculated = maybe_rewards?;
-        stake.delegation.stake += calculated.staker_rewards;
-        Some(RedeemedRewards {
-            staker_rewards: calculated.staker_rewards,
-            voter_rewards: calculated.voter_rewards,
-            stake,
-        })
+        Err(error) => panic!("unexpected native Tower reward error: {error:?}"),
     }
 }
 
-/// Verbatim port of agave `mod.rs:171-194` `delegation_may_need_adjustment`:
-/// SIMD-0392's calculation-time predicate. Fully-inactive stake never adjusts;
-/// otherwise the delegation needs adjusting when capping
-/// `new_delegation_with_rewards` at `lamports_with_rewards - minimum_lamports`
-/// would change it. The actual cap is applied at distribution.
-pub fn delegation_may_need_adjustment(
-    current_delegation: u64,
-    new_delegation_with_rewards: u64,
-    lamports_with_rewards: u64,
-    minimum_lamports: u64,
-    status: StakeActivationStatus,
-) -> bool {
-    if status.effective == 0 && status.activating == 0 {
-        return false;
-    }
-
-    let new_delegation = std::cmp::min(
-        new_delegation_with_rewards,
-        lamports_with_rewards.saturating_sub(minimum_lamports),
-    );
-
-    new_delegation != current_delegation
-}
-
-/// Verbatim port of agave `distribution.rs:55-76` `adjust_delegation_for_rent`:
-/// the distribution-time SIMD-0392 cap. Caps the pre-computed
-/// `new_delegation_with_rewards` at the account's CURRENT post-reward lamports
-/// minus the CURRENT rent minimum (the account may have been funded between
-/// calculation and distribution), and records an immediate deactivation when
-/// the delegation drops to zero.
-pub fn adjust_delegation_for_rent(
-    delegation: &mut Delegation,
-    rewarded_epoch: Epoch,
-    new_delegation_with_rewards: u64,
-    lamports_with_rewards: u64,
-    minimum_lamports: u64,
-) {
-    let new_delegation = std::cmp::min(
-        new_delegation_with_rewards,
-        lamports_with_rewards.saturating_sub(minimum_lamports),
-    );
-
-    if new_delegation != delegation.stake {
-        delegation.stake = new_delegation;
-        // Deactivate stake if needed. This deactivation is immediate,
-        // unlike a requested deactivation which happens at the next epoch
-        // boundary
-        if new_delegation == 0 {
-            delegation.deactivation_epoch = rewarded_epoch;
-        }
-    }
-}
-
-/// The point total for one stake against its vote account — agave
-/// `points.rs:87-104` `calculate_points` (returns 0 for a non-`Stake` state).
+/// Native Tower points, retaining bm's explicit zero for non-stake states.
 pub fn calculate_points(
     stake_state: &StakeStateV2,
     vote_state: DelegatedVoteState,
@@ -535,17 +185,17 @@ pub fn calculate_points(
     new_rate_activation_epoch: Option<Epoch>,
     use_fixed_point_stake_math: bool,
 ) -> u128 {
-    let StakeStateV2::Stake(_meta, stake, _flags) = stake_state else {
+    let StakeStateV2::Stake(..) = stake_state else {
         return 0;
     };
-    calculate_stake_points_and_credits(
-        stake,
+    calculate_points_for_tower(
+        stake_state,
         vote_state,
         stake_history,
         new_rate_activation_epoch,
         use_fixed_point_stake_math,
     )
-    .points
+    .expect("native Tower points rejected a stake state")
 }
 
 /// The commission in basis points for the reward split, from a vote account —
@@ -994,7 +644,9 @@ mod tests {
         assert_eq!(output.burned_lamports, 0);
     }
     use solana_stake_interface::{
-        stake_flags::StakeFlags, stake_history::StakeHistoryEntry, state::Meta,
+        stake_flags::StakeFlags,
+        stake_history::StakeHistoryEntry,
+        state::{Delegation, Meta, StakeActivationStatus},
     };
 
     #[test]
@@ -1034,31 +686,37 @@ mod tests {
             points: 1,
         };
         let legacy_redeemed = redeem_rewards(
-            1,
             &stake_state,
             0,
             vote_state(),
-            &point_value,
-            &stake_history,
-            Some(0),
-            false,
+            CalculationEnvironment {
+                rewarded_epoch: 1,
+                point_value: &point_value,
+                stake_history: &stake_history,
+                new_rate_activation_epoch: Some(0),
+                commission_rate_in_basis_points: false,
+                adjust_delegations_for_rent: false,
+                use_fixed_point_stake_math: false,
+            },
             u64::MAX,
             0,
-            false,
         )
         .unwrap();
         let fixed_redeemed = redeem_rewards(
-            1,
             &stake_state,
             0,
             vote_state(),
-            &point_value,
-            &stake_history,
-            Some(0),
-            true,
+            CalculationEnvironment {
+                rewarded_epoch: 1,
+                point_value: &point_value,
+                stake_history: &stake_history,
+                new_rate_activation_epoch: Some(0),
+                commission_rate_in_basis_points: false,
+                adjust_delegations_for_rent: false,
+                use_fixed_point_stake_math: true,
+            },
             u64::MAX,
             0,
-            false,
         )
         .unwrap();
         assert_eq!(u128::from(legacy_redeemed.staker_rewards), legacy_points);
@@ -1069,10 +727,15 @@ mod tests {
     // voter, else independent u128 splits with residual discarded.
     #[test]
     fn commission_split_endpoints() {
-        assert_eq!(commission_split(0, 1000), (0, 1000, false));
-        assert_eq!(commission_split(10_000, 1000), (1000, 0, false));
-        // clamps above MAX_BPS
-        assert_eq!(commission_split(20_000, 1000), (1000, 0, false));
+        for (bps, voter, staker) in [(0, 0, 1000), (10_000, 1000, 0), (20_000, 1000, 0)] {
+            let redeemed = redeem_commission(bps, 1000).unwrap();
+            assert_eq!(
+                (redeemed.voter_rewards, redeemed.staker_rewards),
+                (voter, staker)
+            );
+            assert_eq!(redeemed.stake.credits_observed, 1);
+            assert_eq!(redeemed.stake.delegation.stake, 100 + staker);
+        }
     }
 
     #[test]
@@ -1080,8 +743,164 @@ mod tests {
         // 10% of 1005 = 100 (voter), 90% of 1005 = 904 (staker); the two
         // independent integer divisions drop the fractional remainder (sum 1004,
         // not 1005) — exactly agave's intentional behavior.
-        let (voter, staker, is_split) = commission_split(1000, 1005);
-        assert_eq!((voter, staker, is_split), (100, 904, true));
+        let redeemed = redeem_commission(1000, 1005).unwrap();
+        assert_eq!(
+            (redeemed.voter_rewards, redeemed.staker_rewards),
+            (100, 904)
+        );
+        assert_eq!(redeemed.stake.credits_observed, 1);
+        assert_eq!(redeemed.stake.delegation.stake, 1004);
+        assert!(
+            redeem_commission(1000, 1).is_none(),
+            "unfair split must not redeem"
+        );
+    }
+
+    fn redeem_commission(bps: u16, rewards: u64) -> Option<RedeemedRewards> {
+        redeem_rewards(
+            &adjust_stake_state(100, 1_000).0,
+            bps,
+            DelegatedVoteState {
+                credits: 1,
+                epoch_credits_iter: Box::new(std::iter::once((1, 1, 0))),
+            },
+            CalculationEnvironment {
+                rewarded_epoch: 1,
+                point_value: &PointValue {
+                    rewards,
+                    points: 100,
+                },
+                stake_history: &StakeHistory::default(),
+                new_rate_activation_epoch: Some(0),
+                commission_rate_in_basis_points: true,
+                adjust_delegations_for_rent: false,
+                use_fixed_point_stake_math: false,
+            },
+            1_000,
+            0,
+        )
+    }
+
+    #[test]
+    fn tower_points_and_redemption_stop_at_migration_marker() {
+        // Pinned votor-messages/src/migration.rs AG_MIGRATION_EPOCH_CREDIT.
+        // Keep the wire fixture explicit without adding an Alpenglow dependency.
+        let marker = (Epoch::MAX, u64::MAX, u64::MAX);
+        let state = adjust_stake_state(100, 1_000).0;
+        let history = StakeHistory::default();
+        for fixed in [false, true] {
+            for entries in [vec![(1, 5, 0), marker, (2, 9, 5)], vec![(1, 5, 0)]] {
+                let vote = || DelegatedVoteState {
+                    credits: 9,
+                    epoch_credits_iter: Box::new(entries.iter().copied()),
+                };
+                assert_eq!(
+                    calculate_points(&state, vote(), &history, Some(0), fixed),
+                    500
+                );
+                let redeemed = redeem_rewards(
+                    &state,
+                    1000,
+                    vote(),
+                    CalculationEnvironment {
+                        rewarded_epoch: 2,
+                        point_value: &PointValue {
+                            rewards: 1005,
+                            points: 500,
+                        },
+                        stake_history: &history,
+                        new_rate_activation_epoch: Some(0),
+                        commission_rate_in_basis_points: true,
+                        adjust_delegations_for_rent: false,
+                        use_fixed_point_stake_math: fixed,
+                    },
+                    1_000,
+                    0,
+                )
+                .unwrap();
+                assert_eq!(
+                    (redeemed.staker_rewards, redeemed.voter_rewards),
+                    (904, 100)
+                );
+                assert_eq!(redeemed.stake.credits_observed, 5);
+                assert_eq!(redeemed.stake.delegation.stake, 1004);
+            }
+        }
+        // The former bm loop did not stop: it counted 900 points and advanced
+        // observed credits to MAX for this marker-bearing input. This is native expected
+        // behavior, not a claim of all-input equivalence with the removed copy.
+    }
+
+    #[test]
+    fn non_stake_inputs_are_explicitly_omitted() {
+        let history = StakeHistory::default();
+        for state in [
+            StakeStateV2::Uninitialized,
+            StakeStateV2::Initialized(Meta::default()),
+            StakeStateV2::RewardsPool,
+        ] {
+            let vote = || DelegatedVoteState {
+                credits: 1,
+                epoch_credits_iter: Box::new(std::iter::once((1, 1, 0))),
+            };
+            assert_eq!(
+                calculate_points(&state, vote(), &history, Some(0), false),
+                0
+            );
+            assert!(
+                redeem_rewards(
+                    &state,
+                    0,
+                    vote(),
+                    CalculationEnvironment {
+                        rewarded_epoch: 1,
+                        point_value: &PointValue {
+                            rewards: 1,
+                            points: 1
+                        },
+                        stake_history: &history,
+                        new_rate_activation_epoch: Some(0),
+                        commission_rate_in_basis_points: false,
+                        adjust_delegations_for_rent: true,
+                        use_fixed_point_stake_math: false,
+                    },
+                    1,
+                    0,
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn native_rent_redemption_saturates_delegation() {
+        let state = adjust_stake_state(u64::MAX, u64::MAX).0;
+        let redeemed = redeem_rewards(
+            &state,
+            0,
+            DelegatedVoteState {
+                credits: 1,
+                epoch_credits_iter: Box::new(std::iter::once((1, 1, 0))),
+            },
+            CalculationEnvironment {
+                rewarded_epoch: 1,
+                point_value: &PointValue {
+                    rewards: 10,
+                    points: u128::from(u64::MAX),
+                },
+                stake_history: &StakeHistory::default(),
+                new_rate_activation_epoch: Some(0),
+                commission_rate_in_basis_points: false,
+                adjust_delegations_for_rent: true,
+                use_fixed_point_stake_math: false,
+            },
+            u64::MAX,
+            0,
+        )
+        .unwrap();
+        assert_eq!(redeemed.staker_rewards, 10);
+        assert_eq!(redeemed.stake.delegation.stake, u64::MAX);
+        assert_eq!(redeemed.stake.credits_observed, 1);
     }
 
     #[test]
@@ -1297,17 +1116,20 @@ mod tests {
         // delegation UNCAPPED (100 + 10 = 110, lamports 1_000, minimum 50).
         let (state, lamports) = adjust_stake_state(100, 1_000);
         let redeemed = redeem_rewards(
-            1,
             &state,
             0,
             vote_state(),
-            &point_value,
-            &stake_history,
-            Some(0),
-            false,
+            CalculationEnvironment {
+                rewarded_epoch: 1,
+                point_value: &point_value,
+                stake_history: &stake_history,
+                new_rate_activation_epoch: Some(0),
+                commission_rate_in_basis_points: false,
+                adjust_delegations_for_rent: true,
+                use_fixed_point_stake_math: false,
+            },
             lamports,
             50,
-            true,
         )
         .expect("payout item under adjustment");
         assert_eq!(redeemed.staker_rewards, 10);
@@ -1320,17 +1142,20 @@ mod tests {
         // credits advanced, item emitted on the payout alone.
         let (state, lamports) = adjust_stake_state(100, 150);
         let redeemed = redeem_rewards(
-            1,
             &state,
             0,
             vote_state(),
-            &point_value,
-            &stake_history,
-            Some(0),
-            false,
+            CalculationEnvironment {
+                rewarded_epoch: 1,
+                point_value: &point_value,
+                stake_history: &stake_history,
+                new_rate_activation_epoch: Some(0),
+                commission_rate_in_basis_points: false,
+                adjust_delegations_for_rent: true,
+                use_fixed_point_stake_math: false,
+            },
             lamports,
             50,
-            true,
         )
         .expect("payout item despite needed adjustment");
         assert_eq!(redeemed.stake.delegation.stake, 110);
@@ -1344,17 +1169,20 @@ mod tests {
         };
         assert!(
             redeem_rewards(
-                1,
                 &state,
                 0,
                 delinquent,
-                &point_value,
-                &stake_history,
-                Some(0),
-                false,
+                CalculationEnvironment {
+                    rewarded_epoch: 1,
+                    point_value: &point_value,
+                    stake_history: &stake_history,
+                    new_rate_activation_epoch: Some(0),
+                    commission_rate_in_basis_points: false,
+                    adjust_delegations_for_rent: true,
+                    use_fixed_point_stake_math: false,
+                },
                 lamports,
                 50,
-                true,
             )
             .is_none()
         );
@@ -1367,17 +1195,20 @@ mod tests {
             epoch_credits_iter: Box::new(std::iter::empty()),
         };
         let redeemed = redeem_rewards(
-            1,
             &state,
             0,
             delinquent,
-            &point_value,
-            &stake_history,
-            Some(0),
-            false,
+            CalculationEnvironment {
+                rewarded_epoch: 1,
+                point_value: &point_value,
+                stake_history: &stake_history,
+                new_rate_activation_epoch: Some(0),
+                commission_rate_in_basis_points: false,
+                adjust_delegations_for_rent: true,
+                use_fixed_point_stake_math: false,
+            },
             lamports,
             50,
-            true,
         )
         .expect("adjustment-only item");
         assert_eq!(redeemed.staker_rewards, 0);
@@ -1398,20 +1229,23 @@ mod tests {
         };
         assert!(
             redeem_rewards(
-                1,
                 &state,
                 0,
                 delinquent,
-                &PointValue {
-                    rewards: 10,
-                    points: 500
+                CalculationEnvironment {
+                    rewarded_epoch: 1,
+                    point_value: &PointValue {
+                        rewards: 10,
+                        points: 500
+                    },
+                    stake_history: &stake_history,
+                    new_rate_activation_epoch: Some(0),
+                    commission_rate_in_basis_points: false,
+                    adjust_delegations_for_rent: false,
+                    use_fixed_point_stake_math: false,
                 },
-                &stake_history,
-                Some(0),
-                false,
                 lamports,
                 50,
-                false,
             )
             .is_none()
         );
@@ -1431,20 +1265,23 @@ mod tests {
         };
         assert!(
             redeem_rewards(
-                1,
                 &state,
                 0,
                 delinquent,
-                &PointValue {
-                    rewards: 10,
-                    points: 500
+                CalculationEnvironment {
+                    rewarded_epoch: 1,
+                    point_value: &PointValue {
+                        rewards: 10,
+                        points: 500
+                    },
+                    stake_history: &stake_history,
+                    new_rate_activation_epoch: Some(0),
+                    commission_rate_in_basis_points: false,
+                    adjust_delegations_for_rent: true,
+                    use_fixed_point_stake_math: false,
                 },
-                &stake_history,
-                Some(0),
-                false,
                 lamports,
                 50,
-                true,
             )
             .is_none()
         );

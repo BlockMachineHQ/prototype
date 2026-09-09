@@ -24,8 +24,8 @@ production feature contracts must be recorded and checked explicitly.
 
 | Repository | Branch | Base | Current publication |
 |---|---|---|---|
-| bm | `v0.1-agave-runtime-imports` | `eb3e388aa6592214539bed7e53d62606bc53e094` | First import slice gate-green; dated report owns evidence |
-| Agave fork | `bm-4.2.1-runtime-exports` | `3e516432e5d4029c16ee88c59a9bda02e997cb5a` | `1d43ffdf9c34c4dc9e75767c413c743d059a8810` |
+| bm | `v0.1-agave-runtime-imports` | `eb3e388aa6592214539bed7e53d62606bc53e094` | Dated slice reports own tested integration identities |
+| Agave fork | `bm-4.2.1-runtime-exports` | `3e516432e5d4029c16ee88c59a9bda02e997cb5a` | Cargo pin and dated slice reports own current identity |
 
 The initial fork base contained only the 25-line recovery export over upstream
 Agave 4.2.1. The published runtime export is an incremental change, not proof
@@ -160,8 +160,10 @@ durable blockers in `STATUS.md` and validation events in `CHANGELOG.md`.
 
 ## Progress Evidence
 
-The first timestamp/slot-parameter slice and its baseline, upstream and integrated
-validation are recorded in the [dated report](../reports/2026-09-09-runtime-imports-first-slice.md).
+The timestamp/slot-parameter slice and its baseline, upstream and integrated
+validation are recorded in the [first report](../reports/2026-09-09-runtime-imports-first-slice.md).
+The [reward/stake report](../reports/2026-09-09-runtime-imports-rewards-stakes.md)
+records the next import, including its native marker behavior correction.
 `STATUS.md` owns current progress and remaining blockers. No complete Phase 1,
 independent parity, live throughput or 48-hour pass is implied by this slice.
 

@@ -1,5 +1,26 @@
 # bm — changelog
 
+## 2026-09-09 (native reward/stake import slice)
+
+- Published Agave `500035cd1f45f9ec7c29e5b962beae12563922f3`: explicit Tower
+  redemption facade, points/environment exports, stake dispatch and distribution
+  rent-cap re-export. Native algorithms, constants and failure semantics remain
+  unchanged; no public Bank services or Alpenglow input types were added.
+- Replaced bm reward/credit/commission-split arithmetic, rent adjustment and stake
+  dispatch with imports. Fresh and restored callers pass actual environment
+  flags. Native VAT selection replaces the local filter with one additional
+  shallow input-map clone. CCC payout, plan retention and checkpoint state stay
+  local. No dependency versions or checkpoint format changed.
+- Added regression coverage for native migration-marker termination and explicit
+  non-stake/no-credits adaptation; commission vectors now use real redemption.
+  The marker behavior is a correction relative to the removed bm loop, not a
+  universal mechanical-equivalence claim.
+- Full local `make gate` passed 715 tests (375 replay). Agave passed 10 external
+  consumer tests, 24 reward, 17 stake and 79 partitioned-reward upstream tests,
+  plus a normal-feature library check. Source review found no defects. No hosts
+  were touched, and no live performance/full-parity pass is claimed.
+  [Commands and evidence](docs/reports/2026-09-09-runtime-imports-rewards-stakes.md).
+
 ## 2026-09-09 (first paired runtime export/import slice)
 
 - Recorded the operator-approved [paired runtime plan](docs/design/agave-runtime-imports.md)

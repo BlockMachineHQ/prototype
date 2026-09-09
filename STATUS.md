@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-09, first runtime export/import slice gate-green locally. Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-09, reward/stake export/import slice gate-green locally (715 tests). Historical host observations below are not current host clearance.
 
 ### Runtime imports branch note (2026-09-09)
 
@@ -14,15 +14,22 @@ The operator approved the paired full exports/imports plan:
 [Agave runtime imports](docs/design/agave-runtime-imports.md). bm branch
 `v0.1-agave-runtime-imports` starts at `eb3e388`; Agave branch
 `bm-4.2.1-runtime-exports` starts at `3e516432`. Published export revision is
-`1d43ffdf9c34c4dc9e75767c413c743d059a8810`; bm now imports its timestamp and
-slot-parameter implementations, preserving snapshot/year-duration adapters.
-Baseline and integrated full local gates each passed 712 top-level tests (372
-replay). All 75 Agave patch sources move coherently; no package versions change
-and the production runtime dependency enables no dev-context features. Source
-provenance checks inspect the selected dependency, not the old cached source.
-This completes the first Phase 1 slice only. Rewards/stake/consensus exports,
-behavioral fixes, performance work and runtime acceptance remain pending.
-[Validation and paired-source evidence](docs/reports/2026-09-09-runtime-imports-first-slice.md).
+`500035cd1f45f9ec7c29e5b962beae12563922f3`; bm imports timestamp/slot parameters,
+Tower reward points/redemption, rent adjustment, stake dispatch and native VAT
+filtering. The latest full local gate passed 715 top-level tests (375 replay).
+All 75 Agave patch sources move coherently; no package versions change and the
+production runtime dependency enables no dev-context features. Source provenance
+checks inspect the selected dependency, not the old cached source.
+
+The reward import adopts native migration-credit marker termination, fixing a
+source-level difference in the removed copy; it is not an Alpenglow-support or
+historical-incident claim. Fresh/restored plans pass real feature/rent inputs;
+CCC payout and checkpoint ownership remain local and tested. Native VAT filtering
+adds an O(N) shallow map clone at the existing boundary; no speedup is claimed.
+The two Phase 1 slices are locally validated. Consensus exports/extractions,
+the remaining correctness fixes, cache/scheduler work and runtime acceptance are
+pending. Evidence: [first slice](docs/reports/2026-09-09-runtime-imports-first-slice.md),
+[reward/stake slice](docs/reports/2026-09-09-runtime-imports-rewards-stakes.md).
 
 **A1 remains protected.** The latest original worktree
 `prototype-v0.1-fanout/STATUS.md` records A1 resumed on `7525bef` at

@@ -15,7 +15,7 @@ use solana_stake_interface::{
     stake_history::StakeHistory,
     state::{Delegation, StakeActivationStatus, StakeStateV2},
 };
-use solana_vote::vote_account::VoteAccount;
+use solana_vote::vote_account::{VoteAccount, VoteAccounts};
 use solana_vote_program::vote_state::VoteStateVersions;
 use thiserror::Error;
 
@@ -58,101 +58,25 @@ pub type ReplayVoteAccounts = HashMap<Pubkey, (u64, VoteAccount)>;
 pub type ReplayDelegatedStakes = HashMap<Pubkey, u64>;
 pub type ReplayStakesActivation = (StakeHistory, ReplayVoteAccounts, ReplayDelegatedStakes);
 
-#[inline]
-fn delegation_effective_stake(
-    delegation: &Delegation,
-    epoch: Epoch,
-    stake_history: &StakeHistory,
-    new_rate_activation_epoch: Option<Epoch>,
-    use_fixed_point_stake_math: bool,
-) -> u64 {
-    if use_fixed_point_stake_math {
-        delegation.stake_v2(epoch, stake_history, new_rate_activation_epoch)
-    } else {
-        #[allow(deprecated)]
-        delegation.stake(epoch, stake_history, new_rate_activation_epoch)
-    }
-}
+pub(crate) use solana_runtime::stake_delegation::{
+    delegation_activation_status, delegation_effective_stake,
+};
 
-#[inline]
-pub(crate) fn delegation_activation_status(
-    delegation: &Delegation,
-    epoch: Epoch,
-    stake_history: &StakeHistory,
-    new_rate_activation_epoch: Option<Epoch>,
-    use_fixed_point_stake_math: bool,
-) -> StakeActivationStatus {
-    if use_fixed_point_stake_math {
-        delegation.stake_activating_and_deactivating_v2(
-            epoch,
-            stake_history,
-            new_rate_activation_epoch,
-        )
-    } else {
-        #[allow(deprecated)]
-        delegation.stake_activating_and_deactivating(
-            epoch,
-            stake_history,
-            new_rate_activation_epoch,
-        )
-    }
-}
-
-/// SIMD-0357 vote-account selection, ported from agave
-/// `VoteAccounts::clone_and_filter_for_vat` (vote/src/vote_account.rs:184-256).
+/// Native SIMD-0357 selection through the existing replay map boundary.
 /// The returned snapshot feeds rewards and frozen `EpochStakes`; the live
-/// replay stake cache remains unfiltered.
+/// replay stake cache remains unfiltered. Constructing `VoteAccounts` adds an
+/// O(N) shallow map clone (VoteAccount payloads remain shared). The filtered map
+/// is uniquely owned and unwrapped without another map clone.
 pub fn clone_and_filter_vote_accounts_for_vat(
     vote_accounts: &ReplayVoteAccounts,
     max_vote_accounts: usize,
     minimum_vote_account_balance: u64,
 ) -> ReplayVoteAccounts {
-    assert!(max_vote_accounts > 0, "max_vote_accounts must be > 0");
-    let capacity = max_vote_accounts.min(vote_accounts.len());
-    let mut entries_to_sort: Vec<(&Pubkey, &VoteAccount, u64)> = Vec::with_capacity(capacity);
-    for (pubkey, (stake, vote_account)) in vote_accounts {
-        let has_bls = vote_account
-            .vote_state_view()
-            .bls_pubkey_compressed()
-            .is_some();
-        let has_stake = *stake != 0;
-        let has_balance = vote_account.lamports() >= minimum_vote_account_balance;
-
-        if !has_bls || !has_stake || !has_balance {
-            continue;
-        }
-        entries_to_sort.push((pubkey, vote_account, *stake));
-    }
-
-    let valid_len = entries_to_sort.len();
-    if entries_to_sort.len() > max_vote_accounts {
-        let (_, cutoff_entry, _) =
-            entries_to_sort.select_nth_unstable_by(max_vote_accounts, |a, b| b.2.cmp(&a.2));
-        let floor_stake = cutoff_entry.2;
-
-        // SIMD-0357 drops every account tied with the first truncated stake;
-        // pubkey tie-breaking would be grindable and therefore unfair.
-        entries_to_sort.retain(|(_, _, stake)| *stake > floor_stake);
-    }
-
-    let top_entries = entries_to_sort
-        .into_iter()
-        .map(|(pubkey, vote_account, stake)| (*pubkey, (stake, vote_account.clone())))
-        .collect::<ReplayVoteAccounts>();
-    if top_entries.is_empty() {
-        if cfg!(test) {
-            tracing::info!("No valid vote accounts found");
-        } else {
-            tracing::error!("No valid vote accounts found");
-        }
-    }
-    tracing::info!(
-        vote_accounts = vote_accounts.len(),
-        valid_vote_accounts = valid_len,
-        retained_vote_accounts = top_entries.len(),
-        "filtered epoch vote accounts for validator admission tickets",
-    );
-    top_entries
+    let filtered = VoteAccounts::from(Arc::new(vote_accounts.clone()))
+        .clone_and_filter_for_vat(max_vote_accounts, minimum_vote_account_balance);
+    let map = Arc::<ReplayVoteAccounts>::from(&filtered);
+    drop(filtered);
+    Arc::try_unwrap(map).expect("new VAT snapshot must uniquely own its map")
 }
 
 #[derive(Clone, Debug, PartialEq)]

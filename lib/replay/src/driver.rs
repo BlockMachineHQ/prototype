@@ -2773,17 +2773,20 @@ impl ReplayDriver {
                 rewards::commission_bps(vote_state, commission_in_bps)
             };
             let Some(redeemed) = rewards::redeem_rewards(
-                rewarded_epoch,
                 &state,
                 commission_bps,
                 DelegatedVoteState::from(vote_state),
-                &point_value,
-                &history,
-                new_rate,
-                use_fixed_point_stake_math,
+                rewards::CalculationEnvironment {
+                    rewarded_epoch,
+                    point_value: &point_value,
+                    stake_history: &history,
+                    new_rate_activation_epoch: new_rate,
+                    commission_rate_in_basis_points: commission_in_bps,
+                    adjust_delegations_for_rent,
+                    use_fixed_point_stake_math,
+                },
                 account.lamports(),
                 rent.minimum_balance(account.data().len()),
-                adjust_delegations_for_rent,
             ) else {
                 continue;
             };
@@ -4586,17 +4589,20 @@ impl ReplayDriver {
             };
             let dvs = DelegatedVoteState::from(vsv);
             let Some(redeemed) = rewards::redeem_rewards(
-                rewarded_epoch,
                 state,
                 cbps,
                 dvs,
-                &point_value,
-                &stake_history,
-                new_rate,
-                use_fixed_point_stake_math,
+                rewards::CalculationEnvironment {
+                    rewarded_epoch,
+                    point_value: &point_value,
+                    stake_history: &stake_history,
+                    new_rate_activation_epoch: new_rate,
+                    commission_rate_in_basis_points: commission_in_bps,
+                    adjust_delegations_for_rent,
+                    use_fixed_point_stake_math,
+                },
                 account.lamports(),
                 rent.minimum_balance(account.data().len()),
-                adjust_delegations_for_rent,
             ) else {
                 continue;
             };
