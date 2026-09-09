@@ -1,5 +1,5 @@
 # Original source origin: BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
-# Resolved revision: 47e42d3d47ba25766ac04046246e62fab591553b
+# Resolved revision: 1eec90b0590d7d995d1dd32e99e1a87238d1b645
 # Original Tower source blob: e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
 # Current Tower source differs from origin only by removal of an unused import.
 # Original repair reference blob: 63f8ebcd75194b75c5a564e6c6d11786642ff27c core/src/repair/cluster_slot_state_verifier.rs
@@ -26,3 +26,16 @@ dc6980d625637dba9c6de86cbe0459d3b1e94b14 runtime/src/consensus/tree_diff.rs
 9fc40658d4276e96ef88ed0e8c439bf1e8ea9fed runtime/src/consensus/unfrozen_gossip_verified_vote_hashes.rs
 781bb3d72203702288c037db0fc4e4aa3705cf07 runtime/src/commitment.rs
 e7ce137a5b655465b362736be968be86b3960b2f runtime/src/epoch_stakes.rs
+# Shared Core-BPF implementation, Bank rent adapter and public export surface.
+4f8e45b7b30c1b4733855bb79b53fa4a44b49a0d runtime/src/lib.rs
+c8399cbecd396611e68f09c0089a9140defa98a8 runtime/src/bank.rs
+0c9058192547db315c295a9cdb890adad4241765 runtime/src/bank/builtins/core_bpf_migration/error.rs
+c105261521b3147ab6c5730079da1b20721fe2b9 runtime/src/bank/builtins/core_bpf_migration/mod.rs
+a926beb8a0445a4083e1cc15a200ae235b0e032e runtime/src/bank/builtins/core_bpf_migration/source_buffer.rs
+678d5ab75ce120d92995c7409b1a19319df8160f runtime/src/bank/builtins/core_bpf_migration/target_bpf_v2.rs
+63211d7f634a08190538413d78659dd590fce576 runtime/src/bank/builtins/core_bpf_migration/target_builtin.rs
+a90b99f096923184ea45252d322468f690687e4c runtime/src/bank/builtins/core_bpf_migration/target_core_bpf.rs
+e6a74c60dce6634e869196e99f837cc8ced8f2ff runtime/tests/core_bpf_exports.rs
+# Shared snapshot visitor implementation and external consumer contract tests.
+c6a9b1d4ef6739899f4c65c2fd047dfb0e11b077 snapshots/src/hardened_unpack.rs
+fc5199514486a9fd24c7f6332b5fed9d50d751ae snapshots/tests/validated_visitor.rs

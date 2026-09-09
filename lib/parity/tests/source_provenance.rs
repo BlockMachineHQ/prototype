@@ -114,6 +114,35 @@ fn selected_source_blobs_match_cargo_pin() {
 }
 
 #[test]
+fn core_bpf_exports_share_bank_checks_and_rent_adapters() {
+    let root = source_root();
+    let exports = fs::read_to_string(root.join("runtime/src/lib.rs")).unwrap();
+    assert!(compact(&exports).contains(
+        "pubmodcore_bpf_migration{pubusecrate::bank::builtins::core_bpf_migration::{AccountReader,CoreBpfMigrationError,SourceBuffer,TargetBpfV2,TargetBuiltin,TargetCoreBpf,checked_add,new_target_program_account,new_target_program_data_account,};}"
+    ));
+    let migration =
+        fs::read_to_string(root.join("runtime/src/bank/builtins/core_bpf_migration/mod.rs"))
+            .unwrap();
+    assert_eq!(
+        compact(body(&migration, "read", 1)),
+        "{self.get_account_with_fixed_root(pubkey)}"
+    );
+    assert_eq!(
+        compact(body(&migration, "new_target_program_account", 1)),
+        "{new_target_program_account(|space|self.get_minimum_balance_for_rent_exemption(space),program_data_address,)}"
+    );
+    assert_eq!(
+        compact(body(&migration, "new_target_program_data_account", 1)),
+        "{new_target_program_data_account(|space|self.get_minimum_balance_for_rent_exemption(space),self.slot,source,upgrade_authority_address,)}"
+    );
+    let bank = fs::read_to_string(root.join("runtime/src/bank.rs")).unwrap();
+    assert_eq!(
+        compact(body(&bank, "get_minimum_balance_for_rent_exemption", 0)),
+        "{self.rent_collector.rent.minimum_balance(data_len).max(1)}"
+    );
+}
+
+#[test]
 fn runtime_exports_and_native_core_share_consensus() {
     let root = source_root();
     let exports = fs::read_to_string(root.join("runtime/src/consensus/mod.rs")).unwrap();

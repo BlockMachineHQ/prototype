@@ -18,6 +18,7 @@
 //! Single consumer is intentional: zstd decompression (~200–500 MB/s) is the
 //! producer bottleneck; landing (a sequential write) + row scatter is cheap.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -70,6 +71,7 @@ pub(super) struct Store {
     rows: Vec<BufWriter<File>>,
     accounts_dir: PathBuf,
     registry: Vec<String>,
+    storage_slots: HashSet<Slot>,
     capture: CaptureWriter,
     stake_owner: [u8; 32],
 }
@@ -102,6 +104,7 @@ impl Store {
             rows,
             accounts_dir: accounts_dir.to_path_buf(),
             registry: Vec::new(),
+            storage_slots: HashSet::new(),
             capture: CaptureWriter::create(db_dir)?,
             stake_owner: solana_sdk_ids::stake::id().to_bytes(),
         })
@@ -153,9 +156,20 @@ impl Store {
     }
 
     fn consume_av(&mut self, slot: Slot, av_id: u64, buf: &[u8]) -> anyhow::Result<u64> {
+        // Conservative supported-input fence across full + incremental archives:
+        // bm has no native whole-slot replacement/remapping. Generated incremental
+        // storages use slots above the base. Never merge overlapping storage slots.
+        anyhow::ensure!(
+            self.storage_slots.insert(slot),
+            "duplicate storage slot {slot} across snapshot inputs"
+        );
         // Land the append-vec verbatim; its `av_index` indexes the registry.
         let filename = format!("{slot}.{av_id}");
-        fs::write(self.accounts_dir.join(&filename), buf)
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.accounts_dir.join(&filename))
+            .and_then(|mut file| file.write_all(buf))
             .with_context(|| format!("land append-vec {filename}"))?;
         let av_index: u32 = self
             .registry
@@ -299,6 +313,17 @@ mod tests {
             .iter()
             .map(|chunk| bytemuck::pod_read_unaligned::<IndexEntry>(chunk))
             .find(|entry| &entry.pubkey == pubkey)
+    }
+
+    #[test]
+    fn landing_never_overwrites_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        let mut store = Store::init(&dir.path().join("rows"), &accounts, dir.path()).unwrap();
+        fs::write(accounts.join("5.0"), b"original").unwrap();
+        assert!(store.consume_av(5, 0, b"replacement").is_err());
+        assert_eq!(fs::read(accounts.join("5.0")).unwrap(), b"original");
+        assert!(store.registry.is_empty());
     }
 
     #[test]

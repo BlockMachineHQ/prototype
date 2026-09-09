@@ -1,5 +1,26 @@
 # bm — changelog
 
+## 2026-09-09 (shared Core-BPF checks and hardened archive admission)
+
+- Published Agave `079520136f` Core-BPF reader/synthesis extraction and
+  `1eec90b0590d7d995d1dd32e99e1a87238d1b645` shared hardened archive visitor.
+  Native callers use the same implementations; Bank migration effects and native
+  filesystem extraction remain in their original runtimes.
+- Replaced bm Core-BPF validation/error/synthesis copies with native imports and
+  two Rent adapters. Corrected the zero-rent floor to one lamport, preserving
+  native layout, authority/error order and fail-loud storage reads.
+- Adopted the shared snapshot visitor, supported version validation, GNU sparse
+  logical reads and exact bounded payload reads. Added duplicate-slot fences and
+  create-new landing to prevent filename/alias overwrites. Explicit bm restrictions
+  refuse logical AV/manifest/status entries over 512 MiB and cross-archive slot
+  overlap; these are not complete native acceptance or global-memory parity.
+- Full local gate passed 724 tests, including 379 replay. Targeted native tests
+  passed 49 Core-BPF, 7 external Core-BPF, 32 snapshot unit and 1 external snapshot
+  test; a separate normal-feature Core-BPF consumer also passed 7 tests. Reviews
+  found no introduced defects. No package versions or checkpoint format changed,
+  and no hosts/stores were touched. Authentication and lifecycle work remain open.
+  [Commands, failures, limits](docs/reports/2026-09-09-runtime-imports-core-bpf-snapshot.md).
+
 ## 2026-09-09 (shared native consensus and HSF)
 
 - Published Agave `47e42d3d47ba25766ac04046246e62fab591553b`: moved HSF and

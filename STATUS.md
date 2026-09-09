@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-09, shared consensus/HSF import gate-green locally (710 tests, 375 replay). Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-09, Core-BPF/archive imports gate-green locally (724 tests, 379 replay). Historical host observations below are not current host clearance.
 
 ### Runtime imports branch note (2026-09-09)
 
@@ -14,14 +14,15 @@ The operator approved the paired full exports/imports plan:
 [Agave runtime imports](docs/design/agave-runtime-imports.md). bm branch
 `v0.1-agave-runtime-imports` starts at `eb3e388`; Agave branch
 `bm-4.2.1-runtime-exports` starts at `3e516432`. Published export revision is
-`47e42d3d47ba25766ac04046246e62fab591553b`; bm imports timestamp/slot parameters,
+`1eec90b0590d7d995d1dd32e99e1a87238d1b645`; bm imports timestamp/slot parameters,
 Tower reward points/redemption, rent adjustment, stake dispatch, native VAT and
 shared consensus/HSF. Six local consensus copies (2,480 lines) are deleted;
 native core and bm use the same runtime implementations without adding core's
-validator-service dependencies. The latest full local gate passed 710 top-level
-tests (375 replay): 14 leaf tests moved upstream and nine grouped consumer tests
-replace their public-contract coverage. All 54 original runtime consensus tests
-and retained native core Tower tests passed separately. All 75 Agave patch
+validator-service dependencies. Core-BPF checked inputs/synthesis and snapshot
+archive admission now also use shared native implementations. The latest full
+local gate passed 724 top-level tests (379 replay). The prior consensus slice's
+14 leaf tests moved upstream and nine grouped consumer tests replace their public
+coverage; that slice's native tests passed separately. All 75 Agave patch
 sources move coherently; no package versions change and the production runtime
 dependency enables no dev-context features. Source provenance checks inspect the
 selected dependency, not the old cached source.
@@ -34,12 +35,24 @@ adds an O(N) shallow map clone at the existing boundary; no speedup is claimed.
 The shared HSF lookup preserves epoch selection, missing-stake behavior and
 update order; bm retains pending-epoch deferral, pubkey normalization and its
 adapted Tower/progress projection. This is implementation sharing, not closure of
-gossip admission or duplicate/dead-bank recovery gaps. Core-BPF/archive and
-remaining Tower/transition extractions, correctness fixes, cache/scheduler work
-and runtime acceptance are pending. Evidence:
+gossip admission or duplicate/dead-bank recovery gaps.
+
+Core-BPF synthesis now uses native Bank's one-lamport rent floor, closing the
+zero-rent account funding difference. Snapshot consumption requires supported
+version contents, accepts native sparse entries, bounds logical AV/manifest/status
+payloads to 512 MiB each before allocation, and rejects duplicate storage slots
+without overwriting landed files. **Supported-input restrictions:** native-valid
+larger files and overlapping full/incremental storage slots are refused; bm has
+not implemented native whole-slot replacement or file-streaming ingestion. The
+entry limit is not a global memory bound or tar-extension bound.
+
+Remaining Tower/transition extraction, snapshot identity/account-image verification,
+gossip and epoch/sysvar correctness, bootstrap cancellation/retry policy,
+cache/scheduler work and runtime acceptance remain pending. Evidence:
 [first slice](docs/reports/2026-09-09-runtime-imports-first-slice.md),
 [reward/stake slice](docs/reports/2026-09-09-runtime-imports-rewards-stakes.md),
-[shared consensus](docs/reports/2026-09-09-runtime-imports-consensus.md).
+[shared consensus](docs/reports/2026-09-09-runtime-imports-consensus.md),
+[Core-BPF/archive](docs/reports/2026-09-09-runtime-imports-core-bpf-snapshot.md).
 
 **A1 remains protected.** The latest original worktree
 `prototype-v0.1-fanout/STATUS.md` records A1 resumed on `7525bef` at

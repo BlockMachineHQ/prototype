@@ -641,6 +641,7 @@ mod tests {
         {
             let mut tar = tar::Builder::new(&mut encoder);
             let mut entries = vec![
+                ("version".into(), b"1.2.0".as_slice()),
                 (format!("snapshots/{slot}/{slot}"), manifest.as_slice()),
                 (format!("accounts/{slot}.0"), av.as_slice()),
             ];

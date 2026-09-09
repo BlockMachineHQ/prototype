@@ -358,7 +358,7 @@ pub(crate) fn parse_manifest_path(path: &Path) -> Option<Slot> {
         return None;
     }
     let slot = comps.next()?.as_os_str().to_str()?.parse::<Slot>().ok()?;
-    if comps.next()?.as_os_str().to_str()? != slot.to_string() {
+    if comps.next()?.as_os_str().to_str()?.parse::<Slot>().ok()? != slot {
         return None;
     }
     if comps.next().is_some() {

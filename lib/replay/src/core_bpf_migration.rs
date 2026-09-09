@@ -1,386 +1,51 @@
-//! Core-BPF migration machinery — a verbatim port of agave
-//! `runtime/src/bank/builtins/core_bpf_migration/` (v4.1.2): the target/source
-//! account checks and the Program/ProgramData account synthesis that an
-//! epoch-boundary builtin migration (`enshrine_slashing_program`), loader-v2
-//! replacement (`replace_spl_token_with_p_token`), or Core-BPF upgrade
-//! (`upgrade_bpf_stake_program_to_v5`) performs.
-//!
-//! Bank-coupled pieces (the loader-v3 deploy into the program cache, the
-//! capitalization update, and the account stores) live in `driver.rs`
-//! (`ReplayDriver` methods) — this module keeps the pure checks/synthesis so
-//! they are unit-testable without a driver. Account reads go through
-//! [`AccountReader`] (bm's overlay store stands in for
-//! `Bank::get_account_with_fixed_root`; a store I/O error panics fail-loud at
-//! the adapter, never masquerading as a missing account).
+//! Shared Agave Core-BPF checks and synthesis. Driver owns deployment, cache,
+//! capitalization and writes; its AccountReader adapter treats store I/O as fatal.
 
-use solana_account::{AccountSharedData, ReadableAccount, WritableAccount};
-use solana_builtins::core_bpf_migration::CoreBpfMigrationTargetType;
-use solana_hash::Hash;
-use solana_instruction::error::InstructionError;
-use solana_loader_v3_interface::get_program_data_address;
-use solana_loader_v3_interface::state::UpgradeableLoaderState;
+use solana_account::AccountSharedData;
 use solana_pubkey::Pubkey;
 use solana_rent::Rent;
-use solana_sdk_ids::{bpf_loader, bpf_loader_upgradeable, native_loader, system_program};
+use solana_runtime::core_bpf_migration as native;
 
-/// `Bank::get_account_with_fixed_root` stand-in. Implementations must be
-/// infallible-or-fatal: a backing-store error is a process fault (panic), not
-/// a `None`.
-pub(crate) trait AccountReader {
-    fn read(&self, pubkey: &Pubkey) -> Option<AccountSharedData>;
-}
+pub(crate) use native::{
+    AccountReader, CoreBpfMigrationError, SourceBuffer, TargetBpfV2, TargetBuiltin, TargetCoreBpf,
+    checked_add,
+};
 
-/// Errors returned by a Core BPF migration — verbatim agave
-/// `core_bpf_migration/error.rs`.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum CoreBpfMigrationError {
-    #[error("Solana instruction error: {0:?}")]
-    InstructionError(#[from] InstructionError),
-    #[error("Bincode serialization error: {0:?}")]
-    BincodeError(#[from] bincode::Error),
-    #[error("Account not found: {0:?}")]
-    AccountNotFound(Pubkey),
-    #[error("Account exists: {0:?}")]
-    AccountExists(Pubkey),
-    #[error("Incorrect account owner for {0:?}")]
-    IncorrectOwner(Pubkey),
-    #[error("Program account not executable for program {0:?}")]
-    ProgramAccountNotExecutable(Pubkey),
-    #[error("Data account exists for program {0:?}")]
-    ProgramHasDataAccount(Pubkey),
-    #[error("Data account does not exist for program {0:?}")]
-    ProgramHasNoDataAccount(Pubkey),
-    #[error("Invalid program account: {0:?}")]
-    InvalidProgramAccount(Pubkey),
-    #[error("Invalid program data account: {0:?}")]
-    InvalidProgramDataAccount(Pubkey),
-    #[error("Invalid buffer account: {0:?}")]
-    InvalidBufferAccount(Pubkey),
-    #[error("Arithmetic overflow")]
-    ArithmeticOverflow,
-    #[error("Upgrade authority mismatch. Expected: {0:?}, Got: {1:?}")]
-    UpgradeAuthorityMismatch(Pubkey, Option<Pubkey>),
-    #[error("Invalid build hash. Expected: {0:?}, Got: {1:?}")]
-    BuildHashMismatch(Hash, Hash),
-}
-
-pub(crate) fn checked_add(a: u64, b: u64) -> Result<u64, CoreBpfMigrationError> {
-    a.checked_add(b)
-        .ok_or(CoreBpfMigrationError::ArithmeticOverflow)
-}
-
-/// The account details of a buffer account slated to replace a built-in
-/// program — verbatim `source_buffer.rs`.
-#[derive(Debug)]
-pub(crate) struct SourceBuffer {
-    pub buffer_address: Pubkey,
-    pub buffer_account: AccountSharedData,
-}
-
-impl SourceBuffer {
-    /// Verbatim `SourceBuffer::new_checked` (source_buffer.rs:22-49).
-    pub(crate) fn new_checked(
-        reader: &dyn AccountReader,
-        buffer_address: &Pubkey,
-    ) -> Result<Self, CoreBpfMigrationError> {
-        let buffer_account = reader
-            .read(buffer_address)
-            .ok_or(CoreBpfMigrationError::AccountNotFound(*buffer_address))?;
-        if buffer_account.owner() != &bpf_loader_upgradeable::id() {
-            return Err(CoreBpfMigrationError::IncorrectOwner(*buffer_address));
-        }
-        let buffer_metadata_size = UpgradeableLoaderState::size_of_buffer_metadata();
-        if buffer_account.data().len() >= buffer_metadata_size
-            && let UpgradeableLoaderState::Buffer { .. } =
-                bincode::deserialize(&buffer_account.data()[..buffer_metadata_size])?
-        {
-            return Ok(Self {
-                buffer_address: *buffer_address,
-                buffer_account,
-            });
-        }
-        Err(CoreBpfMigrationError::InvalidBufferAccount(*buffer_address))
-    }
-
-    /// Verbatim `new_checked_with_verified_build_hash`
-    /// (source_buffer.rs:53-74): sha256 of the buffer ELF, trailing zeros
-    /// stripped, against the config's verified build hash.
-    pub(crate) fn new_checked_with_verified_build_hash(
-        reader: &dyn AccountReader,
-        buffer_address: &Pubkey,
-        expected_hash: Hash,
-    ) -> Result<Self, CoreBpfMigrationError> {
-        let buffer = Self::new_checked(reader, buffer_address)?;
-        let data = buffer.buffer_account.data();
-        let offset = UpgradeableLoaderState::size_of_buffer_metadata();
-        let end_offset = data.iter().rposition(|&x| x != 0).map_or(offset, |i| i + 1);
-        let buffer_program_data = &data[offset..end_offset];
-        let hash = solana_sha256_hasher::hash(buffer_program_data);
-        if hash != expected_hash {
-            return Err(CoreBpfMigrationError::BuildHashMismatch(
-                hash,
-                expected_hash,
-            ));
-        }
-        Ok(buffer)
-    }
-}
-
-/// The account details of a built-in program to be migrated to Core BPF —
-/// verbatim `target_builtin.rs`.
-#[derive(Debug)]
-pub(crate) struct TargetBuiltin {
-    pub program_address: Pubkey,
-    pub program_account: AccountSharedData,
-    pub program_data_address: Pubkey,
-    pub program_data_account_lamports: u64,
-}
-
-impl TargetBuiltin {
-    /// Verbatim `TargetBuiltin::new_checked` (target_builtin.rs:25-90).
-    pub(crate) fn new_checked(
-        reader: &dyn AccountReader,
-        program_address: &Pubkey,
-        migration_target: &CoreBpfMigrationTargetType,
-        allow_prefunded: bool,
-    ) -> Result<Self, CoreBpfMigrationError> {
-        let program_account = match migration_target {
-            CoreBpfMigrationTargetType::Builtin => {
-                let program_account = reader
-                    .read(program_address)
-                    .ok_or(CoreBpfMigrationError::AccountNotFound(*program_address))?;
-                if program_account.owner() != &native_loader::id() {
-                    return Err(CoreBpfMigrationError::IncorrectOwner(*program_address));
-                }
-                program_account
-            }
-            CoreBpfMigrationTargetType::Stateless => {
-                if reader.read(program_address).is_some() {
-                    return Err(CoreBpfMigrationError::AccountExists(*program_address));
-                }
-                AccountSharedData::default()
-            }
-        };
-        let program_data_address = get_program_data_address(program_address);
-        let program_data_account_lamports = prefunded_program_data_lamports(
-            reader,
-            &program_data_address,
-            program_address,
-            allow_prefunded,
-        )?;
-        Ok(Self {
-            program_address: *program_address,
-            program_account,
-            program_data_address,
-            program_data_account_lamports,
-        })
-    }
-}
-
-/// The account details of a Core BPF program slated to be upgraded — verbatim
-/// `target_core_bpf.rs`.
-#[derive(Debug)]
-pub(crate) struct TargetCoreBpf {
-    pub program_address: Pubkey,
-    pub program_data_address: Pubkey,
-    pub program_data_account: AccountSharedData,
-    pub upgrade_authority_address: Option<Pubkey>,
-}
-
-impl TargetCoreBpf {
-    /// Verbatim `TargetCoreBpf::new_checked` (target_core_bpf.rs:26-93).
-    pub(crate) fn new_checked(
-        reader: &dyn AccountReader,
-        program_address: &Pubkey,
-    ) -> Result<Self, CoreBpfMigrationError> {
-        let program_data_address = get_program_data_address(program_address);
-        let program_account = reader
-            .read(program_address)
-            .ok_or(CoreBpfMigrationError::AccountNotFound(*program_address))?;
-        if program_account.owner() != &bpf_loader_upgradeable::id() {
-            return Err(CoreBpfMigrationError::IncorrectOwner(*program_address));
-        }
-        if !program_account.executable() {
-            return Err(CoreBpfMigrationError::ProgramAccountNotExecutable(
-                *program_address,
-            ));
-        }
-        match bincode::deserialize::<UpgradeableLoaderState>(program_account.data()) {
-            Ok(UpgradeableLoaderState::Program {
-                programdata_address,
-            }) if programdata_address == program_data_address => (),
-            Ok(_) => {
-                return Err(CoreBpfMigrationError::InvalidProgramAccount(
-                    *program_address,
-                ));
-            }
-            Err(error) => return Err(CoreBpfMigrationError::BincodeError(error)),
-        }
-        let program_data_account = reader.read(&program_data_address).ok_or(
-            CoreBpfMigrationError::ProgramHasNoDataAccount(*program_address),
-        )?;
-        if program_data_account.owner() != &bpf_loader_upgradeable::id() {
-            return Err(CoreBpfMigrationError::IncorrectOwner(program_data_address));
-        }
-        let programdata_metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
-        if program_data_account.data().len() >= programdata_metadata_size
-            && let UpgradeableLoaderState::ProgramData {
-                upgrade_authority_address,
-                ..
-            } = bincode::deserialize(&program_data_account.data()[..programdata_metadata_size])?
-        {
-            return Ok(Self {
-                program_address: *program_address,
-                program_data_address,
-                program_data_account,
-                upgrade_authority_address,
-            });
-        }
-        Err(CoreBpfMigrationError::InvalidProgramDataAccount(
-            program_data_address,
-        ))
-    }
-}
-
-/// The account details of a Loader v2 BPF program slated to be upgraded —
-/// verbatim `target_bpf_v2.rs`.
-#[derive(Debug)]
-pub(crate) struct TargetBpfV2 {
-    pub program_address: Pubkey,
-    pub program_account: AccountSharedData,
-    pub program_data_address: Pubkey,
-    pub program_data_account_lamports: u64,
-}
-
-impl TargetBpfV2 {
-    /// Verbatim `TargetBpfV2::new_checked` (target_bpf_v2.rs:25-82).
-    pub(crate) fn new_checked(
-        reader: &dyn AccountReader,
-        program_address: &Pubkey,
-        allow_prefunded: bool,
-    ) -> Result<Self, CoreBpfMigrationError> {
-        let program_account = reader
-            .read(program_address)
-            .ok_or(CoreBpfMigrationError::AccountNotFound(*program_address))?;
-        if program_account.owner() != &bpf_loader::id() {
-            return Err(CoreBpfMigrationError::IncorrectOwner(*program_address));
-        }
-        if !program_account.executable() {
-            return Err(CoreBpfMigrationError::ProgramAccountNotExecutable(
-                *program_address,
-            ));
-        }
-        let program_data_address = get_program_data_address(program_address);
-        let program_data_account_lamports = prefunded_program_data_lamports(
-            reader,
-            &program_data_address,
-            program_address,
-            allow_prefunded,
-        )?;
-        Ok(Self {
-            program_address: *program_address,
-            program_account,
-            program_data_address,
-            program_data_account_lamports,
-        })
-    }
-}
-
-/// The shared program-data pre-existence check of `target_builtin.rs:57-82` /
-/// `target_bpf_v2.rs:49-74`: the program data account should not exist; with
-/// `allow_prefunded` (`relax_programdata_account_check_migration`) a
-/// system-owned funded account is acceptable and its lamports are burned.
-fn prefunded_program_data_lamports(
-    reader: &dyn AccountReader,
-    program_data_address: &Pubkey,
-    program_address: &Pubkey,
-    allow_prefunded: bool,
-) -> Result<u64, CoreBpfMigrationError> {
-    if allow_prefunded {
-        if let Some(account) = reader.read(program_data_address) {
-            if account.owner() != &system_program::id() {
-                return Err(CoreBpfMigrationError::ProgramHasDataAccount(
-                    *program_address,
-                ));
-            }
-            Ok(account.lamports())
-        } else {
-            Ok(0)
-        }
-    } else {
-        if reader.read(program_data_address).is_some() {
-            return Err(CoreBpfMigrationError::ProgramHasDataAccount(
-                *program_address,
-            ));
-        }
-        Ok(0)
-    }
-}
-
-/// Verbatim `Bank::new_target_program_account` (mod.rs:50-63): the
-/// `UpgradeableLoaderState::Program` account pointing at the data account.
+// Keep Rent-taking adapters as internal convenience for all three driver paths.
+// Bank::get_minimum_balance_for_rent_exemption keeps accounts live even at zero rent.
 pub(crate) fn new_target_program_account(
     rent: &Rent,
     program_data_address: &Pubkey,
 ) -> Result<AccountSharedData, CoreBpfMigrationError> {
-    let state = UpgradeableLoaderState::Program {
-        programdata_address: *program_data_address,
-    };
-    let lamports = rent.minimum_balance(UpgradeableLoaderState::size_of_program());
-    let mut account = AccountSharedData::new_data(lamports, &state, &bpf_loader_upgradeable::id())
-        .map_err(CoreBpfMigrationError::BincodeError)?;
-    account.set_executable(true);
-    Ok(account)
+    native::new_target_program_account(
+        |space| rent.minimum_balance(space).max(1),
+        program_data_address,
+    )
 }
 
-/// Verbatim `Bank::new_target_program_data_account` (mod.rs:76-121): the
-/// `UpgradeableLoaderState::ProgramData` account carrying the boundary slot,
-/// the (validated) upgrade authority, and the source buffer's ELF.
 pub(crate) fn new_target_program_data_account(
     rent: &Rent,
     slot: u64,
     source: &SourceBuffer,
     upgrade_authority_address: Option<Pubkey>,
 ) -> Result<AccountSharedData, CoreBpfMigrationError> {
-    let buffer_metadata_size = UpgradeableLoaderState::size_of_buffer_metadata();
-    if let UpgradeableLoaderState::Buffer {
-        authority_address: buffer_authority,
-    } = bincode::deserialize(&source.buffer_account.data()[..buffer_metadata_size])?
-    {
-        if let Some(provided_authority) = upgrade_authority_address
-            && upgrade_authority_address != buffer_authority
-        {
-            return Err(CoreBpfMigrationError::UpgradeAuthorityMismatch(
-                provided_authority,
-                buffer_authority,
-            ));
-        }
-        let elf = &source.buffer_account.data()[buffer_metadata_size..];
-        let programdata_metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
-        let space = programdata_metadata_size + elf.len();
-        let lamports = rent.minimum_balance(space);
-        let owner = &bpf_loader_upgradeable::id();
-        let programdata_metadata = UpgradeableLoaderState::ProgramData {
-            slot,
-            upgrade_authority_address,
-        };
-        let mut account =
-            AccountSharedData::new_data_with_space(lamports, &programdata_metadata, space, owner)
-                .map_err(CoreBpfMigrationError::BincodeError)?;
-        account.data_as_mut_slice()[programdata_metadata_size..].copy_from_slice(elf);
-        Ok(account)
-    } else {
-        Err(CoreBpfMigrationError::InvalidBufferAccount(
-            source.buffer_address,
-        ))
-    }
+    native::new_target_program_data_account(
+        |space| rent.minimum_balance(space).max(1),
+        slot,
+        source,
+        upgrade_authority_address,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
-    use solana_account::Account;
+    use solana_account::{Account, ReadableAccount, WritableAccount};
+    use solana_builtins::core_bpf_migration::CoreBpfMigrationTargetType;
+    use solana_hash::Hash;
+    use solana_loader_v3_interface::{get_program_data_address, state::UpgradeableLoaderState};
+    use solana_sdk_ids::{bpf_loader, bpf_loader_upgradeable, native_loader, system_program};
 
     use super::*;
 
@@ -407,6 +72,201 @@ mod tests {
             executable: false,
             rent_epoch: u64::MAX,
         })
+    }
+
+    #[test]
+    fn zero_rent_synthesis_keeps_both_accounts_live() {
+        let rent = Rent::free();
+        let address = Pubkey::new_unique();
+        let source = SourceBuffer {
+            buffer_address: Pubkey::new_unique(),
+            buffer_account: buffer_account(None, &[7, 8, 0]),
+        };
+        let program = new_target_program_account(&rent, &address).unwrap();
+        let data = new_target_program_data_account(&rent, 123, &source, None).unwrap();
+        for account in [&program, &data] {
+            assert_eq!(rent.minimum_balance(account.data().len()), 0);
+            assert_eq!(account.lamports(), 1, "zero means deletion in bm");
+            assert_eq!(account.owner(), &bpf_loader_upgradeable::id());
+            assert_eq!(account.rent_epoch(), 0);
+        }
+        assert!(program.executable());
+        assert!(!data.executable());
+        assert_eq!(
+            program.data(),
+            new_target_program_account(&Rent::default(), &address)
+                .unwrap()
+                .data()
+        );
+        assert_eq!(
+            data.data(),
+            new_target_program_data_account(&Rent::default(), 123, &source, None)
+                .unwrap()
+                .data()
+        );
+    }
+
+    #[test]
+    fn shared_api_error_ordering_and_generic_arithmetic() {
+        assert_eq!(checked_add(2usize, 3usize).unwrap(), 5);
+        assert!(matches!(
+            checked_add(u64::MAX, 1),
+            Err(CoreBpfMigrationError::ArithmeticOverflow)
+        ));
+        let address = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let source = SourceBuffer {
+            buffer_address: address,
+            buffer_account: buffer_account(None, &[7]),
+        };
+        assert!(matches!(
+            native::new_target_program_data_account(
+                |_| panic!("rent callback must follow authority validation"),
+                123, &source, Some(authority)
+            ),
+            Err(CoreBpfMigrationError::UpgradeAuthorityMismatch(expected, None)) if expected == authority
+        ));
+        let fatal_reader = |_: &Pubkey| -> Option<AccountSharedData> { panic!("storage fault") };
+        assert!(
+            std::panic::catch_unwind(|| SourceBuffer::new_checked(&fatal_reader, &address))
+                .is_err()
+        );
+        // Owner wins over malformed metadata; short metadata differs from bad bincode.
+        for (owner, data, expected) in [
+            (system_program::id(), vec![], "owner"),
+            (bpf_loader_upgradeable::id(), vec![], "short"),
+            (
+                bpf_loader_upgradeable::id(),
+                vec![255; UpgradeableLoaderState::size_of_buffer_metadata()],
+                "bincode",
+            ),
+        ] {
+            let account = AccountSharedData::from(Account {
+                owner,
+                data,
+                lamports: 1,
+                ..Account::default()
+            });
+            let reader = |_: &Pubkey| Some(account.clone());
+            let error = SourceBuffer::new_checked(&reader, &address).unwrap_err();
+            match (expected, error) {
+                ("owner", CoreBpfMigrationError::IncorrectOwner(key))
+                | ("short", CoreBpfMigrationError::InvalidBufferAccount(key)) => {
+                    assert_eq!(key, address)
+                }
+                ("bincode", CoreBpfMigrationError::BincodeError(_)) => (),
+                other => panic!("unexpected source validation: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn shared_build_hash_preserves_padding_error_arguments_and_empty_elf_panic() {
+        let address = Pubkey::new_unique();
+        let account = buffer_account(None, &[7, 8, 0, 0]);
+        let reader = |_: &Pubkey| Some(account.clone());
+        let actual = solana_sha256_hasher::hash(&[7, 8]);
+        assert!(
+            SourceBuffer::new_checked_with_verified_build_hash(&reader, &address, actual).is_ok()
+        );
+        let expected = Hash::new_unique();
+        assert!(matches!(
+            SourceBuffer::new_checked_with_verified_build_hash(&reader, &address, expected),
+            Err(CoreBpfMigrationError::BuildHashMismatch(first, second)) if first == actual && second == expected
+        ));
+        // Native scans metadata too: the last nonzero byte can precede the ELF offset.
+        for elf in [&[][..], &[0, 0][..]] {
+            let account = buffer_account(None, elf);
+            let reader = |_: &Pubkey| Some(account.clone());
+            assert!(SourceBuffer::new_checked(&reader, &address).is_ok());
+            assert!(
+                std::panic::catch_unwind(|| SourceBuffer::new_checked_with_verified_build_hash(
+                    &reader, &address, expected
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn shared_targets_validate_program_before_data_and_preserve_prefunding_rules() {
+        let address = Pubkey::new_unique();
+        let data_address = get_program_data_address(&address);
+        for owner in [bpf_loader::id(), bpf_loader_upgradeable::id()] {
+            let account = AccountSharedData::new(1, 0, &owner);
+            let reader = |key: &Pubkey| {
+                assert_eq!(
+                    *key, address,
+                    "invalid program must fail before data lookup"
+                );
+                Some(account.clone())
+            };
+            let error = if owner == bpf_loader::id() {
+                TargetBpfV2::new_checked(&reader, &address, true).unwrap_err()
+            } else {
+                TargetCoreBpf::new_checked(&reader, &address).unwrap_err()
+            };
+            assert!(
+                matches!(error, CoreBpfMigrationError::ProgramAccountNotExecutable(key) if key == address)
+            );
+        }
+        for lamports in [0, 42] {
+            for owner in [system_program::id(), bpf_loader_upgradeable::id()] {
+                // Native permits nonempty/executable system-owned prefunding too.
+                let mut prefunded = AccountSharedData::new(lamports, 7, &owner);
+                prefunded.set_executable(true);
+                for allow in [false, true] {
+                    for builtin in [false, true] {
+                        let mut program = AccountSharedData::new(
+                            1,
+                            0,
+                            &if builtin {
+                                native_loader::id()
+                            } else {
+                                bpf_loader::id()
+                            },
+                        );
+                        program.set_executable(true);
+                        let reader = MapReader(HashMap::from([
+                            (address, program),
+                            (data_address, prefunded.clone()),
+                        ]));
+                        let result = if builtin {
+                            TargetBuiltin::new_checked(
+                                &reader,
+                                &address,
+                                &CoreBpfMigrationTargetType::Builtin,
+                                allow,
+                            )
+                            .map(|target| target.program_data_account_lamports)
+                        } else {
+                            TargetBpfV2::new_checked(&reader, &address, allow)
+                                .map(|target| target.program_data_account_lamports)
+                        };
+                        if allow && owner == system_program::id() {
+                            assert_eq!(result.unwrap(), lamports);
+                        } else {
+                            assert!(
+                                matches!(result, Err(CoreBpfMigrationError::ProgramHasDataAccount(key)) if key == address)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let program = new_target_program_account(&Rent::default(), &data_address).unwrap();
+        let source = SourceBuffer {
+            buffer_address: Pubkey::new_unique(),
+            buffer_account: buffer_account(None, &[7]),
+        };
+        let data = new_target_program_data_account(&Rent::default(), 123, &source, None).unwrap();
+        let reader = MapReader(HashMap::from([
+            (address, program),
+            (data_address, data.clone()),
+        ]));
+        let target = TargetCoreBpf::new_checked(&reader, &address).unwrap();
+        assert_eq!(target.program_data_account, data);
+        assert_eq!(target.upgrade_authority_address, None);
     }
 
     #[test]
