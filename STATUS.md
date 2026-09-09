@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-09, useful-idle compiled retention gate-green locally (795 top-level tests, 415 replay); reload avoidance proved, throughput acceptance remains open. Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-09, verified compiled rediscovery gate-green locally (802 top-level tests, 422 replay); charged older allocations can be reused after parent-seed expiry, throughput acceptance remains open. Historical host observations below are not current host clearance.
 
 ### Runtime imports branch note (2026-09-09)
 
@@ -14,14 +14,14 @@ The operator approved the paired full exports/imports plan:
 [Agave runtime imports](docs/design/agave-runtime-imports.md). bm branch
 `v0.1-agave-runtime-imports` starts at `eb3e388`; Agave branch
 `bm-4.2.1-runtime-exports` starts at `3e516432`. Published export revision is
-`39bf2ac4a75417d6b72f68a732765ce090c1787c`; bm imports timestamp/slot parameters,
+`fb561e6d0bebee926f49593dd8c0fee9f392092c`; bm imports timestamp/slot parameters,
 Tower reward points/redemption, rent adjustment, stake dispatch, native VAT and
 shared consensus/HSF. Six local consensus copies (2,480 lines) are deleted;
 native core and bm use the same runtime implementations without adding core's
 validator-service dependencies. Core-BPF checked inputs/synthesis and snapshot
 archive admission now also use shared native implementations. Shared sysvar
 inheritance/funding and ordered rent transitions are integrated; the latest full
-local gate passed 795 top-level tests (415 replay). The prior consensus slice's
+local gate passed 802 top-level tests (422 replay). The prior consensus slice's
 14 leaf tests moved upstream and nine grouped consumer tests replace their public
 coverage; that slice's native tests passed separately. All 75 Agave patch
 sources move coherently; no package versions change and the production runtime
@@ -67,7 +67,8 @@ performance gates remain open. Evidence:
 [gossip admission](docs/reports/2026-09-09-gossip-admission-contract.md),
 [sysvar/rent/rewards](docs/reports/2026-09-09-sysvar-rent-reward-corrections.md),
 [fee/environment and rejection repair](docs/reports/2026-09-09-admission-migration-rejection-repair.md),
-[useful-idle cache retention](docs/reports/2026-09-09-useful-idle-cache-retention.md).
+[useful-idle cache retention](docs/reports/2026-09-09-useful-idle-cache-retention.md),
+[verified compiled rediscovery](docs/reports/2026-09-09-verified-compiled-rediscovery.md).
 
 **Correctness closures (local):** transaction admission now enforces the pinned
 account-lock limit/uniqueness (block-rejecting, pinned first-error order) after
@@ -138,11 +139,28 @@ A/B/C loads from 48 to 3, with identical cold-control account state and bank
 hashes. The existing 40-bank quota fixture still reaches durable root 10 at its
 unchanged scaled cap. ARM64 no-op timing medians show no speedup, and no x86 JIT
 or sustained at-tip gain is claimed. Original before-source was not separately
-archived; the report states that benchmark provenance limit. Code absent from
-the immediate parent is still cold-loaded, pinned payloads are not reclaimable
-merely by deselection, and longer one-off retention can worsen quota pressure.
-Source-correct wider payload discovery/residency and measured live performance
-remain open, ahead of any at-tip acceptance claim.
+archived; the report states that benchmark provenance limit. Pinned payloads are
+not reclaimable merely by deselection, and longer one-off retention can worsen
+quota pressure. Measured live performance remains open.
+
+**Verified compiled rediscovery (local):** a native per-call loader hook computes
+an identity from authoritative resolved program/ProgramData bytes and loader
+metadata. Only native-issued verified weak receipts can recover code, with exact
+environment checks and normal cooperative insertion/visibility still applied.
+bm's bounded weak registry discovers only already-charged wrappers; active leases
+outlive the private processor, and freeze reuses their original payload charge.
+Registry and active tables each cap at 512 records; all discovery metadata fits
+inside 1/32 of the existing cache-metadata quota and the unchanged global runway.
+
+The sparse-use fixture with a gap beyond the eight-slot grace loads once versus
+five times with discovery disabled, despite five native private-index misses in
+both arms. Hashes/accounts agree; source-owner drop races, poisoned abandonment,
+quota/count saturation, native input barriers and root-runway regressions pass.
+No ARM/x86 JIT speedup or sustained throughput acceptance is inferred. This does
+not retain never-admitted payloads, revoke old bank pins, persist code across
+restart, or discover deployment-only entries without verified load provenance.
+Identity hashing and bounded registry locking add work; resource accounting is
+conservative rather than an exact allocator/RSS proof.
 
 Current target: publish immutable tested export/import SHA pairs, replace local
 protocol copies with shared production Agave functions, then address correctness

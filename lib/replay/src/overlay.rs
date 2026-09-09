@@ -263,6 +263,11 @@ impl RetainedCharge {
     pub fn bytes(&self) -> u64 {
         self.0.bytes
     }
+
+    #[cfg(test)]
+    pub(crate) fn reservation_layout_for_test(&self) -> std::alloc::Layout {
+        std::alloc::Layout::for_value(self.0.as_ref())
+    }
 }
 
 impl Drop for RetainedReservation {

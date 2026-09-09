@@ -1,5 +1,28 @@
 # bm — changelog
 
+## 2026-09-09 (native verified compiled-load rediscovery)
+
+- Published Agave `fb561e6d0bebee926f49593dd8c0fee9f392092c`: optional per-call
+  ProgramLoadCache after native AccountLoader resolution, with opaque source
+  identity and native-issued weak verification receipts. Default Bank/preparation
+  paths remain disabled; hits rejoin native visibility, metrics and cooperative
+  insertion. Prevent aliased ProgramStatistics self-merges during unloaded reuse.
+- Added driver-scoped weak discovery of already-charged compiled wrappers and
+  private-processor-lifetime acquired leases. Only successful retained admission
+  registers provenance; freeze shares the original charge. Explicit normal and
+  abandoned/poisoned teardown destroys the private processor before its leases.
+  Discovery has hard count/subquota bounds within existing caps and cold fallback.
+- Sparse gap-10 workload uses one new load versus five with discovery disabled,
+  with matching state/hash and four shared payload/charge acquisitions. Native
+  private-cache misses remain five in both arms; they are not compilation counts.
+  Prior alternating/rotating reuse and the 40-bank root-runway fixture remain.
+- Final full gate passed 802 top-level tests (422 replay). Native suites passed
+  with and without metrics; reviews found no confirmed defects. Added controlled
+  source-drop, poisoned abandonment, exact metric and static-layout budget tests.
+  No live/JIT throughput claim or host work. Pins move coherently; the only new
+  lock dependency edge is SVM to the already-locked SHA-256 implementation.
+  [Evidence and ownership limits](docs/reports/2026-09-09-verified-compiled-rediscovery.md).
+
 ## 2026-09-09 (bounded useful-idle compiled retention)
 
 - Replace used-this-bank-only propagation with an eight-slot optional idle grace;

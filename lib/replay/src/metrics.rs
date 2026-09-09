@@ -92,6 +92,9 @@ pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
 pub const REPLAY_SVM_TIMING_NS: &str = "bm_replay_svm_timing_ns_total";
 pub const REPLAY_SVM_TIMING_BATCHES: &str = "bm_replay_svm_timing_batches_total";
 pub const PROGRAM_CACHE_QUOTA: &str = "bm_replay_program_cache_quota_bytes";
+/// Optional retained-payload discovery outcomes, not native private-cache misses
+/// or JIT counts. Fixed result labels: hit, miss, on_load, refused.
+pub const PROGRAM_CACHE_DISCOVERY: &str = "bm_replay_program_cache_discovery_total";
 pub const PROGRAM_CACHE_REFUSED: &str = "bm_replay_program_cache_reservation_refused_total";
 // T0: previously-untimed feed-thread-serial residue, itemized. Together with
 // the existing take/prepare/sanitize/execute/finalize counters these should

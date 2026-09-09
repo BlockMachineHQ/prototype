@@ -86,6 +86,10 @@ use crate::status_cache::{
 };
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
+#[path = "compiled_reuse.rs"]
+mod compiled_reuse;
+use compiled_reuse::{ActiveReuse, Discovery};
+
 /// Exact observed fork ancestry (Phase 2): the `(slot → parent)` edges the
 /// replay feed observes from block completions above the committed root,
 /// with everything at/below the root being the committed linear chain (bm
@@ -520,6 +524,7 @@ struct FrozenBranchState {
 
 struct RetainedCompiledProgram {
     entry: SvmArc<ProgramCacheEntry>,
+    receipt: Option<solana_svm::program_loader::VerifiedProgramReceipt>,
     _charge: RetainedCharge,
 }
 
@@ -984,6 +989,12 @@ struct EpochContext {
 
 pub struct ReplayDriver {
     identity: Arc<()>,
+    compiled_discovery: Option<Arc<Discovery>>,
+    // Not branch state: restoring the canonical branch must not release leases
+    // while the private native processor still references recovered payloads.
+    active_compiled_reuse: RwLock<Option<ActiveReuse>>,
+    #[cfg(test)]
+    disable_compiled_discovery: AtomicBool,
     status: Mutex<Option<StatusRuntime>>,
     pub store: Arc<OverlayStore>,
     /// Behind an `RwLock` so a group of entries can execute concurrently under a
@@ -1063,6 +1074,26 @@ pub struct ReplayDriver {
     /// Where `capture_fatal_evidence` writes the quarantine artifact. `None`
     /// until main wires the run directory; capture then no-ops (logged).
     fatal_evidence_dir: Mutex<Option<std::path::PathBuf>>,
+}
+
+impl Drop for ReplayDriver {
+    fn drop(&mut self) {
+        // Defensive teardown for an abandoned/terminal private scope. Exclusive
+        // driver ownership implies no handler can still borrow the processor.
+        let active = self
+            .active_compiled_reuse
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if active.is_some() {
+            let private = std::mem::replace(
+                self.processor.get_mut().unwrap_or_else(|p| p.into_inner()),
+                TransactionBatchProcessor::new_uninitialized(0, 0),
+            );
+            drop(private);
+        }
+        drop(active);
+    }
 }
 
 /// Active bank workspace plus canonical-only account publication state. Execution
@@ -2164,8 +2195,12 @@ impl ReplayDriver {
         };
 
         Self {
+            compiled_discovery: Discovery::new(&store.retention_budget()),
             store,
             identity: Arc::new(()),
+            active_compiled_reuse: RwLock::new(None),
+            #[cfg(test)]
+            disable_compiled_discovery: AtomicBool::new(false),
             status: Mutex::new(None),
             processor: RwLock::new(processor),
             fork_graph,
@@ -5175,7 +5210,11 @@ impl ReplayDriver {
         // protocol-execution config) so a new SVM field fails the build and forces
         // a review instead of silently taking a default. Values match agave's
         // startup block replay.
+        let active_reuse = self.active_compiled_reuse.read().unwrap();
         let config = TransactionProcessingConfig {
+            program_load_cache: active_reuse
+                .as_ref()
+                .map(|reuse| reuse as &dyn solana_svm::program_loader::ProgramLoadCache),
             // No simulation account overrides during replay.
             account_overrides: None,
             // Agave's BankForks enables this during startup replay above the
@@ -6307,6 +6346,17 @@ impl ReplayDriver {
         };
         *self.active_fork_graph.lock().unwrap() = Some(graph);
         *self.active_parent.lock().unwrap() = parent.map(|parent| parent.accounts.clone());
+        let discovery_enabled = parent.is_some();
+        #[cfg(test)]
+        let discovery_enabled =
+            discovery_enabled && !self.disable_compiled_discovery.load(Ordering::Relaxed);
+        *self.active_compiled_reuse.write().unwrap() = discovery_enabled
+            .then(|| {
+                self.compiled_discovery.as_ref().and_then(|discovery| {
+                    ActiveReuse::new(discovery.clone(), self.store.retention_budget())
+                })
+            })
+            .flatten();
         self.speculative.store(true, Ordering::Relaxed);
         Some(snapshot)
     }
@@ -6340,10 +6390,22 @@ impl ReplayDriver {
         self.end_speculative_noop();
         self.install_branch_state(snapshot.state);
         let status_restore = abandoned_status.map_or(Ok(()), |_| self.abort_bank());
-        *self
-            .processor
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.processor;
+        let private_processor = std::mem::replace(
+            &mut *self
+                .processor
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            snapshot.processor,
+        );
+        // Entry handlers and their native batch caches have joined/unwound before
+        // this boundary. Destroy the last private cache BEFORE recovered leases.
+        drop(private_processor);
+        drop(
+            self.active_compiled_reuse
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .take(),
+        );
         *lock_recover(&self.active_parent) = None;
         *lock_recover(&self.active_fork_graph) = None;
         *lock_recover(&self.branch.cost_tracker) = snapshot.cost_tracker;
@@ -6662,6 +6724,7 @@ impl ReplayDriver {
             Err(error) => return Err(error),
         };
         let mut entries = Vec::with_capacity(candidates.len());
+        let active_reuse = self.active_compiled_reuse.read().unwrap();
         for (key, _, entry) in candidates {
             let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(
                 executable,
@@ -6669,14 +6732,24 @@ impl ReplayDriver {
             else {
                 unreachable!("filtered loaded candidate")
             };
-            let inherited = parent.state.program_cache.as_ref().and_then(|cache| {
-                cache
-                    .entries
-                    .binary_search_by_key(&key, |(key, _)| *key)
-                    .ok()
-                    .map(|index| &cache.entries[index].1)
-                    .filter(|program| SvmArc::ptr_eq(&program.entry, &entry))
-            });
+            let inherited = parent
+                .state
+                .program_cache
+                .as_ref()
+                .and_then(|cache| {
+                    cache
+                        .entries
+                        .binary_search_by_key(&key, |(key, _)| *key)
+                        .ok()
+                        .map(|index| &cache.entries[index].1)
+                        .filter(|program| SvmArc::ptr_eq(&program.entry, &entry))
+                        .cloned()
+                })
+                .or_else(|| {
+                    active_reuse
+                        .as_ref()
+                        .and_then(|reuse| reuse.acquired(&entry))
+                });
             let retained = if let Some(inherited) = inherited {
                 inherited.clone()
             } else {
@@ -6698,9 +6771,18 @@ impl ReplayDriver {
                 };
                 Arc::new(RetainedCompiledProgram {
                     entry: entry.clone(),
+                    receipt: active_reuse
+                        .as_ref()
+                        .and_then(|reuse| reuse.receipt(&entry)),
                     _charge: charge,
                 })
             };
+            if active_reuse.is_some() {
+                self.compiled_discovery
+                    .as_ref()
+                    .expect("active discovery")
+                    .register(&retained, &self.store.retention_budget());
+            }
             entries.push((key, retained));
         }
         if entries.is_empty() {
@@ -8658,6 +8740,16 @@ mod tests {
         }
     }
 
+    pub(super) fn bare_stake_cache_test_driver() -> (
+        ReplayDriver,
+        Arc<ReplayStakesCache>,
+        crate::overlay::OverlayFlushWorker,
+        std::path::PathBuf,
+    ) {
+        let (TestDriver(driver), stakes, worker, dir) = stake_cache_test_driver();
+        (driver, stakes, worker, dir)
+    }
+
     fn stake_cache_test_driver() -> (
         TestDriver,
         Arc<ReplayStakesCache>,
@@ -9274,9 +9366,19 @@ mod tests {
             Arc::ptr_eq(&original, &compiled(&reused, program)),
             "same payload AND budget reservation"
         );
+        driver
+            .disable_compiled_discovery
+            .store(true, Ordering::Relaxed);
         let control = execute(&cold(&warm), child_metadata, vec![invoke()]);
+        driver
+            .disable_compiled_discovery
+            .store(false, Ordering::Relaxed);
         assert!(control.outcome.1 > 0);
         assert_eq!(reused.hash, control.outcome.0);
+        assert!(!SvmArc::ptr_eq(
+            &original.entry,
+            &compiled(control.bank.as_ref().unwrap(), program).entry
+        ));
         drop(control);
         let idle = execute(&reused, metadata(&reused, 5), vec![]);
         assert!(Arc::ptr_eq(
@@ -9296,12 +9398,22 @@ mod tests {
         assert!(expired.state.program_cache.is_none());
         let late_metadata = metadata(&expired, 14);
         let late = execute(&expired, late_metadata, vec![invoke()]);
+        driver
+            .disable_compiled_discovery
+            .store(true, Ordering::Relaxed);
         let late_cold = execute(&cold(&expired), late_metadata, vec![invoke()]);
+        driver
+            .disable_compiled_discovery
+            .store(false, Ordering::Relaxed);
         assert!(late.outcome.1 > 0);
         assert_eq!(late.outcome.0, late_cold.outcome.0);
+        assert!(Arc::ptr_eq(
+            &original,
+            &compiled(late.bank.as_ref().unwrap(), program)
+        ));
         assert!(!SvmArc::ptr_eq(
             &original.entry,
-            &compiled(late.bank.as_ref().unwrap(), program).entry
+            &compiled(late_cold.bank.as_ref().unwrap(), program).entry
         ));
         drop(late_cold);
         drop(late);
@@ -9332,11 +9444,17 @@ mod tests {
             )
             .bank
             .unwrap();
+            driver
+                .disable_compiled_discovery
+                .store(true, Ordering::Relaxed);
             let fresh = execute(
                 &cold(&warm),
                 changed_metadata,
                 vec![vec![instruction], invoke()],
             );
+            driver
+                .disable_compiled_discovery
+                .store(false, Ordering::Relaxed);
             assert_eq!(changed.hash, fresh.outcome.0);
             assert_eq!(
                 changed
@@ -9385,7 +9503,13 @@ mod tests {
                 vec![invoke()]
             };
             let next = execute(changed, next_metadata, instructions.clone());
+            driver
+                .disable_compiled_discovery
+                .store(true, Ordering::Relaxed);
             let fresh_next = execute(&cold(changed), next_metadata, instructions);
+            driver
+                .disable_compiled_discovery
+                .store(false, Ordering::Relaxed);
             assert_eq!(next.outcome.0, fresh_next.outcome.0);
             let next = next.bank.unwrap();
             assert_eq!(
