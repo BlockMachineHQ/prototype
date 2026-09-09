@@ -22,7 +22,7 @@ mod encode;
 mod error;
 mod store;
 
-pub use base::IndexEntry;
+pub use base::{BaseRecord, IndexEntry};
 pub use error::{Result, StoreError};
 pub use store::{
     AccountLocation, AccountView, AccountWrite, AccountsStore, Checkpoint, DeltaAccountIndexEntry,

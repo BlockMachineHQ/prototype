@@ -126,6 +126,11 @@ solana-compute-budget-instruction = { version = "=4.2.1", features = ["agave-uns
 # than relying on feature unification (lib/replay consumes
 # cost_tracker::CostTrackerLimits).
 solana-cost-model = { version = "=4.2.1", features = ["agave-unstable-api"] }
+# Pinned account_locks::validate_account_locks for entry admission
+# (TooManyAccountLocks / AccountLoadedTwice). Same unstable-api gate as
+# solana-cost-model; the crate is already resolved transitively via
+# solana-runtime at 4.2.1.
+solana-accounts-db = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-fee = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-builtins = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-system-program = "=4.2.1"

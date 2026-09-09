@@ -331,6 +331,104 @@ fn parse_hash(hash_str: &str) -> Option<Hash> {
     Some(Hash::from(bytes))
 }
 
+/// Loopback HTTP file server for streaming-bootstrap fixtures (extends
+/// `redirect_server` with real bodies): HEAD/GET on `snapshot.tar.bz2` /
+/// `incremental-snapshot.tar.bz2` answers a 302 to the matching served name;
+/// HEAD/GET on a served name answers 200, and GET additionally sleeps
+/// `body_delay` before writing the body — `fetch::rank_peers` drops probes
+/// that finish within 50 ms and zstd fixture bodies are tiny, so an
+/// artificial time-to-first-byte keeps probes rankable (a larger delay also
+/// deterministically ranks below a smaller one). Returns the bound address,
+/// a per-filename GET-body counter, and a stop flag. `Connection: close`
+/// keeps the accept loop stateless.
+#[cfg(test)]
+pub(super) type BodyHits =
+    std::sync::Arc<std::collections::HashMap<String, std::sync::Arc<AtomicUsize>>>;
+
+#[cfg(test)]
+pub(super) fn serving_server(
+    files: Vec<(String, Vec<u8>)>,
+    body_delay: Duration,
+) -> (
+    SocketAddr,
+    BodyHits,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let hits: std::sync::Arc<std::collections::HashMap<_, _>> = std::sync::Arc::new(
+        files
+            .iter()
+            .map(|(name, _)| (name.clone(), std::sync::Arc::new(AtomicUsize::new(0))))
+            .collect(),
+    );
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let thread_hits = hits.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while !stop_flag.load(Ordering::Relaxed) {
+            let Ok((mut conn, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+            let n = conn.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let mut parts = head.split(' ');
+            let method = parts.next().unwrap_or_default().to_string();
+            let path = parts.next().unwrap_or_default().to_string();
+
+            let redirect_target = |probe: &str| {
+                files
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .find(|name| name.starts_with(probe))
+            };
+
+            let response: Vec<u8> = if let Some(name) = path
+                .trim_start_matches('/')
+                .strip_suffix(".tar.bz2")
+                .and_then(redirect_target)
+            {
+                let location = format!("/{name}");
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes()
+            } else if let Some((name, body)) =
+                files.iter().find(|(name, _)| path == format!("/{name}"))
+            {
+                thread_hits[name].fetch_add((method != "HEAD") as usize, Ordering::Relaxed);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = conn.write_all(header.as_bytes());
+                let _ = conn.flush();
+                if method != "HEAD" {
+                    // Delay the BODY, not the headers: fetch's throughput
+                    // probe starts its clock when the response head arrives,
+                    // so only body latency counts toward the 50 ms floor.
+                    std::thread::sleep(body_delay);
+                    let _ = conn.write_all(body);
+                }
+                continue;
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+                    .into_bytes()
+            };
+            let _ = conn.write_all(&response);
+            let _ = conn.flush();
+        }
+    });
+    (addr, hits, stop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

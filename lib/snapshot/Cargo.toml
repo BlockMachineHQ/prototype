@@ -11,6 +11,7 @@ bm-store = { workspace = true }
 
 solana-clock = { workspace = true }
 solana-account = { workspace = true }
+solana-accounts-db = { workspace = true, features = ["agave-unstable-api"] }
 solana-hash = { workspace = true }
 solana-instruction = { workspace = true }
 solana-lattice-hash = { workspace = true }

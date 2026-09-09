@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-09, Core-BPF/archive imports gate-green locally (724 tests, 379 replay). Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-09, account-lock and snapshot-verification correctness slice gate-green locally (742 tests, 385 replay). Historical host observations below are not current host clearance.
 
 ### Runtime imports branch note (2026-09-09)
 
@@ -46,13 +46,25 @@ larger files and overlapping full/incremental storage slots are refused; bm has
 not implemented native whole-slot replacement or file-streaming ingestion. The
 entry limit is not a global memory bound or tar-extension bound.
 
-Remaining Tower/transition extraction, snapshot identity/account-image verification,
-gossip and epoch/sysvar correctness, bootstrap cancellation/retry policy,
+Remaining Tower/transition extraction, gossip and epoch/sysvar correctness, bootstrap cancellation/retry policy,
 cache/scheduler work and runtime acceptance remain pending. Evidence:
 [first slice](docs/reports/2026-09-09-runtime-imports-first-slice.md),
 [reward/stake slice](docs/reports/2026-09-09-runtime-imports-rewards-stakes.md),
 [shared consensus](docs/reports/2026-09-09-runtime-imports-consensus.md),
-[Core-BPF/archive](docs/reports/2026-09-09-runtime-imports-core-bpf-snapshot.md).
+[Core-BPF/archive](docs/reports/2026-09-09-runtime-imports-core-bpf-snapshot.md),
+[account-lock/snapshot verification](docs/reports/2026-09-09-account-locks-snapshot-verification.md).
+
+**Correctness closures (local):** transaction admission now enforces the pinned
+account-lock limit/uniqueness (block-rejecting, pinned first-error order) after
+ALT resolution; snapshot bootstrap folds the pinned lattice hash over the final
+merged winner image, compares capitalization, and binds the selected
+(slot, hash) identity to extracted content on all three inputs (network full,
+incremental, local), bailing fail-closed before any store stamp. A tampered
+account byte, wrong capitalization, or wrong content under a content-addressed
+name now aborts bootstrap instead of surfacing later as replay mismatches.
+Independent runtime reproduction (STRAND, restart incidents), gossip admission,
+epoch/sysvar fixes and performance gates remain open; no Agave change was
+needed this slice (both APIs were already public at the pin).
 
 **A1 remains protected.** The latest original worktree
 `prototype-v0.1-fanout/STATUS.md` records A1 resumed on `7525bef` at

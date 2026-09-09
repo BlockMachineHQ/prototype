@@ -2874,6 +2874,10 @@ pub(crate) fn replay_slot(
 
     for txs in &entry_txs {
         let locks_start = Instant::now();
+        // Pinned entry admission, per index: duplicate message hash
+        // (AlreadyProcessed) then validate_account_locks
+        // (TooManyAccountLocks/AccountLoadedTwice,
+        // accounts-db/src/accounts.rs:467) — before any execution.
         driver.check_entry_batch(txs)?;
         entry_locks.push(EntryLocks::from_entry(txs, relax_intrabatch_locks)?);
         profile.entry_locks_ns = profile
@@ -8003,6 +8007,71 @@ mod tests {
         assert!(driver.store.get(&nonce.pubkey()).unwrap().is_none());
         drop(a);
         drop(b);
+        drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_key_entry_rejects_before_execution_with_zero_side_effects() {
+        use solana_account::WritableAccount;
+        use solana_message::MessageHeader;
+        use solana_message::compiled_instruction::CompiledInstruction;
+
+        // Pinned block verification: a duplicate account key is an outer
+        // batch-lock error (AccountLoadedTwice via validate_account_locks), so
+        // the entry dies before execution — no fees, no writes, no status
+        // cache, checkpoint byte-identical to the anchor's.
+        let payer = Keypair::new();
+        let system = solana_sdk_ids::system_program::id();
+        let mut program = AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
+        program.set_executable(true);
+        let accounts = vec![
+            (
+                payer.pubkey(),
+                AccountSharedData::new(50_000_000, 0, &system),
+            ),
+            (system, program),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let parent_blockhash = driver.last_blockhash().unwrap();
+        // A legacy transfer whose compiled message names the payer twice
+        // (writable signer at 0, writable duplicate at 2). Properly signed —
+        // the rejection must come from the lock stage, not verification.
+        let transfer =
+            solana_system_interface::instruction::transfer(&payer.pubkey(), &payer.pubkey(), 1);
+        let message = Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![payer.pubkey(), system, payer.pubkey()],
+            recent_blockhash: parent_blockhash,
+            instructions: vec![CompiledInstruction {
+                program_id_index: 1,
+                accounts: vec![0, 2],
+                data: transfer.data,
+            }],
+        };
+        let tx = Transaction::new(&[&payer], message, parent_blockhash);
+        let payload = retained_entries(parent_blockhash, Some(tx));
+        let result = driver.with_retained_parent(
+            &anchor,
+            retained_metadata(3, 2, anchor.metadata.block_id),
+            || replay_slot(3, 2, payload, &driver, &pool, &pool, 1, 0),
+        );
+        assert!(matches!(
+            result,
+            Err(ReplayFeedError::Transaction(
+                solana_transaction_error::TransactionError::AccountLoadedTwice
+            ))
+        ));
+        assert_retained_checkpoint_unchanged(&driver, &before);
         drop(anchor);
         drop(driver);
         worker.join().unwrap();

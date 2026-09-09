@@ -52,7 +52,9 @@ impl EntryLocks {
     /// the touched accounts. The unioned set is still exactly what the
     /// cross-entry group guard needs to keep parallel groups write-disjoint.
     ///
-    /// Transaction account keys are unique within a single message, so a
+    /// Transaction account-key uniqueness is enforced upstream, before this
+    /// runs: `check_entry_batch` applies the pinned
+    /// `account_locks::validate_account_locks` (`AccountLoadedTwice`), so a
     /// conflict can only arise *across* the entry's transactions.
     pub fn from_entry<T: SVMMessage>(
         txs: &[T],

@@ -75,6 +75,19 @@ pub struct LiveStakesSeed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountsLtHashSeed(pub [u16; LT_HASH_ELEMENTS]);
 
+impl ManifestSeed {
+    /// The snapshot-archive identity hash of this bank: the checksum of its
+    /// accounts lt-hash. Pinned verbatim from agave `Bank::get_snapshot_hash`
+    /// (`SnapshotHash::new(self.accounts_lt_hash.lock().unwrap().0.checksum())`,
+    /// runtime/src/bank.rs) — the base58 hash in a
+    /// `snapshot-<slot>-<hash>.tar.zst` / `incremental-snapshot-...` filename
+    /// decodes to exactly this value, so bootstrap binds a streamed archive's
+    /// bytes to its name by comparing against it.
+    pub fn snapshot_hash(&self) -> Hash {
+        Hash::new_from_array(LtHash(self.accounts_lt_hash.0).checksum().0)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BlockhashQueueSeed {
     pub last_hash_index: u64,
@@ -716,8 +729,21 @@ struct SnapshotNodeVoteAccounts {
 }
 
 /// Small independent positional fixture, following pinned serde_snapshot.rs.
+/// `test_manifest_bytes` embeds a zero accounts lt-hash and capitalization 1;
+/// use [`manifest_bytes_with_image`] when a fixture must honestly describe a
+/// real account image (bootstrap verification recomputes both from winners).
 #[cfg(test)]
 pub(crate) fn test_manifest_bytes(slot: Slot, block_id: Option<Hash>) -> Vec<u8> {
+    manifest_bytes_with_image(slot, block_id, &[0u16; LT_HASH_ELEMENTS], 1)
+}
+
+#[cfg(test)]
+pub(crate) fn manifest_bytes_with_image(
+    slot: Slot,
+    block_id: Option<Hash>,
+    accounts_lt_hash: &[u16; LT_HASH_ELEMENTS],
+    capitalization: u64,
+) -> Vec<u8> {
     let mut bytes = Vec::new();
     macro_rules! fields {
         ($value:expr) => {
@@ -745,7 +771,7 @@ pub(crate) fn test_manifest_bytes(slot: Slot, block_id: Option<Hash>) -> Vec<u8>
         0u64,
         0u64,
         0u64,
-        1u64,
+        capitalization,
         64u64,
         Some(1u64),
         64u64,
@@ -779,7 +805,9 @@ pub(crate) fn test_manifest_bytes(slot: Slot, block_id: Option<Hash>) -> Vec<u8>
     // ExtraFields: fee, two absent obsolete options, epoch stakes, lt-hash, ID.
     fields!((5000u64, None::<u64>, None::<Hash>, 0u64));
     bytes.push(1);
-    bytes.extend(vec![0u8; LT_HASH_ELEMENTS * 2]);
+    for element in accounts_lt_hash {
+        bytes.extend_from_slice(&element.to_le_bytes());
+    }
     fields!(block_id);
     bytes
 }
@@ -787,6 +815,22 @@ pub(crate) fn test_manifest_bytes(slot: Slot, block_id: Option<Hash>) -> Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_hash_is_the_lt_hash_checksum() {
+        let mut lt = [0u16; LT_HASH_ELEMENTS];
+        for (i, value) in lt.iter_mut().enumerate() {
+            *value = (i as u16).wrapping_mul(31).wrapping_add(7);
+        }
+        let bytes = manifest_bytes_with_image(10, Some(Hash::new_from_array([9; 32])), &lt, 1);
+        let seed = parse_manifest_bytes(10, &bytes).unwrap();
+        // Pinned Bank::get_snapshot_hash: SnapshotHash::new(lt.checksum()).
+        assert_eq!(
+            seed.snapshot_hash(),
+            Hash::new_from_array(LtHash(lt).checksum().0)
+        );
+        assert_ne!(seed.snapshot_hash(), seed.bank_hash);
+    }
 
     #[test]
     fn trailing_extra_fields_capture_real_block_id_and_refuse_legacy() {

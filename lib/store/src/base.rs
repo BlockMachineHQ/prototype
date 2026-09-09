@@ -262,6 +262,18 @@ impl ShardIndex {
     }
 }
 
+/// Borrowed view of one base-index winner record, decoded zero-copy off the
+/// mmap'd landed append-vec (the parse-side twin of `scan_owned`'s
+/// `AccountView`, without copying `data`).
+pub struct BaseRecord<'a> {
+    pub pubkey: Pubkey,
+    pub lamports: u64,
+    pub rent_epoch: u64,
+    pub owner: Pubkey,
+    pub executable: bool,
+    pub data: &'a [u8],
+}
+
 pub(crate) struct Base {
     append_vecs: Vec<BaseAppendVec>,
     shards: Vec<ShardIndex>,
@@ -468,6 +480,70 @@ impl Base {
             }
         }
         Ok(())
+    }
+
+    /// Fold an accumulator over EVERY base-index winner (one record per
+    /// pubkey — the bootstrap merge already dedup'd max-slot across
+    /// append-vecs and dropped zero-lamport winners). Shards fold in parallel
+    /// from a clone of `init`; the per-shard partials are combined into the
+    /// final result with `combine`. Pattern of [`Base::scan_owned`]: a full
+    /// immutable-base walk used once per bootstrap (account-image
+    /// verification), never on the hot path.
+    pub(crate) fn fold_winners<T>(
+        &self,
+        init: T,
+        step: impl Fn(&mut T, BaseRecord<'_>) + Sync,
+        combine: impl Fn(&mut T, T) + Sync,
+    ) -> Result<T>
+    where
+        T: Send + Sync + Clone,
+    {
+        let partials: Vec<T> = self
+            .shards
+            .par_iter()
+            .map(|shard| {
+                let mut acc = init.clone();
+                if let Some(mmap) = &shard.mmap {
+                    for entry in bytemuck::cast_slice::<u8, IndexEntry>(&mmap[..]) {
+                        let append_vec =
+                            self.append_vecs
+                                .get(entry.av_index as usize)
+                                .ok_or_else(|| {
+                                    StoreError::Corrupt(format!(
+                                        "base entry av_index {} out of range",
+                                        entry.av_index
+                                    ))
+                                })?;
+                        let rec = appendvec::parse_at(&append_vec.mmap, entry.offset as usize)
+                            .map_err(|reason| StoreError::Malformed {
+                                context: "base appendvec",
+                                reason: reason.into(),
+                            })?;
+                        debug_assert_eq!(
+                            &rec.pubkey, &entry.pubkey,
+                            "base index points at the wrong record"
+                        );
+                        step(
+                            &mut acc,
+                            BaseRecord {
+                                pubkey: Pubkey::new_from_array(rec.pubkey),
+                                lamports: rec.lamports,
+                                rent_epoch: rec.rent_epoch,
+                                owner: Pubkey::new_from_array(rec.owner),
+                                executable: rec.executable,
+                                data: rec.data,
+                            },
+                        );
+                    }
+                }
+                Ok(acc)
+            })
+            .collect::<Result<Vec<T>>>()?;
+        let mut acc = init;
+        for partial in partials {
+            combine(&mut acc, partial);
+        }
+        Ok(acc)
     }
 
     pub(crate) fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {

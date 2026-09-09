@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use solana_clock::Slot;
 use solana_pubkey::Pubkey;
 
-use crate::base::{self, Base, IndexEntry};
+use crate::base::{self, Base, BaseRecord, IndexEntry};
 use crate::delta::{Delta, DeltaSnapshot, DeltaSnapshotRef, DeltaStats, Lookup};
 use crate::encode;
 use crate::error::{Result, StoreError};
@@ -622,6 +622,32 @@ impl AccountsStore {
             base.scan_owned(&seen, &owners_set, &mut out)?;
         }
         Ok(out)
+    }
+
+    /// Fold `init` over every immutable base-index winner WITHOUT consulting
+    /// the delta: this is the exact merged snapshot account image the
+    /// bootstrap pipeline landed (one record per pubkey; zero-lamport winners
+    /// were dropped at build). Shards fold on rayon from `init.clone()` and
+    /// the partials are merged with `combine` — for order-independent
+    /// accumulators (e.g. LtHash, sums) the result cannot depend on shard
+    /// order. `init` MUST be a `combine`-identity: every shard partial is
+    /// seeded from it, so a non-identity value would be counted once per
+    /// shard plus once more. A store with no base yields `init` unchanged.
+    /// Used once per bootstrap by snapshot account-image verification; not a
+    /// hot path.
+    pub fn fold_base_winners<T>(
+        &self,
+        init: T,
+        step: impl Fn(&mut T, BaseRecord<'_>) + Sync,
+        combine: impl Fn(&mut T, T) + Sync,
+    ) -> Result<T>
+    where
+        T: Send + Sync + Clone,
+    {
+        match &self.base {
+            Some(base) => base.fold_winners(init, step, combine),
+            None => Ok(init),
+        }
     }
 
     /// Apply one canonical slot. Any write failure leaves the process dirty and
@@ -1454,6 +1480,88 @@ mod tests {
         let store = AccountsStore::open(dir.path()).unwrap();
         assert!(store.get(&pk0).unwrap().is_none());
         assert_eq!(store.len(), 1499);
+    }
+
+    /// Mini hand-built base (two landed append-vecs, records across shards):
+    /// the fold must visit every index winner exactly once, zero-copy, with
+    /// the full record view. The index is pre-dedup'd by the bootstrap merge,
+    /// so a pubkey that also exists in a second append-vec is visited only at
+    /// its indexed (winning) location. An empty store must yield `init`
+    /// unchanged.
+    #[test]
+    fn fold_base_winners_visits_every_indexed_winner_once() {
+        let dir = tempdir().unwrap();
+        let owner = [3u8; 32];
+        let pk = |byte: u8| {
+            let mut key = [0u8; 32];
+            key[0] = byte; // distinct shards
+            key[31] = byte;
+            key
+        };
+        // Older append-vec "10.0": holds pk(1)'s stale version too — the
+        // index must only point at the newer "11.0" record.
+        let mut older = Vec::new();
+        push_av_record(&mut older, &pk(1), 111, 1, &owner, false, b"stale");
+        let mut newer = Vec::new();
+        let winner_offset = push_av_record(&mut newer, &pk(1), 222, 2, &owner, true, b"winner");
+        let other_offset = push_av_record(&mut newer, &pk(2), 33, 3, &owner, false, b"other");
+        let accounts = accounts_dir(dir.path()).unwrap();
+        fs::write(accounts.join("10.0"), &older).unwrap();
+        fs::write(accounts.join("11.0"), &newer).unwrap();
+
+        let entries = [
+            IndexEntry {
+                pubkey: pk(1),
+                av_index: 1,
+                _pad: 0,
+                offset: winner_offset,
+            },
+            IndexEntry {
+                pubkey: pk(2),
+                av_index: 1,
+                _pad: 0,
+                offset: other_offset,
+            },
+        ];
+        let shard = pk(2)[0];
+        write_base_shard_index(dir.path(), shard, &entries[1..]).unwrap();
+        write_base_shard_index(dir.path(), pk(1)[0], &entries[..1]).unwrap();
+        write_base_registry(dir.path(), &["10.0".to_string(), "11.0".to_string()]).unwrap();
+        write_bootstrap_meta(dir.path(), 11).unwrap();
+
+        let store = AccountsStore::open(dir.path()).unwrap();
+        let mut seen = store
+            .fold_base_winners(
+                Vec::new(),
+                |acc: &mut Vec<(Pubkey, u64, bool, Vec<u8>)>, rec| {
+                    acc.push((rec.pubkey, rec.lamports, rec.executable, rec.data.to_vec()));
+                },
+                |acc, mut partial| acc.append(&mut partial),
+            )
+            .unwrap();
+        assert_eq!(seen.len(), 2);
+        seen.sort_by_key(|(key, _, _, _)| *key);
+        assert_eq!(
+            seen,
+            vec![
+                (Pubkey::new_from_array(pk(1)), 222, true, b"winner".to_vec()),
+                (Pubkey::new_from_array(pk(2)), 33, false, b"other".to_vec()),
+            ]
+        );
+
+        // No base at all: the accumulator passes through untouched.
+        let empty = tempdir().unwrap();
+        let empty_store = AccountsStore::open(empty.path()).unwrap();
+        assert_eq!(
+            empty_store
+                .fold_base_winners(
+                    7u32,
+                    |_, _| unreachable!("no base winners"),
+                    |acc, partial| *acc += partial
+                )
+                .unwrap(),
+            7
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use agave_reserved_account_keys::ReservedAccountKeys;
 use bm_shred::{CompletedSlotVersion, EpochStakeCatalog, EpochStakeContext};
 use rayon::prelude::*;
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
+use solana_accounts_db::account_locks::validate_account_locks;
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, Epoch, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
 use solana_compute_budget::compute_budget::ComputeBudget;
@@ -64,6 +65,7 @@ use solana_svm_feature_set::SVMFeatureSet;
 use solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage};
 use solana_svm_type_overrides::sync::{Arc as SvmArc, RwLock as SvmRwLock};
 use solana_syscalls::create_program_runtime_environment;
+use solana_transaction::sanitized::MAX_TX_ACCOUNT_LOCKS;
 use solana_transaction_context::transaction::TransactionContext;
 use solana_transaction_error::TransactionError;
 use solana_vote::vote_account::VoteAccount;
@@ -5025,9 +5027,33 @@ impl ReplayDriver {
             .is_active(&relax_intrabatch_account_locks::id())
     }
 
-    /// Pinned Bank::try_lock_accounts_with_results (bank.rs:3673-3686), for
-    /// replay's already-sanitized, all-Ok lock inputs. Duplicate full message
-    /// hashes invalidate the batch even when SIMD-83 permits account conflicts.
+    /// Pinned `Bank::get_transaction_account_lock_limit`
+    /// (runtime/src/bank.rs:3621-3629): `increase_tx_account_lock_limit`
+    /// lifts the per-transaction account-lock limit to `MAX_TX_ACCOUNT_LOCKS`
+    /// (128); otherwise 64. bm has no RuntimeConfig
+    /// `transaction_account_lock_limit` override, so only the feature branch
+    /// applies.
+    pub(crate) fn tx_account_lock_limit(&self) -> usize {
+        if self
+            .epoch_ctx()
+            .feature_set
+            .snapshot()
+            .increase_tx_account_lock_limit
+        {
+            MAX_TX_ACCOUNT_LOCKS
+        } else {
+            64
+        }
+    }
+
+    /// Pinned `Bank::try_lock_accounts_with_results` (bank.rs:3666-3692)
+    /// feeding `Accounts::lock_accounts` (accounts-db/src/accounts.rs:463-470)
+    /// with replay's already-sanitized, all-Ok lock inputs: per index, a
+    /// duplicate full message hash is `AlreadyProcessed` first, then
+    /// `account_locks::validate_account_locks` enforces the lock limit and
+    /// key uniqueness (`TooManyAccountLocks` / `AccountLoadedTwice`) — the
+    /// pinned first-error-per-index ordering. Duplicate hashes invalidate the
+    /// batch even when SIMD-83 permits account conflicts.
     ///
     /// Call for EVERY entry before dispatching any entry to execution. Return
     /// this as a bank admission error, not a per-transaction check result: Agave
@@ -5036,13 +5062,15 @@ impl ReplayDriver {
     /// boundaries and does not read or mutate the transaction status cache.
     pub(crate) fn check_entry_batch(
         &self,
-        txs: &[impl TransactionMeta],
+        txs: &[impl TransactionMeta + SVMMessage],
     ) -> Result<(), TransactionError> {
+        let tx_account_lock_limit = self.tx_account_lock_limit();
         let mut message_hashes = HashSet::with_capacity(txs.len());
         for tx in txs {
             if !message_hashes.insert(tx.message_hash()) {
                 return Err(TransactionError::AlreadyProcessed);
             }
+            validate_account_locks(tx.account_keys(), tx_account_lock_limit)?;
         }
         Ok(())
     }
@@ -10660,11 +10688,11 @@ mod tests {
     #[test]
     fn entry_batch_duplicate_key_is_full_message_hash_not_signature_or_status_slice() {
         use solana_keypair::Keypair;
+        use solana_message::SimpleAddressLoader;
+        use solana_message::v0::LoadedAddresses;
         use solana_signer::Signer;
         use solana_transaction::{
-            Transaction,
-            sanitized::MessageHash,
-            versioned::{VersionedTransaction, sanitized::SanitizedVersionedTransaction},
+            Transaction, sanitized::MessageHash, versioned::VersionedTransaction,
         };
         let (driver, cache, worker, dir) = stake_cache_test_driver();
         let payer = Keypair::new();
@@ -10679,13 +10707,13 @@ mod tests {
             driver.last_blockhash().unwrap(),
         );
         let stage = |transaction, message_hash| {
-            solana_runtime_transaction::runtime_transaction::RuntimeTransaction::<
-                SanitizedVersionedTransaction,
-            >::try_from(
-                SanitizedVersionedTransaction::try_from(VersionedTransaction::from(transaction))
-                    .unwrap(),
+            ReplayTransaction::try_create(
+                VersionedTransaction::from(transaction),
                 message_hash,
                 None,
+                SimpleAddressLoader::Enabled(LoadedAddresses::default()),
+                &HashSet::new(),
+                false,
             )
             .unwrap()
         };
@@ -10721,6 +10749,258 @@ mod tests {
             "no cross-entry reservation"
         );
         assert!(driver.check_entry_batch(&[first, second]).is_ok());
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Wide legacy fixture: `num_keys` static account keys (the payer signs,
+    // the rest are read-only), no instructions. Sanitize-legal at any width —
+    // the width itself is only judged at the lock stage, which is exactly
+    // what check_entry_batch now owns.
+    fn wide_legacy_transaction(
+        payer: &solana_keypair::Keypair,
+        num_keys: usize,
+        recent_blockhash: Hash,
+    ) -> solana_transaction::Transaction {
+        use solana_message::{Message, MessageHeader};
+        use solana_signer::Signer;
+        let mut account_keys = Vec::with_capacity(num_keys);
+        account_keys.push(payer.pubkey());
+        account_keys.extend((1..num_keys).map(|_| Pubkey::new_unique()));
+        let message = Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: num_keys as u8 - 1,
+            },
+            account_keys,
+            recent_blockhash,
+            instructions: vec![],
+        };
+        solana_transaction::Transaction::new(&[payer], message, recent_blockhash)
+    }
+
+    #[test]
+    fn entry_batch_lock_limit_boundary_is_default_64() {
+        use solana_keypair::Keypair;
+        use solana_message::SimpleAddressLoader;
+        use solana_message::v0::LoadedAddresses;
+        use solana_transaction::{sanitized::MessageHash, versioned::VersionedTransaction};
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        assert_eq!(driver.tx_account_lock_limit(), 64);
+        let payer = Keypair::new();
+        let blockhash = driver.last_blockhash().unwrap();
+        let stage = |num_keys| {
+            ReplayTransaction::try_create(
+                VersionedTransaction::from(wide_legacy_transaction(&payer, num_keys, blockhash)),
+                MessageHash::Compute,
+                None,
+                SimpleAddressLoader::Enabled(LoadedAddresses::default()),
+                &HashSet::new(),
+                false,
+            )
+            .unwrap()
+        };
+        assert!(driver.check_entry_batch(&[stage(64)]).is_ok());
+        assert_eq!(
+            driver.check_entry_batch(&[stage(65)]),
+            Err(TransactionError::TooManyAccountLocks)
+        );
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn entry_batch_duplicate_static_key_is_account_loaded_twice() {
+        use solana_keypair::Keypair;
+        use solana_message::SimpleAddressLoader;
+        use solana_message::v0::LoadedAddresses;
+        use solana_message::{Message, MessageHeader};
+        use solana_signer::Signer;
+        use solana_transaction::{
+            Transaction, sanitized::MessageHash, versioned::VersionedTransaction,
+        };
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let payer = Keypair::new();
+        // The payer is named twice (indices 0 and 2): sanitize-legal, but the
+        // pinned validate_account_locks must reject AccountLoadedTwice well
+        // under the 64-key limit.
+        let account_keys = vec![payer.pubkey(), Pubkey::new_unique(), payer.pubkey()];
+        let message = Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 2,
+            },
+            account_keys,
+            recent_blockhash: driver.last_blockhash().unwrap(),
+            instructions: vec![],
+        };
+        let transaction = Transaction::new(&[&payer], message, driver.last_blockhash().unwrap());
+        let tx = ReplayTransaction::try_create(
+            VersionedTransaction::from(transaction),
+            MessageHash::Compute,
+            None,
+            SimpleAddressLoader::Enabled(LoadedAddresses::default()),
+            &HashSet::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            driver.check_entry_batch(&[tx]),
+            Err(TransactionError::AccountLoadedTwice)
+        );
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn entry_batch_lock_error_precedes_later_duplicate_message_hash() {
+        use solana_keypair::Keypair;
+        use solana_message::SimpleAddressLoader;
+        use solana_message::v0::LoadedAddresses;
+        use solana_transaction::{sanitized::MessageHash, versioned::VersionedTransaction};
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let payer = Keypair::new();
+        let blockhash = driver.last_blockhash().unwrap();
+        let stage = |transaction: solana_transaction::Transaction| {
+            ReplayTransaction::try_create(
+                VersionedTransaction::from(transaction),
+                MessageHash::Compute,
+                None,
+                SimpleAddressLoader::Enabled(LoadedAddresses::default()),
+                &HashSet::new(),
+                false,
+            )
+            .unwrap()
+        };
+        // 65-key A and a re-signed copy of A (same message hash). The pinned
+        // per-index pass hits index 0's TooManyAccountLocks before index 1's
+        // duplicate hash; a hash-first pre-pass would return AlreadyProcessed.
+        let original = wide_legacy_transaction(&payer, 65, blockhash);
+        let mut resigned = original.clone();
+        resigned.signatures[0] = solana_signature::Signature::from([9; 64]);
+        let first = stage(original);
+        let second = stage(resigned);
+        assert_eq!(first.message_hash(), second.message_hash());
+        assert_eq!(
+            driver.check_entry_batch(&[first, second]),
+            Err(TransactionError::TooManyAccountLocks)
+        );
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tx_account_lock_limit_follows_increase_tx_account_lock_limit_feature() {
+        use solana_keypair::Keypair;
+        use solana_message::SimpleAddressLoader;
+        use solana_message::v0::LoadedAddresses;
+        use solana_transaction::{sanitized::MessageHash, versioned::VersionedTransaction};
+        // Store-seeded feature account (the real activation path consumed at
+        // driver construction): the limit lifts to MAX_TX_ACCOUNT_LOCKS, so 65
+        // keys pass and 129 fail at the raised boundary.
+        let (driver, cache, worker, dir) = stake_cache_test_driver_with_inputs(
+            EpochSchedule::default(),
+            0,
+            &[agave_feature_set::increase_tx_account_lock_limit::id()],
+        );
+        assert_eq!(driver.tx_account_lock_limit(), 128);
+        let payer = Keypair::new();
+        let blockhash = driver.last_blockhash().unwrap();
+        let stage = |num_keys| {
+            ReplayTransaction::try_create(
+                VersionedTransaction::from(wide_legacy_transaction(&payer, num_keys, blockhash)),
+                MessageHash::Compute,
+                None,
+                SimpleAddressLoader::Enabled(LoadedAddresses::default()),
+                &HashSet::new(),
+                false,
+            )
+            .unwrap()
+        };
+        assert!(driver.check_entry_batch(&[stage(65)]).is_ok());
+        assert!(driver.check_entry_batch(&[stage(128)]).is_ok());
+        assert_eq!(
+            driver.check_entry_batch(&[stage(129)]),
+            Err(TransactionError::TooManyAccountLocks)
+        );
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Without the feature (also mirroring the epoch-context activation
+        // path used elsewhere): 64, never 128.
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        assert_eq!(driver.tx_account_lock_limit(), 64);
+        {
+            let mut epoch = driver.epoch.write().unwrap();
+            let epoch = Arc::get_mut(&mut epoch).unwrap();
+            Arc::make_mut(&mut epoch.feature_set)
+                .activate(&agave_feature_set::increase_tx_account_lock_limit::id(), 0);
+        }
+        assert_eq!(driver.tx_account_lock_limit(), 128);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn entry_batch_v0_static_dynamic_duplicate_key_is_account_loaded_twice() {
+        use solana_keypair::Keypair;
+        use solana_message::MessageHeader;
+        use solana_message::v0::{self, LoadedAddresses};
+        use solana_message::{SimpleAddressLoader, VersionedMessage};
+        use solana_signer::Signer;
+        use solana_transaction::sanitized::MessageHash;
+        use solana_transaction::versioned::VersionedTransaction;
+        // Post-ALT duplicate: the payer appears as a static key AND as a
+        // loader-resolved dynamic key. Sanitize does not reject static/dynamic
+        // overlap — the pinned validate_account_locks sees the combined
+        // AccountKeys and rejects AccountLoadedTwice.
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
+        let payer = Keypair::new();
+        let message = v0::Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![payer.pubkey(), Pubkey::new_unique()],
+            recent_blockhash: driver.last_blockhash().unwrap(),
+            instructions: vec![],
+            address_table_lookups: vec![],
+        };
+        // Signatures are verified after admission; the lock check runs first,
+        // so a real signature over the static message is enough here.
+        let versioned =
+            VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap();
+        let tx = ReplayTransaction::try_create(
+            versioned,
+            MessageHash::Compute,
+            None,
+            SimpleAddressLoader::Enabled(LoadedAddresses {
+                writable: vec![payer.pubkey()],
+                readonly: vec![],
+            }),
+            &HashSet::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            driver.check_entry_batch(&[tx]),
+            Err(TransactionError::AccountLoadedTwice)
+        );
         drop(driver);
         drop(cache);
         worker.join().unwrap();

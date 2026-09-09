@@ -1,5 +1,29 @@
 # bm — changelog
 
+## 2026-09-09 (account-lock admission and snapshot image verification)
+
+- Adopted the pinned `validate_account_locks` in replay entry admission after
+  ALT resolution: feature-selected 64/128 limit (`increase_tx_account_lock_limit`)
+  and full static+dynamic key uniqueness, in pinned first-error order
+  (duplicate message hash, then lock validation, per index). Failures are
+  block-rejecting with no fees/statuses/writes, matching pinned replay
+  semantics. Valid-transaction behavior is unchanged.
+- Added bootstrap account-image verification: folds the pinned
+  `AccountsDb::lt_hash_account` over every merged base winner (order-independent
+  LtHash, rayon per shard), compares the full 2048-byte lattice result and
+  capitalization against the manifest, and stamps `meta/image_verified` before
+  any publish gate. Tampered winner bytes or wrong capitalization now abort
+  bootstrap with nothing reusable.
+- Bound the selected snapshot identity to extracted content on network full,
+  incremental, and local-archive paths: manifest slot and lattice checksum must
+  equal the content-addressed filename identity, else `IdentityMismatch` bails
+  immediately without burning ranked peers (availability trade-off documented).
+- Full local gate passed 742 tests (385 replay, 54 snapshot, 43 store) with
+  zero failures. Independent review found no blockers; two low-severity
+  documentation fixes were applied. Cargo.lock gained only the two expected
+  `solana-accounts-db` consumer edges; no Agave change was needed this slice.
+  [Commands, coverage, limits](docs/reports/2026-09-09-account-locks-snapshot-verification.md).
+
 ## 2026-09-09 (shared Core-BPF checks and hardened archive admission)
 
 - Published Agave `079520136f` Core-BPF reader/synthesis extraction and
