@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-09 (clean reopen attribution and bounded compiled-cache reuse)
+
+- D1 `debd533` passed709 tests, added915 exact matches after the named clean
+  reopen and clean-stopped. Finalized advanced and preimages stayed15-20MB.
+- Measured program cache54.58% of summed returned SVM-call time, with JIT26.94%
+  and ELF17.92%; implemented exact-parent loaded-entry reuse in fresh private
+  cache maps with shared charged compiled allocations and cold fallback.
+- Source review and full local gate passed; same-slot conflicting ELF versions,
+  upgrades/close, environments, pressure and rollback remain isolated. No
+  dependency or checkpoint identity change. Live speedup is not yet established.
+- [Diagnostic and benchmark selection](docs/reports/2026-09-08-core-replayer-night.md).
+
 ## Core night (D1 live CCC validation; finalized pin and timing follow-up)
 
 - `5d9d4c7` gated on D1, passed fresh self-check/startup and clean-stopped after

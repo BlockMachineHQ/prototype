@@ -10,6 +10,36 @@ behavior is defined by Rust code and tests.
 
 ## Current state
 
+### 2026-09-09 00:40Z: clean diagnostic; compiled-cache bottleneck measured
+
+D1 `debd533` passed709 tests, reopened the selected checkpoint, added915 exact
+matches and clean-stopped at445459033 (3128 computed =3125 matched +3 pending;
+zero mismatch/age-out/fault). Finalized RPC tracked supermajority, banks/views/depth
+held32/65/31, preimages fluctuated15-20MB rather than approaching the prior931MB.
+This is a bounded live validation of finalized-pin release, not tip acceptance.
+
+Returned SVM-call timings attribute54.58% to program cache, including26.94% JIT,
+17.92% ELF loading and5.03% verification (nested scopes, not additive CPU costs).
+Steady memory PSI was about0.3%, no direct reclaim-counter increase; real major
+faults remained289-334/s. Private-cache reconstruction is now the primary measured
+optimization target, rather than a hypothesis or assumed hardware limitation.
+
+The next candidate seeds fresh child-private cache indices from only the exact
+frozen parent's compiled entries. It preserves environment/deployment/ancestry
+checks, never shares mutable sibling indices, bounds optional retained payloads
+and metadata, and falls back to cold loading under pressure. Source review and
+full local gate passed (370 replay tests), including different valid ELF upgrades
+in same-slot siblings, close/delayed visibility, wrong environments and charge
+release. No pin/patch/checkpoint-format change; no live speedup claim yet.
+
+Operator selected ONE 15-30-minute benchmark reopen of the new clean D1 checkpoint
+445459033, state SHA-256
+`33edb6edf4a250371a91346ee16349abc5c7d310206de78c071249a3ebf8b069`, same
+`/home/bm/.blockmachine/core-5d9d4c7-d1/ledger`, on the next gate-green cache
+candidate with new logs/capture, default caps, no fresh snapshot, then supported
+clean stop. Any failure ends the leg; old selections are consumed, not reusable
+authorizations. A1 remains blocked; P1 and sahil are unchanged.
+
 ### Core night: D1 live result and selected diagnostic reopen
 
 `5d9d4c7` passed the local/D1 full gates (707 tests), fresh snapshot self-check,

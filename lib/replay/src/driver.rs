@@ -500,6 +500,7 @@ struct FrozenBranchState {
     blockhash_ages: VecDeque<u64>,
     epoch: Arc<EpochContext>,
     runtime_environment: ProgramRuntimeEnvironment,
+    program_cache: Option<Arc<FrozenProgramCache>>,
     upcoming_environment: (Epoch, Option<ProgramRuntimeEnvironment>),
     rewards: rewards::RewardStatus,
     reward_charge: Option<Arc<RetainedCharge>>,
@@ -515,10 +516,23 @@ struct FrozenBranchState {
     vote_timestamps: HashMap<Pubkey, (Slot, UnixTimestamp)>,
 }
 
+struct RetainedCompiledProgram {
+    entry: SvmArc<ProgramCacheEntry>,
+    _charge: RetainedCharge,
+}
+
+/// Immutable, exact-bank cache seed. Never a shared ProgramCache/fork graph.
+/// Payload charges follow compiled Arc ownership across descendants and rebases.
+struct FrozenProgramCache {
+    bank: StatusBankId,
+    bank_hash: Hash,
+    entries: Vec<(Pubkey, Arc<RetainedCompiledProgram>)>,
+    _charge: RetainedCharge,
+}
+
 /// Exact executed bank with sender-free accounts and a historical raw cache pin.
-/// User programs cold-load from these exact accounts for each execution. Pinned
-/// v3/v4 account metadata carries deployment slots; v1/v2 management is refused
-/// by the pinned loader. Compiled entries/tombstones never cross sibling caches.
+/// Only exact-parent compiled entries seed private caches; pinned account,
+/// deployment, environment and delayed-visibility checks still run in the SVM.
 pub(crate) struct RetainedExecution {
     pub metadata: CompletedSlotVersion,
     bank: Arc<FrozenBank>,
@@ -772,6 +786,7 @@ pub(crate) struct SpeculativeSnapshot {
     actual_cost_exceeded: bool,
     vote_timestamp_ns: u64,
     fatal_capture: Option<FatalTxCapture>,
+    _program_map_charge: Option<RetainedCharge>,
 }
 
 struct BankHashState {
@@ -1035,6 +1050,7 @@ pub struct ReplayDriver {
 /// Active bank workspace plus canonical-only account publication state. Execution
 /// windows are serial; entry handlers can still run concurrently within a bank.
 struct BranchLocalState {
+    program_cache: Mutex<Option<Arc<FrozenProgramCache>>>,
     execution: Mutex<Option<(StatusBankId, Option<Slot>)>>,
     completion: Mutex<Option<CompletedSlotVersion>>,
     parent_hash: Mutex<Option<Hash>>,
@@ -2154,6 +2170,7 @@ impl ReplayDriver {
             epoch_schedule,
             hard_forks,
             branch: BranchLocalState {
+                program_cache: Mutex::new(None),
                 execution: Mutex::new(None),
                 completion: Mutex::new(None),
                 parent_hash: Mutex::new(None),
@@ -6085,6 +6102,7 @@ impl ReplayDriver {
     fn capture_branch_state(&self, slot: Slot) -> FrozenBranchState {
         let bh = lock_recover(&self.branch.bankhash);
         FrozenBranchState {
+            program_cache: self.branch.program_cache.lock().unwrap().clone(),
             slot,
             execution: *self.branch.execution.lock().unwrap(),
             completion: *self.branch.completion.lock().unwrap(),
@@ -6122,6 +6140,7 @@ impl ReplayDriver {
     }
 
     fn install_branch_state(&self, state: FrozenBranchState) {
+        *lock_recover(&self.branch.program_cache) = state.program_cache;
         *lock_recover(&self.branch.execution) = state.execution;
         *lock_recover(&self.branch.completion) = state.completion;
         *lock_recover(&self.branch.parent_hash) = state.parent_hash;
@@ -6189,6 +6208,35 @@ impl ReplayDriver {
             cache.set_fork_graph(SvmArc::downgrade(&graph));
         }
         register_builtins(&processor, &ec.feature_set);
+        let program_map_charge = parent.and_then(|parent| {
+            let retained = parent.state.program_cache.as_ref()?;
+            assert_eq!(
+                (retained.bank, retained.bank_hash),
+                (parent.id, parent.hash)
+            );
+            // One entry per key. Covers private HashMap buckets, minimum Vec
+            // allocation and Arc handles conservatively; source index is opaque.
+            let bytes = std::mem::size_of_val(&*processor.global_program_cache.read().unwrap())
+                as u64
+                + retained.entries.len() as u64 * 512;
+            let charge = match self.reserve_program_cache_bytes(bytes) {
+                Ok(charge) => charge,
+                Err(OverlayError::RetentionExceeded { .. }) => return None,
+                Err(error) => panic!("compiled cache metadata reservation: {error}"),
+            };
+            let mut cache = processor.global_program_cache.write().unwrap();
+            for (key, program) in &retained.entries {
+                // V1 ignores last_modification_slot, just as the pinned public
+                // get_flattened_entries exporter returns zero for this field.
+                assert!(!cache.assign_program(
+                    &processor.program_runtime_environment,
+                    *key,
+                    0,
+                    program.entry.clone()
+                ));
+            }
+            Some(charge)
+        });
         let cache = self
             .ready_stakes_cache()
             .expect("speculative execution requires the live stake cache");
@@ -6198,6 +6246,7 @@ impl ReplayDriver {
         }
         let mut bh = lock_recover(&self.branch.bankhash);
         let snapshot = SpeculativeSnapshot {
+            _program_map_charge: program_map_charge,
             state,
             processor: std::mem::replace(&mut *self.processor.write().unwrap(), processor),
             fee_collector: bh.fee_collector,
@@ -6352,6 +6401,9 @@ impl ReplayDriver {
         );
         let accounts = crate::observer::FrozenAccountView::anchor(slot, self.store.pin_current()?)?;
         let mut state = self.capture_branch_state(slot);
+        state.program_cache = state
+            .program_cache
+            .filter(|cache| cache.bank == id && cache.bank_hash == hash);
         state.reward_charge = state.rewards.retain(&accounts.anchor)?;
         state.context_charge = Some(self.retain_epoch_context(&state, &accounts.anchor)?);
         let stakes = self
@@ -6459,6 +6511,118 @@ impl ReplayDriver {
             .saturating_add((state.oracle_votes.capacity() as u64).saturating_mul(128))
             .saturating_add(stakes.map_or(0, |delta| delta.retained_bytes() as u64))
             .saturating_add((depth as u64).saturating_mul(64))
+    }
+
+    /// Optional reuse only: inability to retain code must not reject a bank that
+    /// otherwise fits. All workers have joined before this snapshot is taken.
+    fn reserve_program_cache_bytes(&self, bytes: u64) -> Result<RetainedCharge, OverlayError> {
+        let budget = self.store.retention_budget();
+        let limit = budget.limit();
+        // Preserve the feed's 1/16 high-water headroom for required publication.
+        budget.reserve_below_as(
+            crate::overlay::RetainedOwner::BankState,
+            bytes,
+            limit - (limit >> 4),
+        )
+    }
+
+    fn retain_program_cache(
+        &self,
+        parent: &FrozenBank,
+        bank: StatusBankId,
+        hash: Hash,
+    ) -> Result<Option<Arc<FrozenProgramCache>>, OverlayError> {
+        use solana_program_runtime::loaded_programs::MAX_LOADED_ENTRY_COUNT;
+        let processor = self.processor.read().unwrap();
+        let cache = processor.global_program_cache.read().unwrap();
+        let graph = cache
+            .fork_graph
+            .as_ref()
+            .expect("private cache graph")
+            .upgrade()
+            .expect("live private graph");
+        let graph = graph.read().unwrap();
+        let mut candidates = cache.get_flattened_entries();
+        candidates.sort_unstable_by_key(|(key, _, _)| *key);
+        candidates.dedup_by_key(|(key, _, _)| *key);
+        if candidates.is_empty() || candidates.len() > MAX_LOADED_ENTRY_COUNT {
+            return Ok(None);
+        }
+        let metadata_bytes = (std::mem::size_of::<FrozenProgramCache>()
+            + 2 * std::mem::size_of::<usize>()
+            + candidates.len() * std::mem::size_of::<(Pubkey, Arc<RetainedCompiledProgram>)>())
+            as u64;
+        let metadata_charge = match self.reserve_program_cache_bytes(metadata_bytes) {
+            Ok(charge) => charge,
+            Err(OverlayError::RetentionExceeded { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut entries = Vec::with_capacity(candidates.len());
+        for (key, _, _) in candidates {
+            // This accessor is public and UNGATED in pin 3e51643 despite its
+            // name. Inspect the latest entry, not just the loaded exporter:
+            // a newer close/unloaded/failed-verification entry must not expose
+            // an older compiled version. Incompatible environments cold-load.
+            let Some(entry) = cache.get_slot_versions_for_tests(&key).last() else {
+                continue;
+            };
+            let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(
+                executable,
+            ) = &entry.program
+            else {
+                continue;
+            };
+            if entry.program.get_environment() != Some(&processor.program_runtime_environment)
+                || entry.deployment_slot > bank.slot
+                || (entry.deployment_slot > cache.latest_root_slot
+                    && !matches!(
+                        graph.relation(entry.deployment_slot, bank.slot),
+                        BlockRelation::Equal | BlockRelation::Ancestor
+                    ))
+            {
+                continue;
+            }
+            let inherited = parent.state.program_cache.as_ref().and_then(|cache| {
+                cache
+                    .entries
+                    .binary_search_by_key(&key, |(key, _)| *key)
+                    .ok()
+                    .map(|index| &cache.entries[index].1)
+                    .filter(|program| SvmArc::ptr_eq(&program.entry, entry))
+            });
+            let retained = if let Some(inherited) = inherited {
+                inherited.clone()
+            } else {
+                // SBPF mem_size includes ELF/rodata/registry and JIT allocation.
+                // Conservatively include entry/stat/Arc metadata as well.
+                let bytes = executable
+                    .mem_size()
+                    .saturating_add(std::mem::size_of_val(entry.as_ref()))
+                    .saturating_add(std::mem::size_of_val(entry.stats.as_ref()))
+                    .saturating_add(std::mem::size_of::<RetainedCompiledProgram>())
+                    .saturating_add(6 * std::mem::size_of::<usize>())
+                    as u64;
+                let charge = match self.reserve_program_cache_bytes(bytes) {
+                    Ok(charge) => charge,
+                    Err(OverlayError::RetentionExceeded { .. }) => continue,
+                    Err(error) => return Err(error),
+                };
+                Arc::new(RetainedCompiledProgram {
+                    entry: entry.clone(),
+                    _charge: charge,
+                })
+            };
+            entries.push((key, retained));
+        }
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(FrozenProgramCache {
+            bank,
+            bank_hash: hash,
+            entries,
+            _charge: metadata_charge,
+        })))
     }
 
     fn retain_epoch_context(
@@ -6611,6 +6775,14 @@ impl ReplayDriver {
                     assert_eq!(scratch.birth_slot(), metadata.slot);
                     let accounts = scratch.take_frozen_view()?;
                     self.active_scratch.lock().unwrap().take();
+                    state.program_cache = self.retain_program_cache(
+                        parent,
+                        StatusBankId {
+                            slot: metadata.slot,
+                            block_id: metadata.block_id,
+                        },
+                        hash,
+                    )?;
                     Some(Arc::new(RetainedExecution {
                         metadata,
                         bank: Arc::new(FrozenBank {
@@ -8733,6 +8905,450 @@ mod tests {
             driver.take_slot_write_delta(3).is_none(),
             "skipped speculative slot must have no root-publication stash"
         );
+    }
+
+    #[test]
+    fn retained_compiled_cache_reuses_exact_parent_and_isolates_conflicting_upgrades() {
+        use solana_entry::entry::Entry;
+        use solana_keypair::Keypair;
+        use solana_loader_v3_interface::{get_program_data_address, instruction};
+        use solana_signer::Signer;
+        use solana_transaction::Transaction;
+
+        fn cold(parent: &FrozenBank) -> FrozenBank {
+            let mut state = parent.state.clone();
+            state.program_cache = None;
+            FrozenBank {
+                account_identity: parent.account_identity.clone(),
+                driver_id: parent.driver_id.clone(),
+                id: parent.id,
+                parent_slot: parent.parent_slot,
+                hash: parent.hash,
+                anchor: parent.anchor,
+                accounts: parent.accounts.clone(),
+                state,
+                stakes: parent.stakes.clone(),
+                ancestry: parent.ancestry.clone(),
+                _charge: parent._charge.clone(),
+            }
+        }
+        fn compiled(bank: &FrozenBank, key: Pubkey) -> Arc<RetainedCompiledProgram> {
+            let cache = bank
+                .state
+                .program_cache
+                .as_ref()
+                .expect("compiled snapshot");
+            assert_eq!((cache.bank, cache.bank_hash), (bank.id, bank.hash));
+            cache
+                .entries
+                .iter()
+                .find(|(id, _)| *id == key)
+                .unwrap()
+                .1
+                .clone()
+        }
+
+        let (mut driver, stakes, worker, dir) = stake_cache_test_driver();
+        driver.hashes_per_tick_enabled = false;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let payer = Keypair::new();
+        let program = Pubkey::new_unique();
+        let programdata = get_program_data_address(&program);
+        let buffers = [Pubkey::new_unique(), Pubkey::new_unique()];
+        let sink = Pubkey::new_unique();
+        let loader = solana_sdk_ids::bpf_loader_upgradeable::id();
+        let elf = include_bytes!("../../../bin/bm/tests/fixtures/noop_aligned.so");
+        // Turn the real no-op's entrypoint return value into Custom(1), using the
+        // pinned ELF parser to locate text rather than guessing file offsets.
+        let environment = driver
+            .processor
+            .read()
+            .unwrap()
+            .program_runtime_environment
+            .clone();
+        let executable =
+            solana_program_runtime::solana_sbpf::elf::Executable::<InvokeContext>::load(
+                elf,
+                (*environment).clone(),
+            )
+            .unwrap();
+        let entrypoint = executable.get_entrypoint_instruction_offset() * 8;
+        let parsed = solana_program_runtime::solana_sbpf::elf_parser::Elf64::parse(elf).unwrap();
+        let text = parsed
+            .section_header_table()
+            .iter()
+            .find(|section| parsed.section_name(section.sh_name).unwrap() == b".text")
+            .unwrap();
+        let offset = text.sh_offset as usize;
+        let mut different_elf = elf.to_vec();
+        different_elf[offset + entrypoint..offset + entrypoint + 16]
+            .copy_from_slice(&[0xb7, 0, 0, 0, 1, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0]);
+        drop(executable);
+        let account = |state, length, code: &[u8], executable| {
+            let mut data = bincode::serialize(&state).unwrap();
+            data.resize(length, 0);
+            data.extend_from_slice(code);
+            AccountSharedData::from(solana_account::Account {
+                lamports: Rent::default().minimum_balance(data.len()),
+                data,
+                owner: loader,
+                executable,
+                rent_epoch: 0,
+            })
+        };
+        let mut native = AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
+        native.set_executable(true);
+        driver.prepare_slot(2, 1).unwrap();
+        driver
+            .apply_writes(
+                2,
+                vec![
+                    (
+                        payer.pubkey(),
+                        AccountSharedData::new(
+                            500_000_000,
+                            0,
+                            &solana_sdk_ids::system_program::id(),
+                        ),
+                    ),
+                    (solana_sdk_ids::system_program::id(), native.clone()),
+                    (loader, native),
+                    (
+                        program,
+                        account(
+                            UpgradeableLoaderState::Program {
+                                programdata_address: programdata,
+                            },
+                            UpgradeableLoaderState::size_of_program(),
+                            &[],
+                            true,
+                        ),
+                    ),
+                    (
+                        programdata,
+                        account(
+                            UpgradeableLoaderState::ProgramData {
+                                slot: 1,
+                                upgrade_authority_address: Some(payer.pubkey()),
+                            },
+                            UpgradeableLoaderState::size_of_programdata_metadata(),
+                            elf,
+                            false,
+                        ),
+                    ),
+                    (
+                        buffers[0],
+                        account(
+                            UpgradeableLoaderState::Buffer {
+                                authority_address: Some(payer.pubkey()),
+                            },
+                            UpgradeableLoaderState::size_of_buffer_metadata(),
+                            elf,
+                            false,
+                        ),
+                    ),
+                    (
+                        buffers[1],
+                        account(
+                            UpgradeableLoaderState::Buffer {
+                                authority_address: Some(payer.pubkey()),
+                            },
+                            UpgradeableLoaderState::size_of_buffer_metadata(),
+                            &different_elf,
+                            false,
+                        ),
+                    ),
+                ],
+                None,
+            )
+            .unwrap();
+        let hash = driver
+            .finalize_slot(2, 1, Hash::new_unique(), &pool)
+            .unwrap();
+        driver.promote_scratch(2).unwrap();
+        driver.set_slot(2);
+        driver.note_canonical_block(driver.completed_metadata(), hash);
+        let anchor = driver.pin_current_bank().unwrap();
+        let checkpoint = driver.shutdown_checkpoint(2);
+        let invoke = || {
+            vec![
+                solana_instruction::Instruction::new_with_bytes(program, &[], vec![]),
+                solana_system_interface::instruction::transfer(&payer.pubkey(), &sink, 1_000_000),
+            ]
+        };
+        let metadata = |parent: &FrozenBank, slot| CompletedSlotVersion {
+            slot,
+            parent_slot: parent.id.slot,
+            parent_block_id: parent.id.block_id,
+            block_id: Hash::new_unique(),
+            version_tag: Hash::new_unique(),
+        };
+        let execute =
+            |parent: &FrozenBank,
+             metadata: CompletedSlotVersion,
+             instructions: Vec<Vec<solana_instruction::Instruction>>| {
+                let blockhash = *parent.state.recent_blockhashes.front().unwrap();
+                let mut entries = Vec::new();
+                let mut previous = blockhash;
+                for instructions in instructions {
+                    let tx = Transaction::new_signed_with_payer(
+                        &instructions,
+                        Some(&payer.pubkey()),
+                        &[&payer],
+                        blockhash,
+                    );
+                    let entry = Entry::new(&previous, 1, vec![tx]);
+                    previous = entry.hash;
+                    entries.push(entry);
+                }
+                entries.push(Entry::new(&previous, 1, vec![]));
+                driver
+                    .with_retained_parent(parent, metadata, || {
+                        let _outcome = crate::feed::replay_slot(
+                            metadata.slot,
+                            metadata.parent_slot,
+                            entries,
+                            &driver,
+                            &pool,
+                            &pool,
+                            2,
+                            0,
+                        )?;
+                        let misses = driver
+                            .processor
+                            .read()
+                            .unwrap()
+                            .global_program_cache
+                            .read()
+                            .unwrap()
+                            .stats
+                            .misses
+                            .load(Ordering::Relaxed);
+                        Ok::<_, crate::feed::ReplayFeedError>((
+                            driver.bank_hash_at(metadata.slot).unwrap(),
+                            misses,
+                        ))
+                    })
+                    .unwrap()
+                    .unwrap()
+            };
+        let warm = execute(&anchor, metadata(&anchor, 3), vec![invoke()]);
+        assert!(warm.outcome.1 > 0);
+        let warm = warm.bank.unwrap();
+        let original = compiled(&warm, program);
+        let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(executable) =
+            &original.entry.program
+        else {
+            unreachable!()
+        };
+        assert!(original._charge.bytes() >= executable.mem_size() as u64);
+        let child_metadata = metadata(&warm, 4);
+        let reused = execute(&warm, child_metadata, vec![invoke()]);
+        assert_eq!(reused.outcome.1, 0, "parent code must not cold-load");
+        let reused = reused.bank.unwrap();
+        assert!(
+            Arc::ptr_eq(&original, &compiled(&reused, program)),
+            "same payload AND budget reservation"
+        );
+        let control = execute(&cold(&warm), child_metadata, vec![invoke()]);
+        assert!(control.outcome.1 > 0);
+        assert_eq!(reused.hash, control.outcome.0);
+        drop(control);
+
+        let mut siblings = Vec::new();
+        for (action, buffer) in [Some(buffers[0]), Some(buffers[1]), None]
+            .into_iter()
+            .enumerate()
+        {
+            let instruction = if let Some(buffer) = buffer {
+                instruction::upgrade(&program, &buffer, &payer.pubkey(), &payer.pubkey())
+            } else {
+                instruction::close_any(
+                    &programdata,
+                    &payer.pubkey(),
+                    Some(&payer.pubkey()),
+                    Some(&program),
+                )
+            };
+            let changed_metadata = metadata(&warm, 4);
+            let changed = execute(
+                &warm,
+                changed_metadata,
+                vec![vec![instruction.clone()], invoke()],
+            )
+            .bank
+            .unwrap();
+            let fresh = execute(
+                &cold(&warm),
+                changed_metadata,
+                vec![vec![instruction], invoke()],
+            );
+            assert_eq!(changed.hash, fresh.outcome.0);
+            assert_eq!(
+                changed
+                    .accounts
+                    .get(&sink)
+                    .unwrap()
+                    .unwrap()
+                    .account
+                    .lamports(),
+                1_000_000,
+                "same-slot upgrade/close cannot invoke old code"
+            );
+            if action < 2 {
+                let new = compiled(&changed, program);
+                assert_eq!(new.entry.deployment_slot, 4);
+                assert!(!SvmArc::ptr_eq(&new.entry, &original.entry));
+            } else {
+                assert!(
+                    changed.state.program_cache.is_none(),
+                    "new close must hide old loaded entry"
+                );
+            }
+            siblings.push((action, changed));
+        }
+        assert!(
+            !SvmArc::ptr_eq(
+                &compiled(&siblings[0].1, program).entry,
+                &compiled(&siblings[1].1, program).entry
+            ),
+            "same-slot conflicting compiled code must stay distinct"
+        );
+        for (action, changed) in siblings.iter().rev() {
+            let next_metadata = metadata(changed, 5);
+            let instructions = if *action == 2 {
+                // A failed re-upgrade after close cannot revive the cached code.
+                vec![
+                    vec![instruction::upgrade(
+                        &program,
+                        &buffers[0],
+                        &payer.pubkey(),
+                        &payer.pubkey(),
+                    )],
+                    invoke(),
+                ]
+            } else {
+                vec![invoke()]
+            };
+            let next = execute(changed, next_metadata, instructions.clone());
+            let fresh_next = execute(&cold(changed), next_metadata, instructions);
+            assert_eq!(next.outcome.0, fresh_next.outcome.0);
+            let next = next.bank.unwrap();
+            assert_eq!(
+                next.accounts
+                    .get(&sink)
+                    .unwrap()
+                    .unwrap()
+                    .account
+                    .lamports(),
+                if *action == 0 { 2_000_000 } else { 1_000_000 },
+                "conflicting ELF and closed program retain exact behavior"
+            );
+            if *action < 2 {
+                assert!(Arc::ptr_eq(
+                    &compiled(changed, program),
+                    &compiled(&next, program)
+                ));
+            }
+        }
+        // Exact environment identity, not equal-looking configuration, controls reuse.
+        let mut other_environment = cold(&warm);
+        other_environment.state.program_cache = warm.state.program_cache.clone();
+        other_environment.state.runtime_environment =
+            build_runtime(&warm.state.epoch.svm_feature_set).0;
+        let other = execute(&other_environment, child_metadata, vec![invoke()]);
+        assert!(other.outcome.1 > 0);
+        assert_eq!(other.outcome.0, reused.hash);
+        drop(other);
+        drop(other_environment);
+        let mut forged = cold(&reused);
+        forged.state.program_cache = siblings[0].1.state.program_cache.clone();
+        let forged_metadata = metadata(&forged, 5);
+        assert!(driver.frozen_parent_eligible(&forged, &forged_metadata));
+        let wrong_bank = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(&forged, forged_metadata, vec![invoke()])
+        }));
+        assert!(
+            wrong_bank.is_err(),
+            "same-slot sibling cache must fail exact block/hash ownership"
+        );
+        drop(forged);
+        let exhaustion = driver
+            .store
+            .reserve_retained_bytes(
+                driver.store.retained_limit() - driver.store.retained_bytes() - (4 << 20),
+            )
+            .unwrap();
+        let pressured = execute(&warm, metadata(&warm, 4), vec![invoke()]);
+        assert_eq!(
+            pressured.outcome.0, reused.hash,
+            "optional cache pressure cannot reject an otherwise valid bank"
+        );
+        assert!(
+            pressured.outcome.1 > 0,
+            "private map pressure falls back to cold loading"
+        );
+        assert!(
+            pressured
+                .bank
+                .as_ref()
+                .unwrap()
+                .state
+                .program_cache
+                .is_none()
+        );
+        drop(pressured);
+        drop(exhaustion);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            driver.with_retained_parent(
+                &warm,
+                metadata(&warm, 4),
+                || -> Result<(), OverlayError> {
+                    assert!(SvmArc::ptr_eq(
+                        driver
+                            .processor
+                            .read()
+                            .unwrap()
+                            .global_program_cache
+                            .read()
+                            .unwrap()
+                            .get_slot_versions_for_tests(&program)
+                            .last()
+                            .unwrap(),
+                        &original.entry
+                    ));
+                    panic!("private cache rollback");
+                },
+            )
+        }));
+        assert!(failed.is_err());
+        assert_eq!(driver.shutdown_checkpoint(2).sections, checkpoint.sections);
+        assert_eq!(driver.shutdown_checkpoint(2).lt_hash, checkpoint.lt_hash);
+        assert!(driver.branch.program_cache.lock().unwrap().is_none());
+        drop(siblings);
+        let weak = Arc::downgrade(&original);
+        let compiled_bytes = original._charge.bytes();
+        drop(original);
+        drop(warm);
+        assert!(
+            weak.upgrade().is_some(),
+            "descendant holds the charged executable"
+        );
+        let used = driver.store.retained_bytes();
+        drop(reused);
+        assert!(
+            weak.upgrade().is_none(),
+            "last bank releases the compiled reservation"
+        );
+        assert!(used - driver.store.retained_bytes() >= compiled_bytes);
+        drop(anchor);
+        drop(driver);
+        drop(stakes);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

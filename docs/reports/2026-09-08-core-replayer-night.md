@@ -271,3 +271,75 @@ Finalized/timing candidate full local `make gate` passed (369 replay tests).
 The first tool invocation hit its 120-second wrapper deadline during doc tests,
 after unit/integration suites passed; the unchanged full gate was rerun with a
 300-second wrapper deadline and completed successfully. No tests were skipped.
+
+## 2026-09-09 selected reopen and cache attribution
+
+Exact debd53394644e85ff27b1be250440b39c8ce2ccb gated00:23:27-00:24:55Z
+(709 top-level tests), launched00:25:58Z PID217339. Selected store reopened in
+54241ms without extraction; replay/capture ready00:27:59Z. Supported stop00:40:22Z,
+checkpoint00:40:48Z, runtime/stop exit0 at00:40:56Z. New evidence root
+`/home/bm/.blockmachine/core-debd533-d1`; ledger remained core-5d9d4c7-d1/ledger.
+Full BM_FLAGS override omitted fresh snapshot, retained all other default settings.
+
+Final checkpoint445459033:3128 computed =3125 matched +3 pending, zero mismatch
+and age-out. Added915 matches,947 frozen banks,916 root applications; no deaths,
+panic, capture/prefetch/flush failures. Capture1955 contiguous transitions with
+begin/end. Final lag17808 slots: diagnostic, not at-tip acceptance. Passing619
+slots is not a captured program-deployment ancestry repro.
+
+Three steady intervals00:29:21-00:39:59Z:1045847 returned SVM calls,1147.956s
+summed call time. Overlapping fractions of that denominator: execute80.45%,
+program_cache54.58%, JIT26.94%, ELF17.92%, verification5.03%, process_message24.64%,
+VM18.93%, account_lookup17.49%, load17.16%. Cache fraction51.81/54.81/57.35% across
+intervals, consistently dominant. No pure cooperative-wait attribution is implied.
+Major faults333.5/316.2/289.2 per second, CPU3.18/3.26/3.21 cores, memory PSI
+some0.376/0.330/0.308%, direct scan/steal counters unchanged; background reclaim
+continued. RSS20.46-22.79GiB. Startup interval was materially different and excluded.
+
+Finalized RPC445458171 ->445458967 tracked supermajority and stayed32 behind
+processed. Samples sequential, not atomic. Preimages15.25 ->19.85MB,17.29MB before
+stop; retained3.53 ->4.03GB,4.02GB before stop. Banks/views/depth32/65/31. Gossip
+grew2.24 ->51.96MB with lag. This supports bounded pin release for the sampled leg,
+not indefinite memory acceptance.
+
+Clean checkpoint SHA-256:
+`33edb6edf4a250371a91346ee16349abc5c7d310206de78c071249a3ebf8b069`.
+Executable SHA-256:
+`12a09fe918dcfd85c7b76e2d3a3acacfeb6cf3ccff797620c5c80dd254f0dfe7`.
+Gate log SHA-256:
+`4ca36483255d2886bcefd1b961adab5cbaf611671347b23d19e407bda42da0e0`.
+Evidence: gate.log, stop.log, logs/bm-20260909T002558Z.log, logs/metrics-*.prom,
+logs/proc-*.txt, logs/rpc-*.json, capture/reopen.ndjson. Initial RPC batch parse
+error was followed by successful individual requests. Schema10/slot/resume marker
+verified; no dirty/tmp markers, live process or worktree edits. Free422505799680B.
+
+## Bounded parent compiled-cache candidate
+
+Only driver.rs changes runtime behavior. Frozen cache snapshots bind exact
+StatusBankId plus bank hash. A child retains private cache maps, graph, waiters
+and epoch preparation; compiled entries are shared only from that exact parent.
+Selection uses latest cached version per key, not an older loaded version behind
+a closed/unloaded/failed/incompatible barrier. Original deployment/effective slots
+and environment Arcs are preserved; pinned assign/extract/account-loader checks
+remain authoritative. Unexpected import conflicts fail loud.
+
+Compiled allocation charges use pinned SBPF Executable::mem_size plus metadata;
+descendants share charge lifetime with code. Snapshot/private-map metadata is
+separately charged. Optional allocation preserves1/16 budget headroom and falls
+back to cold loading; no global accumulating cache. Retention bounded at pinned
+MAX_LOADED_ENTRY_COUNT. Existing active compilation transient scope remains, so
+this is not a hard bound on all SVM peak allocations. Cache is RAM-only.
+
+Local production regression proves warm child zero misses and shared code/charge,
+cold-control hash equality, different valid ELFs in same-slot siblings and their
+descendants, delayed visibility, close, environment mismatch, foreign cache refusal,
+pressure fallback, panic restoration and last-owner charge release. Independent
+source review found no blocker; full make gate passed370 replay tests. Remaining
+proof gaps include explicit compiled root/rebase warm reuse, full latest-entry
+barrier/epoch-consolidation matrices and sustained upgrade churn. No live speedup
+claim is made before the benchmark.
+
+Operator selected one15-30-minute benchmark reopen of the new clean checkpoint
+445459033 above on the gate-green cache candidate, same ledger/new logs/capture,
+default caps and no fresh snapshot, followed by supported clean stop. Failure ends
+the leg without reuse. No further host cleanup or reference mutation was selected.
