@@ -6,33 +6,73 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** core night after the 2026-09-08 23:37Z D1 clean stop; live collector startup passed, account-view count bounded, throughput failed, finalized-pin fix and SVM attribution diagnostic selected.
+**Last updated:** 2026-09-09 04:31Z host wrap; five gate-green core fixes pushed, A1 quota diagnostic clean-stopped with 3,829 matches, sustained throughput still below tip. All bm hosts idle; sahil healthy. No further reopen selected.
 
 ## Current state
 
+### 2026-09-09 04:31Z night wrap: core advances, speed gate still open
+
+Five gate-green commits are pushed: `6476b3f` retained-chain/rejection parity,
+`5d9d4c7` active inflation collectors, `debd533` finalized pins/SVM timing,
+`4869d4c` exact-parent compiled reuse, `7525bef` optional lifetime cache quotas.
+Latest local full gate passed; A1 gated the exact runtime candidate.
+
+**A1 `7525bef` live result:** fresh self-check and approximately 31 min replay,
+clean checkpoint `445516609` at 04:24:43Z; **3,833 computed = 3,829 matched + 4 pending**,
+zero mismatch/unreconciled/prefetch/flush failure. Thousands of roots advanced
+while cache quota refused optional reservations, so the 31-bank warmup wedge did
+not recur. Banks/registry 32/32; views 65-97; preimages 13-29 MB. Retained bytes 4.59-6.05 GB
+were not globally flat: commitment/status ownership grew. No indefinite-memory
+or 48-hour acceptance claim.
+
+**Binding speed gap:** matched 2.048/s versus tip 3.144 slots/s; lag 682 -> 2,590 in
+1,742 s. Program-cache work still 54.78% of summed SVM calls (JIT 27.82%, ELF 16.75%)
+with 263,294 payload quota refusals. Optional 1 GiB retention controls capacity but
+does not retain enough useful compiled state in this workload. Next work is
+source-correct useful-code retention/admission or recompilation avoidance under
+the same bounded envelope, measured against the recorded counters; do not raise
+the global cap or declare the earlier short handler speedup an at-tip pass.
+
+**Safe host handoff, verified 04:30-04:31Z:** P1 idle `6476b3f`, terminal extraction
+preserved (377 GiB free); D1 idle `4869d4c`, `core-5d9d4c7-d1` ledger terminal/dirty
+(392 GiB free); A1 idle `7525bef`, new clean closed ledger at
+`/home/bm/.blockmachine/core-7525bef-a1/ledger`, checkpoint SHA-256
+`d6f1263f38301dbabd606238096e5c4b1fa225df685f3878f2624c84997a258f`
+(140 GiB free). No checkpoint is selected for another reopen. No cleanup was
+executed; approved A1 evidence copies remain. Sahil original PID `198241` healthy,
+processed `445520367`/finalized `445520335`, 159 GiB free, unchanged non-strict reference.
+
+Core behavioral parity is NOT complete. Open: sustained speed/memory, independent
+same-input Agave execution proof, STRAND payer/rent and oracle-coverage attribution,
+greater-lag finalized serving floor, program deployment/restart incident-specific
+reproduction, bootstrap cancellation and remaining supervision gaps. The pinned
+source audit and negative/differential-style fixtures establish only their named
+scope. RPC source-visibility parity remains separate. Evidence and next actions:
+[core night report](docs/reports/2026-09-08-core-replayer-night.md).
+
 ### 2026-09-09 cache benchmark failure, quota fix and A1 selection
 
-D1 `4869d4c` passed710 tests but wedged before first root after31 banks:
-optional compiled retention drove total8.14GB above high water, then the
+D1 `4869d4c` passed 710 tests but wedged before first root after 31 banks:
+optional compiled retention drove total 8.14 GB above high water, then the
 one-root-progress valve waited for a root that required another bank. The typed
-180s fatal fired02:24:48Z. **The core-5d9d4c7-d1 ledger is now terminal/dirty;
+180 s fatal fired 02:24:48Z. **The `core-5d9d4c7-d1` ledger is now terminal/dirty;
 the unchanged old checkpoint hash does NOT authorize reuse.** Full store, logs,
-61-transition incomplete capture and67.7MB quarantine remain preserved.
+61-transition incomplete capture and 67.7 MB quarantine remain preserved.
 
-Same-bank handler comparison showed1.87x speedup for warm banks11-30, but ZERO
+Same-bank handler comparison showed 1.87x speedup for warm banks 11-30, but ZERO
 new durable roots/oracle matches. This is not sustained throughput acceptance.
-The fix bounds all optional cache ownership to1/8 of global retained limit:
-7/64 payload and1/64 metadata (896/128MiB at8GiB), atomically lifetime-charged
+The fix bounds all optional cache ownership to 1/8 of global retained limit:
+7/64 payload and 1/64 metadata (896/128 MiB at 8 GiB), atomically lifetime-charged
 separately from bank state. Unused inherited entries stop propagating; hot exact
 parent entries retain shared code/charge. Cold fallback and all global/wedge
-limits remain. A40-bank real-ELF regression saturates quota, retains hot code,
-and reaches durable root10. Source review and full local gate passed372 replay
+limits remain. A 40-bank real-ELF regression saturates quota, retains hot code,
+and reaches durable root 10. Source review and full local gate passed 372 replay
 tests; live validation pending.
 
 Operator explicitly selected A1 fresh validation WITHOUT CLEANUP, superseding
-the conservative700GiB starting allowance with measured530-537GiB prior-leg
-sizing against~673GiB available. Preserve all existing stores/evidence; use a
-new candidate-qualified root,64GiB evidence/shutdown reserve and bounded growth
+the conservative 700 GiB starting allowance with measured 530-537 GiB prior-leg
+sizing against ~673 GiB available. Preserve all existing stores/evidence; use a
+new candidate-qualified root, 64 GiB evidence/shutdown reserve and bounded growth
 checks. Recheck actual disk/inodes/idle revision before launch; no fresh leg if
 measured headroom no longer fits. Use supported stop during replay on reserve
 breach; no forced bootstrap stop, restart loop, failed-store reuse or deletion.
@@ -40,16 +80,16 @@ The failed lsof cleanup decision remains unexecuted, not silently waived.
 
 ### 2026-09-09 00:40Z: clean diagnostic; compiled-cache bottleneck measured
 
-D1 `debd533` passed709 tests, reopened the selected checkpoint, added915 exact
-matches and clean-stopped at445459033 (3128 computed =3125 matched +3 pending;
+D1 `debd533` passed 709 tests, reopened the selected checkpoint, added 915 exact
+matches and clean-stopped at `445459033` (3,128 computed = 3,125 matched + 3 pending;
 zero mismatch/age-out/fault). Finalized RPC tracked supermajority, banks/views/depth
-held32/65/31, preimages fluctuated15-20MB rather than approaching the prior931MB.
+held 32/65/31, preimages fluctuated 15-20 MB rather than approaching the prior 931 MB.
 This is a bounded live validation of finalized-pin release, not tip acceptance.
 
-Returned SVM-call timings attribute54.58% to program cache, including26.94% JIT,
-17.92% ELF loading and5.03% verification (nested scopes, not additive CPU costs).
-Steady memory PSI was about0.3%, no direct reclaim-counter increase; real major
-faults remained289-334/s. Private-cache reconstruction is now the primary measured
+Returned SVM-call timings attribute 54.58% to program cache, including 26.94% JIT,
+17.92% ELF loading and 5.03% verification (nested scopes, not additive CPU costs).
+Steady memory PSI was about 0.3%, no direct reclaim-counter increase; real major
+faults remained 289-334/s. Private-cache reconstruction is now the primary measured
 optimization target, rather than a hypothesis or assumed hardware limitation.
 
 The next candidate seeds fresh child-private cache indices from only the exact
@@ -61,7 +101,7 @@ in same-slot siblings, close/delayed visibility, wrong environments and charge
 release. No pin/patch/checkpoint-format change; no live speedup claim yet.
 
 Operator selected ONE 15-30-minute benchmark reopen of the new clean D1 checkpoint
-445459033, state SHA-256
+`445459033`, state SHA-256
 `33edb6edf4a250371a91346ee16349abc5c7d310206de78c071249a3ebf8b069`, same
 `/home/bm/.blockmachine/core-5d9d4c7-d1/ledger`, on the next gate-green cache
 candidate with new logs/capture, default caps, no fresh snapshot, then supported
@@ -1006,7 +1046,7 @@ Urgent target blockers are repeated above so their ordering remains visible.
 |---|---|---|
 | P0-1 | Partial | Oracle reconciliation is persisted and age-outs are explicit, but coverage remains bounded and non-contiguous. The 2026-08-23 checkpoint ended with 26 age-outs and two pending hashes. |
 | P0-2 | Closed on `v0.1-observer-cutover` (unvalidated) | The S7 cutover deleted the subtree latch and the raw descendant vote harvest: unverified descendant votes no longer carry stake, and verified gossip feeds only exact-hash confirmation and switch evidence. Runtime validation pending. The feed-completion stall fix remains accepted (blocker 6). |
-| P0-3 | Partial | Status-cache insertion ancestry remains absent. Estimated and actual cost trackers apply the archived per-era limits (`540a7f1`); actual over-cost rejection kills speculative candidates, while canonical admission remains evidence-only. Full dead-bank/admission parity is not accepted. |
+| P0-3 | Partial | Exact-bank status insertion ancestry and invalid-bank rejection are implemented. Estimated costs remain diagnostic; actual admission and scheduling require full independent parity evidence. Current proof and remaining scope are in the core-night handoff above. |
 | P0-4 | Guarded | Only a successfully published clean-shutdown checkpoint is reusable. Crash, fatal, OOM, interrupted publication, or dirty state requires a fresh snapshot. The corrected stop wrapper passed live checkpoint publication. |
 | P0-5 | Open | Downloaded snapshot identity and account state are trusted rather than cryptographically verified. |
 | P0-6 | Partial | Supported Tower-era transitions are implemented or guarded, but a live generated/restored `1007 -> 1008` transition and clean reopen remain unproved. |
@@ -1019,8 +1059,8 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | SLOT-TIME | Validated | Historical 350/300/250/200 ms behavior exact-matched current mainnet across a sustained fresh run and same-store restart. |
 | STOP | Fixed | The supported D1 stop wrapper signals bm directly and verified exit-zero checkpoint publication on the 2026-08-23 resumed leg. |
 | SIMD-0392 | Fixed | The partitioned-reward delegation adjustment is ported end to end (`21f4570`): calculation-time `delegation_may_need_adjustment` emission (incl. missing-vote adjustment-only items), distribution-time cap against current lamports with immediate deactivation, restore-path parity, and integrated boundary/restart coverage. Epoch 1027 (`443664000`) crossed in the fixture and live on P1 — checkpoint resume through the boundary with 1,151,634 reward items over 375 partitions, zero mismatch/drop through the full distribution; the run continues past the boundary. |
-| COMMISSION | Open | The Agave 4.2.1 inflation-commission extension of `custom_commission_collector` is not ported (the transaction-FEE collector path is ported; the inflation destination `vote_state.inflation_rewards_collector()` is not). The reward-boundary guard now fails closed on CCC activation; absent on mainnet as of the 4.2.1 pin. |
-| SHRED-CAPS | Open | Shred intake retains legacy superset receive caps rather than enforcing historical reduced caps. |
+| COMMISSION | Implemented, partial validation | Pinned CCC accounting ported in `5d9d4c7` after observed epoch 1031 startup refusal. Fresh startup/replay and local active-reward clean reopen passed; independent reward-boundary runtime evidence remains open. See core-night handoff. |
+| SHRED-CAPS | Implemented, partial validation | Historical root-derived admission caps are published at bootstrap/root maintenance; signed boundary/recovery fixtures exist. Full independent intake/recovery corpus parity remains open. |
 | MEMORY | Open | Target support is the 64-GB machine class — A1 and the sahil-class hosts running Agave (operator decision 2026-09-02). 32-GB P1 page-thrashes on long soaks and eventually lags ([sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)); P1 remains the test/diagnostic host. Stall and shorter-slot acceptance on the 64-GB class remain open (blocker 5). |
 | D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
 | INGRESS | Flowing (F1 selected) | Direct decode resumed during the 2026-09-06 A1 canary after an initial repair-only interval. Blocker 9 and the A1 handoff report own the bounded evidence and remaining attribution/continuity limits. |

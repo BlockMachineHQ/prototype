@@ -199,8 +199,8 @@ Revision `5d9d4c72b1363530e4584d81e899cf661e9a502e`, gate 22:46:36-22:47:51Z,
 707 top-level tests plus two nested subprocess passes. Fresh launch 22:48:57Z,
 PID 184444, tmux `bm-core-5d9d4c7-d1`, isolated root
 `/home/bm/.blockmachine/core-5d9d4c7-d1`. Default flags/caps, F1/gossip, no peer
-pin; snapshot445455898 self-check passed 23:06:28Z. CCC startup blocker did not
-recur. Supported stop 23:37:23Z, checkpoint 23:37:50Z, bm/stop exit0. No escalation.
+pin; snapshot `445455898` self-check passed 23:06:28Z. CCC startup blocker did not
+recur. Supported stop 23:37:23Z, checkpoint 23:37:50Z, bm/stop exit 0. No escalation.
 
 | Measurement | 23:07:50Z | Pre-stop (~23:37:23Z) |
 |---|---:|---:|
@@ -213,14 +213,14 @@ recur. Supported stop 23:37:23Z, checkpoint 23:37:50Z, bm/stop exit0. No escalat
 | Anchor preimage bytes | 178394417 | 931093925 |
 | Gossip bytes | 11545600 | 181830144 |
 
-Final accounting: 2212 computed = 2210 matched + 2 pending, zero mismatch or
-computed age-out. 2207 root applications, mostly path_len1, last root445458117
-tower-authorized with supermajority445458116. No execution death, panic, prefetch
+Final accounting: 2,212 computed = 2,210 matched + 2 pending, zero mismatch or
+computed age-out. 2,207 root applications, mostly `path_len 1`, last root `445458117`
+tower-authorized with supermajority `445458116`. No execution death, panic, prefetch
 or flush failure. Estimated-cost warnings were non-fatal estimates, not actual
 overcost deaths. bm capture has 4492 contiguous transitions, begin/end present;
 this is not an independent-reference parity pass. No reopen occurred in this leg.
 
-Ledger ~537GiB; final available disk421122945024 bytes. Verified state.bin/resume
+Ledger ~537 GiB; final available disk 421,122,945,024 bytes. Verified `state.bin`/resume
 marker nonempty, dirty/tmp markers absent, no remaining runtime and clean checkout.
 Checkpoint SHA-256 `b0034e7d0aa9c55a16e0ef2b0edbe9e7d1fff714155580962888ac078482362a`.
 Executable SHA-256 `1e3358f3b4014d3a40d4f62b43fe603b2aba4665de6e18e30706c7efccf3bc65`.
@@ -230,34 +230,34 @@ logs/metrics-prestop.prom, capture/fresh.ndjson, ledger/extracted/db/state.bin.
 
 ## Performance attribution and follow-up
 
-Closed-log analysis: 1876.708s wall, 2242 frozen banks (not identical to oracle
-computed accounting), 1564.406s handler time (83.36% wall), 1405.919s execute
-wall (74.91%), 1220.457s conflict-DAG critical path (86.81% execute), summed SVM
-3191.673s and account lookup640.446s. Realized parallelism2.270x versus measured
-DAG ceiling2.615x with10handlers. Root-start to next-handler-start totals304.731s
+Closed-log analysis: 1,876.708 s wall, 2,242 frozen banks (not identical to oracle
+computed accounting), 1,564.406 s handler time (83.36% wall), 1,405.919 s execute
+wall (74.91%), 1,220.457 s conflict-DAG critical path (86.81% execute), summed SVM
+3,191.673 s and account lookup 640.446 s. Realized parallelism 2.270x versus measured
+DAG ceiling 2.615x with 10 handlers. Root-start to next-handler-start totals 304.731 s
 (16.24% upper bound including selection/retirement/flush). Eliminating that entire
-interval would only reach ~1.43banks/s, below tip3.15slots/s. Do not attribute the
+interval would only reach ~1.43 banks/s, below tip 3.15 slots/s. Do not attribute the
 throughput failure primarily to rebase or hardware without further measurement.
 
-No archived process fault/reclaim counters exist; application prefetch faults=0
-does not establish absence of Linux faults. RSS samples20.2-22.8GiB do not prove
+No archived process fault/reclaim counters exist; application prefetch faults = 0
+does not establish absence of Linux faults. RSS samples 20.2-22.8 GiB do not prove
 or exclude reclaim. 342669 TRACE-labelled WARN lines were emitted despite INFO
 configuration; their cost is not isolated. Existing evidence logging is unchanged.
 
-New diagnostic exports bm_replay_svm_timing_ns_total{stage,mode} and returned
+New diagnostic exports `bm_replay_svm_timing_ns_total{stage,mode}` and returned
 batch count. Existing pinned timings distinguish ELF/verify/JIT/cache/load/execute,
 VM/message/serialization and account lookup scopes. These overlap and are summed
 handler elapsed times, not additive CPU categories or pure cooperative-wait time.
-An exact4.2.1 direct dependency uses the existing Agave patch; only the bm-replay
+An exact `4.2.1` direct dependency uses the existing Agave patch; only the bm-replay
 lockfile dependency edge changes. Private cache reuse remains unimplemented pending
 measurement and exact sibling/program-ancestry semantics.
 
 All D1 root-start records had supermajority <= prior applied root. Source review
-identified the >from publication check excluding the previous root. Fixed exact
+identified the `> from` publication check excluding the previous root. Fixed exact
 previous-root publication before retirement, including evidence catching up with
 no further root change, and first publication of the fresh writer anchor where
-applicable. Regression reproduced finalized30 versus expected31, now tracks128
-one-slot applications with80 distinct writes and releases stale preimages.
+applicable. Regression reproduced finalized 30 versus expected 31, now tracks 128
+one-slot applications with 80 distinct writes and releases stale preimages.
 No bridge identity semantics were loosened. Already-retired history under greater
 cluster lag remains a known gap; do not fabricate older account state.
 
@@ -274,32 +274,32 @@ after unit/integration suites passed; the unchanged full gate was rerun with a
 
 ## 2026-09-09 selected reopen and cache attribution
 
-Exact debd53394644e85ff27b1be250440b39c8ce2ccb gated00:23:27-00:24:55Z
-(709 top-level tests), launched00:25:58Z PID217339. Selected store reopened in
-54241ms without extraction; replay/capture ready00:27:59Z. Supported stop00:40:22Z,
-checkpoint00:40:48Z, runtime/stop exit0 at00:40:56Z. New evidence root
-`/home/bm/.blockmachine/core-debd533-d1`; ledger remained core-5d9d4c7-d1/ledger.
-Full BM_FLAGS override omitted fresh snapshot, retained all other default settings.
+Exact `debd53394644e85ff27b1be250440b39c8ce2ccb` gated 00:23:27-00:24:55Z
+(709 top-level tests), launched 00:25:58Z PID `217339`. Selected store reopened in
+54,241 ms without extraction; replay/capture ready 00:27:59Z. Supported stop 00:40:22Z,
+checkpoint 00:40:48Z, runtime/stop exit 0 at 00:40:56Z. New evidence root
+`/home/bm/.blockmachine/core-debd533-d1`; ledger remained `core-5d9d4c7-d1/ledger`.
+Full `BM_FLAGS` override omitted fresh snapshot, retained all other default settings.
 
-Final checkpoint445459033:3128 computed =3125 matched +3 pending, zero mismatch
-and age-out. Added915 matches,947 frozen banks,916 root applications; no deaths,
-panic, capture/prefetch/flush failures. Capture1955 contiguous transitions with
-begin/end. Final lag17808 slots: diagnostic, not at-tip acceptance. Passing619
+Final checkpoint `445459033`: 3,128 computed = 3,125 matched + 3 pending, zero mismatch
+and age-out. Added 915 matches, 947 frozen banks, 916 root applications; no deaths,
+panic, capture/prefetch/flush failures. Capture 1,955 contiguous transitions with
+begin/end. Final lag 17,808 slots: diagnostic, not at-tip acceptance. Passing 619
 slots is not a captured program-deployment ancestry repro.
 
-Three steady intervals00:29:21-00:39:59Z:1045847 returned SVM calls,1147.956s
-summed call time. Overlapping fractions of that denominator: execute80.45%,
-program_cache54.58%, JIT26.94%, ELF17.92%, verification5.03%, process_message24.64%,
-VM18.93%, account_lookup17.49%, load17.16%. Cache fraction51.81/54.81/57.35% across
+Three steady intervals 00:29:21-00:39:59Z: 1,045,847 returned SVM calls, 1,147.956 s
+summed call time. Overlapping fractions of that denominator: execute 80.45%,
+`program_cache` 54.58%, JIT 26.94%, ELF 17.92%, verification 5.03%, `process_message` 24.64%,
+VM 18.93%, `account_lookup` 17.49%, load 17.16%. Cache fraction 51.81/54.81/57.35% across
 intervals, consistently dominant. No pure cooperative-wait attribution is implied.
-Major faults333.5/316.2/289.2 per second, CPU3.18/3.26/3.21 cores, memory PSI
-some0.376/0.330/0.308%, direct scan/steal counters unchanged; background reclaim
-continued. RSS20.46-22.79GiB. Startup interval was materially different and excluded.
+Major faults 333.5/316.2/289.2 per second, CPU 3.18/3.26/3.21 cores, memory PSI
+some 0.376/0.330/0.308%, direct scan/steal counters unchanged; background reclaim
+continued. RSS 20.46-22.79 GiB. Startup interval was materially different and excluded.
 
-Finalized RPC445458171 ->445458967 tracked supermajority and stayed32 behind
-processed. Samples sequential, not atomic. Preimages15.25 ->19.85MB,17.29MB before
-stop; retained3.53 ->4.03GB,4.02GB before stop. Banks/views/depth32/65/31. Gossip
-grew2.24 ->51.96MB with lag. This supports bounded pin release for the sampled leg,
+Finalized RPC `445458171` -> `445458967` tracked supermajority and stayed 32 behind
+processed. Samples sequential, not atomic. Preimages 15.25 -> 19.85 MB, 17.29 MB before
+stop; retained 3.53 -> 4.03 GB, 4.02 GB before stop. Banks/views/depth 32/65/31. Gossip
+grew 2.24 -> 51.96 MB with lag. This supports bounded pin release for the sampled leg,
 not indefinite memory acceptance.
 
 Clean checkpoint SHA-256:
@@ -310,8 +310,8 @@ Gate log SHA-256:
 `4ca36483255d2886bcefd1b961adab5cbaf611671347b23d19e407bda42da0e0`.
 Evidence: gate.log, stop.log, logs/bm-20260909T002558Z.log, logs/metrics-*.prom,
 logs/proc-*.txt, logs/rpc-*.json, capture/reopen.ndjson. Initial RPC batch parse
-error was followed by successful individual requests. Schema10/slot/resume marker
-verified; no dirty/tmp markers, live process or worktree edits. Free422505799680B.
+error was followed by successful individual requests. Schema 10/slot/resume marker
+verified; no dirty/tmp markers, live process or worktree edits. Free 422,505,799,680 B.
 
 ## Bounded parent compiled-cache candidate
 
@@ -325,7 +325,7 @@ remain authoritative. Unexpected import conflicts fail loud.
 
 Compiled allocation charges use pinned SBPF Executable::mem_size plus metadata;
 descendants share charge lifetime with code. Snapshot/private-map metadata is
-separately charged. Optional allocation preserves1/16 budget headroom and falls
+separately charged. Optional allocation preserves 1/16 budget headroom and falls
 back to cold loading; no global accumulating cache. Retention bounded at pinned
 MAX_LOADED_ENTRY_COUNT. Existing active compilation transient scope remains, so
 this is not a hard bound on all SVM peak allocations. Cache is RAM-only.
@@ -334,45 +334,45 @@ Local production regression proves warm child zero misses and shared code/charge
 cold-control hash equality, different valid ELFs in same-slot siblings and their
 descendants, delayed visibility, close, environment mismatch, foreign cache refusal,
 pressure fallback, panic restoration and last-owner charge release. Independent
-source review found no blocker; full make gate passed370 replay tests. Remaining
+source review found no blocker; full `make gate` passed 370 replay tests. Remaining
 proof gaps include explicit compiled root/rebase warm reuse, full latest-entry
 barrier/epoch-consolidation matrices and sustained upgrade churn. No live speedup
 claim is made before the benchmark.
 
-Operator selected one15-30-minute benchmark reopen of the new clean checkpoint
-445459033 above on the gate-green cache candidate, same ledger/new logs/capture,
+Operator selected one 15-30-minute benchmark reopen of the new clean checkpoint
+`445459033` above on the gate-green cache candidate, same ledger/new logs/capture,
 default caps and no fresh snapshot, followed by supported clean stop. Failure ends
 the leg without reuse. No further host cleanup or reference mutation was selected.
 
 ## Cache benchmark terminal result
 
-D1 exact4869d4cba1d23e183c20e1edf956fb610d66ad8d gated02:16:22-02:17:37Z
-(710 top-level tests), launched02:19:05Z PID235946. Reopen51325ms, ready02:21:00Z,
-last freeze445459064 at02:21:48Z, retained_wedge fatal02:24:48Z, bm exit1/pane2
-by02:24:54Z. No signal/retry or live checkout mutation.
+D1 exact `4869d4cba1d23e183c20e1edf956fb610d66ad8d` gated 02:16:22-02:17:37Z
+(710 top-level tests), launched 02:19:05Z PID `235946`. Reopen 51,325 ms, ready 02:21:00Z,
+last freeze `445459064` at 02:21:48Z, `retained_wedge` fatal 02:24:48Z, bm exit 1/pane 2
+by 02:24:54Z. No signal/retry or live checkout mutation.
 
-At bank30 retained8056100762 exceeded highwater8053063680. One root-progress
-admission froze bank31, retained8144420025; subsequent work waited for root
-advance, but no first tower eviction had occurred.180s guard failed closed.
+At bank 30 retained 8,056,100,762 exceeded highwater 8,053,063,680. One root-progress
+admission froze bank 31, retained 8,144,420,025; subsequent work waited for root
+advance, but no first tower eviction had occurred. 180 s guard failed closed.
 This was not hard-cap exhaustion/OOM/ENOSPC/hash mismatch. BankState including
-compiled code4933334827B, selection1806106624B, other717885738B, scratch599546596B,
-status74988544B, gossip1475072B, anchor preimages0. Cold fallback refused new
+compiled code 4,933,334,827 B, selection 1,806,106,624 B, other 717,885,738 B, scratch 599,546,596 B,
+status 74,988,544 B, gossip 1,475,072 B, anchor preimages 0. Cold fallback refused new
 reservations but could not reclaim earlier optional owners.
 
-All31 exact slot/version/hash identities match banks from the preceding debd533
-leg. Same-bank handler means: first10 old527.8/new424.8ms; banks11-30
-old514.7/new274.8ms (1.87x); pressured31 old503/new676ms; all31 old518.5/new336.1ms.
-This is handler timing, not root throughput. Across36266 calls cache17.71%,
-JIT9.43%, ELF5.12%, verify1.09% of23.462s summed SVM time; no steady interval.
-Zero new roots/oracle matches. Restored3128=3125matched+3pending remained unchanged.
-Capture61 contiguous transitions has begin but no end, correctly incomplete.
+All 31 exact slot/version/hash identities match banks from the preceding `debd533`
+leg. Same-bank handler means: first 10 old 527.8/new 424.8 ms; banks 11-30
+old 514.7/new 274.8 ms (1.87x); pressured 31 old 503/new 676 ms; all 31 old 518.5/new 336.1 ms.
+This is handler timing, not root throughput. Across 36,266 calls cache 17.71%,
+JIT 9.43%, ELF 5.12%, verify 1.09% of 23.462 s summed SVM time; no steady interval.
+Zero new roots/oracle matches. Restored 3,128 = 3,125 matched + 3 pending remained unchanged.
+Capture 61 contiguous transitions has begin but no end, correctly incomplete.
 
-Ledger core-5d9d4c7-d1/ledger is TERMINAL: delta/dirty present. Existing state.bin
-hash33edb6e is historical and cannot authorize reuse. Quarantine:
-`ledger/extracted/fatal-evidence-slot-445459033.txt`,67715313B. New evidence root
+Ledger `core-5d9d4c7-d1/ledger` is TERMINAL: delta/dirty present. Existing `state.bin`
+hash `33edb6e` is historical and cannot authorize reuse. Quarantine:
+`ledger/extracted/fatal-evidence-slot-445459033.txt`, 67,715,313 B. New evidence root
 `/home/bm/.blockmachine/core-4869d4c-d1`, runtime
 `logs/bm-20260909T021904Z.log`, gate.log, logs/metrics/proc/rpc samples,
-capture/reopen.ndjson. Free420629954560B, no data removed.
+`capture/reopen.ndjson`. Free 420,629,954,560 B, no data removed.
 
 | Artifact | SHA-256 |
 |---|---|
@@ -383,25 +383,105 @@ capture/reopen.ndjson. Free420629954560B, no data removed.
 
 ## Optional lifetime quota fix and A1 decision
 
-All optional retained-cache owners now share a lifetime quota: payload7/64 and
-metadata1/64 of global limit, totaling at most1/8. Default896+128MiB leaves6.5GiB
-non-cache room before unchanged7.5GiB high water. Atomic owner/global reservation
+All optional retained-cache owners now share a lifetime quota: payload 7/64 and
+metadata 1/64 of global limit, totaling at most 1/8. Default 896 + 128 MiB leaves 6.5 GiB
+non-cache room before unchanged 7.5 GiB high water. Atomic owner/global reservation
 enforces both ceilings, refunds on global failure, shares charge clones and
 releases only at final owner. Metrics expose both owners, quotas and refusals.
 Unused inherited entries stop propagating unless freshly deployed; entry access
 stats may conservatively retain a shared hot entry but cannot cross provenance.
 No global cap increase, wedge relaxation or content-based speculative dedup.
 
-Production40-bank regression with160MiB global budget invokes a hot and a distinct
+Production 40-bank regression with 160 MiB global budget invokes a hot and a distinct
 real ELF each bank. Payload quota binds, hot compiled Arc persists across roots,
-metadata remains available, highwater is not crossed and durable Tower root reaches10.
-Independent review found no blocker; full local make gate passed372 replay tests.
+metadata remains available, highwater is not crossed and durable Tower root reaches 10.
+Independent review found no blocker; full local `make gate` passed 372 replay tests.
 This bounds optional ownership, not transient compilation RSS or arbitrary
 mandatory-state growth. Live quota validation remains open.
 
-Operator approved A1 fresh diagnostic without deletion, superseding700GiB planning
-allowance based on measured530-537GiB prior extractions against~673GiB free. New
-isolated candidate root, actual preflight capacity verification,64GiB evidence/
+Operator approved A1 fresh diagnostic without deletion, superseding 700 GiB planning
+allowance based on measured 530-537 GiB prior extractions against ~673 GiB free. New
+isolated candidate root, actual preflight capacity verification, 64 GiB evidence/
 shutdown reserve and bounded disk slope checks required. Stop via unchanged
 checkout during replay on reserve breach; no bootstrap force/retry. All existing
 stores and copies remain; no waiver of the blocked deletion reference check.
+
+## A1 quota diagnostic and final handoff
+
+Exact `7525bef6bd946b357a86ec9fd488e44bcfd47799` gated 03:35:21-03:36:38Z,
+including 372 replay tests. Fresh launch 03:38:08Z PID `117536`, tmux
+`bm-core-7525bef-a1`, root `/home/bm/.blockmachine/core-7525bef-a1` with independent
+ledger/snapshots/logs/tmp/capture. Default Makefile settings and capture provenance;
+no endpoint override, retry or existing-state mutation. Store ready 03:52:41Z,
+self-check/capture 03:53:16Z. Supported stop request **04:24:23Z**,
+checkpoint 04:24:43Z, verification 04:24:52Z; both runtime and stop
+exited 0. No signal escalation occurred.
+
+Discovery selected `Cm3pNKwc8d5LUhgUMdkyyFTcYnLgwS9zR6kyx5u7gUxY` at
+`64.130.47.151:8899`. Full `445456098` protocol hash
+`DU9eU7FNyGs61YrxzMYZ3tEsh38foAwsuEjFbFy67Z7B`, refreshed incremental `445512777`
+(refreshed hash not established), restored bank
+`CKz2kh2tTdvhz7AWjNoJMQBwp6vWMBtQmbX8PbQ7WpYt`. Compressed archives streamed.
+
+Measured 03:54:56-04:23:58Z (1,742 s): matches 174 -> 3,742, 2.048/s; tip 3.144 slots/s;
+lag 682 -> 2,590, growing 1.095 slots/s. Final drain 3,833 computed = 3,829 matched + 4 pending,
+zero mismatch/computed-unreconciled. Final lag 2,641. RPC processed `445516555`,
+confirmed `445516554`, finalized `445516523` (sequential calls). Clean checkpoint `445516609`.
+No terminal/death/capture/prefetch/flush failure observed. Capture 7,769 contiguous
+transitions, end sequence 7,770. Complete-ended bm capture is not independent parity.
+
+Total sampled retention 4.59-6.05 GB, compiled payload 885.16-938.91 MB under 896 MiB
+quota, metadata 124,200-155,480 B under 128 MiB. 263,294 payload refusals while thousands
+of roots advanced. Banks/registry 32/32 in 27 samples; views 65-97, final 65;
+preimages 13.03-28.88 MB; gossip 0-89,572 entries, final 0. Commitment ownership grew
+~202 MB -> 1.095 GB and status also grew. Not all-owner plateau or indefinite-memory
+proof. Warmup cache wedge did not recur.
+
+4,222,247 returned calls averaged 832 us in the measured interval. Fractions of summed
+call time: `program_cache` 54.78%, JIT 27.82%, ELF 16.75%, verify 5.48%, load 11.53%,
+`account_lookup` 11.49%, execute 86.62%. Nested scopes, not additive CPU categories.
+Quota-controlled reuse remains insufficient to remove the measured bottleneck.
+The prior short same-bank speedup is not a matched sustained baseline for A1.
+
+Process faults 268.3/s, final RSS 46.97 GiB (9.49 GiB anonymous), peak 48.92 GiB,
+`MemAvailable` 52,529,262,592 B. No swap/OOM; final memory PSI averages 0, but small
+cumulative direct reclaim occurred. Disk reserve never breached in samples:
+minimum 126,200,500,224 B (117.53 GiB), final 150,289,158,144 B (~139.97 GiB), ledger
+569,792,012,288 B (530.66 GiB). All old stores and original partial extraction remain.
+
+| Artifact under `core-7525bef-a1` | SHA-256 |
+|---|---|
+| `ledger/extracted/db/state.bin` | `d6f1263f38301dbabd606238096e5c4b1fa225df685f3878f2624c84997a258f` |
+| `logs/bm-20260909T033808Z.log` | `9686951c3afb9281f65ac0878db666f0c21554ce4d444a9b25499574233acb91` |
+| `capture/banks.ndjson` | `f68e2782619b0e28c2bc7acf493820854b9762b44b4af74763aaf36b3b0d1a60` |
+| `gate.log` | `11d929b78bd605956295b39c0e5481574ecf22bad689727a347bb6552e315035` |
+| `stop.log` | `f25cbf498afa8d9944b2540215f446bef0143f25e0b495e177759fee7accbd53` |
+
+Executable SHA-256 `eaf9b4759f1067698ed16fdd1fbbb5889ace4c02ad26c74380b8ec9a0ec1dcd8`
+matched live `/proc`. Capture contains timestamped metrics/proc/disk/RPC and
+`samples.sha256`, `sampled-ranges.txt`, `final-artifacts.sha256`, `capture-structure.json`.
+Checkpoint/resume marker verified; dirty/tmp absent. No reopen selected.
+
+Final read-only host check 04:30-04:31Z confirmed P1 clean checkout `6476b3f`/no bm,
+failed init preserved, 377 GiB free; D1 clean checkout `4869d4c`/no bm, terminal ledger
+dirty marker 02:24:48Z, 392 GiB free; A1 clean checkout `7525bef`/no bm, clean checkpoint
+above, 140 GiB free. Sahil PID `198241` and original executable hash unchanged,
+native health ok, processed/confirmed `445520367`, finalized `445520335`, 159 GiB free.
+No credential, service, firewall, host package, historical-store or reference
+changes occurred. Approved A1 evidence copies were the only old-state addition;
+no data was deleted anywhere in this session.
+
+## Remaining work, not acceptance
+
+Next performance work must reduce repeat compilation of useful programs within
+the bounded envelope; measure cache admission/working-set behavior rather than
+raising the global cap. Preserve exact-parent/environment/version isolation and
+failure semantics. Use the clean A1 checkpoint only after a new named selection.
+
+Full core parity is still open: independent same-input Agave execution outcomes,
+STRAND payer/rent and oracle coverage attribution, larger-lag finalized history
+floor, incident-specific program deployment/restart, bootstrap cancellation and
+mandatory-worker supervision. Existing source provenance covers selected copied
+bodies, not every adapter. CCC local tests include a nonzero-reward clean reopen,
+but a matched independent live boundary remains unproved. 48-hour acceptance and
+fast near-tip sustained operation were not achieved. No promotion is selected.

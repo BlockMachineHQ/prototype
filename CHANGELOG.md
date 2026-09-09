@@ -1,24 +1,36 @@
 # bm — changelog
 
+## 2026-09-09 (A1 quota diagnostic and night close-out)
+
+- Exact `7525bef` passed A1's full gate and fresh self-check. Approximately 31 min
+  replay produced 3,829 exact matches, zero mismatch, and a supported clean
+  checkpoint at `445516609`. Optional cache refusals no longer blocked first-root
+  or continuing root progress; preimages stayed 13-29 MB.
+- Near-tip target failed: 2.048 matches/s versus 3.144 tip slots/s. Cache/JIT remains
+  dominant under quota pressure; no sustained speed or full parity pass claimed.
+- All bm hosts cleanly idle or terminal-and-preserved at 04:31Z. Sahil original
+  reference healthy and unchanged. No data deletion or additional reopen selected.
+  [Final evidence and safe handoff](docs/reports/2026-09-08-core-replayer-night.md).
+
 ## 2026-09-09 (cache warmup wedge and optional lifetime quota)
 
-- D1 `4869d4c` passed710 tests and showed1.87x same-bank warm handler speedup,
-  but optional cache retention blocked the first root after31 banks. Typed wedge
+- D1 `4869d4c` passed 710 tests and showed 1.87x same-bank warm handler speedup,
+  but optional cache retention blocked the first root after 31 banks. Typed wedge
   fatal preserved a terminal store; no new root/match or clean checkpoint passed.
-- Added separate lifetime payload/metadata cache subquotas totaling1/8 of retained
+- Added separate lifetime payload/metadata cache subquotas totaling 1/8 of retained
   limit, bounded hot-seed propagation and owner/quota/refusal metrics. Global
   cap/high-water/wedge behavior unchanged; optional refusal cold-loads.
 - Full local gate and source review passed. Forty real-ELF banks under quota
   pressure retain hot code and make durable Tower-root progress.
-- Operator selected A1 fresh diagnostic with measured disk sizing and64GiB
+- Operator selected A1 fresh diagnostic with measured disk sizing and 64 GiB
   reserve, no cleanup. [Evidence](docs/reports/2026-09-08-core-replayer-night.md).
 
 ## 2026-09-09 (clean reopen attribution and bounded compiled-cache reuse)
 
-- D1 `debd533` passed709 tests, added915 exact matches after the named clean
-  reopen and clean-stopped. Finalized advanced and preimages stayed15-20MB.
-- Measured program cache54.58% of summed returned SVM-call time, with JIT26.94%
-  and ELF17.92%; implemented exact-parent loaded-entry reuse in fresh private
+- D1 `debd533` passed 709 tests, added 915 exact matches after the named clean
+  reopen and clean-stopped. Finalized advanced and preimages stayed 15-20 MB.
+- Measured program cache 54.58% of summed returned SVM-call time, with JIT 26.94%
+  and ELF 17.92%; implemented exact-parent loaded-entry reuse in fresh private
   cache maps with shared charged compiled allocations and cold fallback.
 - Source review and full local gate passed; same-slot conflicting ELF versions,
   upgrades/close, environments, pressure and rollback remain isolated. No
