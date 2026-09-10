@@ -1,5 +1,19 @@
 # bm — changelog
 
+## 2026-09-10 (GPA vote-admission rebase and local gate)
+
+- Rebased `v0.1-gpa` from `bb2bfe0` (runtime imports `5a22784`) onto `3fe7450`,
+  bringing the vote-admission evidence-lifetime fix `43311d8` and its report onto
+  the GPA line. All 33 commits replayed; only the final docs commit conflicted,
+  resolved as a CHANGELOG/STATUS union with dated evidence kept per revision.
+- Adapted the new vote-admission commitment regression to the two-argument
+  `AccountsStore::open(dir, owners)` signature (`&[]`, matching sibling tests);
+  this was the only code change beyond the replayed commits.
+- Full local `make gate` passed at `3eb9bd6`: formatting, all-target check,
+  strict Clippy, 842 top-level release tests (440 replay), release build. No
+  host validation, live replay, or push.
+  [Rebase and gate](docs/reports/2026-09-10-gpa-vote-admission-rebase-gate.md).
+
 ## 2026-09-10 (vote-admission evidence lifetime audit fixes)
 
 - Retain the commitment tally and its charge after >2/3 publication, preserving
