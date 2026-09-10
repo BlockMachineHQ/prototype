@@ -64,19 +64,50 @@ struct HashTally {
 /// confirmation — agave checks both from the same per-`VoteStakeTracker`
 /// tally). Monotone: stake only accumulates, and both crossings latch. Strict
 /// majorities (52% and 2/3+) mean at most one hash per slot can cross either.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct SlotConfirm {
     tallies: HashMap<Hash, HashTally>,
     /// Distinct admitted hashes per voter this slot — agave
-    /// `SlotVoteTracker::num_optimistic_vote_hashes`. Runtime admission state
-    /// only, like the pin's in-memory `SlotVoteTracker`: `serde(skip)` keeps
-    /// the bincode checkpoint layout byte-identical (oracle
-    /// `CHECKPOINT_VERSION` 3 must not change), and a restored tally restarts
-    /// every voter's hash budget.
+    /// `SlotVoteTracker::num_optimistic_vote_hashes`. Derived from the persisted
+    /// per-hash voter sets on deserialize, preserving both admission history
+    /// and the existing bincode checkpoint layout.
     #[serde(skip)]
     hashes_per_voter: HashMap<Pubkey, u8>,
     confirmed: Option<Hash>,
     optimistically_confirmed: Option<Hash>,
+}
+
+impl<'de> Deserialize<'de> for SlotConfirm {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Keep the serialized field order/layout used by oracle checkpoints.
+        #[derive(Deserialize)]
+        struct Saved {
+            tallies: HashMap<Hash, HashTally>,
+            confirmed: Option<Hash>,
+            optimistically_confirmed: Option<Hash>,
+        }
+        let saved = Saved::deserialize(deserializer)?;
+        let mut hashes_per_voter = HashMap::<Pubkey, u8>::new();
+        for tally in saved.tallies.values() {
+            for &voter in &tally.voted {
+                let count = hashes_per_voter.entry(voter).or_default();
+                if *count >= MAX_VOTE_HASHES_PER_PUBKEY_PER_SLOT {
+                    // Old faulty restores could admit more than two hashes.
+                    // HashMap order cannot recover which evidence came first.
+                    return Err(serde::de::Error::custom(
+                        "slot vote tally exceeds two distinct hashes per voter",
+                    ));
+                }
+                *count += 1;
+            }
+        }
+        Ok(Self {
+            tallies: saved.tallies,
+            hashes_per_voter,
+            confirmed: saved.confirmed,
+            optimistically_confirmed: saved.optimistically_confirmed,
+        })
+    }
 }
 
 /// What a single [`SlotConfirm::add`] changed, so callers can keep their own
@@ -325,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn serde_skips_the_hash_budget_keeping_the_checkpoint_layout() {
+    fn serde_preserves_consumed_hash_allowances() {
         let mut tally = SlotConfirm::default();
         let voter = pk(1);
         tally.add(voter, h(0xA1), 53, DUP, SUP);
@@ -334,11 +365,97 @@ mod tests {
         let mut restored: SlotConfirm = bincode::deserialize(&bytes).unwrap();
         assert_eq!(restored.confirmed(), Some(h(0xA1)));
         assert_eq!(restored.optimistically_confirmed(), None);
-        // The budget is in-memory only, like the pin's `SlotVoteTracker`:
-        // after a restore the voter's two-hash budget starts fresh.
-        assert!(restored.add(voter, h(0xC1), 1, DUP, SUP).counted);
-        assert!(restored.add(voter, h(0xD1), 1, DUP, SUP).counted);
+        assert!(restored.add(voter, h(0xC1), 1, DUP, SUP).hash_capped);
+        assert!(restored.add(voter, h(0xD1), 1, DUP, SUP).hash_capped);
         assert!(restored.add(voter, h(0xE1), 1, DUP, SUP).hash_capped);
+    }
+
+    #[test]
+    fn serde_restores_partial_stakes_and_zero_stake_allowances() {
+        for consumed in 0..=2 {
+            for stake in [0, 10] {
+                let mut uninterrupted = SlotConfirm::default();
+                for hash in 0..consumed {
+                    uninterrupted.add(pk(1), h(hash), stake, DUP, SUP);
+                }
+                let mut restored: SlotConfirm =
+                    bincode::deserialize(&bincode::serialize(&uninterrupted).unwrap()).unwrap();
+                for hash in [0, 1, 2, 0] {
+                    let a = uninterrupted.add(pk(1), h(hash), stake, DUP, SUP);
+                    let b = restored.add(pk(1), h(hash), stake, DUP, SUP);
+                    assert_eq!((a.counted, a.hash_capped), (b.counted, b.hash_capped));
+                    assert_eq!(a.newly_duplicate_crossed, b.newly_duplicate_crossed);
+                    assert_eq!(a.newly_optimistic_crossed, b.newly_optimistic_crossed);
+                }
+            }
+        }
+        let mut tally = SlotConfirm::default();
+        tally.add(pk(1), h(1), 50, DUP, SUP);
+        let mut restored: SlotConfirm =
+            bincode::deserialize(&bincode::serialize(&tally).unwrap()).unwrap();
+        assert_eq!(
+            restored
+                .add(pk(2), h(1), 10, DUP, SUP)
+                .newly_duplicate_crossed,
+            Some(h(1))
+        );
+        let mut restored: SlotConfirm =
+            bincode::deserialize(&bincode::serialize(&restored).unwrap()).unwrap();
+        assert_eq!(
+            restored
+                .add(pk(3), h(1), 10, DUP, SUP)
+                .newly_optimistic_crossed,
+            Some(h(1))
+        );
+        let restored: SlotConfirm =
+            bincode::deserialize(&bincode::serialize(&restored).unwrap()).unwrap();
+        assert_eq!(restored.confirmed(), Some(h(1)));
+        assert_eq!(restored.optimistically_confirmed(), Some(h(1)));
+    }
+
+    #[test]
+    fn serde_accepts_existing_wire_layout_and_rejects_over_cap_evidence() {
+        // Explicit pre-fix layout, independent of SlotConfirm's serde impl.
+        #[derive(Serialize)]
+        struct Legacy {
+            tallies: HashMap<Hash, HashTally>,
+            confirmed: Option<Hash>,
+            optimistically_confirmed: Option<Hash>,
+        }
+        let mut legacy = Legacy {
+            tallies: HashMap::from([(
+                h(1),
+                HashTally {
+                    voted: HashSet::from([pk(1)]),
+                    stake: 70,
+                },
+            )]),
+            confirmed: Some(h(1)),
+            optimistically_confirmed: Some(h(1)),
+        };
+        let bytes = bincode::serialize(&legacy).unwrap();
+        let mut restored: SlotConfirm = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(bincode::serialize(&restored).unwrap(), bytes);
+        assert_eq!(restored.confirmed(), legacy.confirmed);
+        assert_eq!(
+            restored.optimistically_confirmed(),
+            legacy.optimistically_confirmed
+        );
+        assert!(restored.add(pk(1), h(2), 70, DUP, SUP).counted);
+        assert!(restored.add(pk(1), h(3), 70, DUP, SUP).hash_capped);
+        for hash in [h(2), h(3)] {
+            legacy.tallies.insert(
+                hash,
+                HashTally {
+                    voted: HashSet::from([pk(1)]),
+                    stake: 70,
+                },
+            );
+        }
+        let error = bincode::deserialize::<SlotConfirm>(&bincode::serialize(&legacy).unwrap())
+            .err()
+            .expect("over-cap evidence must fail closed");
+        assert!(error.to_string().contains("two distinct hashes per voter"));
     }
 
     #[test]

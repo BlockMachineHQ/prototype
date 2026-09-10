@@ -1,5 +1,22 @@
 # bm — changelog
 
+## 2026-09-10 (vote-admission evidence lifetime audit fixes)
+
+- Retain the commitment tally and its charge after >2/3 publication, preserving
+  partial stakes and consumed two-hash allowances until root retirement. Release
+  terminal intake independently; late evidence needs no new tally reservation.
+- Reconstruct admission counts from serialized voter sets when decoding
+  `SlotConfirm`. Keep the existing checkpoint wire layout/version and reject
+  over-cap persisted evidence rather than guessing its original admission order.
+- Reproduced both commitment failure cases and the checkpoint allowance reset
+  before fixing them. Added charge-lifetime/bootstrap-binding, crossing, wire
+  compatibility, zero-stake and production oracle restart/error regressions.
+- Focused tests passed, followed by full local `make gate`: formatting, all-target
+  check, strict Clippy, 822 top-level release tests (439 replay), and release build.
+  No host validation was performed. Changes were validated on the working tree
+  based on `5a22784`; Agave remains pinned to `f03c7c3521c2fea0ca44507739ad7b1bf0afd374`.
+  [Reproductions, compatibility and validation](docs/reports/2026-09-10-vote-admission-evidence-lifetime.md).
+
 ## 2026-09-10 (dynamic snapshot fee governor)
 
 - Fix the operator-reported A1 bootstrap exit rejecting current=5000,

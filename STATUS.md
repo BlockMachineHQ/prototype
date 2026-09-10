@@ -6,7 +6,20 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-10, dynamic fee-governor fix validated locally (815 top-level tests, 434 replay) after the operator-reported A1 snapshot admission failure. Live bootstrap/replay acceptance and throughput remain open. Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-10, vote-admission evidence lifetime and checkpoint-restore audit fixes validated locally (822 top-level tests, 439 replay). Live bootstrap/replay acceptance and throughput remain open. Historical host observations below are not current host clearance.
+
+**Vote-admission audit fixes (2026-09-10, local):** supermajority publication now
+retains per-hash stakes, consumed voter allowances and the tally reservation until
+the applied root advances past the slot; terminal intake entries still release at
+publication. This closes false conflicting confirmations and missed crossings
+caused by rebuilding a tally after >2/3. Checkpoint deserialization reconstructs
+allowances from persisted voter sets, preserving the existing wire layout and
+oracle version. A persisted voter under more than two hashes is refused because
+original admission order cannot be recovered. Local regressions reproduce both
+audit defects and cover pressure, bootstrap budget binding, root release and
+oracle restart equivalence. Full `make gate` passed; live performance and historical
+incident attribution remain open. Evidence:
+[vote-admission audit fixes](docs/reports/2026-09-10-vote-admission-evidence-lifetime.md).
 
 ### Runtime imports branch note (2026-09-09)
 
@@ -21,7 +34,7 @@ native core and bm use the same runtime implementations without adding core's
 validator-service dependencies. Core-BPF checked inputs/synthesis and snapshot
 archive admission now also use shared native implementations. Shared sysvar
 inheritance/funding and ordered rent transitions are integrated; the latest full
-local gate stages passed 815 top-level tests (434 replay). The prior consensus slice's
+local gate stages passed 822 top-level tests (439 replay). The prior consensus slice's
 14 leaf tests moved upstream and nine grouped consumer tests replace their public
 coverage; that slice's native tests passed separately. All 75 Agave patch
 sources move coherently; no package versions change and the production runtime

@@ -685,14 +685,14 @@ mod tests {
 
     // Decode the unchanged v3 wire shape into ordered containers. Comparing
     // serialized HashMaps directly would compare randomized iteration order.
-    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     struct NormalizedSlotConfirm {
         tallies: BTreeMap<Hash, (BTreeSet<Pubkey>, u64)>,
         confirmed: Option<Hash>,
         optimistically_confirmed: Option<Hash>,
     }
 
-    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     struct NormalizedCheckpoint {
         version: u32,
         cluster: BTreeMap<Slot, NormalizedSlotConfirm>,
@@ -826,6 +826,74 @@ mod tests {
         })
         .collect();
         assert_eq!(samples, expected.iter().map(String::as_str).collect());
+    }
+
+    #[test]
+    fn oracle_restart_preserves_exhausted_hash_allowances() {
+        for computed_first in [false, true] {
+            let mut fresh = Oracle::new_with_catalog(28, two_epoch_catalog());
+            if computed_first {
+                fresh.observe_computed(28, h(99));
+            }
+            for voter in 0..6 {
+                for hash in [h(10 + voter), h(20 + voter)] {
+                    assert_eq!(fresh.observe_cluster_vote(pk(voter), 28, hash), None);
+                }
+            }
+            let mut resumed = Oracle::restore_with_catalog(
+                &fresh.checkpoint_blob(),
+                28,
+                two_epoch_catalog(),
+                None,
+            )
+            .unwrap();
+            for voter in 0..6 {
+                // Previously this manufactured a 60% crossing only after restore.
+                assert_eq!(fresh.observe_cluster_vote(pk(voter), 28, h(99)), None);
+                assert_eq!(resumed.observe_cluster_vote(pk(voter), 28, h(99)), None);
+                assert_eq!(normalized(&fresh), normalized(&resumed));
+                resumed = Oracle::restore_with_catalog(
+                    &resumed.checkpoint_blob(),
+                    28,
+                    two_epoch_catalog(),
+                    None,
+                )
+                .unwrap();
+            }
+            if !computed_first {
+                assert_eq!(fresh.observe_computed(28, h(99)), None);
+                assert_eq!(resumed.observe_computed(28, h(99)), None);
+            }
+            assert_eq!(normalized(&fresh), normalized(&resumed));
+            assert_eq!(resumed.stats().matched, 0);
+            assert_eq!(resumed.stats().mismatched, 0);
+            assert_eq!(resumed.computed_pending(), 1);
+        }
+    }
+
+    #[test]
+    fn oracle_restore_rejects_over_cap_persisted_evidence() {
+        let mut oracle = Oracle::new_with_catalog(28, two_epoch_catalog());
+        oracle.observe_cluster_vote(pk(0), 28, h(1));
+        let mut saved = normalized(&oracle);
+        for hash in [h(2), h(3)] {
+            saved
+                .cluster
+                .get_mut(&28)
+                .unwrap()
+                .tallies
+                .insert(hash, (BTreeSet::from([pk(0)]), 10));
+        }
+        let error = Oracle::restore_with_catalog(
+            &bincode::serialize(&saved).unwrap(),
+            28,
+            two_epoch_catalog(),
+            None,
+        )
+        .err()
+        .expect("invalid admission history must reject the checkpoint");
+        assert!(error.contains("decode v2/v3 oracle checkpoint"));
+        assert!(error.contains("two distinct hashes per voter"));
     }
 
     #[test]

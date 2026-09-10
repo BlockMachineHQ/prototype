@@ -414,7 +414,7 @@ impl CommitmentTracker {
         // publication side is gated below. That re-observation is
         // admission-free — no intake charge, no tracked_slots/pending
         // re-insertion — so the terminal intake cap is spent only on
-        // undecided slots. The re-created tally is bounded (voters ×
+        // undecided slots. The retained tally is bounded (voters ×
         // MAX_VOTE_HASHES_PER_PUBKEY_PER_SLOT hashes) and retires with the
         // applied root like every other retained map.
         let already_confirmed = self.confirmed.contains_key(&slot);
@@ -549,10 +549,9 @@ impl CommitmentTracker {
             .expect("crossing just latched");
         self.confirmed.insert(slot, crossing_hash);
         self.stats.confirmed_total += 1;
-        // The tally is dead once both thresholds latched; 2/3 > 1/2, so the
-        // duplicate crossing fired first or in this same vote.
-        self.tallies.remove(&slot);
-        self.tally_charges.remove(&slot);
+        // Publication releases terminal intake, not protocol evidence. Retain
+        // partial hash stakes, consumed voter allowances and their reservation
+        // until root retirement so late crossings use the same native history.
         self.intake_len -= self
             .vote_intake
             .remove(&slot)
@@ -989,7 +988,7 @@ mod tests {
             tracker.note_frozen(101);
             assert_eq!(tracker.observe_vote(pk(6), 101, h(1)), Some(101));
             assert_eq!(tracker.confirmed_hash(101), Some(h(1)));
-            assert!(!tracker.tally_charges.contains_key(&101));
+            assert!(tracker.tally_charges.contains_key(&101));
             assert!(!tracker.vote_intake.contains_key(&101));
             assert!(!tracker.evidence_failed());
 
@@ -1049,7 +1048,10 @@ mod tests {
                 assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
                 tracker.note_frozen(101);
                 assert_eq!(tracker.observe_vote(pk(6), 101, h(1)), Some(101));
-                assert_eq!(budget.used(), pressure.bytes() + metadata_bytes);
+                assert_eq!(
+                    budget.used(),
+                    pressure.bytes() + metadata_bytes + tally_bytes
+                );
             } else {
                 assert!(
                     matches!(result, Err(crate::overlay::OverlayError::RetentionExceeded {
@@ -1250,9 +1252,8 @@ mod tests {
             for i in 0..7u8 {
                 tracker.observe_vote(pk(i), 101, h(7));
             }
-            // Repeated source batches cannot reconstruct the dropped tally or
-            // replace the first crossing hash; re-votes of the LATCHED hash
-            // re-cross a fresh tally without being a split. A conflicting
+            // Repeated source batches cannot replace the first crossing hash
+            // or re-cross its retained tally. A conflicting
             // hash that crosses 52% again is the pinned fatal: the flag
             // records it while every latch stays put.
             for hash in [h(7), h(8)] {
@@ -1269,7 +1270,7 @@ mod tests {
             assert_eq!(tracker.confirmed_hash(101), Some(h(7)));
             assert!(
                 tracker.tallies.contains_key(&101),
-                "late re-votes hold a fresh tally for split detection; latches unchanged"
+                "late re-votes use the retained tally for split detection; latches unchanged"
             );
             assert_eq!(
                 tracker.intake_len, 0,
@@ -1299,9 +1300,102 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_tally_stays_charged_until_root_retirement() {
+        // Exercise both normal admission and binding evidence accumulated
+        // during bootstrap, including an already-confirmed slot.
+        for bind_after_confirmation in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "bm-commitment-confirmed-charge-{}",
+                Hash::new_unique()
+            ));
+            let (store, worker) = crate::overlay::OverlayStore::spawn(
+                Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+                0,
+            );
+            let budget = store.retention_budget();
+            let mut tracker = CommitmentTracker::new(100, catalog_10());
+            tracker.note_frozen(101);
+            if !bind_after_confirmation {
+                tracker.bind_retention_budget(&store).unwrap();
+            }
+            for voter in 0..6 {
+                tracker.observe_vote(pk(voter), 101, h(1));
+            }
+            let before = budget.used();
+            tracker.observe_vote(pk(6), 101, h(1));
+            if bind_after_confirmation {
+                tracker.bind_retention_budget(&store).unwrap();
+            } else {
+                assert_eq!(budget.used(), before - 6 * VOTE_INTAKE_BYTES);
+            }
+            let metadata = tracker.metadata_charge.as_ref().unwrap().bytes();
+            assert_eq!(budget.used(), metadata + 10 * 512);
+            assert_eq!(tracker.intake_len, 0);
+            assert!(tracker.vote_intake.is_empty());
+            // No new reservation is needed for late evidence, even at the cap.
+            let pressure = budget.reserve(budget.limit() - budget.used()).unwrap();
+            tracker.observe_vote(pk(7), 101, h(2));
+            assert!(!tracker.evidence_failed());
+            assert_eq!(budget.used(), budget.limit());
+            tracker.note_applied_root(101);
+            assert!(tracker.tallies.contains_key(&101));
+            assert_eq!(budget.used(), budget.limit());
+            tracker.note_applied_root(102);
+            assert!(tracker.tallies.is_empty());
+            assert!(tracker.tally_charges.is_empty());
+            assert_eq!(budget.used(), pressure.bytes() + metadata);
+            drop((pressure, tracker, store));
+            assert_eq!(budget.used(), 0);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn supermajority_preserves_consumed_hash_allowances() {
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        tracker.note_frozen(101);
+        for voter in 0..6 {
+            tracker.observe_vote(pk(voter), 101, h(1));
+            tracker.observe_vote(pk(voter), 101, h(10 + voter));
+        }
+        assert_eq!(tracker.observe_vote(pk(6), 101, h(1)), Some(101));
+        for voter in 0..6 {
+            let (_, outcome) = tracker.observe_vote_with_outcome(pk(voter), 101, h(2));
+            assert!(outcome.hash_capped);
+            assert!(!outcome.counted);
+            assert_eq!(outcome.newly_duplicate_crossed, None);
+        }
+        assert_eq!(tracker.conflicting_duplicate_confirmed(), None);
+        assert_eq!(tracker.confirmed_hash(101), Some(h(1)));
+        assert_eq!(tracker.intake_len, 0);
+    }
+
+    #[test]
+    fn conflicting_crossing_spans_supermajority_confirmation() {
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        tracker.note_frozen(101);
+        for voter in 0..5 {
+            tracker.observe_vote(pk(voter), 101, h(2));
+        }
+        for voter in 0..7 {
+            tracker.observe_vote(pk(voter), 101, h(1));
+        }
+        assert_eq!(tracker.confirmed_hash(101), Some(h(1)));
+        assert_eq!(tracker.conflicting_duplicate_confirmed(), None);
+        let (_, outcome) = tracker.observe_vote_with_outcome(pk(5), 101, h(2));
+        assert_eq!(outcome.newly_duplicate_crossed, Some(h(2)));
+        assert_eq!(
+            tracker.conflicting_duplicate_confirmed(),
+            Some((101, h(1), h(2)))
+        );
+        assert_eq!(tracker.stats.confirmed_total, 1);
+    }
+
+    #[test]
     fn post_supermajority_flip_still_records_the_conflicting_crossing() {
         // Optimistic-stop must not mask the pinned split: after the >2/3
-        // latch (and tally drop) a second distinct hash crossing 52% is
+        // latch a second distinct hash crossing 52% is
         // still detected — and the confirmed slot's re-observation is
         // admission-free: no intake charge, no tracked_slots/pending churn.
         let mut tracker = CommitmentTracker::new(100, catalog_10());
@@ -1364,7 +1458,7 @@ mod tests {
         assert!(!tracker.evidence_failed());
         assert!(
             !outcome.hash_capped,
-            "the re-created tally still admits the vote"
+            "the retained tally still admits a new voter's vote"
         );
         // Control: the same full quota refuses an undecided, unfrozen slot
         // (counted refusal, not terminal).
@@ -1401,9 +1495,8 @@ mod tests {
 
     #[test]
     fn identical_recross_of_the_latched_hash_is_not_a_conflict() {
-        // After the >2/3 latch drops the tally, the SAME voters re-voting the
-        // SAME latched hash rebuild a fresh tally and re-cross 52% — equal
-        // hashes are not a split.
+        // After the >2/3 latch, the SAME voters re-voting the SAME latched
+        // hash do not count or re-cross either threshold.
         let mut tracker = CommitmentTracker::new(100, catalog_10());
         tracker.note_frozen(101);
         for i in 0..7u8 {
@@ -1411,7 +1504,11 @@ mod tests {
         }
         assert_eq!(tracker.confirmed_hash(101), Some(h(1)));
         for i in 0..7u8 {
-            assert_eq!(tracker.observe_vote(pk(i), 101, h(1)), None);
+            let (published, outcome) = tracker.observe_vote_with_outcome(pk(i), 101, h(1));
+            assert_eq!(published, None);
+            assert!(!outcome.counted);
+            assert_eq!(outcome.newly_duplicate_crossed, None);
+            assert_eq!(outcome.newly_optimistic_crossed, None);
         }
         assert_eq!(tracker.conflicting_duplicate_confirmed(), None);
         assert_eq!(tracker.duplicate_hash(101), Some(h(1)));
