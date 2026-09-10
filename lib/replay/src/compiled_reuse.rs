@@ -1,4 +1,4 @@
-//! Optional discovery of already charged payloads, never a second native cache.
+//! Optional weak discovery and ranking history, never a second native cache.
 //! Native identities bind complete program/programdata bytes (including loader
 //! state/authority), addresses, owners, executable flags, modification slots and
 //! native size/deployment/effective slots. They exclude balances, rent_epoch and
@@ -7,12 +7,19 @@
 
 use super::{ProgramCacheEntry, ProgramRuntimeEnvironment, RetainedCompiledProgram, SvmArc};
 use crate::overlay::{RetainedBudget, RetainedCharge, RetainedOwner};
+use solana_program_runtime::{
+    invoke_context::InvokeContext, program_metrics::ProgramStatistics,
+    solana_sbpf::program::BuiltinProgram,
+};
 use solana_svm::program_loader::{
     ProgramAccountIdentity, ProgramLoadCache, VerifiedProgramReceipt,
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const MAX_RECORDS: usize = 512;
@@ -20,6 +27,29 @@ const MAX_RECORDS: usize = 512;
 // composite reservation allocations and private native index capacity. Active
 // nodes/charges are never refunded before the processor dies, even on eviction.
 const RECORD_BYTES: u64 = 1024;
+// At most 2 MiB of history inside the SAME combined discovery subquota (4 MiB
+// at the default 8 GiB global cap). Each record reserves its fixed cursor backing,
+// weak-held allocation headers and BTree slack before allocating. Concurrent cold
+// siblings beyond the cursor bound lose optional history rather than grow it.
+const HISTORY_BYTES: u64 = 4096;
+const MAX_HISTORY_STATS: usize = 8;
+
+// Weak environment identity prevents address reuse without retaining its backing
+// syscall registry. Stats cursors identify allocations, not wrappers/bank slots:
+// inherited, rediscovered and sibling entries can all share the same counters.
+type EnvironmentWeak = Weak<BuiltinProgram<InvokeContext<'static, 'static>>>;
+struct HistoryCursor {
+    stats: Weak<ProgramStatistics>,
+    observed: u64,
+}
+
+struct HistoryRecord {
+    environment: EnvironmentWeak,
+    cursors: Vec<HistoryCursor>,
+    uses: u64,
+    last_access: u64,
+    _charge: DiscoveryCharge,
+}
 
 struct DiscoveryCharge {
     _global: RetainedCharge,
@@ -29,6 +59,8 @@ struct DiscoveryCharge {
 #[derive(Default)]
 pub(super) struct Discovery {
     records: Mutex<BTreeMap<([u8; 32], usize), DiscoveryRecord>>,
+    history: Mutex<BTreeMap<([u8; 32], usize), HistoryRecord>>,
+    history_suppressed: AtomicBool,
     budget: Arc<RetainedBudget>,
     _charge: Option<DiscoveryCharge>,
 }
@@ -48,19 +80,23 @@ impl Discovery {
     }
 
     fn reserve(&self, global: &Arc<RetainedBudget>) -> Option<DiscoveryCharge> {
+        self.reserve_bytes(global, RECORD_BYTES)
+    }
+
+    fn reserve_bytes(&self, global: &Arc<RetainedBudget>, bytes: u64) -> Option<DiscoveryCharge> {
         let limit = global.limit();
         let local = self
             .budget
             .reserve_below_as(
                 RetainedOwner::Other,
-                RECORD_BYTES,
+                bytes,
                 RetainedOwner::ProgramCacheMetadata.cache_quota(limit)? / 32,
             )
             .ok()?;
         let global = global
             .reserve_below_as(
                 RetainedOwner::ProgramCacheMetadata,
-                RECORD_BYTES,
+                bytes,
                 limit - (limit >> 4),
             )
             .ok()?;
@@ -75,6 +111,138 @@ impl Discovery {
             .lock()
             .unwrap()
             .retain(|_, record| record.program.strong_count() != 0);
+        self.history
+            .lock()
+            .unwrap()
+            .retain(|_, record| record.environment.strong_count() != 0);
+    }
+
+    /// Optional frequency continuity for ranking ONLY. Called after all native
+    /// visibility/ancestry/idle fences, at freeze with execution workers joined.
+    /// Never changes native counters, supplies code, or authorizes a loader hit.
+    pub(super) fn ranking_score(
+        &self,
+        receipt: &VerifiedProgramReceipt,
+        entry: &SvmArc<ProgramCacheEntry>,
+        environment: &ProgramRuntimeEnvironment,
+        native_reloads: bool,
+        global: &Arc<RetainedBudget>,
+    ) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Native replacement can copy counters between independent statistics
+        // allocations, including into rediscovered/shared entries. Receipts do
+        // not describe that lineage. Suppress history for this Discovery's whole
+        // lifetime: both source and destination can survive in ancestor banks,
+        // so even rebuilding history later would recount their overlapping uses.
+        // f03c7c3's other merge sites (deploy and upcoming-env preparation) make
+        // fresh entries WITHOUT verified loader receipts and cannot enter here.
+        if native_reloads {
+            self.suppress_history();
+            return None;
+        }
+        if self.history_suppressed.load(Ordering::Acquire) {
+            return None;
+        }
+        if !receipt
+            .entry()
+            .is_some_and(|verified| SvmArc::ptr_eq(&verified, entry))
+            || !matches!(
+                entry.program,
+                solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(_)
+            )
+            || entry.program.get_environment() != Some(environment)
+        {
+            return None;
+        }
+        let key = (
+            *receipt.identity().as_bytes(),
+            SvmArc::as_ptr(environment) as usize,
+        );
+        let mut history = self.history.lock().unwrap();
+        // Suppression may have begun after the fast-path check. No observation
+        // queued behind suppression may recreate a record or reserve metadata.
+        if self.history_suppressed.load(Ordering::Acquire) {
+            return None;
+        }
+        if !history.contains_key(&key) {
+            // Bounded optional replacement. Dropping an entire history loses its
+            // sum AND watermarks together; it cannot double count into an old sum.
+            if history.len() == MAX_RECORDS {
+                let oldest = history
+                    .iter()
+                    .min_by_key(|(key, value)| (value.last_access, **key))
+                    .map(|(key, _)| *key)
+                    .expect("full history");
+                history.remove(&oldest);
+            }
+            let charge = self.reserve_bytes(global, HISTORY_BYTES)?;
+            history.insert(
+                key,
+                HistoryRecord {
+                    environment: SvmArc::downgrade(environment),
+                    cursors: Vec::with_capacity(MAX_HISTORY_STATS),
+                    uses: 0,
+                    last_access: 0,
+                    _charge: charge,
+                },
+            );
+        }
+        let record = history.get_mut(&key).unwrap();
+        record
+            .cursors
+            .retain(|cursor| cursor.stats.strong_count() != 0);
+        let observed = entry.stats.uses.load(Relaxed);
+        let cursor = if let Some(index) = record
+            .cursors
+            .iter()
+            .position(|cursor| cursor.stats.as_ptr() == SvmArc::as_ptr(&entry.stats))
+        {
+            &mut record.cursors[index]
+        } else {
+            if record.cursors.len() == MAX_HISTORY_STATS {
+                // Forget the sum too: a later observation of this untracked
+                // allocation must not add copied native history into an old sum.
+                history.remove(&key);
+                return None;
+            }
+            record.cursors.push(HistoryCursor {
+                stats: SvmArc::downgrade(&entry.stats),
+                observed: 0,
+            });
+            record.cursors.last_mut().unwrap()
+        };
+        // Counter regression/wrap is optional information loss, never a guessed
+        // huge frequency increment. Discard sum and watermarks together.
+        let delta = observed.checked_sub(cursor.observed);
+        cursor.observed = observed;
+        record.last_access = record
+            .last_access
+            .max(entry.latest_access_slot.load(Relaxed));
+        if delta.is_none() {
+            history.remove(&key);
+            return None;
+        }
+        record.uses = record.uses.saturating_add(delta.unwrap());
+        // Partial optional coverage cannot lower the native frequency. Current
+        // recovery cost and access remain native; no cross-bank timing EMA merge.
+        Some(history_score(
+            entry.latest_access_slot.load(Relaxed),
+            entry.stats.compilation_time_ema.load(Relaxed),
+            record.uses.max(observed),
+        ))
+    }
+
+    /// Irreversible until driver restart creates a new Discovery. Publish first
+    /// to refuse new readers, then wait for any in-flight update and refund all
+    /// history under its mutex. The flag is never reset by pruning or teardown.
+    pub(super) fn suppress_history(&self) {
+        self.history_suppressed.store(true, Ordering::Release);
+        self.history.lock().unwrap().clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn discard_history(&self) {
+        self.history.lock().unwrap().clear();
     }
 
     pub(super) fn register(
@@ -114,6 +282,14 @@ impl Discovery {
             },
         );
     }
+}
+
+// Exact integer formula in pinned f03c7c3 program_cache_entry::retention_score
+// (private upstream). Only the frequency input differs. Differential edge tests
+// bind this small policy projection to the public native entry method.
+fn history_score(last_access: u64, recovery_cost: u64, uses: u64) -> u64 {
+    let weight = (recovery_cost as u128).wrapping_mul(uses as u128);
+    last_access.saturating_add(u64::from(u128::BITS.wrapping_sub(weight.leading_zeros())))
 }
 
 pub(super) struct ActiveReuse {

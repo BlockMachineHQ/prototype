@@ -1,5 +1,18 @@
 # bm — changelog
 
+## 2026-09-11 (catch-up night, local candidates)
+
+- Opt-in `BM_TRACE_BIRTHS=1` removes default recent-birth trace locking/logging;
+  named account traces remain independent. Full local gate passed.
+- Bounded exact-identity optional ranking history preserves usage across cold
+  private-cache rebuilds without changing native counters or retaining code.
+  Any native reload irreversibly suppresses history for that driver lifetime to
+  avoid recounting surviving copied-statistics lineages. Same caps and fences.
+  Real-SVM pressure differential reduces loads121→77 with identical hashes/accounts;
+  full local gate passed (458 replay tests). Live validation pending.
+- Bounded sudo CPU profiles and successful P1 exact-path clean stop recorded in
+  [night evidence](docs/reports/2026-09-11-catchup-night.md).
+
 ## 2026-09-11 (dashboard replay-performance model, local)
 
 - Reworked the Grafana replay-performance panels into three explicit layers,

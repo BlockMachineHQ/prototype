@@ -46,3 +46,36 @@ account-touch logs. `BM_TRACE_BIRTHS=1` now explicitly enables that ring; named
 ring locks. Essential failures, captures and protocol state unchanged.
 Focused overlay tests passed; full local `make gate` passed (450 replay tests,
 one ignored). Live benefit not established at preparation time.
+
+P1 clean-stopped f48f415 successfully; checkpoint SHA256
+`9f84cedaac6394465568a223ce11c6fa8163347208be07c000b4960973c26810`.
+Switched idle checkout to the new branch at `79dcede`. Initial tmux gate failed
+before compilation (`cargo: command not found`); retry uses `bash -lc` to load
+the installed Rust toolchain PATH. No store reopen occurred on gate failure.
+
+## Candidate 2 — bounded cache ranking history
+
+Real-SVM 128-bank fixture: warmed incumbent (64 warmup calls, then one per four
+banks), newcomer four calls every bank; 32-bank owner ring and unequal payloads
+10,487,330/8,390,178 bytes under an 18,350,080-byte quota. Current history loses
+newcomer frequency: 121 loads (incumbent1/newcomer120). Production history gives
+77 (15/62), original owner release index68 then newcomer admission69. Every bank
+hash and final payer/sink/program accounts agree. EMA fixed to1 isolates frequency;
+ARM64 load reductions are not x86 JIT or live timing proof.
+
+History affects optional bm ranking only, not native statistics/loader behavior.
+Exact native receipt digest and environment identity qualify records; weak stats
+allocation cursors count deltas once. At most512 records ×4096-byte reservation,
+at most8 live stats cursors each, within the existing shared discovery subquota.
+No strong code/environment owner added. Optional refusal falls back to native score.
+
+Independent review caught a native merge lineage issue: clearing history once
+could later count both the surviving source and merged destination. Fixed by
+irreversibly suppressing history for the Discovery lifetime on any native reload,
+at freeze before filtering and teardown even without freeze. A real8+1 native merge
+regression retains/reobserves both owners in later zero-reload private banks;
+history never revives. Follow-up review GO. This conservative fallback can lose
+the optimization until restart; normal native compiled discovery remains active.
+
+Focused release differential and history tests passed. Full local `make gate`
+passed (458 replay tests, two ignored). No pin, protocol fence or capacity change.

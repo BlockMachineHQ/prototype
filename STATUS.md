@@ -1,5 +1,16 @@
 # bm v0.1 project tracker
 
+**Catch-up night in progress (2026-09-10/11):** operator authorized sudo profiling,
+patch/commit/push and clean-stop/gate/resume iterations on P1/A1 using branch
+`0.1-replay-perf-catchup`. Fresh f48f415 baselines reached replay but measured only
+P1 2.015/s and A1 2.047/s versus ~3.13/s tip; >=3.333/s sustained remains open.
+Bounded CPU profiles confirm compilation work. Opt-in birth tracing passed the
+local gate; P1 clean-stopped and is gating79dcede before its selected clean reopen.
+A1's original f48f415 run remains live. Bounded exact-identity ranking history
+passed the local gate and an independent review after native-merge suppression
+was hardened; real-SVM differential loads121→77 with identical hashes/accounts.
+Live benefit is unmeasured. [Night evidence](docs/reports/2026-09-11-catchup-night.md).
+
 **Latest — iteration 4 live (2026-09-10, `51cf342`):** ranked desired-set selection now stops
 propagating lower-ranked compiled owners while preserving every ancestor/private
 lease and its charge. Same quotas and protocol fences. Real-SVM 96-bank fixture

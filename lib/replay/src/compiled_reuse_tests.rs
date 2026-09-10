@@ -56,6 +56,715 @@ fn account() -> AccountSharedData {
     })
 }
 
+fn observe_history(active: &ActiveReuse, entry: &SvmArc<ProgramCacheEntry>) -> Option<u64> {
+    active.discovery.ranking_score(
+        &active.receipt(entry)?,
+        entry,
+        entry.program.get_environment()?,
+        false,
+        &active.global,
+    )
+}
+
+fn set_usage(entry: &ProgramCacheEntry, uses: u64, slot: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    entry.stats.uses.store(uses, Relaxed);
+    entry.stats.compilation_time_ema.store(1, Relaxed);
+    entry.latest_access_slot.store(slot, Relaxed);
+}
+
+#[test]
+fn history_score_matches_pinned_native_integer_edges() {
+    for access in [0, 1, 100, u64::MAX - 1, u64::MAX] {
+        for cost in [0, 1, 2, 999, 1000, 1 << 32, u64::MAX] {
+            for uses in [0, 1, 2, 3, 63, 64, 65, 1 << 32, u64::MAX] {
+                let entry = ProgramCacheEntry::default();
+                set_usage(&entry, uses, access);
+                entry
+                    .stats
+                    .compilation_time_ema
+                    .store(cost, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(history_score(access, cost, uses), entry.retention_score());
+            }
+        }
+    }
+}
+
+#[test]
+fn history_counts_each_stats_delta_once_across_inheritance_siblings_and_cold_loads() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let global = Arc::new(RetainedBudget::default());
+    let discovery = Discovery::new(&global).unwrap();
+    let env = super::super::build_runtime(&Default::default()).0;
+    let key = Pubkey::new_unique();
+    let source = Source(BTreeMap::from([(key, (account(), 7))]));
+    let producer = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+    let original = retain(load(&source, &key, &env, &producer), &producer);
+    set_usage(&original.entry, 8, 20);
+    let receipt = original.receipt.clone().unwrap();
+    let rank = || discovery.ranking_score(&receipt, &original.entry, &env, false, &global);
+    assert_eq!(rank(), Some(24));
+    let metadata = global.owner_bytes(RetainedOwner::ProgramCacheMetadata);
+    for _ in 0..10 {
+        assert_eq!(rank(), Some(24));
+    }
+    assert_eq!(
+        global.owner_bytes(RetainedOwner::ProgramCacheMetadata),
+        metadata
+    );
+    drop(producer);
+    let sibling = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+    let recovered = load(&source, &key, &env, &sibling);
+    assert!(SvmArc::ptr_eq(&recovered, &original.entry));
+    set_usage(&recovered, 16, 30);
+    assert_eq!(observe_history(&sibling, &recovered), Some(35));
+    // Later/future sibling access stays a native policy hint, never rewritten
+    // to this bank's slot. Repeated observation through another wrapper is free.
+    assert_eq!(rank(), Some(35));
+    assert_eq!(recovered.latest_access_slot.load(Relaxed), 30);
+    assert_eq!(recovered.stats.uses.load(Relaxed), 16);
+    let weak = SvmArc::downgrade(&recovered);
+    let wrapper = Arc::downgrade(&original);
+    drop(recovered);
+    drop(original);
+    assert!(wrapper.upgrade().is_some(), "active lease still owns code");
+    drop(sibling);
+    assert!(wrapper.upgrade().is_none() && weak.upgrade().is_none());
+    discovery.prune();
+    assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), 0);
+    assert_eq!(
+        global.owner_bytes(RetainedOwner::ProgramCacheMetadata),
+        RECORD_BYTES + HISTORY_BYTES
+    );
+    let active = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+    let cold = load(&source, &key, &env, &active);
+    set_usage(&cold, 16, 31);
+    assert_eq!(
+        observe_history(&active, &cold),
+        Some(37),
+        "16 + 16, not a reset to 16"
+    );
+    assert_eq!(observe_history(&active, &cold), Some(37));
+    assert_eq!(
+        cold.stats.uses.load(Relaxed),
+        16,
+        "native stats never merged"
+    );
+    // A second independently cold same-slot sibling adds disjoint native uses.
+    let other = load(&source, &key, &env, &active);
+    set_usage(&other, 32, 31);
+    assert_eq!(observe_history(&active, &other), Some(38), "total 64");
+    assert_eq!(observe_history(&active, &cold), Some(38));
+    assert!(
+        discovery
+            .ranking_score(&receipt, &cold, &env, false, &global)
+            .is_none(),
+        "expired receipt cannot certify fresh entry"
+    );
+    drop(cold);
+    drop(other);
+    drop(active);
+    let environment = SvmArc::downgrade(&env);
+    drop(env);
+    assert!(
+        environment.upgrade().is_none(),
+        "history does not retain environment"
+    );
+    discovery.prune();
+    assert!(discovery.history.lock().unwrap().is_empty());
+    drop(discovery);
+    assert_eq!(global.used(), 0);
+}
+
+#[test]
+fn history_receipts_fence_exact_versions_environments_and_invalid_native_loads() {
+    let global = Arc::new(RetainedBudget::default());
+    let discovery = Discovery::new(&global).unwrap();
+    let active = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+    let env = super::super::build_runtime(&Default::default()).0;
+    let key = Pubkey::new_unique();
+    let data_key = Pubkey::new_unique();
+    let other_data_key = Pubkey::new_unique();
+    let owner = solana_sdk_ids::bpf_loader_upgradeable::id();
+    let mut program = account();
+    program.set_owner(owner);
+    program.set_data_from_slice(
+        &bincode::serialize(&UpgradeableLoaderState::Program {
+            programdata_address: data_key,
+        })
+        .unwrap(),
+    );
+    let mut data = account();
+    data.set_owner(owner);
+    data.set_executable(false);
+    let mut bytes = bincode::serialize(&UpgradeableLoaderState::ProgramData {
+        slot: 1,
+        upgrade_authority_address: Some(key),
+    })
+    .unwrap();
+    bytes.resize(UpgradeableLoaderState::size_of_programdata_metadata(), 0);
+    bytes.extend_from_slice(account().data());
+    data.set_data_from_slice(&bytes);
+    let base = BTreeMap::from([(key, (program, 7)), (data_key, (data, 8))]);
+    let original = load(&Source(base.clone()), &key, &env, &active);
+    set_usage(&original, 64, 20);
+    assert_eq!(observe_history(&active, &original), Some(27));
+    let receipt = active.receipt(&original).unwrap();
+    for change in 0..10 {
+        let mut source = Source(base.clone());
+        match change {
+            0 => source.0.get_mut(&key).unwrap().1 += 1,
+            1 => source.0.get_mut(&data_key).unwrap().1 += 1,
+            2 => source.0.get_mut(&data_key).unwrap().0.data_as_mut_slice()[13] ^= 1,
+            3 => source
+                .0
+                .get_mut(&data_key)
+                .unwrap()
+                .0
+                .set_data_from_slice(&[bytes.as_slice(), &[0]].concat()),
+            4 => source.0.get_mut(&data_key).unwrap().0.data_as_mut_slice()[4..12]
+                .copy_from_slice(&2u64.to_le_bytes()),
+            5 => {
+                let data = source.0.get(&data_key).unwrap().clone();
+                source.0.insert(other_data_key, data);
+                source.0.get_mut(&key).unwrap().0.set_data_from_slice(
+                    &bincode::serialize(&UpgradeableLoaderState::Program {
+                        programdata_address: other_data_key,
+                    })
+                    .unwrap(),
+                );
+            }
+            6 => source.0.get_mut(&key).unwrap().0.set_executable(false),
+            7 => {
+                source.0.get_mut(&data_key).unwrap().0.data_as_mut_slice()
+                    [UpgradeableLoaderState::size_of_programdata_metadata()] = 0
+            }
+            8 => source
+                .0
+                .get_mut(&data_key)
+                .unwrap()
+                .0
+                .set_data_from_slice(&[0; 4]),
+            _ => source
+                .0
+                .get_mut(&data_key)
+                .unwrap()
+                .0
+                .set_owner(solana_sdk_ids::system_program::id()),
+        }
+        let entry = load(&source, &key, &env, &active);
+        set_usage(&entry, 1, 20);
+        assert!(
+            discovery
+                .ranking_score(&receipt, &entry, &env, false, &global)
+                .is_none()
+        );
+        if change < 7 {
+            assert_ne!(
+                active.receipt(&entry).unwrap().identity(),
+                receipt.identity()
+            );
+            assert_eq!(
+                observe_history(&active, &entry),
+                Some(21),
+                "change {change} cannot borrow original frequency"
+            );
+        } else {
+            assert!(active.receipt(&entry).is_none());
+            assert!(observe_history(&active, &entry).is_none());
+        }
+    }
+    let other_env = super::super::build_runtime(&Default::default()).0;
+    assert!(
+        discovery
+            .ranking_score(&receipt, &original, &other_env, false, &global)
+            .is_none()
+    );
+    let other = load(&Source(base.clone()), &key, &other_env, &active);
+    set_usage(&other, 1, 20);
+    assert_eq!(
+        active.receipt(&other).unwrap().identity(),
+        receipt.identity()
+    );
+    assert_eq!(observe_history(&active, &other), Some(21));
+    let unloaded = SvmArc::new(original.to_unloaded().unwrap());
+    assert!(
+        discovery
+            .ranking_score(&receipt, &unloaded, &env, false, &global)
+            .is_none()
+    );
+    // Execution slot, balance and rent_epoch are intentionally outside native
+    // code identity. Native account loading still supplies its liveness checks.
+    let mut source = Source(base);
+    for (account, _) in source.0.values_mut() {
+        account.set_lamports(20_000_000);
+        account.set_rent_epoch(99);
+    }
+    let later = load_program_with_pubkey_and_cache(
+        &source,
+        &env,
+        &key,
+        21,
+        &mut Default::default(),
+        Some(&active),
+    )
+    .unwrap()
+    .0;
+    set_usage(&later, 64, 21);
+    assert_eq!(
+        active.receipt(&later).unwrap().identity(),
+        receipt.identity()
+    );
+    assert_eq!(
+        observe_history(&active, &later),
+        Some(29),
+        "same code's total 128 at later slot"
+    );
+    assert_eq!(
+        original
+            .stats
+            .uses
+            .load(std::sync::atomic::Ordering::Relaxed),
+        64
+    );
+    drop(later);
+    drop(unloaded);
+    drop(other);
+    drop(original);
+    drop(active);
+    drop(discovery);
+    assert_eq!(global.used(), 0);
+}
+
+#[test]
+fn history_capacity_refusal_wrap_and_metadata_runway_are_optional() {
+    let global = Arc::new(RetainedBudget::default());
+    let discovery = Discovery::new(&global).unwrap();
+    let active = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+    let env = super::super::build_runtime(&Default::default()).0;
+    let key = Pubkey::new_unique();
+    let source = Source(BTreeMap::from([(key, (account(), 7))]));
+    let entries: Vec<_> = (0..=MAX_HISTORY_STATS)
+        .map(|_| load(&source, &key, &env, &active))
+        .collect();
+    for entry in &entries[..MAX_HISTORY_STATS] {
+        set_usage(entry, 1, 20);
+        assert!(observe_history(&active, entry).is_some());
+    }
+    assert_eq!(
+        discovery
+            .history
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .uses,
+        8
+    );
+    set_usage(entries.last().unwrap(), 1, 20);
+    assert!(observe_history(&active, entries.last().unwrap()).is_none());
+    assert!(discovery.history.lock().unwrap().is_empty());
+    assert_eq!(observe_history(&active, entries.last().unwrap()), Some(21));
+    set_usage(entries.last().unwrap(), 0, 20);
+    assert!(
+        observe_history(&active, entries.last().unwrap()).is_none(),
+        "regressing counter discards uncertain history"
+    );
+    assert!(discovery.history.lock().unwrap().is_empty());
+    let baseline = global.used();
+    let local = discovery.budget.used();
+    for kind in ["metadata", "runway", "subquota"] {
+        let pressure = match kind {
+            "metadata" => global
+                .reserve_as(
+                    RetainedOwner::ProgramCacheMetadata,
+                    RetainedOwner::ProgramCacheMetadata
+                        .cache_quota(global.limit())
+                        .unwrap()
+                        - global.owner_bytes(RetainedOwner::ProgramCacheMetadata),
+                )
+                .unwrap(),
+            "runway" => global
+                .reserve(global.limit() - (global.limit() >> 4) - global.used())
+                .unwrap(),
+            _ => discovery
+                .budget
+                .reserve(
+                    RetainedOwner::ProgramCacheMetadata
+                        .cache_quota(global.limit())
+                        .unwrap()
+                        / 32
+                        - discovery.budget.used(),
+                )
+                .unwrap(),
+        };
+        assert!(observe_history(&active, &entries[0]).is_none(), "{kind}");
+        assert!(
+            matches!(entries[0].program, ProgramCacheEntryType::Loaded(_)),
+            "optional refusal leaves code executable"
+        );
+        assert!(discovery.history.lock().unwrap().is_empty());
+        drop(pressure);
+        assert_eq!(global.used(), baseline);
+        assert_eq!(discovery.budget.used(), local);
+    }
+    assert_eq!(observe_history(&active, &entries[0]), Some(21));
+    drop(entries);
+    drop(active);
+    drop(discovery);
+    assert_eq!(global.used(), 0);
+}
+
+#[test]
+fn history_lru_is_count_bounded_and_weak_allocations_are_charged() {
+    let global = Arc::new(RetainedBudget::default());
+    let discovery = Discovery::new(&global).unwrap();
+    let env = super::super::build_runtime(&Default::default()).0;
+    let mut first = None;
+    for index in 0..=MAX_RECORDS {
+        let key = Pubkey::new_unique();
+        let active = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+        let entry = load(
+            &Source(BTreeMap::from([(key, (account(), 7))])),
+            &key,
+            &env,
+            &active,
+        );
+        set_usage(&entry, 1, index as u64);
+        first.get_or_insert(*active.receipt(&entry).unwrap().identity().as_bytes());
+        assert_eq!(observe_history(&active, &entry), Some(index as u64 + 1));
+        assert!(discovery.history.lock().unwrap().len() <= MAX_RECORDS);
+    }
+    assert_eq!(discovery.history.lock().unwrap().len(), MAX_RECORDS);
+    assert!(
+        !discovery
+            .history
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(identity, _)| Some(*identity) == first)
+    );
+    assert_eq!(
+        global.owner_bytes(RetainedOwner::ProgramCacheMetadata),
+        RECORD_BYTES + MAX_RECORDS as u64 * HISTORY_BYTES
+    );
+    assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), 0);
+    // Conservative static allocation allowance: weak keeps the inline Arc
+    // allocation (not its destroyed heap payload); reserve BTree slack as well.
+    use std::mem::size_of;
+    let arc_header = 2 * size_of::<usize>();
+    let reservation = discovery
+        ._charge
+        .as_ref()
+        .unwrap()
+        ._global
+        .reservation_layout_for_test()
+        .size();
+    let known = 2 * (size_of::<HistoryRecord>() + size_of::<([u8; 32], usize)>())
+        + MAX_HISTORY_STATS
+            * (size_of::<HistoryCursor>() + size_of::<ProgramStatistics>() + arc_header)
+        + size_of::<BuiltinProgram<InvokeContext<'static, 'static>>>()
+        + arc_header
+        + 2 * (reservation + arc_header);
+    assert!(
+        known as u64 <= HISTORY_BYTES,
+        "static allocation subtotal {known}"
+    );
+    println!(
+        "HISTORY_BUDGET static_subtotal={known} record_allowance={HISTORY_BYTES} count_cap={MAX_RECORDS} stats_per_identity={MAX_HISTORY_STATS}"
+    );
+    discovery.discard_history();
+    assert_eq!(
+        global.owner_bytes(RetainedOwner::ProgramCacheMetadata),
+        RECORD_BYTES
+    );
+    drop(discovery);
+    assert_eq!(global.used(), 0);
+}
+
+#[test]
+fn history_native_reload_permanently_suppresses_source_and_destination() {
+    for boundary in ["teardown", "freeze", "idle_freeze"] {
+        history_native_reload_suppression_case(boundary);
+    }
+}
+
+fn history_native_reload_suppression_case(boundary: &str) {
+    let (driver, stakes, worker, dir) = super::super::tests::bare_stake_cache_test_driver();
+    let global = driver.store.retention_budget();
+    let discovery = driver.compiled_discovery.as_ref().unwrap();
+    let env = driver
+        .processor
+        .read()
+        .unwrap()
+        .program_runtime_environment
+        .clone();
+    let parent = driver.pin_current_bank().unwrap();
+    let key = Pubkey::new_unique();
+    let source = Source(BTreeMap::from([(key, (account(), 7))]));
+    let active = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+    let entry = load(&source, &key, &env, &active);
+    let prior = load(&source, &key, &env, &active);
+    set_usage(&entry, 1, 20);
+    set_usage(&prior, 8, 20);
+    // Keep the source's charged wrapper alive just as an ancestor bank would.
+    // The destination has an independent stats allocation before native merge.
+    let ancestor = retain(prior.clone(), &active);
+    let metadata_before = global.owner_bytes(RetainedOwner::ProgramCacheMetadata);
+    let payload_before = global.owner_bytes(RetainedOwner::ProgramCache);
+    assert_eq!(observe_history(&active, &prior), Some(24));
+    assert_eq!(observe_history(&active, &entry), Some(24));
+    let snapshot = driver.begin_speculative_from(Some(&parent)).unwrap();
+    {
+        let processor = driver.processor.read().unwrap();
+        let mut cache = processor.global_program_cache.write().unwrap();
+        assert!(!cache.assign_program(&env, key, 7, SvmArc::new(prior.to_unloaded().unwrap())));
+        assert!(!cache.assign_program(&env, key, 7, entry.clone()));
+        assert_eq!(
+            cache
+                .stats
+                .reloads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+    assert_eq!(
+        entry.stats.uses.load(std::sync::atomic::Ordering::Relaxed),
+        9,
+        "real native merge: destination B1 receives source A8"
+    );
+    assert_eq!(prior.stats.uses.load(Ordering::Relaxed), 8);
+    if boundary != "teardown" {
+        let frozen = driver
+            .retain_program_cache(
+                &parent,
+                super::super::StatusBankId {
+                    slot: if boundary == "idle_freeze" { 29 } else { 20 },
+                    block_id: solana_hash::Hash::new_unique(),
+                },
+                solana_hash::Hash::new_unique(),
+            )
+            .unwrap();
+        if boundary == "idle_freeze" {
+            assert!(frozen.is_none(), "all candidates excluded before ranking");
+        }
+        drop(frozen);
+        assert!(discovery.history_suppressed.load(Ordering::Acquire));
+        assert!(discovery.history.lock().unwrap().is_empty());
+    }
+    // The teardown-only case simulates rejection/abort without any freeze.
+    driver.end_speculative(snapshot);
+    assert!(discovery.history_suppressed.load(Ordering::Acquire));
+    assert!(discovery.history.lock().unwrap().is_empty());
+    assert_eq!(
+        global.owner_bytes(RetainedOwner::ProgramCacheMetadata),
+        metadata_before
+    );
+    // Future private banks start with reloads=0, but their still-live A8 and B9
+    // overlap. Clearing and reaccumulating would invent frequency 17. Test both
+    // orders and repeated observations, with the source wrapper still pinned.
+    for candidates in [[&entry, &prior], [&prior, &entry]] {
+        let fresh = driver.begin_speculative_from(Some(&parent)).unwrap();
+        assert_eq!(
+            driver
+                .processor
+                .read()
+                .unwrap()
+                .global_program_cache
+                .read()
+                .unwrap()
+                .stats
+                .reloads
+                .load(Ordering::Relaxed),
+            0
+        );
+        for _ in 0..3 {
+            for candidate in candidates {
+                assert_eq!(observe_history(&active, candidate), None, "{boundary}");
+                assert!(discovery.history.lock().unwrap().is_empty());
+            }
+            discovery.prune();
+            discovery.discard_history(); // Test-only clearing must not reenable.
+        }
+        driver.end_speculative(fresh);
+        assert_eq!(
+            global.owner_bytes(RetainedOwner::ProgramCacheMetadata),
+            metadata_before
+        );
+        assert_eq!(
+            global.owner_bytes(RetainedOwner::ProgramCache),
+            payload_before
+        );
+    }
+    assert_eq!(prior.stats.uses.load(Ordering::Relaxed), 8);
+    assert_eq!(entry.stats.uses.load(Ordering::Relaxed), 9);
+    assert_eq!(prior.retention_score(), 24);
+    assert_eq!(entry.retention_score(), 24);
+    drop(ancestor);
+    drop(entry);
+    drop(prior);
+    drop(active);
+    drop(parent);
+    drop(driver);
+    drop(stakes);
+    worker.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(global.used(), 0);
+}
+
+#[test]
+fn history_suppression_serializes_with_inflight_observation_and_never_reopens() {
+    use std::sync::Barrier;
+
+    let global = Arc::new(RetainedBudget::default());
+    let discovery = Discovery::new(&global).unwrap();
+    let env = super::super::build_runtime(&Default::default()).0;
+    let active = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+    let key = Pubkey::new_unique();
+    let source = Source(BTreeMap::from([(key, (account(), 7))]));
+    let entry = load(&source, &key, &env, &active);
+    set_usage(&entry, 8, 20);
+    let metadata_before = global.owner_bytes(RetainedOwner::ProgramCacheMetadata);
+    assert_eq!(observe_history(&active, &entry), Some(24));
+    let start = Barrier::new(9);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let start = &start;
+            let active = &active;
+            let entry = &entry;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..64 {
+                    // An observation preceding suppression may return its native
+                    // score. Those following it must fall back, never repopulate.
+                    let score = observe_history(active, entry);
+                    assert!(score.is_none() || score == Some(24));
+                }
+            });
+        }
+        start.wait();
+        discovery.suppress_history();
+        assert!(discovery.history.lock().unwrap().is_empty());
+        for _ in 0..64 {
+            assert_eq!(observe_history(&active, &entry), None);
+        }
+    });
+    discovery.prune();
+    discovery.discard_history();
+    assert_eq!(observe_history(&active, &entry), None);
+    assert_eq!(
+        global.owner_bytes(RetainedOwner::ProgramCacheMetadata),
+        metadata_before
+    );
+    assert!(discovery.history.lock().unwrap().is_empty());
+    drop(entry);
+    drop(active);
+    // A fresh loader scope and a genuinely fresh entry still cannot resurrect
+    // history. Only a newly constructed Discovery (driver restart) can do so.
+    let active = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+    let entry = load(&source, &key, &env, &active);
+    set_usage(&entry, 1, 21);
+    assert_eq!(observe_history(&active, &entry), None);
+    let restarted = Discovery::new(&global).unwrap();
+    let fresh = ActiveReuse::new(restarted.clone(), global.clone()).unwrap();
+    let fresh_entry = load(&source, &key, &env, &fresh);
+    set_usage(&fresh_entry, 1, 21);
+    assert_eq!(observe_history(&fresh, &fresh_entry), Some(22));
+    drop(fresh_entry);
+    drop(fresh);
+    drop(restarted);
+    drop(entry);
+    drop(active);
+    drop(discovery);
+    assert_eq!(global.used(), 0);
+}
+
+#[test]
+fn history_refusal_preserves_production_native_selection_and_loading_fences() {
+    let (driver, stakes, worker, dir) = super::super::tests::bare_stake_cache_test_driver();
+    let global = driver.store.retention_budget();
+    let discovery = driver.compiled_discovery.as_ref().unwrap();
+    let parent = driver.pin_current_bank().unwrap();
+    let snapshot = driver.begin_speculative_from(Some(&parent)).unwrap();
+    let env = parent.state.runtime_environment.clone();
+    let keys = [Pubkey::new_unique(), Pubkey::new_unique()];
+    let source = Source(keys.map(|key| (key, (account(), 7))).into());
+    let entries = {
+        let active = driver.active_compiled_reuse.read().unwrap();
+        let active = active.as_ref().unwrap();
+        keys.map(|key| load(&source, &key, &env, active))
+    };
+    set_usage(&entries[0], 1, 20);
+    set_usage(&entries[1], 8, 20);
+    {
+        let processor = driver.processor.read().unwrap();
+        let mut cache = processor.global_program_cache.write().unwrap();
+        for (key, entry) in keys.iter().zip(&entries) {
+            assert!(!cache.assign_program(&env, *key, 7, entry.clone()));
+        }
+    }
+    let pressure = discovery
+        .budget
+        .reserve(
+            RetainedOwner::ProgramCacheMetadata
+                .cache_quota(global.limit())
+                .unwrap()
+                / 32
+                - discovery.budget.used(),
+        )
+        .unwrap();
+    let freeze = |slot| {
+        driver
+            .retain_program_cache(
+                &parent,
+                super::super::StatusBankId {
+                    slot,
+                    block_id: solana_hash::Hash::new_unique(),
+                },
+                solana_hash::Hash::new_unique(),
+            )
+            .unwrap()
+    };
+    let all = freeze(20).unwrap();
+    let bytes = all.entries[0].1._charge.bytes();
+    assert_eq!(all.entries.len(), 2);
+    assert!(discovery.history.lock().unwrap().is_empty());
+    drop(all);
+    let payload = global
+        .reserve_as(
+            RetainedOwner::ProgramCache,
+            RetainedOwner::ProgramCache
+                .cache_quota(global.limit())
+                .unwrap()
+                - bytes,
+        )
+        .unwrap();
+    let selected = freeze(20).unwrap();
+    assert_eq!(selected.entries.len(), 1);
+    assert_eq!(
+        selected.entries[0].0, keys[1],
+        "native score wins on history refusal"
+    );
+    drop(selected);
+    drop(payload);
+    drop(pressure);
+    // Once optional history can be stored, it still cannot bypass the driver's
+    // eight-slot idle fence. No history record is even admitted on that path.
+    assert!(freeze(29).is_none());
+    assert!(discovery.history.lock().unwrap().is_empty());
+    assert!(freeze(28).is_some());
+    assert_eq!(discovery.history.lock().unwrap().len(), 2);
+    driver.end_speculative(snapshot);
+    drop(entries);
+    drop(parent);
+    drop(driver);
+    drop(stakes);
+    worker.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(global.used(), 0);
+}
+
 #[test]
 fn weak_upgrade_pins_payload_while_active_admission_is_blocked() {
     use std::time::{Duration, Instant};

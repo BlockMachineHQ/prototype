@@ -1012,6 +1012,8 @@ pub struct ReplayDriver {
     disable_compiled_discovery: AtomicBool,
     #[cfg(test)]
     disable_ranked_cache_selection: AtomicBool,
+    #[cfg(test)]
+    disable_cache_ranking_history: AtomicBool,
     status: Mutex<Option<StatusRuntime>>,
     pub store: Arc<OverlayStore>,
     /// Behind an `RwLock` so a group of entries can execute concurrently under a
@@ -2223,6 +2225,8 @@ impl ReplayDriver {
             disable_compiled_discovery: AtomicBool::new(false),
             #[cfg(test)]
             disable_ranked_cache_selection: AtomicBool::new(false),
+            #[cfg(test)]
+            disable_cache_ranking_history: AtomicBool::new(false),
             status: Mutex::new(None),
             processor: RwLock::new(processor),
             fork_graph,
@@ -6480,6 +6484,23 @@ impl ReplayDriver {
         );
         // Entry handlers and their native batch caches have joined/unwound before
         // this boundary. Destroy the last private cache BEFORE recovered leases.
+        // Even a rejected/unfrozen bank can merge native counters into a shared
+        // rediscovered entry. Do not carry an ambiguous history into the next
+        // bank merely because freeze/ranking was skipped on this attempt. Source
+        // and destination can both outlive this scope: suppression is permanent
+        // for the Discovery lifetime, not a reset of just today's observations.
+        if private_processor
+            .global_program_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .stats
+            .reloads
+            .load(Ordering::Relaxed)
+            != 0
+            && let Some(discovery) = &self.compiled_discovery
+        {
+            discovery.suppress_history();
+        }
         drop(private_processor);
         drop(
             self.active_compiled_reuse
@@ -6755,6 +6776,12 @@ impl ReplayDriver {
         let mut admission = AdmissionMetrics::default();
         let processor = self.processor.read().unwrap();
         let cache = processor.global_program_cache.read().unwrap();
+        let native_reloads = cache.stats.reloads.load(Ordering::Relaxed) != 0;
+        // Suppress even if every candidate is excluded or optional metadata is
+        // refused below. A receipt is not needed to recognize ambiguous lineage.
+        if native_reloads && let Some(discovery) = &self.compiled_discovery {
+            discovery.suppress_history();
+        }
         let graph = cache
             .fork_graph
             .as_ref()
@@ -6763,6 +6790,7 @@ impl ReplayDriver {
             .expect("live private graph");
         let graph = graph.read().unwrap();
         let mut candidates = cache.get_flattened_entries();
+        let active_reuse = self.active_compiled_reuse.read().unwrap();
         candidates.sort_unstable_by_key(|(key, _, _)| *key);
         candidates.dedup_by_key(|(key, _, _)| *key);
         admission.count(Outcome::Candidate, candidates.len());
@@ -6830,6 +6858,40 @@ impl ReplayDriver {
             }
             *candidate = entry.clone();
             *score = entry.retention_score();
+            let history_enabled = true;
+            #[cfg(test)]
+            let history_enabled =
+                history_enabled && !self.disable_cache_ranking_history.load(Ordering::Relaxed);
+            if history_enabled && let Some(discovery) = &self.compiled_discovery {
+                // Inherited entries need not pass through the loader callback in
+                // this private bank. Accept only their exact wrapper receipt;
+                // otherwise use native-issued provenance from the active loader.
+                let receipt = parent
+                    .state
+                    .program_cache
+                    .as_ref()
+                    .and_then(|cache| {
+                        cache
+                            .entries
+                            .binary_search_by_key(key, |(key, _)| *key)
+                            .ok()
+                            .map(|index| &cache.entries[index].1)
+                            .filter(|program| SvmArc::ptr_eq(&program.entry, entry))
+                            .and_then(|program| program.receipt.clone())
+                    })
+                    .or_else(|| active_reuse.as_ref().and_then(|reuse| reuse.receipt(entry)));
+                if let Some(receipt) = receipt {
+                    *score = discovery
+                        .ranking_score(
+                            &receipt,
+                            entry,
+                            &processor.program_runtime_environment,
+                            native_reloads,
+                            &self.store.retention_budget(),
+                        )
+                        .unwrap_or(*score);
+                }
+            }
             true
         });
         if candidates.is_empty() {
@@ -6862,7 +6924,6 @@ impl ReplayDriver {
         let mut desired_bytes = crate::overlay::RetainedOwner::ProgramCache
             .cache_quota(self.store.retention_budget().limit())
             .expect("payload quota");
-        let active_reuse = self.active_compiled_reuse.read().unwrap();
         for (key, _, entry) in candidates {
             let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(
                 executable,
