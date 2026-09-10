@@ -1,5 +1,19 @@
 # bm — changelog
 
+## 2026-09-10 (cache admission iteration 3, P1/A1 rollout)
+
+- `0d49e39` passed both Linux gates after exact-path clean stops on `0a3324f`.
+  Resumed P1 checkpoint 445900021 and A1 checkpoint 445941468 in their selected
+  existing stores; no fallback, rotation or old A1 default-ledger operation.
+- Five-minute paired sample: P1 1.239 and A1 1.796 processed-slot advancement/s,
+  increasing lag; payload refusal dominated freeze exclusions (28,145/39,475),
+  new payload admissions 7/17. Zero mismatch/prefetch/flush errors; P1 inherited
+  unreconciled count reached 51, A1 remained zero. No speedup/acceptance claim.
+- P1 x86_64 real-SVM quota benchmark passed. Both hosts remain running the
+  diagnostic candidate; exact paths, PIDs, checksums, windows, limitations and
+  ranked-replacement follow-up are in the
+  [report](docs/reports/2026-09-10-cache-admission-iteration3.md).
+
 ## 2026-09-10 (cache admission iteration 3, local gate)
 
 - Added freeze-boundary admission cause/count/byte accounting under unchanged

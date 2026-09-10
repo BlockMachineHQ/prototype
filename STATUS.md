@@ -6,8 +6,24 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-10, replay-throughput iterations 1+2 live on `v0.1-replay-perf` (`0a3324f`, both hosts resumed from verified clean checkpoints; P1 default root, A1 fresh leg `/home/bm/.blockmachine/perf-4d22b6a-a1/`). P1 1.73–1.85 slots/s (was 1.47) at ~42k lag; A1 2.14–2.64 slots/s (was 1.88) at ~3.3k lag, vs the operator's **300 ms/slot (3.33 slots/s)** target and ~3.2 measured tip cadence. Landed: stakes read-guard fast path, lazy evidence recovery, single entry admission, pure (non-mutating) descendant stake rebase, rebase substage instrumentation. Remaining measured limiters: execution critical path (program-cache compile/cooperative waits, ~1.75x SVM concurrency on 10/14 handlers), flush barrier (7–7.6% of feed), rebase residual walk, per-slot scheduler spawn/join. Idle/no_work (8–15%) shows root-evidence cadence co-limiting at high water. Known hazard: checkpoint stop during deep lag can refuse on the root-drain deadline and terminally dirty the store (A1's first leg, preserved untouched with its fatal-evidence artifact). Evidence and audit summary:
-[throughput sample and iterations](docs/reports/2026-09-10-replay-throughput-sample-and-perf-iteration1.md). Live bootstrap/replay acceptance and throughput remain open. Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-10, cache-admission iteration 3 (`0d49e39`) gated locally
+and on P1/A1, then resumed on both after successful exact-path clean stops. The
+18:07–18:12 UTC sample measured processed-slot advancement **P1 1.239/s, A1
+1.796/s**, below the **300 ms/slot (3.333/s)** target, with increasing lag.
+Payload admission refusals dominate measured freeze exclusions: P1 28,145 and
+A1 39,475 in five minutes, while payload ownership stays near its unchanged
+939,524,096-byte quota. New admissions were only 7/17. No speedup is claimed;
+next work is ranked payload replacement under lifetime ownership, not a cap
+increase. Both processes were live on clean checkouts at 18:12:45 UTC; P1 uses
+the default paths, A1 `/home/bm/.blockmachine/perf-4d22b6a-a1/`. P1's inherited
+unreconciled count grew 47→51 during this diagnostic; A1 stayed zero. Mismatch,
+prefetch-fault and flush-error counters stayed zero in measured windows.
+The old default A1 ledger remains terminal/closed after the prior root-drain
+timeout. No fresh fallback is selected. Explicit corrections withdraw the prior
+causal-speedup, execution-concurrency and no_work/root-evidence claims.
+[Iteration-3 evidence and handoff](docs/reports/2026-09-10-cache-admission-iteration3.md).
+Live throughput, correctness coverage and sustained acceptance remain open.
+Historical host observations below are not current host clearance.
 
 **Stop-input hardening (2026-09-10, local):** accidental SIGINT now requires timed
 confirmation; lifecycle signals request the existing graceful path and repeated
@@ -267,12 +283,11 @@ those claims. The old sample values remain historical observations only.
 See the explicit correction in the iteration-1/2 report and
 [iteration-3 evidence](docs/reports/2026-09-10-cache-admission-iteration3.md).
 
-Next candidate adds freeze-boundary admission counts/bytes and a real-SVM
+Landed candidate adds freeze-boundary admission counts/bytes and a real-SVM
 quota-pressure workload under unchanged caps, to distinguish never-admitted
 payloads from expiry and metadata/visibility exclusions before changing policy.
 No cache speedup is claimed. The selected P1 default and A1 perf-4d22b6a-a1 legs
-were independently found running clean-checkout `0a3324f`; rollout requires a
-successful exact-path stop and clean verification. Old default A1 ledger is
+were clean-stopped on `0a3324f`, gated and resumed on `0d49e39`. Old default A1 ledger is
 terminal, closed and excluded; no fresh fallback is selected. 3.333 advancement/s
 and all sustained acceptance gates remain open.
 

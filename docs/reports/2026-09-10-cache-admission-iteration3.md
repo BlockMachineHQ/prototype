@@ -78,5 +78,125 @@ and tmux creation labels: clock chronology is unresolved; no clock was changed.
 - Both command lines use default Makefile ingress/binds/resource flags. Old A1
   default terminal ledger remains excluded.
 
-Rollout/live admission measurements pending at this local record. Target
-300 ms/slot (3.333 advancement/s), catch-up, tip-hold and sustained gates open.
+## Completed rollout (`0d49e394f8a3b17aa3dcf5689a4cc72ad9017702`)
+
+Both `make stop` commands ran from unchanged `/home/bm/prototype` at `0a3324f`,
+with all three exact path overrides, and exited 0. Independently verified absent
+bm process, absent dirty/temp markers, nonempty checkpoint/resume marker, clean
+worktree, and checkpoint SHA before pull; hashes were checked again before run.
+
+| Host | Selected checkpoint | Clean publication UTC | state.bin SHA-256 |
+|---|---:|---|---|
+| P1 | 445900021 | 17:51:40 | `9dbfc8a3917f14355dcb2a83b0d574fefee82eddb03da8eb95237487819e4eac` |
+| A1 | 445941468 | 18:02:23 | `4aa82365ee3c98289a7437932f656b3a94b5c72dfceff7bc640fbe52bb846a0d` |
+
+After stopping: `source ~/.cargo/env`, `git pull --ff-only`, exact SHA check,
+`set -o pipefail; make gate 2>&1 | tee <owned-logs>/perf3-0d49e39-gate.txt`.
+Both Linux gates passed (447 replay tests, one ignored manual benchmark;
+format/check/Clippy/workspace/doc tests/release build). P1 also ran the real-SVM
+benchmark with `--nocapture`, output `perf3-0d49e39-benchmark.txt` in its logs.
+Its x86_64 structural outcomes match ARM64: rotating 3/48 loads, sparse 1/5,
+payload-pressure 48/48. Five-sample median retained/cold elapsed for 48 banks:
+rotating 56.22/57.48 ms, pressure 54.69/57.65 ms. Tiny no-op ELF and timing
+variability preclude extrapolating these numbers to mainnet speedup. Both arms
+now include local metric collectors; timings are not a before/after telemetry
+overhead comparison.
+
+Run commands in new tmux sessions, working directory `/home/bm/prototype`:
+
+```sh
+source ~/.cargo/env
+# P1: bm-p1-0d49e39
+make run LEDGER_DIR=/home/bm/.blockmachine/ledger LOGS_DIR=/home/bm/.blockmachine/logs SNAPSHOT_DIR=/home/bm/.blockmachine/snapshots
+# A1: bm-a1-0d49e39
+make run LEDGER_DIR=/home/bm/.blockmachine/perf-4d22b6a-a1/ledger LOGS_DIR=/home/bm/.blockmachine/perf-4d22b6a-a1/logs SNAPSHOT_DIR=/home/bm/.blockmachine/perf-4d22b6a-a1/snapshots
+```
+
+No extra flags or cap overrides. P1 log `bm-20260910T175552Z.log`, PID 733393;
+A1 log `bm-20260910T180449Z.log`, PID 742622. Startup logs explicitly confirm
+checkpoint resume (no re-extract) at the selected slots. Both reached phase 9.
+No old A1 default-ledger operation, rotation, signal escalation or host admin.
+
+## Live admission evidence
+
+Bounded reads from each host's default loopback `/metrics` endpoint. Raw selected
+metrics, UTC times, monotonic times and arithmetic deltas are saved under the
+owned logs. No counter resets occurred; gauges are reported as endpoint changes,
+not counter rates. Feed/oracle gauges are emitted at the existing log cadence
+and need not align precisely with immediate freeze/cache counters.
+
+P1 `perf3-0d49e39-sample1.txt`: 17:58:33.492–18:01:33.678 UTC,
+180.186 monotonic seconds. Feed-reported frontier +289 (1.604/s), matches +289,
+unreconciled +1, lag 46,466→46,761. Candidate count 32,830 = 9,076 inherited +
+18 rediscovered + 23,719 payload-refused + 17 idle, zero new admissions.
+Payload owner fixed at 939,446,256 / 939,524,096 bytes. Native successful
+load notifications +23,674, discovery hits +18. Freeze and callback counters
+have different boundaries, so their deltas are not an exact per-load join.
+
+Simultaneous five-minute follow-up:
+
+| Measurement | P1 sample2 | A1 sample1 |
+|---|---:|---:|
+| UTC window | 18:07:07.999–18:12:08.166 | 18:07:07.968–18:12:08.067 |
+| Monotonic seconds | 300.167 | 300.099 |
+| Shadow processed slot | 445900943→445901315 | 445941538→445942077 |
+| Processed slot advancement/s | 1.239 | 1.796 |
+| Feed-reported frontier change | +377 | +530 |
+| Frozen banks | +372 | +539 |
+| Matched / computed / aged-out delta | +376 / +377 / +1 | +528 / +530 / 0 |
+| Pending at end | 7 | 14 |
+| Lag | 47230→47802 | 6637→7041 |
+| Freeze candidates | 41712 | 63720 |
+| Inherited / rediscovered | 13483 / 38 | 24059 / 78 |
+| Newly admitted / payload-refused | 7 / 28145 | 17 / 39475 |
+| Idle / latest-not-loaded | 39 / 0 | 90 / 1 |
+| Other exclusions / missing-receipt | 0 / 0 | 0 / 0 |
+| Successful native cold-load notifications | 28198 | 39418 |
+| Payload owner bytes at end | 939463500 | 939521662 |
+| Retained total bytes, start→end | 5024253441→4987613682 | 4663265057→5936542717 |
+| Nested program-cache worker seconds | 185.509 | 252.262 |
+| Nested JIT worker seconds | 95.748 | 121.592 |
+
+Mismatch, cluster disagreement, prefetch fault and flush error counters were
+zero at both endpoints in all samples. P1 already carried 47 unreconciled hashes
+before replacement and reached 51 by the final sample; this is not correctness
+acceptance. A1 remained zero unreconciled. At 18:12:25 A1 logged a 10.26 s stall,
+then progress by 18:12:36; cause unclassified, not inferred from no_work.
+
+These observations identify payload refusal as the dominant **freeze exclusion**
+(67.5%/62.0% of candidates in the paired window), with substantial cold-load/JIT
+work. They do not quantify CPU concurrency, prove a causal throughput change,
+or show that admission is the only speed limiter. A1's retained bytes grew during
+post-resume warmup (not a steady-memory proof). Rates are below target on both.
+
+## Next fix selected by evidence
+
+Investigate ranked replacement of already-owned payloads under the same lifetime
+quota. Current `retain_program_cache` ranks candidates but always propagates any
+eligible inherited wrapper regardless of rank; new higher-ranked code cannot
+displace those lifetime charges. The existing score-admission fixture reproduces
+this with a newly hotter competitor while the old wrapper remains pinned. A
+replacement fix must stop propagating lower-ranked optional owners, preserve
+their old bank/private-reader leases until retirement, and demonstrate eventual
+admission after actual owner release. It must also cover cold reloaded statistics
+versus inherited statistics, exact-parent/sibling/environment/owner barriers,
+and real pressure/root progress. No guessed eviction or policy change is landed
+in this diagnostic iteration.
+
+## Final handoff
+
+At 18:12:45 UTC both hosts were running the named tmux/PIDs on clean `0d49e39`
+checkouts. `/proc/<pid>/exe` and on-disk binary SHA-256 agree on both hosts:
+`eb1110fc9a2b3ad8f52971334dbfcf02ff8ec9b65816cf514028a6e7a8ab6e92`.
+P1 had 377 GiB disk free, MemAvailable 19,716,984 KiB; A1 750 GiB and
+52,393,536 KiB. Both live stores are in-use, not newly certified clean checkpoints;
+the next replacement still requires supported stop and fresh clean verification.
+P1 diagnostic and A1 soak remain running at handoff. No autonomous follow-up is
+scheduled. Target 300 ms/slot (3.333 advancement/s), catch-up, tip-hold, oracle
+coverage and sustained acceptance remain open.
+
+The sanitize-entry index assumption was also source-reviewed: native
+`entry.rs:329–410` is serial within one entry even above the 200-transaction
+parallel threshold. A pre-callback sanitation error short-circuits collection,
+so it cannot shift a later callback index. No change was needed; callback-bypass
+failures do not gain fatal transaction capture from that optimization.

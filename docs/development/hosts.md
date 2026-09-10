@@ -88,8 +88,9 @@ verification or live checkpoint publication.
 Reuse is clean-only. Read `lib/store/src/store.rs`, `bin/bm/src/main.rs`, and the
 current `Makefile` before operating a run.
 
-- `make run` uses a fresh snapshot by default. Removing `--fresh-snapshot`
-  requires an explicit task decision naming the clean checkpoint.
+- `make run` no longer forces a fresh snapshot (`35d8c11`); the Makefile owns
+  current flags. Reusing a clean checkpoint still requires an explicit task
+  decision naming it. Request fresh bootstrap explicitly only when authorized.
 - A checkpoint may be reused only after `make stop` verifies clean exit and
   publication and the task explicitly selects reuse.
 - A crash, fatal exit, mismatch, interrupted publication, dirty marker, or schema
