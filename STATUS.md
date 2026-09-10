@@ -6,7 +6,20 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-10, vote-admission evidence lifetime and checkpoint-restore audit fixes validated locally (822 top-level tests, 439 replay). Live bootstrap/replay acceptance and throughput remain open. Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-10, both hosts live on patched revisions (P1 `5a22784` replaying, A1 `43311d8` bootstrapping); base verify-fold wedge fixed and the account-image gate passed live for the first time. Live bootstrap/replay acceptance and throughput remain open. Historical host observations below are not current host clearance.
+
+**Base verify-fold wedge (2026-09-10, fixed + live-validated):** the first live
+mainnet-scale exercise of the account-image verification gate wedged both hosts
+at `58ce2e2` in a multi-hour silent phase-5 fold (shard-major page thrash,
+SIGINT-uninterruptible; A1's wedged run was OOM-killed by the kernel).
+`5a22784` folds winners append-vec-major with identical results and bounded
+progress logs. P1 (rotated with operator approval) passed the full Linux gate,
+verified the image in ~9.5 min end-to-end (slot 445862023, 1,166,087,541
+winners, capitalization and data length matched) and entered replay with
+zero-mismatch accounting. A1 was relaunched by the operator on `43311d8`.
+`Base::scan_owned` still walks shard-major (epoch recompute risk, unexercised
+live). Evidence:
+[verify-fold wedge](docs/reports/2026-09-10-base-fold-verify-wedge.md).
 
 **Vote-admission audit fixes (2026-09-10, local):** supermajority publication now
 retains per-hash stakes, consumed voter allowances and the tally reservation until

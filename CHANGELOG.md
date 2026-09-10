@@ -17,6 +17,26 @@
   based on `5a22784`; Agave remains pinned to `f03c7c3521c2fea0ca44507739ad7b1bf0afd374`.
   [Reproductions, compatibility and validation](docs/reports/2026-09-10-vote-admission-evidence-lifetime.md).
 
+## 2026-09-10 (append-vec-major base verify fold)
+
+- Fix the bootstrap account-image verification wedge observed live on both
+  hosts at `58ce2e2`: the shard-major parallel fold re-faulted shared
+  append-vec pages ~10x with readaround (P1/A1 sustained ~14-18k major
+  faults/s, projecting a 10-20 h silent phase-5 window that SIGINT cannot
+  interrupt; A1's wedged run was later OOM-killed by the kernel).
+- `Base::fold_winners` now collects per-append-vec winner offsets from the
+  index (two sequential shard passes, exact-capacity vectors) and folds each
+  file's winners in ascending offset order, parallel across files. The folded
+  record set and order-independent accumulator are unchanged, so lt-hash and
+  capitalization results are identical. Bounded progress logs replace the
+  silent window ("validating snapshot account image", collect/fold/progress).
+- Local `make gate` passed 817 top-level release tests; the P1 Linux gate
+  passed on the exact commit. P1 live validation: fold completed in 226 s
+  (winner collection 338 s) and the account-image gate passed for the first
+  time on real mainnet data (slot 445862023, 1,166,087,541 winners,
+  capitalization and data length matched); replay reached zero-mismatch
+  accounting. [Wedge analysis, fix and P1 timeline](docs/reports/2026-09-10-base-fold-verify-wedge.md).
+
 ## 2026-09-10 (dynamic snapshot fee governor)
 
 - Fix the operator-reported A1 bootstrap exit rejecting current=5000,
