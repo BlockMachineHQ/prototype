@@ -32,11 +32,11 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use std::sync::Arc;
 use bm_bridge::{
-    BankSnapshot, Commitment, Bridge, BridgeAccount, BridgeProgramAccount, ProgramAccountDataSlice, ProgramAccountFilter,
-    ProgramAccountReadError,
+    BankSnapshot, Bridge, BridgeAccount, BridgeProgramAccount, Commitment, ProgramAccountDataSlice,
+    ProgramAccountFilter, ProgramAccountReadError,
 };
+use std::sync::Arc;
 
 use crate::error::RpcError;
 
@@ -372,7 +372,7 @@ fn gpa_store_is_fresh(bridge: &Bridge) -> bool {
     };
     bridge
         .view
-        .committed_slot()
+        .processed_slot()
         .saturating_sub(freshness.completed_store_slot)
         <= GPA_MAX_STORE_LAG_SLOTS
         && freshness.last_commit_age <= GPA_MAX_COMMIT_AGE
@@ -393,8 +393,15 @@ fn get_program_accounts(
         .try_into()
         .map_err(|_| RpcError::invalid_params("`programId` must decode to 32 bytes"))?;
     let encoding = encoding_of(config)?;
-    if let Some(commitment) = config.get("commitment").filter(|value| !value.is_null()) {
-        Level::parse(commitment)?;
+    if let Some(commitment) = config.get("commitment").filter(|value| !value.is_null())
+        && !matches!(
+            commitment.as_str(),
+            Some("processed" | "confirmed" | "finalized")
+        )
+    {
+        return Err(RpcError::invalid_params(
+            "unsupported commitment: expected processed/confirmed/finalized",
+        ));
     }
     let filters = program_filters(config)?;
     let data_slice = program_data_slice(config)?;
@@ -648,10 +655,7 @@ mod tests {
     use std::sync::Arc;
 
     use bm_bridge::{AccountReadError, BankAccountReader, BankBlockhash, BankIdentity};
-    use bm_bridge::{
-        ProgramAccountFreshness,
-        ProgramAccountReader, ProgramAccountVisitResult,
-    };
+    use bm_bridge::{ProgramAccountFreshness, ProgramAccountReader, ProgramAccountVisitResult};
 
     struct Fixed {
         account: Option<BridgeAccount>,

@@ -2457,7 +2457,7 @@ mod tests {
         write_base_registry(dir.path(), &["10.0".to_string(), "11.0".to_string()]).unwrap();
         write_bootstrap_meta(dir.path(), 11).unwrap();
 
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let store = AccountsStore::open(dir.path(), &[]).unwrap();
         let mut seen = store
             .fold_base_winners(
                 Vec::new(),
@@ -2479,7 +2479,7 @@ mod tests {
 
         // No base at all: the accumulator passes through untouched.
         let empty = tempdir().unwrap();
-        let empty_store = AccountsStore::open(empty.path()).unwrap();
+        let empty_store = AccountsStore::open(empty.path(), &[]).unwrap();
         assert_eq!(
             empty_store
                 .fold_base_winners(

@@ -327,7 +327,7 @@ mod tests {
     fn landing_never_overwrites_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let accounts = dir.path().join("accounts");
-        let mut store = Store::init(&dir.path().join("rows"), &accounts, dir.path()).unwrap();
+        let mut store = Store::init(&dir.path().join("rows"), &accounts, dir.path(), &[]).unwrap();
         fs::write(accounts.join("5.0"), b"original").unwrap();
         assert!(store.consume_av(5, 0, b"replacement").is_err());
         assert_eq!(fs::read(accounts.join("5.0")).unwrap(), b"original");

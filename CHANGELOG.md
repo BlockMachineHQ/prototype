@@ -1390,43 +1390,6 @@ commit can be pinned.
   clean-stopped through `make stop` (exit 0, verified checkpoint), the
   Phase 0 parity-run worktree detached, and the checkout moved to
   `db3ae38` for a fresh-snapshot soak under the 8-GiB read-cache profile.
-## 2026-09-02
-
-- **SIMD-0392 activated on mainnet and halted the first Stage-B fresh run** —
-  the approved D1 turnover completed (witness disposed, Stage B deployed and
-  launched), the fresh bootstrap reproduced merge-time owner indexes
-  (`Kept`), and the run then failed closed at driver init: the snapshot epoch
-  (slot `443785056`) reports `relax_post_exec_min_balance_check` active —
-  activated between slots `443676151` and `443785056` that same day. Every
-  future fresh snapshot trips the guard until the reward port lands; no
-  pre-activation archive exists on D1/A1/F1, and the 529 GiB interrupted
-  store is terminal →
-  [halt report](docs/reports/2026-09-02-d1-gpa-stageb-simd0392-halt.md).
-
-- **GPA Stage B serves configured indexed owners through `getProgramAccounts`**
-  — the store now traverses current base-plus-delta owner members with
-  Agave-pinned dataSize/memcmp/dataSlice semantics, exact shadow/tombstone
-  handling, cooperative cancellation, and a pre-allocation result budget. The
-  bridge exposes an owned callback surface, and RPC runs one scan at a time on
-  a blocking lane with 64 MiB result, 32-slot lag, and 30-second commit-age
-  limits; unindexed owners fail closed and health remains responsive. The
-  post-rebase full gate passes with 371 tests and unchanged dependency pins.
-  This landed under an explicit operator override before the clean schema-v11
-  D1 cycle; fresh-run curl and stop/reopen evidence remain pending →
-  [design](docs/design/gpa-owner-index.md).
-
-- **GPA owner indexes now ride the snapshot winner merge instead of randomly
-  rereading the landed base** — the first schema-v11 D1 attempt at `fd427c1`
-  exceeded 11 TiB of physical reads without publishing an owner file because
-  `build_owner_entries` followed pubkey order into scattered append-vec pages.
-  Fresh extraction now carries a dense configured-owner tag in existing
-  transient row padding, emits only live winning locations into bounded
-  owner-grouped fragments, and streams canonical checksummed `BMOWNIDX` files
-  before bootstrap publication; the old exact walk remains the fallback for a
-  newly configured, missing, or corrupt index. Owner transitions, tombstone
-  winners, empty owners, cross-shard ordering, canonical-format equivalence,
-  and more than 64 owners are covered, and the full local gate passes →
-  [design](docs/design/gpa-owner-index.md).
 
 ## 2026-09-01
 
@@ -1480,14 +1443,6 @@ commit can be pinned.
   `bm-parity-trace`, `lib/parity::conflict`; classified samples in
   `lib/parity/fixtures/captured/` →
   [report](docs/reports/2026-09-01-phase0-classification-and-node-tier.md).
-- **GPA Stage A makes configured owners durable store citizens** — schema v11
-  persists dense delta owner IDs and normalized owner sets, builds identity-bound
-  checksummed base owner files, remaps changed sets, refuses unindexed owners,
-  exposes freshness watermarks, and rewires startup stakes seeding through the
-  indexed durable merge plus the mandatory tombstone scan; the legacy walk
-  remains available only for the first-run cross-check, and the full local gate
-  passes with 314 tests →
-  [design](docs/design/gpa-owner-index.md).
 
 - **GPA Stage A makes configured owners durable store citizens** — schema v11
   persists dense delta owner IDs and normalized owner sets, builds identity-bound

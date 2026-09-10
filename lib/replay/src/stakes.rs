@@ -1652,7 +1652,7 @@ mod tests {
             let dir =
                 std::env::temp_dir().join(format!("bm-stakes-rebase-{}", Pubkey::new_unique()));
             let (overlay, worker) = crate::overlay::OverlayStore::spawn(
-                Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+                Arc::new(bm_store::AccountsStore::open(&dir, &[]).unwrap()),
                 0,
             );
             let mut banks = vec![cache.pin_history(overlay.pin_current().unwrap()).unwrap()];
@@ -1712,7 +1712,7 @@ mod tests {
             Pubkey::new_unique()
         ));
         let (overlay, worker) = crate::overlay::OverlayStore::spawn(
-            Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+            Arc::new(bm_store::AccountsStore::open(&dir, &[]).unwrap()),
             0,
         );
         let old = cache.pin_history(overlay.pin_current().unwrap()).unwrap();

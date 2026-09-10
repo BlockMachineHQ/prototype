@@ -1700,7 +1700,7 @@ mod tests {
         }
         bm_store::write_base_registry(&dir, &["100.0".to_owned()]).unwrap();
         bm_store::write_bootstrap_meta(&dir, 100).unwrap();
-        (Arc::new(AccountsStore::open(&dir).unwrap()), dir)
+        (Arc::new(AccountsStore::open(&dir, &[]).unwrap()), dir)
     }
 
     fn assert_account(
@@ -1801,7 +1801,7 @@ mod tests {
     fn pins_share_captures_and_keep_first_value_across_generations_and_old_flushes() {
         for cache_bytes in [0, 1 << 20] {
             let dir = temp_store_dir();
-            let base = Arc::new(AccountsStore::open(&dir).unwrap());
+            let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
             let (mut overlay, rx) = overlay_without_worker(base.clone());
             Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
                 (cache_bytes != 0).then(|| ReadCache::new(cache_bytes));
@@ -1925,7 +1925,7 @@ mod tests {
     #[test]
     fn pin_registration_cannot_observe_a_partial_stage_batch() {
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, rx) = overlay_without_worker(base.clone());
         let overlay = Arc::new(overlay);
         let before = overlay.pin_current().unwrap();
@@ -1979,7 +1979,7 @@ mod tests {
     #[test]
     fn pin_clones_share_budget_and_dead_registrations_reap_lazily() {
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, rx) = overlay_without_worker(base.clone());
         let a = overlay.pin_current().unwrap();
         let registration_bytes = overlay.retained_bytes();
@@ -2170,7 +2170,7 @@ mod tests {
     #[test]
     fn pins_and_charges_do_not_keep_flush_sender_or_store_alive() {
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, worker) = OverlayStore::spawn(base.clone(), 1 << 20);
         let key = Pubkey::new_unique();
         let pin = overlay.pin_current().unwrap();
@@ -2210,7 +2210,7 @@ mod tests {
     #[test]
     fn protected_root_stall_is_bounded_and_recovers_past_512() {
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (mut overlay, rx) = overlay_without_worker(base.clone());
         let account = test_account(10, b"root-stall");
         let per_slot = retained_account_bytes(Some(&account));
@@ -2260,7 +2260,7 @@ mod tests {
     #[test]
     fn fatal_barrier_returns_error_when_previous_flush_fails() {
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, worker) = OverlayStore::spawn(base.clone(), 0);
         let overlay = Arc::new(overlay);
         // Hold error publication until the barrier is queued behind a real
@@ -2314,7 +2314,7 @@ mod tests {
     #[test]
     fn fatal_barrier_waits_for_previous_flush_completion() {
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, worker) = OverlayStore::spawn(base.clone(), 0);
         let overlay = Arc::new(overlay);
         let pubkey = Pubkey::new_unique();
@@ -2360,7 +2360,7 @@ mod tests {
     #[test]
     fn fatal_barrier_wakes_when_previous_flush_panics() {
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, worker) = OverlayStore::spawn(base.clone(), 0);
         let overlay = Arc::new(overlay);
         let hot_guard = overlay.inner.writes.write().unwrap();
@@ -2410,7 +2410,7 @@ mod tests {
     fn cache_fill_cannot_race_promotion_and_flush() {
         for delete in [false, true] {
             let dir = temp_store_dir();
-            let base = Arc::new(AccountsStore::open(&dir).unwrap());
+            let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
             let owner = Pubkey::new_unique();
             let pubkey = Pubkey::new_unique();
             base.commit_slot(
@@ -2737,7 +2737,7 @@ mod tests {
         // application seals them in ascending order, each as its own
         // atomic commit_slot.
         let dir = temp_store_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, worker) = OverlayStore::spawn(base.clone(), 0);
         let owner = Pubkey::new_unique();
         let a = Pubkey::new_unique();

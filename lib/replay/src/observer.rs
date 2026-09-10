@@ -1825,7 +1825,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, worker) = OverlayStore::spawn(base, 0);
         std::mem::forget(worker); // keep the flush worker alive for the test
         Arc::new(overlay)

@@ -697,7 +697,7 @@ mod tests {
         append_entry(&mut tar, "unknown", EntryType::Regular, 0, b"");
         let raw = tar.into_inner().unwrap();
         let (mtx, mrx) = crossbeam_channel::bounded(1);
-        let result = crate::extract_attempt(dir.path(), |tx| {
+        let result = crate::extract_attempt(dir.path(), &[], |tx| {
             unpack_tar(raw.as_slice(), tx, Some(&mtx), 32)
         });
         assert!(result.err().unwrap().to_string().contains("extra entry"));
@@ -724,7 +724,7 @@ mod tests {
                 ("snapshots/status_cache", b"status"),
                 (second, b"second"),
             ]);
-            let result = crate::extract_attempt(dir.path(), |tx| {
+            let result = crate::extract_attempt(dir.path(), &[], |tx| {
                 unpack_tar(full.as_slice(), tx, None, 32)?;
                 unpack_archive(incremental.as_slice(), tx, None)?;
                 anyhow::bail!("secondary feeder failure")

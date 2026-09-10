@@ -1853,7 +1853,13 @@ fn replay_init_restores_dynamic_fees_and_checkpoint_state() {
         if let Some(slot) = checkpoint {
             run_leg(dir.path(), &fixture, slot, None, 1);
         }
-        let store = Arc::new(bm_snapshot::open_store(dir.path()).unwrap().unwrap());
+        let owners = [solana_sdk_ids::stake::id(), solana_sdk_ids::vote::id()];
+        let store = Arc::new(
+            bm_snapshot::open_store(dir.path(), &owners)
+                .unwrap()
+                .unwrap(),
+        );
+        store.converge_owner_indexes(&owners).unwrap();
         let slot = checkpoint.unwrap_or(SNAPSHOT_SLOT);
         assert_eq!(store.bank_slot(), slot);
         assert_eq!(store.checkpoint_slot(), checkpoint);
@@ -1919,7 +1925,7 @@ fn replay_init_refuses_missing_live_stake_capture_before_execution() {
     // Reproduce a genuine pre-capture store, not a lost sidecar with a marker.
     std::fs::remove_file(dir.path().join("db/stake-capture.bin")).unwrap();
     std::fs::remove_file(dir.path().join("db/stake-capture.capable")).unwrap();
-    let store = Arc::new(bm_snapshot::open_store(dir.path()).unwrap().unwrap());
+    let store = Arc::new(bm_snapshot::open_store(dir.path(), &[]).unwrap().unwrap());
     match init_replay(
         &store,
         dir.path(),
@@ -2082,7 +2088,7 @@ fn replay_init_requires_exact_root_status_identity_ages_and_slot_history() {
             &fixture,
         );
         let report = run_leg(dir.path(), &fixture, 43, None, 1);
-        let store = Arc::new(bm_snapshot::open_store(dir.path()).unwrap().unwrap());
+        let store = Arc::new(bm_snapshot::open_store(dir.path(), &[]).unwrap().unwrap());
         let names = [
             bm_replay::STAKES_CHECKPOINT_SECTION,
             bm_replay::EPOCH_SOURCE_CHECKPOINT_SECTION,

@@ -986,7 +986,7 @@ mod tests {
             crate::overlay::OverlayFlushWorker,
             Arc<Source>,
         ) {
-            let store = Arc::new(AccountsStore::open(&self.dir.join("db")).unwrap());
+            let store = Arc::new(AccountsStore::open(&self.dir.join("db"), &[]).unwrap());
             let slot = store.bank_slot();
             let clock: Clock =
                 bincode::deserialize(&store.get(&sysvar::clock::id()).unwrap().unwrap().data)
@@ -1076,10 +1076,16 @@ mod tests {
                 Some(cache),
                 seed,
             );
-            let delta = store.delta_accounts().unwrap();
+            let delta = store.bounded_delta_account_index(usize::MAX).unwrap();
+            let live = delta.entries.into_iter().filter_map(|entry| match entry {
+                bm_store::DeltaAccountIndexEntry::Live { pubkey, .. } => {
+                    Some((pubkey, store.get(&pubkey).unwrap().unwrap()))
+                }
+                bm_store::DeltaAccountIndexEntry::Tombstone(_) => None,
+            });
             driver
                 .initialize_stakes_cache_from_durable_delta(
-                    delta.live.into_iter().map(|(key, a)| {
+                    live.map(|(key, a)| {
                         (
                             key,
                             AccountSharedData::from(Account {
@@ -1091,7 +1097,7 @@ mod tests {
                             }),
                         )
                     }),
-                    delta.tombstones,
+                    store.delta_tombstones(),
                     store
                         .checkpoint_section(crate::stakes::CHECKPOINT_SECTION)
                         .as_deref(),
@@ -1270,11 +1276,16 @@ mod tests {
 
         fn assert_root_accounts_hash(&self, driver: &ReplayDriver) {
             let mut accounts = self.accounts.clone();
-            let delta = driver.store.base().delta_accounts().unwrap();
-            for key in delta.tombstones {
+            let store = driver.store.base();
+            let delta = store.bounded_delta_account_index(usize::MAX).unwrap();
+            for key in store.delta_tombstones() {
                 accounts.remove(&key);
             }
-            for (key, account) in delta.live {
+            for entry in delta.entries {
+                let bm_store::DeltaAccountIndexEntry::Live { pubkey: key, .. } = entry else {
+                    continue;
+                };
+                let account = store.get(&key).unwrap().unwrap();
                 accounts.insert(
                     key,
                     AccountSharedData::from(Account {
@@ -3437,7 +3448,7 @@ mod tests {
             drop(driver);
             worker.join().unwrap();
             assert!(matches!(
-                AccountsStore::open(&fixture.dir.join("db")),
+                AccountsStore::open(&fixture.dir.join("db"), &[]),
                 Err(bm_store::StoreError::FreshSnapshotRequired { .. })
             ));
         }
@@ -3530,7 +3541,7 @@ mod tests {
                 drop(driver);
                 worker.join().unwrap();
                 assert!(matches!(
-                    AccountsStore::open(&fixture.dir.join("db")),
+                    AccountsStore::open(&fixture.dir.join("db"), &[]),
                     Err(bm_store::StoreError::FreshSnapshotRequired { .. })
                 ));
             }
@@ -3588,7 +3599,7 @@ mod tests {
         writer.finish().unwrap();
         drop((banks, root, source));
         Fixture::persist_clean_shutdown(driver, worker);
-        let reopened = AccountsStore::open(&fixture.dir.join("db")).unwrap();
+        let reopened = AccountsStore::open(&fixture.dir.join("db"), &[]).unwrap();
         assert_eq!(reopened.checkpoint_slot(), Some(1));
     }
 
@@ -3748,7 +3759,7 @@ mod tests {
                 drop(driver);
                 worker.join().unwrap();
                 assert!(matches!(
-                    AccountsStore::open(&fixture.dir.join("db")),
+                    AccountsStore::open(&fixture.dir.join("db"), &[]),
                     Err(bm_store::StoreError::FreshSnapshotRequired { .. })
                 ));
             }
@@ -4254,7 +4265,7 @@ mod tests {
             assert_eq!(joined.is_err(), !publish_failure);
             assert!(
                 matches!(
-                    AccountsStore::open(&fixture.dir.join("db")),
+                    AccountsStore::open(&fixture.dir.join("db"), &[]),
                     Err(bm_store::StoreError::FreshSnapshotRequired { .. })
                 ),
                 "failed store must refuse reopen"
@@ -4674,7 +4685,7 @@ mod tests {
         drop(driver);
         assert!(worker.join().is_err());
         assert!(matches!(
-            AccountsStore::open(&fixture.dir.join("db")),
+            AccountsStore::open(&fixture.dir.join("db"), &[]),
             Err(bm_store::StoreError::FreshSnapshotRequired { .. })
         ));
     }
