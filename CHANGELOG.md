@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-10 (ranked cache replacement iteration 4, local)
+
+- Select the desired per-bank compiled set by native scores within the existing
+  payload quota, including places awaiting lifetime reservation. Lower-ranked
+  inherited owners stop propagating; no charge refunds before last-owner drop.
+- New real-SVM pressure benchmark: cold loads 96→43, hot admission after the
+  32-bank owner lifetime, identical bank hashes/accounts/checkpoint sections.
+  Full local gate passed (448 replay tests), including first-root runway and
+  existing sibling/environment/weak-owner barriers. Live rollout pending;
+  [report](docs/reports/2026-09-10-ranked-cache-replacement-iteration4.md).
+
 ## 2026-09-10 (cache admission iteration 3, P1/A1 rollout)
 
 - `0d49e39` passed both Linux gates after exact-path clean stops on `0a3324f`.

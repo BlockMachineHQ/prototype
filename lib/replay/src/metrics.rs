@@ -413,7 +413,7 @@ pub fn describe() {
     );
     describe_counter!(
         PROGRAM_CACHE_ADMISSION_BYTES,
-        "Freeze payload bytes admitted/refused or shared by inherited/rediscovered outcome; shared bytes repeat across banks and are not live ownership or freed bytes"
+        "Freeze payload bytes admitted/refused/ranked_out or shared by inherited/rediscovered outcome; ranked_out is deselection, not a refund; shared bytes repeat across banks and are not live ownership or freed bytes"
     );
     describe_counter!(
         PROGRAM_CACHE_REFUSED,

@@ -1,5 +1,12 @@
 # bm v0.1 project tracker
 
+**Iteration 4 candidate (2026-09-10):** ranked desired-set selection now stops
+propagating lower-ranked compiled owners while preserving every ancestor/private
+lease and its charge. Same quotas and protocol fences. Real-SVM 96-bank fixture
+reduces cold loads 96→43 only after actual old-owner release, identical hashes
+and accounts; full local gate passed (448 replay tests). Host rollout pending.
+[Evidence](docs/reports/2026-09-10-ranked-cache-replacement-iteration4.md).
+
 This file is the project manager's tracker for current state, targets, urgent
 blockers, known problems, and milestone gates. Agent policy and source routing
 live in `CLAUDE.md`; landed changes and validation events live in

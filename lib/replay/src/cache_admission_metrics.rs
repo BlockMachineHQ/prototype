@@ -17,9 +17,10 @@ pub(super) enum Outcome {
     Admitted,
     PayloadRefused,
     MissingReceipt,
+    RankedOut,
 }
 
-const LABELS: [&str; 14] = [
+const LABELS: [&str; 15] = [
     "candidate",
     "entry_limit",
     "selection_metadata",
@@ -34,12 +35,13 @@ const LABELS: [&str; 14] = [
     "admitted",
     "payload_refused",
     "missing_receipt",
+    "ranked_out",
 ];
 
 #[derive(Default)]
 pub(super) struct AdmissionMetrics {
-    counts: [u64; 14],
-    bytes: [u64; 14],
+    counts: [u64; 15],
+    bytes: [u64; 15],
 }
 
 impl AdmissionMetrics {

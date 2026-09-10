@@ -284,6 +284,154 @@ fn rediscovered_payload_outlives_source_bank_until_private_teardown() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn ranked_cache_replacement_reclaims_only_after_last_bank_pin() {
+    use solana_entry::entry::Entry;
+    use solana_keypair::Keypair;
+    use solana_signer::Signer;
+    use solana_transaction::Transaction;
+    use crate::overlay::RetainedOwner::ProgramCache;
+
+    let (mut driver, stakes, worker, dir) = stake_cache_test_driver_with_inputs(EpochSchedule::custom(1024, 1024, false), 0, &[]);
+    driver.hashes_per_tick_enabled = false;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let payer = Keypair::new_from_array([61; 32]);
+    let sink = Pubkey::new_from_array([62; 32]);
+    let keys = [63, 64].map(|n| Pubkey::new_from_array([n; 32]));
+    let loader = solana_sdk_ids::bpf_loader::id();
+    let mut native = AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
+    native.set_executable(true);
+    let mut elf = include_bytes!("../../../bin/bm/tests/fixtures/noop_aligned.so").to_vec();
+    elf.resize(9 << 20, 0);
+    let program = AccountSharedData::from(solana_account::Account {
+        lamports: Rent::default().minimum_balance(elf.len()), data: elf,
+        owner: loader, executable: true, rent_epoch: 0,
+    });
+    driver.prepare_slot(2, 1).unwrap();
+    driver.apply_writes(2, vec![
+        (payer.pubkey(), AccountSharedData::new(500_000_000, 0, &solana_sdk_ids::system_program::id())),
+        (sink, AccountSharedData::new(1_000_000, 0, &solana_sdk_ids::system_program::id())),
+        (loader, native.clone()), (solana_sdk_ids::system_program::id(), native),
+        (keys[0], program.clone()), (keys[1], program),
+    ], None).unwrap();
+    let hash = driver.finalize_slot(2, 1, Hash::new_from_array([65; 32]), &pool).unwrap();
+    driver.promote_scratch(2).unwrap();
+    driver.set_slot(2);
+    driver.note_canonical_block(driver.completed_metadata(), hash);
+    let anchor = driver.pin_current_bank().unwrap();
+    let budget = driver.store.retention_budget();
+    let limit = 160 << 20;
+    driver.store.set_retained_limit(limit);
+    let quota = ProgramCache.cache_quota(limit).unwrap();
+    let checkpoint = driver.shutdown_checkpoint(2);
+    let mut results = Vec::new();
+    // Sequential arms have independent payload lifetimes, identical anchor and
+    // signed inputs. Only the old/new optional selection policy differs.
+    for ranked in [false, true] {
+        driver.disable_ranked_cache_selection.store(!ranked, Ordering::Relaxed);
+        let mut ring = VecDeque::from([anchor.clone()]);
+        let mut hashes = Vec::new();
+        let mut accounts = Vec::new();
+        let mut loads = 0;
+        let mut jit = 0;
+        let mut old = None;
+        let mut old_bytes = 0;
+        let mut hot_admitted = None;
+        let start = std::time::Instant::now();
+        for index in 0..96u64 {
+            let parent = ring.back().unwrap();
+            let slot = index + 3;
+            let blockhash = *parent.state.recent_blockhashes.front().unwrap();
+            let mut entries = Vec::new();
+            let mut previous = blockhash;
+            let mut calls = Vec::new();
+            if index % 7 == 0 { calls.push((keys[0], 65)); }
+            if index != 0 {
+                calls.extend((1..=64).map(|amount| (keys[1], amount)));
+            }
+            for (key, amount) in calls {
+                let tx = Transaction::new_signed_with_payer(&[
+                    solana_instruction::Instruction::new_with_bytes(key, &[], vec![]),
+                    solana_system_interface::instruction::transfer(&payer.pubkey(), &sink, amount),
+                ], Some(&payer.pubkey()), &[&payer], blockhash);
+                let entry = Entry::new(&previous, 1, vec![tx]);
+                previous = entry.hash;
+                entries.push(entry);
+            }
+            entries.push(Entry::new(&previous, 1, vec![]));
+            let metadata = CompletedSlotVersion {
+                slot, parent_slot: parent.id.slot, parent_block_id: parent.id.block_id,
+                block_id: Hash::new_from_array([slot as u8; 32]),
+                version_tag: Hash::new_from_array([slot as u8; 32]),
+            };
+            let result = driver.with_retained_parent(parent, metadata, || {
+                let before = keys.map(|key| driver.processor.read().unwrap().global_program_cache.read().unwrap()
+                    .get_slot_versions_for_tests(&key).last().cloned());
+                crate::feed::replay_slot(slot, metadata.parent_slot, entries, &driver, &pool, &pool, 2, 0)?;
+                let processor = driver.processor.read().unwrap();
+                let cache = processor.global_program_cache.read().unwrap();
+                let active = driver.active_compiled_reuse.read().unwrap();
+                for (i, key) in keys.iter().enumerate() {
+                    if let Some(entry) = cache.get_slot_versions_for_tests(key).last() {
+                        if before[i].as_ref().is_none_or(|p| !SvmArc::ptr_eq(p, entry))
+                            && active.as_ref().is_none_or(|a| a.acquired(entry).is_none()) {
+                            loads += 1;
+                            jit += entry.stats.compilations.load(Ordering::Relaxed);
+                        }
+                        // Fix only the noisy recovery-cost input, not access or
+                        // real native usage counts. Both arms use native scores;
+                        // genuine load/JIT counters above remain untouched.
+                        entry.stats.compilation_time_ema.store(1, Ordering::Relaxed);
+                    }
+                }
+                Ok::<_, crate::feed::ReplayFeedError>(())
+            }).unwrap().unwrap_or_else(|| panic!("ranked={ranked} index={index} retained={} limit={limit}", budget.used()));
+            let bank = result.bank.unwrap();
+            let compiled = |key| bank.state.program_cache.as_ref().and_then(|c|
+                c.entries.iter().find(|(k, _)| *k == key).map(|(_, p)| p));
+            if index == 0 {
+                let p = compiled(keys[0]).unwrap();
+                old = Some(Arc::downgrade(p));
+                old_bytes = p._charge.bytes();
+                assert!(old_bytes <= quota && 2 * old_bytes > quota);
+            }
+            if ranked && index > 0 && index < 32 {
+                assert!(compiled(keys[0]).is_none(), "lower rank must stop propagating");
+                assert!(old.as_ref().unwrap().upgrade().is_some(), "ancestor still owns payload");
+                assert_eq!(budget.owner_bytes(ProgramCache), old_bytes, "no refund on deselection");
+            }
+            if compiled(keys[1]).is_some() { hot_admitted.get_or_insert(index); }
+            hashes.push(bank.hash);
+            accounts.push([payer.pubkey(), sink].map(|key| bank.accounts.get(&key).unwrap().unwrap().account));
+            ring.push_back(bank.frozen_bank());
+            if ring.len() > 32 { ring.pop_front(); }
+            assert!(budget.owner_bytes(ProgramCache) <= quota);
+        }
+        if ranked {
+            assert!(hot_admitted.is_some_and(|i| (32..=35).contains(&i)), "{hot_admitted:?}");
+            assert!(old.unwrap().upgrade().is_none(), "actual original owner released");
+        } else {
+            assert!(hot_admitted.is_none(), "old policy remains first-fill locked");
+        }
+        println!("RANK_REPLACEMENT ranked={ranked} arch={} banks=96 ring=32 quota={quota} loads={loads} jit={jit} elapsed_ns={} hot_admitted={hot_admitted:?}", std::env::consts::ARCH, start.elapsed().as_nanos());
+        results.push((hashes, accounts, loads, jit));
+        drop(ring);
+        assert_eq!(budget.owner_bytes(ProgramCache), 0, "all arm payload owners released");
+        driver.compiled_discovery.as_ref().unwrap().prune();
+    }
+    assert_eq!(results[0].0, results[1].0);
+    assert_eq!(results[0].1, results[1].1);
+    assert!(results[1].2 * 4 < results[0].2 * 3, "actual cold loads must fall: {} -> {}", results[0].2, results[1].2);
+    #[cfg(target_arch = "x86_64")]
+    assert!(results[1].3 > 0 && results[1].3 < results[0].3, "actual native JIT compilations must fall");
+    assert_eq!(driver.shutdown_checkpoint(2).sections, checkpoint.sections);
+    drop(anchor);
+    drop(driver);
+    drop(stakes);
+    worker.join().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // Same-input retention workload; structural assertions follow the unchanged timers.
 // Included in driver::tests; no production visibility or dependency changes.
 #[test]

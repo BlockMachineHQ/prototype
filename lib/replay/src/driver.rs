@@ -1010,6 +1010,8 @@ pub struct ReplayDriver {
     active_compiled_reuse: RwLock<Option<ActiveReuse>>,
     #[cfg(test)]
     disable_compiled_discovery: AtomicBool,
+    #[cfg(test)]
+    disable_ranked_cache_selection: AtomicBool,
     status: Mutex<Option<StatusRuntime>>,
     pub store: Arc<OverlayStore>,
     /// Behind an `RwLock` so a group of entries can execute concurrently under a
@@ -2219,6 +2221,8 @@ impl ReplayDriver {
             active_compiled_reuse: RwLock::new(None),
             #[cfg(test)]
             disable_compiled_discovery: AtomicBool::new(false),
+            #[cfg(test)]
+            disable_ranked_cache_selection: AtomicBool::new(false),
             status: Mutex::new(None),
             processor: RwLock::new(processor),
             fork_graph,
@@ -6850,6 +6854,14 @@ impl ReplayDriver {
             Err(error) => return Err(error),
         };
         let mut entries = Vec::with_capacity(candidates.len());
+        // Rank the desired resident set independently of current lifetime
+        // ownership. A refused higher-ranked payload still consumes its place:
+        // otherwise lower-ranked inherited owners propagate forever and prevent
+        // replacement. Deselection refunds NOTHING; ancestor/private leases
+        // retain their charges until their actual last owner drops.
+        let mut desired_bytes = crate::overlay::RetainedOwner::ProgramCache
+            .cache_quota(self.store.retention_budget().limit())
+            .expect("payload quota");
         let active_reuse = self.active_compiled_reuse.read().unwrap();
         for (key, _, entry) in candidates {
             let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(
@@ -6858,6 +6870,23 @@ impl ReplayDriver {
             else {
                 unreachable!("filtered loaded candidate")
             };
+            let bytes = executable
+                .mem_size()
+                .saturating_add(std::mem::size_of_val(entry.as_ref()))
+                .saturating_add(std::mem::size_of_val(entry.stats.as_ref()))
+                .saturating_add(std::mem::size_of::<RetainedCompiledProgram>())
+                .saturating_add(6 * std::mem::size_of::<usize>()) as u64;
+            let rank_selection = true;
+            #[cfg(test)]
+            let rank_selection =
+                rank_selection && !self.disable_ranked_cache_selection.load(Ordering::Relaxed);
+            if rank_selection {
+                let Some(remaining) = desired_bytes.checked_sub(bytes) else {
+                    admission.payload(Outcome::RankedOut, bytes);
+                    continue;
+                };
+                desired_bytes = remaining;
+            }
             let inherited = parent.state.program_cache.as_ref().and_then(|cache| {
                 cache
                     .entries
@@ -6883,13 +6912,6 @@ impl ReplayDriver {
             } else {
                 // SBPF mem_size includes ELF/rodata/registry and JIT allocation.
                 // Conservatively include entry/stat/Arc metadata as well.
-                let bytes = executable
-                    .mem_size()
-                    .saturating_add(std::mem::size_of_val(entry.as_ref()))
-                    .saturating_add(std::mem::size_of_val(entry.stats.as_ref()))
-                    .saturating_add(std::mem::size_of::<RetainedCompiledProgram>())
-                    .saturating_add(6 * std::mem::size_of::<usize>())
-                    as u64;
                 let charge = match self
                     .reserve_program_cache_bytes(crate::overlay::RetainedOwner::ProgramCache, bytes)
                 {
