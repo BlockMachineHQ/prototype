@@ -1,5 +1,18 @@
 # bm — changelog
 
+## 2026-09-11 (dashboard replay-performance model, local)
+
+- Reworked the Grafana replay-performance panels into three explicit layers,
+  dashboard-only (`ops/grafana/bm-dashboard.json`, version 20): utilization —
+  stage ms/s converted to cores busy (÷1e9) with a dashed exec-pool cap
+  reference; cost — new µs/tx panel plus a dashed execute_svm core-ms/slot
+  contrast in the ms/slot panel; capacity — panel 1014's span-occupancy series
+  replaced by true exec-pool thread-busy (svm+commit+check ÷ threads) and a
+  feed-busy (non-idle feed wall) series, both threshold-colored at 0.75/0.90.
+- New "Wall accounting closure by scope" panel: stage-sum ÷ elapsed per wall
+  scope, green band 0.98–1.02, promoting the unclosed-scope accounting check to
+  a first-class series. JSON validated; every expr uses existing metrics only.
+
 ## 2026-09-10 (ranked replacement iteration 4, live)
 
 - `51cf342` passed P1/A1 full Linux gates after successful exact-path clean stops
