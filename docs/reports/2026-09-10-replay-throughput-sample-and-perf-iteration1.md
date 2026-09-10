@@ -98,6 +98,36 @@ Ranked findings from the read-only comparison (research task
    rewrite (that rewrite has cross-root history invariants and is deferred
    until this data exists).
 
+## Iteration 2 (same session, live-data-driven): pure stake rebase
+
+The iteration-1 rebase instrumentation on P1 (`4d22b6a`, resumed from its clean
+checkpoint at slot 445895248; A1 relaunched fresh in
+`/home/bm/.blockmachine/perf-4d22b6a-a1/` after its run hit the designed
+shutdown root-drain refusal — see below) answered the audit's question:
+
+- rebase stakes round trip: **~89.8 ms/s** of the ~110 ms/s root/rebase stage
+  (~38 descendants/s, ~650 undo entries + ~680 override keys per descendant);
+- rebase accounts view: ~0.03 ms/s; retained charge: ~0.8 ms/s.
+
+`rebase_history` now computes the rebased delta as a pure read-only
+transformation (the descendant's entry before-images overlaid with its own
+overrides, diffed against the live just-adopted-root cache) instead of the
+begin/install/capture/restore round trip through live state. The emulator's
+begin wrote only what end reverted, and capture diffed exactly those keys
+against begin-time root values, so the pure diff computes the identical result
+without mutating live state. Existing 32/128-bank cumulative-delta, rebase-read
+and root-lifecycle regressions pass unchanged; full local gate passed.
+
+A1 incident (operator-visible): the first `make stop` on A1 during a ~19k-slot
+lag exited via the designed fail-closed path — `root drain timed out: frontier
+445901508, applied root 445901478` — refusing the checkpoint and leaving the
+store terminal/dirty with a 234 MB fatal-evidence artifact at
+`/home/bm/.blockmachine/ledger/extracted/fatal-evidence-slot-445901478.txt`.
+That store is preserved untouched (closed, not reused). A1 was relaunched in a
+fresh leg root per standing access. Operational hazard recorded: **any
+checkpoint stop during deep lag can refuse on the root-drain deadline and
+convert the store to terminal**, costing the leg's replay progress.
+
 ## Validation
 
 - New regression `unrelated_non_member_store_skips_stake_state_entirely`

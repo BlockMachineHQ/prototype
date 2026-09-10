@@ -24,6 +24,18 @@
   or store was operated. Input policy and limitations:
   [stop inputs](docs/development/hosts.md#stop-inputs).
 
+## 2026-09-10 (replay throughput iteration 2: pure stake rebase)
+
+- Replace the descendant-rebase stake round trip (live-cache
+  begin/install/capture/restore) with a read-only pure delta transformation;
+  live measurement attributed ~90 of the ~110 ms/s rebase cost to that round
+  trip (38 descendants/s, ~650 undo entries each).
+- Existing cumulative-delta/rebase regressions unchanged and passing; full
+  local `make gate` passed. Deployed to P1 (resumed) and A1 (fresh leg after
+  its store hit the designed shutdown root-drain refusal; terminal store
+  preserved). Evidence:
+  [iteration report](docs/reports/2026-09-10-replay-throughput-sample-and-perf-iteration1.md).
+
 ## 2026-09-10 (replay throughput iteration 1, `v0.1-replay-perf`)
 
 - Fix hot-path redundant work found by the pinned-Agave audit: skip the stakes

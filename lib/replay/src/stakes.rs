@@ -386,6 +386,16 @@ impl ReplayStakesCache {
 
     /// Reprice an exact raw bank image against the just-pinned live root. Final
     /// account writes alone cannot reconstruct owner history or vote weights.
+    ///
+    /// Pure transformation: the rebased delta is the diff of the descendant's
+    /// absolute view (its inherited undo-entry before-images overlaid with its
+    /// own overrides) against the live cache, which the caller guarantees holds
+    /// the just-adopted root. This computes exactly what the previous
+    /// begin/capture/end round trip through the LIVE cache computed (install the
+    /// bank's view, capture against the root's view, restore), without mutating
+    /// live state: begin's only live writes are the entry restores and override
+    /// installs that end reverted, and capture diffed those same keys against
+    /// the begin-time (root) values.
     pub(crate) fn rebase_history(
         &self,
         bank: &BranchStakesDelta,
@@ -403,18 +413,112 @@ impl ReplayStakesCache {
                 .unwrap()
                 .is_empty()
         );
-        self.begin_speculative_from(bank);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // The undo journal still describes the live root. Reconstruction
-            // above journaled every inherited stake/exception key before changing it.
-            self.write().speculative_undo.as_mut().unwrap().historical = root.historical.clone();
-            self.capture_speculative()
-        }));
-        self.end_speculative();
-        match result {
-            Ok(delta) => delta,
-            Err(panic) => std::panic::resume_unwind(panic),
+        let state = self.read();
+        assert!(
+            state.speculative_undo.is_none(),
+            "rebase during speculation"
+        );
+
+        let entries = bank
+            .historical
+            .as_ref()
+            .map(|history| history.entries.lock().unwrap());
+        let entries = entries.as_deref();
+        // The bank's absolute value for a key its lineage touches: its own
+        // override first, then its inherited undo-entry before-image, else the
+        // live (root) value it never changed. Emission mirrors
+        // `capture_speculative`: vote/delegated diffs over the entry and
+        // override keys of those maps, stake/exception diffs over the entry,
+        // stake-override and exception keys (the begin-time undo journal's
+        // exactly-recorded key set).
+        let mut delta = BranchStakesDelta {
+            epoch: bank.epoch,
+            stake_history: bank.stake_history.clone(),
+            historical: root.historical.clone(),
+            vote_accounts: HashMap::new(),
+            stake_accounts: HashMap::new(),
+            delegated_stakes: HashMap::new(),
+            exception_candidates: HashMap::new(),
+        };
+        let mut visited = HashSet::new();
+        let mut visit = |key: &Pubkey, delta: &mut BranchStakesDelta| {
+            if !visited.insert(*key) {
+                return;
+            }
+            let entry = entries.and_then(|entries| entries.get(key));
+            // Vote map: bank override, else inherited before-image, else live.
+            let live_vote = state.vote_accounts.get(key);
+            let vote = if let Some(vote) = bank.vote_accounts.get(key) {
+                vote.as_ref()
+            } else if let Some(entry) = entry {
+                entry.vote.as_ref()
+            } else {
+                live_vote
+            };
+            if vote != live_vote {
+                delta.vote_accounts.insert(*key, vote.cloned());
+            }
+            // Delegated stakes: same overlay order.
+            let live_delegated = state.delegated_stakes.get(key).copied();
+            let delegated = if let Some(delegated) = bank.delegated_stakes.get(key) {
+                *delegated
+            } else if let Some(entry) = entry {
+                entry.delegated
+            } else {
+                live_delegated
+            };
+            if delegated != live_delegated {
+                delta.delegated_stakes.insert(*key, delegated);
+            }
+            // Stake accounts and exception membership: diffed only for the
+            // begin-time undo journal's key set (entry keys plus the bank's
+            // stake/exception override keys).
+            if entry.is_some()
+                || bank.stake_accounts.contains_key(key)
+                || bank.exception_candidates.contains_key(key)
+            {
+                let live_stake = state.stake_accounts.get(key);
+                let stake = if let Some(stake) = bank.stake_accounts.get(key) {
+                    stake.clone()
+                } else if let Some(entry) = entry {
+                    entry.stake.clone()
+                } else {
+                    live_stake.cloned()
+                };
+                if stake.as_ref() != live_stake {
+                    delta.stake_accounts.insert(*key, stake);
+                }
+                let live_exception = state.exception_candidates.contains(key);
+                let exception = if let Some(exception) = bank.exception_candidates.get(key) {
+                    *exception
+                } else if let Some(entry) = entry {
+                    entry.exception.then_some(())
+                } else {
+                    live_exception.then_some(())
+                };
+                if exception.is_some() != live_exception {
+                    delta.exception_candidates.insert(*key, exception);
+                }
+            }
+        };
+        if let Some(entries) = entries {
+            for key in entries.keys() {
+                visit(key, &mut delta);
+            }
         }
+        for key in bank.vote_accounts.keys() {
+            visit(key, &mut delta);
+        }
+        for key in bank.delegated_stakes.keys() {
+            visit(key, &mut delta);
+        }
+        for key in bank.stake_accounts.keys() {
+            visit(key, &mut delta);
+        }
+        for key in bank.exception_candidates.keys() {
+            visit(key, &mut delta);
+        }
+        delta
     }
 
     /// Reconstruct just the small vote map for root evidence. No live cache
