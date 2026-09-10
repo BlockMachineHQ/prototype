@@ -9,10 +9,9 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use bm_bridge::{
     AccountReadError, BankAccountReader, BankBlockhash, BankIdentity, BankSnapshot, Bridge,
-    BridgeAccount, Commitment,
-    BridgeProgramAccount,
-    ProgramAccountDataSlice, ProgramAccountFilter, ProgramAccountFreshness,
-    ProgramAccountReadError, ProgramAccountReader, ProgramAccountVisitResult,
+    BridgeAccount, BridgeProgramAccount, Commitment, ProgramAccountDataSlice, ProgramAccountFilter,
+    ProgramAccountFreshness, ProgramAccountReadError, ProgramAccountReader,
+    ProgramAccountVisitResult,
 };
 use serde_json::Value;
 
@@ -143,7 +142,7 @@ fn health_version_and_bridge_queries_round_trip() {
             None,
         )
         .unwrap();
-    bridge.view.set_committed_slot(77);
+    bridge.view.advance_processed_slot(77);
     bridge.view.set_root_slot(77);
     bridge.view.set_block_height(300);
     let reader = Arc::new(Fixed);

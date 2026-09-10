@@ -34,14 +34,14 @@ pub mod hub;
 pub mod view;
 
 pub use crate::account_batch::{AccountBatch, AccountUpdate};
-pub use crate::bank::{
-    BankAccountReader, BankBlockhash, BankCapture, BankError, BankIdentity, BankSelection,
-    BankSnapshot, BankTransition, Commitment,
-};
 pub use crate::accounts::{
     AccountReadError, AccountReader, BridgeAccount, BridgeProgramAccount, ProgramAccountDataSlice,
     ProgramAccountFilter, ProgramAccountFreshness, ProgramAccountReadError, ProgramAccountReader,
     ProgramAccountVisitResult,
+};
+pub use crate::bank::{
+    BankAccountReader, BankBlockhash, BankCapture, BankError, BankIdentity, BankSelection,
+    BankSnapshot, BankTransition, Commitment,
 };
 pub use crate::event::{BridgeEvent, SlotEvent, SlotPhase};
 pub use crate::hub::{BridgeHub, RecvTimeoutError, Subscription};

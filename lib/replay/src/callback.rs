@@ -239,7 +239,7 @@ mod tests {
         // the bank's slot as the modification slot, and falls through to
         // the committed overlay view on a miss.
         let dir = temp_dir();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let base = Arc::new(AccountsStore::open(&dir, &[]).unwrap());
         let (overlay, _worker) = OverlayStore::spawn(base, 0);
         let shared = Arc::new(overlay);
         let committed = Pubkey::new_unique();

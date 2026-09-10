@@ -650,7 +650,7 @@ where
         "validating snapshot account image (status cache, lt-hash, capitalization)"
     );
     {
-        let base = AccountsStore::open(&db_dir)?;
+        let base = AccountsStore::open(&db_dir, owners)?;
         let history_account = base
             .get(&solana_sdk_ids::sysvar::slot_history::id())?
             .ok_or_else(|| anyhow::anyhow!("snapshot missing SlotHistory sysvar"))?;
@@ -1014,7 +1014,7 @@ mod tests {
         let (full_path, incr_path) =
             write_named_pair(dir.path(), &full, &incr, full_hash, incr_hash);
         let extract = dir.path().join("extracted");
-        let store = unpack(&[full_path.clone(), incr_path.clone()], &extract).unwrap();
+        let store = unpack(&[full_path.clone(), incr_path.clone()], &extract, &[]).unwrap();
         assert_eq!(store.bank_slot(), 5);
         let seed = load_manifest_seed(&extract).unwrap();
         assert_eq!(seed.bank_slot, 5);
@@ -1044,7 +1044,7 @@ mod tests {
         std::fs::write(&full_path, &full).unwrap();
         std::fs::write(&incr_path, missing).unwrap();
         let bad_extract = dir.path().join("missing-status");
-        assert!(unpack(&[full_path.clone(), incr_path.clone()], &bad_extract).is_err());
+        assert!(unpack(&[full_path.clone(), incr_path.clone()], &bad_extract, &[]).is_err());
         assert!(!bad_extract.join("db/meta/bank_slot").exists());
         assert!(full_path.exists() && incr_path.exists());
 
@@ -1058,7 +1058,7 @@ mod tests {
         );
         std::fs::write(&incr_path, wrong).unwrap();
         let wrong_extract = dir.path().join("wrong-status");
-        assert!(unpack(&[full_path, incr_path], &wrong_extract).is_err());
+        assert!(unpack(&[full_path, incr_path], &wrong_extract, &[]).is_err());
         assert!(!wrong_extract.join("db/meta/bank_slot").exists());
         assert!(
             !wrong_extract
@@ -1082,7 +1082,7 @@ mod tests {
             write_named_pair(dir.path(), &full, &incr, full_hash, incr_hash);
         let extract = dir.path().join("extracted");
 
-        let store = unpack(&[full_path, incr_path], &extract).unwrap();
+        let store = unpack(&[full_path, incr_path], &extract, &[]).unwrap();
         assert_eq!(store.bank_slot(), 5);
         assert_eq!(store.get(&a.pubkey).unwrap().unwrap().lamports, 10);
         assert_eq!(store.get(&b.pubkey).unwrap().unwrap().data, b"incr-b");
@@ -1135,7 +1135,7 @@ mod tests {
             write_named_pair(dir.path(), &full, &incr, full_hash, incr_hash);
         let extract = dir.path().join("extracted");
 
-        let error = unpack(&[full_path, incr_path], &extract)
+        let error = unpack(&[full_path, incr_path], &extract, &[])
             .err()
             .expect("tampered winner must fail the lattice gate");
         let error = format!("{error:#}");
@@ -1175,7 +1175,7 @@ mod tests {
             write_named_pair(dir.path(), &full, &incr, full_hash, incr_hash);
         let extract = dir.path().join("extracted");
 
-        let error = unpack(&[full_path, incr_path], &extract)
+        let error = unpack(&[full_path, incr_path], &extract, &[])
             .err()
             .expect("inflated capitalization must fail closed");
         let error = format!("{error:#}");
@@ -1205,7 +1205,7 @@ mod tests {
             write_named_pair(dir.path(), &full, &incr, full_hash, incr_hash);
         let extract = dir.path().join("extracted");
 
-        let store = unpack(&[full_path, incr_path], &extract).unwrap();
+        let store = unpack(&[full_path, incr_path], &extract, &[]).unwrap();
         let view = store.get(&a_full.pubkey).unwrap().expect("shadowed winner");
         assert_eq!(view.lamports, 20);
         assert_eq!(view.data, b"incr-data");
@@ -1233,9 +1233,13 @@ mod tests {
         std::fs::write(archives.join(&incr_name), incr).unwrap();
         let extract = dir.path().join("extracted");
 
-        let error = unpack(&find_archive(&archives).expect("pair present"), &extract)
-            .err()
-            .expect("renamed archives must fail identity");
+        let error = unpack(
+            &find_archive(&archives).expect("pair present"),
+            &extract,
+            &[],
+        )
+        .err()
+        .expect("renamed archives must fail identity");
         assert!(error.to_string().contains("identity mismatch"), "{error:#}");
         assert!(!extract.join("db/meta/bank_slot").exists());
     }
@@ -1268,7 +1272,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let extract = dir.path().join("extracted");
-        let store = fetch_and_unpack(pair, &extract, Duration::from_secs(5), 0, None).unwrap();
+        let store = fetch_and_unpack(pair, &extract, Duration::from_secs(5), 0, None, &[]).unwrap();
         assert_eq!(store.bank_slot(), 5);
         assert!(extract.join("db/meta").join(IMAGE_VERIFIED_FILE).exists());
         assert_eq!(store.get(&a.pubkey).unwrap().unwrap().data, b"full-a");
@@ -1330,6 +1334,7 @@ mod tests {
             Duration::from_secs(5),
             0,
             None,
+            &[],
         )
         .err()
         .expect("identity mismatch must fail the whole fetch");
@@ -1405,6 +1410,7 @@ mod tests {
             Duration::from_secs(5),
             0,
             None,
+            &[],
         )
         .err()
         .expect("identity mismatch must fail the whole fetch");

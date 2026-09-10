@@ -818,7 +818,7 @@ mod tests {
             Hash::new_unique()
         ));
         let (store, worker) = crate::overlay::OverlayStore::spawn(
-            Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+            Arc::new(bm_store::AccountsStore::open(&dir, &[]).unwrap()),
             0,
         );
         let mut tracker = CommitmentTracker::new(seed, catalog);
@@ -922,7 +922,7 @@ mod tests {
                 Hash::new_unique()
             ));
             let (store, worker) = crate::overlay::OverlayStore::spawn(
-                Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+                Arc::new(bm_store::AccountsStore::open(&dir, &[]).unwrap()),
                 0,
             );
             let mut tracker = CommitmentTracker::new(100, catalog_10());
@@ -1022,7 +1022,7 @@ mod tests {
                 Hash::new_unique()
             ));
             let (store, worker) = crate::overlay::OverlayStore::spawn(
-                Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+                Arc::new(bm_store::AccountsStore::open(&dir, &[]).unwrap()),
                 0,
             );
             let mut tracker = CommitmentTracker::new(100, catalog_10());
@@ -1088,7 +1088,7 @@ mod tests {
                 Hash::new_unique()
             ));
             let (store, worker) = crate::overlay::OverlayStore::spawn(
-                Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+                Arc::new(bm_store::AccountsStore::open(&dir, &[]).unwrap()),
                 0,
             );
             let mut tracker = CommitmentTracker::new(100, catalog_10());

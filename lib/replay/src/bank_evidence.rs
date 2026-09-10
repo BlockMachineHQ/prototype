@@ -487,8 +487,10 @@ mod tests {
             std::process::id(),
             Hash::new_unique()
         ));
-        let (store, worker) =
-            OverlayStore::spawn(Arc::new(bm_store::AccountsStore::open(&dir).unwrap()), 0);
+        let (store, worker) = OverlayStore::spawn(
+            Arc::new(bm_store::AccountsStore::open(&dir, &[]).unwrap()),
+            0,
+        );
         let voter = Pubkey::new_unique();
         let other = Pubkey::new_unique();
         let schedule = solana_epoch_schedule::EpochSchedule::custom(32, 32, false);
@@ -599,8 +601,10 @@ mod tests {
             std::process::id(),
             Hash::new_unique()
         ));
-        let (store, worker) =
-            OverlayStore::spawn(Arc::new(bm_store::AccountsStore::open(&dir).unwrap()), 0);
+        let (store, worker) = OverlayStore::spawn(
+            Arc::new(bm_store::AccountsStore::open(&dir, &[]).unwrap()),
+            0,
+        );
         let voters: Vec<_> = (1..=10)
             .map(|value| Pubkey::new_from_array([value; 32]))
             .collect();
