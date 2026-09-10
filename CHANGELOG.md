@@ -24,6 +24,18 @@
   or store was operated. Input policy and limitations:
   [stop inputs](docs/development/hosts.md#stop-inputs).
 
+## 2026-09-10 (replay throughput iteration 2 results, live)
+
+- Live `0a3324f` five-minute samples: P1 1.73–1.85 slots/s (was 1.47; root
+  share 24.4%→16.6%, rebase stakes ~90→~48 ms/s), A1 fresh leg 2.14–2.64
+  slots/s (was 1.88). Idle/no_work appeared on both hosts (8–15%) — root
+  evidence cadence is now a co-limiter. Execution is dependency/compile-latency
+  bound (SVM call concurrency ~1.75x wall on 10/14 handlers; program_cache
+  74–83% of feed wall in nested worker elapsed). Next targets in measured
+  order: program-cache residency/compile latency, flush barrier internals,
+  scheduler session reuse. Both hosts left running healthy in
+  `bm-{p1,a1}-0a3324f` tmux sessions.
+
 ## 2026-09-10 (replay throughput iteration 2: pure stake rebase)
 
 - Replace the descendant-rebase stake round trip (live-cache

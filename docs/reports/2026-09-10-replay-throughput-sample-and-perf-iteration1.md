@@ -128,6 +128,43 @@ fresh leg root per standing access. Operational hazard recorded: **any
 checkpoint stop during deep lag can refuse on the root-drain deadline and
 convert the store to terminal**, costing the leg's replay progress.
 
+## Iteration 2 live results (`0a3324f`, both hosts resumed from verified checkpoints)
+
+Sampled ~19:28 UTC, five-minute rates:
+
+| Measurement | P1 (42k lag, resumed leg) | A1 (fresh leg, ~3.3k lag) |
+|---|---:|---:|
+| Reported replay speed | 1.73–1.85 slots/s (was 1.47) | 2.14–2.64 slots/s (was 1.88) |
+| Feed: candidate | 68.2% | 70.4% |
+| Feed: root | 16.6% (was 24.4%) | 21.1% |
+| Feed: idle | **15.0% (was 0%)** | **8.1% (was 0%)** |
+| Root flush barrier | 7.6% | 7.1% |
+| Rebase stakes | **~48 ms/s (was ~90)** | ~64 ms/s |
+| Applied roots / frozen banks | 1.38/s | 2.24/s |
+| Candidate no_work | 5.98/s | 3.33/s |
+
+Interpretation:
+
+- The pure rebase roughly halved stake-rebase wall and cut P1 root share by a
+  third; the residual is the per-key overlay walk itself (~650 entries +
+  ~680 override keys per descendant under the entry-map mutex).
+- Idle/no_work appeared on both hosts: the feed now at times outruns root
+  evidence arrival (high-water root-progress admission waits for vote-driven
+  root evidence). Root application cadence became a co-limiter alongside
+  execution.
+- Execution dominates candidate time: summed SVM `call` elapsed is only
+  ~1.75x feed wall despite 10/14 available handlers, with program_cache
+  ~74–83% of feed wall in nested worker elapsed (JIT 36–39%, ELF 17–22%).
+  Low handler concurrency plus high cache wait share indicates a
+  dependency/compile-latency-bound critical path, not CPU saturation.
+
+Remaining gap to the 3.33 slots/s target, in measured order:
+1. Execution critical path: program-cache compile/cooperative-wait latency and
+   private-cache residency (audit items 3/4).
+2. Root cadence: flush barrier internals (7–7.6%) and rebase residual walk.
+3. Scheduler lifecycle: per-slot coordinator/handler spawn+join inside the
+   execute stage (unmeasured; audit item 4).
+
 ## Validation
 
 - New regression `unrelated_non_member_store_skips_stake_state_entirely`
