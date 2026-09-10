@@ -40,11 +40,8 @@ LEDGER_DIR   ?= ~/.blockmachine/ledger
 SNAPSHOT_DIR ?= ~/.blockmachine/snapshots
 
 # ── Launch flags ────────────────────────────────────────────────────
-# --fresh-snapshot is the store-safety default: never implicitly reopen
-# a leftover store. Removing it is only valid under an approval
-# that permits reopening a clean published checkpoint.
-BM_FLAGS ?= --fresh-snapshot \
-	--ingress jito \
+# Request a fresh bootstrap explicitly with EXTRA_FLAGS="--fresh-snapshot".
+BM_FLAGS ?= --ingress jito \
 	--ledger-dir $(LEDGER_DIR) \
 	--snapshot-archives-dir $(SNAPSHOT_DIR) \
 	--gossip-host $(GOSSIP_HOST) \

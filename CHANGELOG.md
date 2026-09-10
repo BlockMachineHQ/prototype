@@ -1,5 +1,11 @@
 # bm — changelog
 
+## 2026-09-10 (Makefile snapshot default)
+
+- Remove `--fresh-snapshot` from default `make run` flags; explicit fresh bootstrap
+  remains available through `EXTRA_FLAGS="--fresh-snapshot"`.
+- Validated default and explicit-fresh command expansion with `make -n run`.
+
 ## 2026-09-10 (Phase 1 replay metric accounting, local)
 
 - Add closed exclusive feed-loop wall accounting with an independent elapsed
