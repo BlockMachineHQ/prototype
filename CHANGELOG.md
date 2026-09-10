@@ -37,6 +37,21 @@
   capitalization and data length matched); replay reached zero-mismatch
   accounting. [Wedge analysis, fix and P1 timeline](docs/reports/2026-09-10-base-fold-verify-wedge.md).
 
+## 2026-09-10 (GPA runtime-imports rebase)
+
+- Rebased `v0.1-gpa` from `3655556` onto runtime imports `5a22784`, retaining
+  GPA-specific history and excluding duplicated fanout history and the obsolete
+  post-merge commitment fix. Preserved the original head on
+  `backup/v0.1-gpa-before-runtime-imports-20260910`.
+- Adapted the combined store/snapshot callers and fixtures, retained bank-pinned
+  account RPCs alongside durable GPA scans, and preserved snapshot verification,
+  dynamic fees, schema-v11 indexing, and indexed stakes seeding. Dependency
+  manifests and lockfile are identical to the target.
+- Full `make gate` passed locally and on D1 at `0926d47`: 835 top-level release
+  tests (435 replay), formatting, all-target check, strict Clippy, and release
+  build. D1 used an isolated checkout and exited 0; this was not a live replay
+  run. [Evidence](docs/reports/2026-09-10-gpa-runtime-imports-rebase-d1-gate.md).
+
 ## 2026-09-10 (dynamic snapshot fee governor)
 
 - Fix the operator-reported A1 bootstrap exit rejecting current=5000,

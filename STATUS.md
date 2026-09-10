@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-10, both hosts live on patched revisions (P1 `5a22784` replaying, A1 `43311d8` bootstrapping); base verify-fold wedge fixed and the account-image gate passed live for the first time. Live bootstrap/replay acceptance and throughput remain open. Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-10, `v0.1-gpa` rebased onto runtime imports `3fe7450` (the prior `5a22784` combination was gated locally and on D1; the `3fe7450` combination is ungated). Both hosts live on patched revisions (P1 `5a22784` replaying, A1 `43311d8` bootstrapping); base verify-fold wedge fixed and the account-image gate passed live for the first time. Live bootstrap/replay acceptance and throughput remain open. Historical host observations below are not current host clearance.
 
 **Base verify-fold wedge (2026-09-10, fixed + live-validated):** the first live
 mainnet-scale exercise of the account-image verification gate wedged both hosts
@@ -33,6 +33,25 @@ audit defects and cover pressure, bootstrap budget binding, root release and
 oracle restart equivalence. Full `make gate` passed; live performance and historical
 incident attribution remain open. Evidence:
 [vote-admission audit fixes](docs/reports/2026-09-10-vote-admission-evidence-lifetime.md).
+
+### GPA rebase and D1 gate (2026-09-10)
+
+`v0.1-gpa` now extends `v0.1-agave-runtime-imports @ 3fe7450`, including the
+dynamic fee-governor, append-vec-major snapshot-verification, and vote-admission
+evidence-lifetime fixes. The gate evidence below names `0926d47` on the prior
+base `5a22784`; the `3fe7450` combination is ungated. Schema-v11 GPA owner
+indexes, merge-time builds, indexed resume seeding, and the fresh empty-delta
+fast path are retained. Existing account RPCs retain bank-pinned reads; GPA
+remains a weakly-live durable-store scan without `withContext`, using the
+processed watermark for its lag bound. Cargo manifests and lockfile match the
+target exactly.
+
+Full `make gate` passed locally and in the operator-approved isolated D1 checkout
+`/home/bm/prototype-gpa-gate-20260910`. This was build/test validation only; no
+live replay was started and no historical runtime store was opened or replaced.
+The older GPA branch-row evidence below describes pre-rebase revisions, not live
+acceptance of this combined line. See the
+[rebase and D1 gate report](docs/reports/2026-09-10-gpa-runtime-imports-rebase-d1-gate.md).
 
 ### Runtime imports branch note (2026-09-09)
 
