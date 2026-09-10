@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-10 (Phase 1 dashboard row)
+
+- Add the "Replay wall accounting" row (dashboard v19, ids 1095-1107) covering
+  the Phase 1 series: exclusive feed-loop breakdown with its independent
+  elapsed denominator, slot/parent/candidate/root/root_write substages
+  (including the root flush barrier), verification wall vs exposed join tail,
+  attempt/deferral outcomes by scope, and native program-cache scalar events
+  with ok/poisoned sample health. Panel descriptions carry the non-additivity
+  and overlap semantics from `docs/design/replay-metrics.md`.
+- Validated JSON structure and cross-checked all 43 scope/stage label pairs
+  against the constants in `lib/replay/src/wall_metrics.rs`.
+
 ## 2026-09-10 (Makefile snapshot default)
 
 - Remove `--fresh-snapshot` from default `make run` flags; explicit fresh bootstrap

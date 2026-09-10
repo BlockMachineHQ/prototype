@@ -78,7 +78,7 @@
   "timezone": "",
   "title": "BlockMachine bm \u2014 substrate health & fidelity",
   "uid": "bm-substrate",
-  "version": 18,
+  "version": 19,
   "weekStart": "",
   "panels": [
     {
@@ -9021,6 +9021,1311 @@
           "mode": "multi"
         }
       }
+    },
+    {
+      "type": "row",
+      "title": "Replay wall accounting \u2014 Phase 1 exclusive lifecycle",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 247
+      },
+      "id": 1095,
+      "panels": [
+        {
+          "type": "timeseries",
+          "title": "Feed loop wall breakdown (ms/s)",
+          "description": "Exclusive partition of the feed loop into fixed stages (ms of wall time per second). The nine stages stack to the independently measured elapsed denominator (dashed): at completed emission boundaries the stage sum equals elapsed, so a growing gap means an unclosed scope. candidate and root are the complete nested lifecycles detailed in the panels below; idle is the actual no-work sleep. Verification runs inside candidate and is NOT idle.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 248
+          },
+          "id": 1096,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 25,
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "none"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "elapsed (independent)"
+                },
+                "properties": [
+                  {
+                    "id": "custom.stacking",
+                    "value": {
+                      "mode": "none",
+                      "group": "A"
+                    }
+                  },
+                  {
+                    "id": "custom.lineStyle",
+                    "value": {
+                      "fill": "dash",
+                      "dash": [8, 4]
+                    }
+                  },
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "yellow"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "legend": {
+              "calcs": ["lastNotNull", "mean"],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"feed\",stage=\"supervision\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "supervision",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"feed\",stage=\"completion\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "completion",
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"feed\",stage=\"votes\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "votes",
+              "refId": "C"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"feed\",stage=\"maintenance\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "maintenance",
+              "refId": "D"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"feed\",stage=\"selection\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "selection",
+              "refId": "E"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"feed\",stage=\"root\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "root",
+              "refId": "F"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"feed\",stage=\"candidate\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "candidate",
+              "refId": "G"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"feed\",stage=\"telemetry\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "telemetry",
+              "refId": "H"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"feed\",stage=\"idle\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "idle",
+              "refId": "I"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_elapsed_ns_total{instance=\"$instance\",scope=\"feed\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "elapsed (independent)",
+              "refId": "J"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Slot lifecycle substages (ms/s)",
+          "description": "Exclusive stages within one slot replay attempt. execute runs the scoped scheduler/handlers through their join; verify_join_tail is the feed's exposed wait for the concurrent verifier after execution (also plotted in the verification panel); post_execute covers native cache-sample emission and result propagation; freeze is freeze, vote projection and outcome construction. The verifier's own wall overlaps execute and is NOT part of this scope.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 256
+          },
+          "id": 1097,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 25,
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "none"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": ["lastNotNull"],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"slot\",stage=\"prepare\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "prepare",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"slot\",stage=\"sanitize\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "sanitize",
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"slot\",stage=\"admission\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "admission",
+              "refId": "C"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"slot\",stage=\"execute\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "execute",
+              "refId": "D"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"slot\",stage=\"verify_join_tail\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "verify_join_tail",
+              "refId": "E"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"slot\",stage=\"freeze\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "freeze",
+              "refId": "F"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"slot\",stage=\"post_execute\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "post_execute",
+              "refId": "G"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Verification wall vs exposed join tail (ms/s)",
+          "description": "The verifier thread runs concurrently with slot execution: ticks, PoH chain and signature verification, with the verifier's overall elapsed as a dashed diagnostic. Its wall includes waiting for pool workers and is not CPU time. Do NOT add these series to slot execute — only verify_join_tail (the feed's exposed wait for the verifier after execution finished) extends the slot's critical path.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 256
+          },
+          "id": 1098,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 25,
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "none"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "elapsed (verifier)"
+                },
+                "properties": [
+                  {
+                    "id": "custom.stacking",
+                    "value": {
+                      "mode": "none",
+                      "group": "A"
+                    }
+                  },
+                  {
+                    "id": "custom.lineStyle",
+                    "value": {
+                      "fill": "dash",
+                      "dash": [8, 4]
+                    }
+                  },
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "yellow"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "verify_join_tail (slot scope)"
+                },
+                "properties": [
+                  {
+                    "id": "custom.stacking",
+                    "value": {
+                      "mode": "none",
+                      "group": "A"
+                    }
+                  },
+                  {
+                    "id": "custom.lineStyle",
+                    "value": {
+                      "fill": "dash",
+                      "dash": [8, 4]
+                    }
+                  },
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "orange"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "legend": {
+              "calcs": ["lastNotNull"],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"verify\",stage=\"ticks\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "ticks",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"verify\",stage=\"poh\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "poh",
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"verify\",stage=\"signatures\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "signatures",
+              "refId": "C"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_elapsed_ns_total{instance=\"$instance\",scope=\"verify\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "elapsed (verifier)",
+              "refId": "D"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"slot\",stage=\"verify_join_tail\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "verify_join_tail (slot scope)",
+              "refId": "E"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Parent lifecycle substages (ms/s)",
+          "description": "Exclusive stages of the scoped exact-parent attempt inside each candidate: save is speculative workspace/private processor reconstruction, install is branch/status/epoch installation, replay contains the complete slot scope below it, capture retains state/stakes/account view and compiled cache, restore returns to canonical state even after failure or unwind. Nested inside the feed's candidate stage \u2014 do not add across scopes.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 264
+          },
+          "id": 1099,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 25,
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "none"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": ["lastNotNull"],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"parent\",stage=\"eligibility\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "eligibility",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"parent\",stage=\"save\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "save",
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"parent\",stage=\"install\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "install",
+              "refId": "C"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"parent\",stage=\"replay\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "replay",
+              "refId": "D"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"parent\",stage=\"capture\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "capture",
+              "refId": "E"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"parent\",stage=\"restore\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "restore",
+              "refId": "F"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"parent\",stage=\"finish\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "finish",
+              "refId": "G"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Candidate substages (ms/s)",
+          "description": "Exclusive stages within one candidate attempt: selection covers health/admission checks, window payload work and exact-parent resolution including no-work and pressure deferrals; parent is the complete nested parent lifecycle (previous panel); integration covers frozen-bank/evidence/HSF/commitment integration, rejection and deferral handling. Sustained selection with near-zero parent means replay is input-starved, not execution-bound.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 264
+          },
+          "id": 1100,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 25,
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "none"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": ["lastNotNull"],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"candidate\",stage=\"selection\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "selection",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"candidate\",stage=\"parent\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "parent",
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"candidate\",stage=\"integration\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "integration",
+              "refId": "C"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Root coordinator substages (ms/s)",
+          "description": "Exclusive stages of root application on the feed: resolve is commitment-lock acquisition and evidence/path resolution, apply contains the complete root-write scope (next panel), publish emits finality/account/root events and updates fork/tower state, retire replaces the retained root and retires execution, rebase moves surviving descendants onto the new root. Synchronous with replay: this time is why low flush backlog alone does not prove storage is off the critical path.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 272
+          },
+          "id": 1101,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 25,
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "none"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": ["lastNotNull"],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root\",stage=\"resolve\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "resolve",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root\",stage=\"apply\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "apply",
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root\",stage=\"publish\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "publish",
+              "refId": "C"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root\",stage=\"retire\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "retire",
+              "refId": "D"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root\",stage=\"rebase\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "rebase",
+              "refId": "E"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root\",stage=\"finish\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "finish",
+              "refId": "F"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Root write substages \u2014 flush barrier (ms/s)",
+          "description": "Nested inside root/apply: identity-qualified oracle proof, winner-delta submission, then flush_barrier \u2014 the synchronous wait for all submitted writes while the commitment lock is held. A large flush_barrier means storage latency is directly extending the feed's critical path between banks; adopt/oracle/pin complete the rooted workspace transition.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 272
+          },
+          "id": 1102,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 25,
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "none"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": ["lastNotNull"],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root_write\",stage=\"validate\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "validate",
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root_write\",stage=\"oracle_proof\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "oracle_proof",
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root_write\",stage=\"submit\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "submit",
+              "refId": "C"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root_write\",stage=\"flush_barrier\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "flush_barrier",
+              "refId": "D"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root_write\",stage=\"adopt\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "adopt",
+              "refId": "E"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root_write\",stage=\"oracle\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "oracle",
+              "refId": "F"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root_write\",stage=\"pin\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "pin",
+              "refId": "G"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root_write\",stage=\"finish\"}[$__rate_interval])) / 1e6",
+              "legendFormat": "finish",
+              "refId": "H"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Candidate attempt outcomes (/s)",
+          "description": "Every completed candidate lifecycle by fixed outcome, including failures and deferrals \u2014 the honest denominator next to the frozen success rate. Sustained no_work or selection_capacity means replay is starved for runnable input or deferred by retained capacity; high_water means the root-progress valve is throttling execution; parent_deferred/execution_capacity indicate pressure at the parent/execution boundary; rejected is handled protocol/overcost rejection.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 280
+          },
+          "id": 1103,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": ["lastNotNull"],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (outcome) (rate(bm_replay_wall_attempts_total{instance=\"$instance\",scope=\"candidate\"}[$__rate_interval]))",
+              "legendFormat": "{{outcome}}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Parent & root attempt outcomes (/s)",
+          "description": "Completed lifecycles by scope and outcome. parent ok means the callback/capture/restore returned an outcome (which may carry an overcost rejection, not necessarily a retained bank); root/root_write applied is a successfully applied root; repeated is a skipped duplicate root write; deferred means required evidence or an exact source was not yet available. failed defaults include unwinds.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 280
+          },
+          "id": 1104,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": ["lastNotNull"],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (scope, outcome) (rate(bm_replay_wall_attempts_total{instance=\"$instance\",scope=~\"parent|root|root_write\"}[$__rate_interval]))",
+              "legendFormat": "{{scope}}/{{outcome}}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Native program-cache events (/s)",
+          "description": "Deltas of the nine public native scalar cache counters across slot execution and the verification join: misses vs hits shows how often execution extracts cold or reloaded programs; insertions/reloads accompany (re)population; one_hit_wonders and prunes flag churn. Hits/misses are native extraction counts, not transactions or unique programs; seeding, retention propagation and per-program evictions are outside this interval.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 288
+          },
+          "id": 1105,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": ["lastNotNull"],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (stat) (rate(bm_replay_native_cache_events_total{instance=\"$instance\"}[$__rate_interval]))",
+              "legendFormat": "{{stat}}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "type": "stat",
+          "title": "Cache samples ok (/s)",
+          "description": "Completed native cache scalar samples per second (one per slot execution attempt boundary). Healthy replay tracks the frozen-attempt rate.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 6,
+            "x": 12,
+            "y": 288
+          },
+          "id": 1106,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "ops",
+              "decimals": 2
+            },
+            "overrides": []
+          },
+          "options": {
+            "colorMode": "value",
+            "graphMode": "area",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "reduceOptions": {
+              "calcs": ["lastNotNull"],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "auto"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_native_cache_samples_total{instance=\"$instance\",outcome=\"ok\"}[$__rate_interval]))",
+              "legendFormat": "ok samples",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "type": "stat",
+          "title": "Poisoned cache samples (/s)",
+          "description": "Native cache samples omitted because the cache lock was poisoned. Must stay at zero; a nonzero value means slot accounting is being skipped for poisoned cache state \u2014 investigate the originating panic.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 6,
+            "x": 18,
+            "y": 288
+          },
+          "id": 1107,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "red",
+                    "value": 0.001
+                  }
+                ]
+              },
+              "unit": "ops",
+              "decimals": 2
+            },
+            "overrides": []
+          },
+          "options": {
+            "colorMode": "background",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "reduceOptions": {
+              "calcs": ["lastNotNull"],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "auto"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(bm_replay_native_cache_samples_total{instance=\"$instance\",outcome=\"poisoned\"}[$__rate_interval]))",
+              "legendFormat": "poisoned samples",
+              "refId": "A"
+            }
+          ]
+        }
+      ]
     }
   ]
 }
