@@ -1,5 +1,8 @@
 # Replay throughput: the agave-faithful path to 5 slots/s
 
+Current wall-accounting and SVM aggregation semantics/validation live in
+[Replay metrics](replay-metrics.md).
+
 > **Document class:** historical measurements and optimization rationale. Current
 > execution behavior and metrics come from `lib/replay/src/` and tests; current
 > priority comes from `STATUS.md`; remote-machine rules come from `CLAUDE.md`. Remaining phases are not an

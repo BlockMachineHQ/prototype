@@ -1,5 +1,25 @@
 # bm — changelog
 
+## 2026-09-10 (Phase 1 replay metric accounting, local)
+
+- Add closed exclusive feed-loop wall accounting with an independent elapsed
+  denominator, nested candidate/parent/slot/verification/root scopes, root flush
+  barrier and verification join-tail attribution. Count all completed attempts,
+  including deferrals, rejection, errors and unwinds; retain overlap semantics.
+- Batch existing SVM timing series at scoped handler exit without changing names,
+  units, modes or returned-call denominators. Sample nine public native cache
+  scalar deltas at the execution boundary, omitting/counting poisoned samples.
+  No new per-account/transaction clocks, shared timing atomics or cache scans.
+- Add aggregation, accounting, unwind and real lifecycle failure assertions plus
+  a release three-arm overhead harness. Narrow checks and final `make gate` passed:
+  formatting, all-target check, strict Clippy, 829 top-level release tests (446
+  replay), and release build. The separately run manual harness passed; its ARM64
+  instrumentation-only medians were 78.340 ms singleton, 0.847 ms batched/new,
+  0.131 ms disabled per 65,536 tuples. No full-replay or x86 speedup claim.
+- [Metric semantics and validation plan](docs/design/replay-metrics.md);
+  [tested source identities, checks and overhead results](docs/reports/2026-09-10-replay-metrics-phase1.md).
+  Local validation only; host deployment and end-to-end overhead acceptance remain open.
+
 ## 2026-09-10 (builtin activation metadata and branch ownership)
 
 - Preserve feature activation slots in `register_builtins`, matching pinned Agave

@@ -152,6 +152,8 @@ impl<'a> ObserverRootWriter<'a> {
         evidence: &CommitmentTracker,
         authorization: RootAuthorization,
     ) -> Result<bool, RootWriteError> {
+        let mut wall =
+            crate::wall_metrics::Wall::new("root_write", crate::wall_metrics::ROOT_WRITE);
         if self.failed {
             return Err(RootWriteError::Failed);
         }
@@ -327,6 +329,7 @@ impl<'a> ObserverRootWriter<'a> {
         // Reuse the identity-qualified oracle verifier on this exact source
         // lineage. No global slot-only computed map or losing votes authorize
         // the writes below, and every mismatch is rejected before submission.
+        wall.enter(1);
         let mut ledger = BankEvidenceLedger::default();
         let mut parent = BankIdentity::of(&self.root);
         ledger
@@ -376,12 +379,14 @@ impl<'a> ObserverRootWriter<'a> {
             ));
         }
         if repeated {
+            wall.outcome("repeated");
             return Ok(false);
         }
         // No mutation above. From the first submission onward, any failure is
         // terminal: a durable prefix must never acquire a reusable checkpoint.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<(), RootWriteError> {
+                wall.enter(2);
                 for bank in &root_path {
                     let mut writes: Vec<_> = bank
                         .accounts
@@ -408,13 +413,16 @@ impl<'a> ObserverRootWriter<'a> {
                         writes,
                     )?;
                 }
+                wall.enter(3);
                 self.driver.store.drain_for_fatal_evidence()?;
+                wall.enter(4);
                 self.driver
                     .adopt_observer_root(root)
                     .map_err(RootWriteError::State)?;
                 // Computed hashes stop at the root. Successfully executed source
                 // votes are projected onto that rooted interval, matching the
                 // verified proof above; losing branches never enter the checkpoint.
+                wall.enter(5);
                 for bank in &root_path {
                     if matches!(
                         self.oracle.observe_computed(bank.id.slot, bank.hash),
@@ -441,12 +449,17 @@ impl<'a> ObserverRootWriter<'a> {
                     }
                 }
                 // Re-anchor the accepted root, bounding future account/cache depth.
+                wall.enter(6);
                 self.root = self.driver.pin_current_bank()?;
                 Ok(())
             },
         ));
+        wall.enter(7);
         match result {
-            Ok(Ok(())) => Ok(true),
+            Ok(Ok(())) => {
+                wall.outcome("applied");
+                Ok(true)
+            }
             Ok(Err(error)) => {
                 self.poison();
                 Err(error)
@@ -2930,9 +2943,18 @@ mod tests {
             vec![fixture.vote_root(&child, 2)],
         );
         let evidence = fixture.evidence(writer.driver(), &source, 2);
-        writer
-            .apply_root(&root, &source, std::slice::from_ref(&child), &evidence)
-            .unwrap();
+        let timings = bm_metrics::Collector::default();
+        metrics::with_local_recorder(&timings, || {
+            writer
+                .apply_root(&root, &source, std::slice::from_ref(&child), &evidence)
+                .unwrap()
+        });
+        let timings = timings.render();
+        crate::wall_metrics::assert_partition(&timings, "root_write");
+        assert!(
+            timings.contains("scope=\"root_write\",outcome=\"applied\"} 1\n"),
+            "{timings}"
+        );
         let mut frozen = crate::frozen_banks::FrozenBanks::default();
         for (bank, parent) in [(writer.root(), &base), (&child, &root), (&source, &child)] {
             let key = (bank.id.slot, bank.hash);
@@ -4230,9 +4252,21 @@ mod tests {
             } else {
                 writer.driver().store.fail_next_flush();
             }
-            let result =
-                writer.apply_root(&root, &source, std::slice::from_ref(&middle), &evidence);
+            let timings = bm_metrics::Collector::default();
+            let result = metrics::with_local_recorder(&timings, || {
+                writer.apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
+            });
             assert!(result.is_err());
+            let timings = timings.render();
+            crate::wall_metrics::assert_partition(&timings, "root_write");
+            assert!(
+                timings.contains("scope=\"root_write\",outcome=\"failed\"} 1\n"),
+                "{timings}"
+            );
+            assert!(
+                timings.contains("scope=\"root_write\",stage=\"flush_barrier\"}"),
+                "{timings}"
+            );
             assert!(fixture.dir.join("db/delta/dirty").exists());
             assert_eq!(
                 writer

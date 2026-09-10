@@ -64,8 +64,10 @@ mod read_cache;
 mod rewards;
 mod scheduler;
 pub mod shadow;
+mod svm_metrics;
 mod sysvars;
 mod timestamp;
+mod wall_metrics;
 
 pub use driver::{
     APPLIED_ROOT_CHECKPOINT_SECTION, BankHashSeed, DriverSeed, EPOCH_SOURCE_CHECKPOINT_SECTION,

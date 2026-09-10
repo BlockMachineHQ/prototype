@@ -373,6 +373,26 @@ pub fn describe() {
         "Buffered reorder hints dropped past the cap (replay permanently behind)"
     );
     describe_counter!(REPLAY_HEARTBEAT, "Replay feed loop iterations (liveness)");
+    describe_counter!(
+        "bm_replay_wall_elapsed_ns_total",
+        "Independent elapsed wall nanoseconds per lifecycle scope, including failures and deferrals; nested and concurrent scopes are not additive"
+    );
+    describe_counter!(
+        "bm_replay_wall_stage_ns_total",
+        "Exclusive fixed-stage wall partition within each scope; verify overlaps slot execute and only verify_join_tail exposes feed waiting; includes failed attempts"
+    );
+    describe_counter!(
+        "bm_replay_wall_attempts_total",
+        "Completed lifecycle attempts by fixed outcome, including deferrals, errors and unwinds; feed counts sessions, REPLAY_HEARTBEAT counts iterations"
+    );
+    describe_counter!(
+        "bm_replay_native_cache_events_total",
+        "Native scalar cache counter deltas across slot execution and verification join, including failed work; excludes seeding, retention propagation and poisoned samples; hits/misses are native extraction counts, not transaction counts"
+    );
+    describe_counter!(
+        "bm_replay_native_cache_samples_total",
+        "Slot execution cache samples by outcome; poisoned samples are omitted without scanning or recovering cache state"
+    );
     describe_gauge!(
         PROGRAM_CACHE_QUOTA,
         "Optional cache lifetime subquota by owner: compiled payload 7/64, metadata 1/64 of the unchanged global retained limit; usage is in retained_bytes_owner"
@@ -387,7 +407,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_SVM_TIMING_BATCHES,
-        "Returned SVM calls by mode, including later transaction rejection and retention refusal; denominator for svm_timing stages; excludes panicking calls"
+        "Returned SVM calls by mode, including later transaction rejection and retention refusal; emitted at worker exit, still counts calls rather than flushes; denominator for svm_timing stages; excludes panicking calls"
     );
     describe_counter!(
         REPLAY_TAKE_SLOT_NS,

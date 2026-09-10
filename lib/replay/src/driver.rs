@@ -6972,17 +6972,22 @@ impl ReplayDriver {
         metadata: CompletedSlotVersion,
         replay: impl FnOnce() -> Result<T, E>,
     ) -> Result<Option<SpeculativeOutcome<T>>, E> {
+        let mut wall = crate::wall_metrics::Wall::new("parent", crate::wall_metrics::PARENT);
         self.store.check_flush_worker()?;
         if !self.frozen_parent_eligible(parent, &metadata) {
             self.store.check_flush_worker()?;
+            wall.outcome("ineligible");
             return Ok(None);
         }
+        wall.enter(1);
         let Some(snapshot) = self.begin_speculative_from(Some(parent)) else {
             self.store.check_flush_worker()?;
+            wall.outcome("busy");
             return Ok(None);
         };
         let mut registered = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wall.enter(2);
             self.install_branch_state(parent.state.clone());
             let status_charge = parent
                 .accounts
@@ -6998,7 +7003,9 @@ impl ReplayDriver {
             {
                 return Ok(None);
             }
+            wall.enter(3);
             let outcome = replay()?;
+            wall.enter(4);
             self.store.check_flush_worker()?;
             let overcost = self.actual_cost_exceeded();
             let bank =
@@ -7060,6 +7067,7 @@ impl ReplayDriver {
                 overcost,
             }))
         }));
+        wall.enter(5);
         let status_cleanup = if registered
             && !matches!(
                 &result,
@@ -7071,6 +7079,7 @@ impl ReplayDriver {
         };
         let rejected_capture = lock_recover(&self.fatal_capture).take();
         self.end_speculative(snapshot);
+        wall.enter(6);
         status_cleanup
             .unwrap_or_else(|error| panic!("discard failed retained status attempt: {error}"));
         // Recheck shared authority AFTER every non-panicking attempt and its
@@ -7096,7 +7105,14 @@ impl ReplayDriver {
             );
         }
         match result {
-            Ok(result) => result,
+            Ok(result) => {
+                match &result {
+                    Ok(Some(_)) => wall.outcome("ok"),
+                    Ok(None) => wall.outcome("deferred"),
+                    Err(_) => {}
+                }
+                result
+            }
             Err(panic) => std::panic::resume_unwind(panic),
         }
     }
@@ -7516,7 +7532,7 @@ fn record_svm_timings(
     // Pinned ExecuteUs includes ProgramCacheUs (load/compile/locks/cooperative
     // waits), filtering and execution. LoadUs is transaction-account loading;
     // callback lookups also occur in other stages. Do not add these scopes.
-    for (stage, micros) in [
+    let micros = [
         (
             "program_cache",
             timings.metrics[ExecuteTimingType::ProgramCacheUs].0,
@@ -7548,15 +7564,14 @@ fn record_svm_timings(
             "process_message",
             timings.execute_accessories.process_message_us.0,
         ),
-    ] {
-        counter!(crate::metrics::REPLAY_SVM_TIMING_NS, "stage" => stage, "mode" => mode)
-            .increment(micros.saturating_mul(1000));
+    ];
+    let mut values = [0; 15];
+    for (value, (_, micros)) in values.iter_mut().zip(micros) {
+        *value = micros.saturating_mul(1000);
     }
-    counter!(crate::metrics::REPLAY_SVM_TIMING_NS, "stage" => "call", "mode" => mode)
-        .increment(call_ns);
-    counter!(crate::metrics::REPLAY_SVM_TIMING_NS, "stage" => "account_lookup", "mode" => mode)
-        .increment(account_lookup_ns);
-    counter!(crate::metrics::REPLAY_SVM_TIMING_BATCHES, "mode" => mode).increment(1);
+    values[13] = call_ns;
+    values[14] = account_lookup_ns;
+    crate::svm_metrics::record(values, mode);
 }
 
 fn elapsed_ns(start: Instant) -> u64 {
@@ -9827,44 +9842,73 @@ mod tests {
             } else {
                 None
             };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                driver.with_retained_parent(&parent, candidate, || -> Result<(), OverlayError> {
-                    driver.prepare_slot(3, 2)?;
-                    assert!(!Arc::ptr_eq(
-                        &program_cache,
-                        &driver.processor.read().unwrap().global_program_cache
-                    ));
-                    driver.apply_writes(3, vec![(write_key, stake_account.clone())], None)?;
-                    assert_eq!(cache.stake_account_count(), 1);
-                    driver.record_fatal_tx(FatalTxCapture {
-                        slot: 3,
-                        entry_index: 0,
-                        signature: None,
-                        error: "candidate".into(),
-                        tx_bytes: vec![],
-                        referenced_tables: vec![],
-                    });
-                    if exit == 1 {
-                        return Err(OverlayError::FlushFailed("injected shared fault".into()));
-                    }
-                    if exit == 2 {
-                        panic!("injected candidate invariant");
-                    }
-                    driver.finalize_slot(3, 2, blockhash, &pool)?;
-                    if exit == 3 {
-                        driver
-                            .branch
-                            .actual_cost_exceeded
-                            .store(true, Ordering::Relaxed);
-                    }
-                    if exit == 5 {
-                        exhaustion = Some(driver.store.reserve_retained_bytes(
-                            crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes(),
-                        )?);
-                    }
-                    Ok(())
-                })
-            }));
+            let timings = bm_metrics::Collector::default();
+            let result = metrics::with_local_recorder(&timings, || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    driver.with_retained_parent(
+                        &parent,
+                        candidate,
+                        || -> Result<(), OverlayError> {
+                            driver.prepare_slot(3, 2)?;
+                            assert!(!Arc::ptr_eq(
+                                &program_cache,
+                                &driver.processor.read().unwrap().global_program_cache
+                            ));
+                            driver.apply_writes(
+                                3,
+                                vec![(write_key, stake_account.clone())],
+                                None,
+                            )?;
+                            assert_eq!(cache.stake_account_count(), 1);
+                            driver.record_fatal_tx(FatalTxCapture {
+                                slot: 3,
+                                entry_index: 0,
+                                signature: None,
+                                error: "candidate".into(),
+                                tx_bytes: vec![],
+                                referenced_tables: vec![],
+                            });
+                            if exit == 1 {
+                                return Err(OverlayError::FlushFailed(
+                                    "injected shared fault".into(),
+                                ));
+                            }
+                            if exit == 2 {
+                                panic!("injected candidate invariant");
+                            }
+                            driver.finalize_slot(3, 2, blockhash, &pool)?;
+                            if exit == 3 {
+                                driver
+                                    .branch
+                                    .actual_cost_exceeded
+                                    .store(true, Ordering::Relaxed);
+                            }
+                            if exit == 5 {
+                                exhaustion = Some(driver.store.reserve_retained_bytes(
+                                    crate::overlay::MAX_RETAINED_BYTES
+                                        - driver.store.retained_bytes(),
+                                )?);
+                            }
+                            Ok(())
+                        },
+                    )
+                }))
+            });
+            let timings = timings.render();
+            crate::wall_metrics::assert_partition(&timings, "parent");
+            let outcome = if exit == 0 || exit == 3 {
+                "ok"
+            } else {
+                "failed"
+            };
+            assert!(
+                timings.contains(&format!("scope=\"parent\",outcome=\"{outcome}\"}} 1\n")),
+                "{timings}"
+            );
+            assert!(
+                timings.contains("scope=\"parent\",stage=\"restore\"}"),
+                "{timings}"
+            );
             match (exit, result) {
                 (0, Ok(Ok(Some(result)))) => {
                     assert!(result.bank.is_some());

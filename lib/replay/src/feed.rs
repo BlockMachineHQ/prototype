@@ -797,8 +797,10 @@ fn run(
     let mut drain = None;
     let mut heal_cursor = head_slot;
     let mut retention = RetentionGuard::default();
+    let mut wall = crate::wall_metrics::Wall::new("feed", crate::wall_metrics::FEED);
     let result = (|| -> Result<(), ReplayFeedError> {
         loop {
+            wall.enter(0);
             counter!(REPLAY_HEARTBEAT).increment(1);
             if fatal.load(Ordering::Acquire) {
                 return Err(ReplayFeedError::RootDrainInputFailed(
@@ -811,6 +813,7 @@ fn run(
             }
             writer.driver().store.check_flush_worker()?;
             let mut caught_up = false;
+            wall.enter(1);
             for _ in 0..64 {
                 match rx.try_recv() {
                     Ok(complete) => admit_completion(
@@ -832,6 +835,7 @@ fn run(
                     }
                 }
             }
+            wall.enter(2);
             // Bounded drain-until-empty per iteration, mirroring the
             // completion channel above: a later bounded channel is a pressure
             // valve, not structural backlog.
@@ -851,6 +855,7 @@ fn run(
                     }
                 }
             }
+            wall.enter(3);
             heal_completions(&mut slots, &window, writer.driver(), &mut heal_cursor);
             trim_slots(
                 &mut slots,
@@ -858,6 +863,7 @@ fn run(
                 writer.root().id.slot,
                 &mut stats,
             );
+            wall.enter(4);
             publish_repair_selection(
                 &window,
                 &mut confirmed_chain.frozen,
@@ -873,6 +879,7 @@ fn run(
                 &mut shadow_tower,
                 &commitment,
             )?;
+            wall.enter(5);
             apply_cluster_roots(
                 &mut writer,
                 &bridge,
@@ -883,6 +890,7 @@ fn run(
                 &mut shadow_tower,
                 drain.as_mut().map(|(_, obligation)| obligation),
             )?;
+            wall.enter(3);
             maintain_window_root(&window, &filter, writer.driver(), &confirmed_chain.frozen)?;
             // Root adoption reconstructs the program cache graph. Restore spool
             // and repaired edges independently of vote processing.
@@ -904,6 +912,7 @@ fn run(
                 if drain.is_none() && exit.load(Ordering::Acquire) {
                     break;
                 }
+                wall.enter(6);
                 let outcome = run_speculative_step(
                     &slots,
                     &window,
@@ -933,6 +942,7 @@ fn run(
                 }
                 // Apply roots between banks so capacity never requires a fifth
                 // execution before newly available root evidence is adjudicated.
+                wall.enter(5);
                 apply_cluster_roots(
                     &mut writer,
                     &bridge,
@@ -943,8 +953,10 @@ fn run(
                     &mut shadow_tower,
                     drain.as_mut().map(|(_, obligation)| obligation),
                 )?;
+                wall.enter(3);
                 maintain_window_root(&window, &filter, writer.driver(), &confirmed_chain.frozen)?;
             }
+            wall.enter(0);
             filter.set_max_slot(forward_prefilter_max(
                 tip.load(Ordering::Relaxed),
                 writer.root().id.slot,
@@ -964,14 +976,21 @@ fn run(
                     .capacity_error(&writer.driver().store, "retained_wedge")
                     .into());
             }
+            wall.enter(7);
             maybe_log(&mut stats, &slots, writer.driver(), writer.oracle(), &tip);
             observer_forks.emit_metrics(writer.driver().store.retained_bytes());
             emit_confirmed_chain_metrics(&confirmed_chain, writer.driver());
+            wall.flush();
             if !executed && caught_up {
+                wall.enter(8);
                 std::thread::sleep(RECV_TIMEOUT);
             }
         }
     })();
+    if result.is_ok() {
+        wall.outcome("ok");
+    }
+    drop(wall);
     flush_metrics(
         &mut stats,
         &slots,
@@ -1328,6 +1347,7 @@ pub(crate) fn apply_cluster_roots(
     obligation: Option<&mut ShutdownObligation>,
 ) -> Result<(), ReplayFeedError> {
     // This lock serializes fresh crossings, root evidence and authorization.
+    let mut wall = crate::wall_metrics::Wall::new("root", crate::wall_metrics::ROOT);
     // Wait and shutdown use exactly this path, not a cached chain-only check.
     let mut tracker = commitment.lock().unwrap();
     if let Some(reason) = tracker.evidence_failure_reason() {
@@ -1384,6 +1404,7 @@ pub(crate) fn apply_cluster_roots(
         crate::observer_root::RootAuthorization::Supermajority => supermajority,
     };
     if target <= from {
+        wall.outcome("no_target");
         return Ok(());
     }
     let source_key = match authorization {
@@ -1391,6 +1412,7 @@ pub(crate) fn apply_cluster_roots(
         crate::observer_root::RootAuthorization::Supermajority => tracker.root_source_bank(),
     };
     let Some(source_key) = source_key else {
+        wall.outcome("deferred");
         return Ok(());
     };
     let Some(source) = frozen
@@ -1398,15 +1420,19 @@ pub(crate) fn apply_cluster_roots(
         .get(&source_key)
         .and_then(|bank| bank.state.clone())
     else {
+        wall.outcome("deferred");
         return Ok(());
     };
     let Some(source_path) = frozen.path(source_key, prior) else {
+        wall.outcome("deferred");
         return Ok(());
     };
     let Some(key) = source_path.iter().copied().find(|key| key.0 == target) else {
+        wall.outcome("deferred");
         return Ok(());
     };
     let Some(state) = frozen.banks[&key].state.clone() else {
+        wall.outcome("deferred");
         return Ok(());
     };
     let path = frozen
@@ -1437,7 +1463,9 @@ pub(crate) fn apply_cluster_roots(
         retained_bytes = writer.driver().store.retained_bytes(),
         "applying root"
     );
+    wall.enter(1);
     writer.apply_authorized_root(&state, &source, &banks, &tracker, authorization)?;
+    wall.enter(2);
     if let Some(obligation) = obligation {
         obligation.rooted |= path.contains(&obligation.key);
     }
@@ -1508,6 +1536,7 @@ pub(crate) fn apply_cluster_roots(
     {
         publish_selected_bank(bridge, frozen, bm_bridge::Commitment::Processed, key, None)?;
     }
+    wall.enter(3);
     confirmed_chain.frozen.retire(key)?;
     // Replace the retained root's old account chain with the writer's new anchor.
     // Execution parents resolve through this registry, not ObserverForks' stale Arc.
@@ -1527,7 +1556,9 @@ pub(crate) fn apply_cluster_roots(
     drop((banks, source, state));
     forks.refresh_rebased_execution(key, None);
     retire_rooted_execution(writer.driver(), forks, &mut confirmed_chain.frozen)?;
+    wall.enter(4);
     writer.rebase_descendants(&mut confirmed_chain.frozen, forks)?;
+    wall.enter(5);
     confirmed_chain.retire_below(target);
     tracker.note_applied_root(target);
     match authorization {
@@ -1539,6 +1570,7 @@ pub(crate) fn apply_cluster_roots(
         }
     }
     gauge!(APPLIED_ROOT_LEAD_SLOTS).set(target.saturating_sub(supermajority) as f64);
+    wall.outcome("applied");
     Ok(())
 }
 
@@ -2331,6 +2363,7 @@ pub(crate) fn run_speculative_step(
     retention: &mut RetentionGuard,
 ) -> Result<Option<SlotOutcome>, ReplayFeedError> {
     use crate::metrics::{SPECULATIVE_EXECUTED, SPECULATIVE_FAILED, SPECULATIVE_SKIPPED};
+    let mut wall = crate::wall_metrics::Wall::new("candidate", crate::wall_metrics::CANDIDATE);
     driver.store.check_flush_worker()?;
     // Post-cutover high-water policy: retained execution is required, and the
     // drain valve (root application releasing the unrooted span) is fed by
@@ -2346,6 +2379,7 @@ pub(crate) fn run_speculative_step(
     let root_progress_only =
         driver.store.retained_bytes() >= retained_high_water(driver.store.retained_limit());
     if root_progress_only && !retention.may_admit_root_progress(driver.applied_root()) {
+        wall.outcome("high_water");
         counter!(SPECULATIVE_SKIPPED).increment(1);
         tracing::debug!(
             retained = driver.store.retained_bytes(),
@@ -2403,6 +2437,7 @@ pub(crate) fn run_speculative_step(
             if root_progress_only {
                 counter!(SPECULATIVE_SKIPPED).increment(1);
             }
+            wall.outcome("no_work");
             return Ok(None);
         }
         Err(ReplayFeedError::Overlay(error @ OverlayError::RetentionExceeded { .. })) => {
@@ -2413,6 +2448,7 @@ pub(crate) fn run_speculative_step(
             observer_forks.evict_for_capacity();
             counter!(SPECULATIVE_SKIPPED).increment(1);
             tracing::debug!(%error, "optional retained admission deferred by capacity");
+            wall.outcome("selection_capacity");
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -2420,6 +2456,7 @@ pub(crate) fn run_speculative_step(
     let slot = metadata.slot;
     let root = metadata.version_tag;
     let started = Instant::now();
+    wall.enter(1);
     let result = driver.with_retained_parent(&parent, metadata, || {
         replay_slot(
             slot,
@@ -2432,6 +2469,8 @@ pub(crate) fn run_speculative_step(
             0,
         )
     });
+    wall.enter(2);
+    let mut disposition = "rejected";
     match result {
         Ok(Some(executed)) => {
             let mut outcome = executed.outcome;
@@ -2592,6 +2631,7 @@ pub(crate) fn run_speculative_step(
                     entries = outcome.entry_count,
                     "speculative sibling bank frozen"
                 );
+                wall.outcome("frozen");
                 return Ok(Some(outcome));
             }
         }
@@ -2609,6 +2649,7 @@ pub(crate) fn run_speculative_step(
         }
         Ok(None) => {
             counter!(SPECULATIVE_SKIPPED).increment(1);
+            disposition = "parent_deferred";
         }
         Err(ReplayFeedError::Overlay(error @ OverlayError::RetentionExceeded { .. })) => {
             // The scoped driver has fully restored canonical state and discarded
@@ -2620,6 +2661,7 @@ pub(crate) fn run_speculative_step(
             observer_forks.evict_for_capacity();
             counter!(SPECULATIVE_SKIPPED).increment(1);
             tracing::debug!(slot, %root, %error, "optional retained execution deferred by capacity");
+            disposition = "execution_capacity";
         }
         // Storage, invariants and panics must reach supervision. The
         // scoped driver has restored canonical state before returning/rethrowing.
@@ -2633,6 +2675,7 @@ pub(crate) fn run_speculative_step(
         driver,
         observer_forks,
     )?;
+    wall.outcome(disposition);
     Ok(None)
 }
 
@@ -2878,6 +2921,7 @@ pub(crate) fn replay_slot(
     exec_threads: usize,
     take_slot_ns: u64,
 ) -> Result<SlotOutcome, ReplayFeedError> {
+    let mut wall = crate::wall_metrics::Wall::new("slot", crate::wall_metrics::SLOT);
     let block_hash = final_entry_hash(slot, &entries)?;
     let mut profile = SlotProfile {
         take_slot_ns,
@@ -2909,6 +2953,7 @@ pub(crate) fn replay_slot(
     let mut positions = Vec::new();
     let mut transaction_locks: Vec<TransactionLocks> = Vec::new();
     let mut unverified = Vec::new();
+    wall.enter(1);
     for (entry_index, entry) in entries.iter().enumerate() {
         if entry.transactions.is_empty() {
             continue;
@@ -2923,6 +2968,7 @@ pub(crate) fn replay_slot(
         entry_txs.push(txs);
     }
 
+    wall.enter(2);
     for txs in &entry_txs {
         let locks_start = Instant::now();
         // Pinned entry admission, per index: duplicate message hash
@@ -2992,7 +3038,16 @@ pub(crate) fn replay_slot(
     let (ticks_per_slot, hashes_per_tick) = driver.tick_params(slot);
     let poh_start_hash = exec_env.poh_start_hash();
     let mut svm_ns_by_transaction = vec![0u64; transaction_locks.len()];
-    std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
+    let cache_sample = crate::svm_metrics::CacheSample::new(
+        driver
+            .processor
+            .read()
+            .unwrap()
+            .global_program_cache
+            .clone(),
+    );
+    wall.enter(3);
+    let execution_result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
         let entries_ref: &[Entry] = &entries;
         let verify_handle = scope.spawn(move || {
             verify_block(
@@ -3009,17 +3064,23 @@ pub(crate) fn replay_slot(
 
         // Admit original entries first, then dispatch singleton transactions.
         // Keep transaction SVM weights in ledger order for the measured DAG.
-        execute_slot_dataflow(
-            slot,
-            driver,
-            &exec_env,
-            exec_threads,
-            entry_txs,
-            &positions,
-            &mut svm_ns_by_transaction,
-            &mut profile,
-            &mut votes,
-        )?;
+        let execution = {
+            let _join_tail = wall.enter_on_drop(4);
+            execute_slot_dataflow(
+                slot,
+                driver,
+                &exec_env,
+                exec_threads,
+                entry_txs,
+                &positions,
+                &mut svm_ns_by_transaction,
+                &mut profile,
+                &mut votes,
+            )
+        };
+        // Includes the implicit scoped join on an execution error. Preserve the
+        // existing error/panic precedence rather than changing verification policy.
+        execution?;
 
         // Join block verification before freeze — agave joins its async verify
         // (`confirm_full_slot:1190-1195`) before `bank.freeze()`. A verify-thread
@@ -3028,7 +3089,11 @@ pub(crate) fn replay_slot(
             .join()
             .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
         Ok(())
-    })?;
+    });
+    wall.enter(6);
+    drop(cache_sample);
+    execution_result?;
+    wall.enter(5);
     let dag_job = DagJob {
         _charge: dag_charge,
         transaction_locks,
@@ -3060,6 +3125,7 @@ pub(crate) fn replay_slot(
     let bank_vote_lockouts = driver.bank_vote_lockouts(slot);
     profile.finalize_slot_ns = elapsed_ns(finalize_start);
 
+    wall.outcome("ok");
     Ok(SlotOutcome {
         selection_charge,
         entry_count,
@@ -3221,6 +3287,7 @@ fn execute_slot_dataflow(
                 .name(format!("bmReplayFlow{handler:02}"))
                     .spawn_scoped(scope, move || {
                         let _dispatch = tracing::dispatcher::set_default(&dispatch);
+                        let _svm_timings = crate::svm_metrics::WorkerTimings::new();
                     while let Ok(ExecJob { id, task, entry_index, transaction_index }) = job_rx.recv() {
                         // A handler runs on its own thread, outside the feed's
                         // outer catch_unwind, so catch SVM panics here and report
@@ -3617,7 +3684,9 @@ fn verify_block(
     unverified: &[UnverifiedSignatures],
     pool: &ThreadPool,
 ) -> Result<(), ReplayFeedError> {
+    let mut wall = crate::wall_metrics::Wall::new("verify", crate::wall_metrics::VERIFY);
     verify_ticks(slot, parent_slot, entries, ticks_per_slot, hashes_per_tick)?;
+    wall.enter(1);
 
     // PoH entry-hash chain from the parent slot's blockhash (agave's block start
     // hash). `EntrySlice::verify` is agave's own routine, reused verbatim.
@@ -3629,6 +3698,7 @@ fn verify_block(
     }
 
     // Deferred transaction signatures — verify the per-entry batches in parallel.
+    wall.enter(2);
     let sigs_ok = pool.install(|| unverified.par_iter().all(|u| u.verify().is_ok()));
     if !sigs_ok {
         return Err(ReplayFeedError::BlockVerify {
@@ -3636,6 +3706,7 @@ fn verify_block(
             reason: "transaction signature",
         });
     }
+    wall.outcome("ok");
     Ok(())
 }
 
@@ -10745,6 +10816,39 @@ mod tests {
         // Contiguous: slot 2, parent 1 → exactly ticks_per_slot ticks.
         let (entries, _) = tick_run(&Hash::default(), 64, 12_500);
         assert!(verify_ticks(2, 1, &entries, 64, Some(12_500)).is_ok());
+    }
+
+    #[test]
+    fn verification_wall_metrics_cover_success_and_early_failures() {
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let (valid, _) = tick_run(&Hash::default(), 2, 4);
+        for failure in 0..3 {
+            let mut entries = valid.clone();
+            if failure == 1 {
+                entries.pop();
+            }
+            if failure == 2 {
+                entries[0].hash = Hash::new_unique();
+            }
+            let timings = bm_metrics::Collector::default();
+            let result = metrics::with_local_recorder(&timings, || {
+                verify_block(2, 1, &entries, &Hash::default(), 2, Some(4), &[], &pool)
+            });
+            assert_eq!(result.is_ok(), failure == 0);
+            let timings = timings.render();
+            crate::wall_metrics::assert_partition(&timings, "verify");
+            let outcome = if failure == 0 { "ok" } else { "failed" };
+            assert!(
+                timings.contains(&format!("scope=\"verify\",outcome=\"{outcome}\"}} 1\n")),
+                "{timings}"
+            );
+            if failure != 0 {
+                assert!(
+                    timings.contains("scope=\"verify\",stage=\"signatures\"} 0\n"),
+                    "{timings}"
+                );
+            }
+        }
     }
 
     #[test]
