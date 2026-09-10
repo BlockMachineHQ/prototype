@@ -7828,9 +7828,19 @@ fn register_builtins(
         if !is_builtin_enabled(builtin.enable_feature_id, feature_set) {
             continue;
         }
+        // Native Bank::add_active_builtin_programs preserves feature activation
+        // metadata when reconstructing the cache; only ungated builtins use 0.
+        let activation_slot = builtin
+            .enable_feature_id
+            .and_then(|feature_id| feature_set.activated_slot(&feature_id))
+            .unwrap_or(0);
         processor.add_builtin(
             builtin.program_id,
-            ProgramCacheEntry::new_builtin(0, builtin.name.len(), builtin.register_fn),
+            ProgramCacheEntry::new_builtin(
+                activation_slot,
+                builtin.name.len(),
+                builtin.register_fn,
+            ),
         );
     }
 }
@@ -8060,6 +8070,46 @@ mod tests {
         stake_flags::StakeFlags,
         state::{Delegation, Meta, Stake},
     };
+
+    #[test]
+    fn builtin_registration_preserves_activation_metadata_on_reconstruction() {
+        let mut features = FeatureSet::default();
+        let gated = BUILTINS
+            .iter()
+            .find(|builtin| builtin.enable_feature_id.is_some())
+            .expect("pinned builtins include a feature-gated program");
+        let feature_id = gated.enable_feature_id.unwrap();
+        features.deactivate(&feature_id);
+        let inactive = TransactionBatchProcessor::<ForkAncestry>::new_uninitialized(41, 0);
+        register_builtins(&inactive, &features);
+        assert!(
+            inactive
+                .global_program_cache
+                .read()
+                .unwrap()
+                .get_slot_versions_for_tests(&gated.program_id)
+                .is_empty()
+        );
+
+        features.activate(&feature_id, 42);
+        // Rebuilding at activation and at a later slot must retain deployment
+        // metadata, rather than replacing it with zero or the processor slot.
+        for slot in [42, 100] {
+            let processor = TransactionBatchProcessor::<ForkAncestry>::new_uninitialized(slot, 0);
+            register_builtins(&processor, &features);
+            let cache = processor.global_program_cache.read().unwrap();
+            let entries = cache.get_slot_versions_for_tests(&gated.program_id);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].deployment_slot, 42);
+            assert_eq!(entries[0].effective_slot, 42);
+            for builtin in BUILTINS.iter().filter(|b| b.enable_feature_id.is_none()) {
+                let entries = cache.get_slot_versions_for_tests(&builtin.program_id);
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].deployment_slot, 0);
+                assert_eq!(entries[0].effective_slot, 0);
+            }
+        }
+    }
 
     #[test]
     fn svm_timing_metrics_preserve_units_modes_and_overlapping_scopes() {

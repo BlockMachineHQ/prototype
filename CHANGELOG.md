@@ -1,5 +1,22 @@
 # bm — changelog
 
+## 2026-09-10 (builtin activation metadata and branch ownership)
+
+- Preserve feature activation slots in `register_builtins`, matching pinned Agave
+  `Bank::add_active_builtin_programs` during initialization and processor
+  reconstruction. Ungated builtins retain slot zero; epoch-transition registration
+  already used the native lookup. No transaction-output divergence was established.
+- Add a focused cache regression for inactive exclusion, nonzero deployment and
+  effective slots at activation and later reconstruction, and ungated slot zero.
+  `cargo test -p bm-replay --release --locked builtin_registration_preserves_activation_metadata_on_reconstruction`
+  passed (1 test). Full local `make gate` then passed formatting, all-target
+  check, strict Clippy, workspace release tests (440 replay), and release build
+  after correcting the initial formatting-check failure. No host validation.
+- Give the previously historical-only metadata finding a current closure in
+  `STATUS.md`; add runtime imports to its Branches table, identify observer cutover
+  as the predecessor, and explicitly leave merge/promotion disposition pending
+  the operator's decision.
+
 ## 2026-09-10 (vote-admission evidence lifetime audit fixes)
 
 - Retain the commitment tally and its charge after >2/3 publication, preserving
