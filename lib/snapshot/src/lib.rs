@@ -634,6 +634,10 @@ where
     };
     // The base index is readable before publishing bank_slot. Validate against
     // the selected full+incremental account image, not the full's SlotHistory.
+    tracing::info!(
+        slot = seed.bank_slot,
+        "validating snapshot account image (status cache, lt-hash, capitalization)"
+    );
     {
         let base = AccountsStore::open(&db_dir)?;
         let history_account = base

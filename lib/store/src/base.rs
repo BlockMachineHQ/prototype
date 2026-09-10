@@ -484,11 +484,19 @@ impl Base {
 
     /// Fold an accumulator over EVERY base-index winner (one record per
     /// pubkey — the bootstrap merge already dedup'd max-slot across
-    /// append-vecs and dropped zero-lamport winners). Shards fold in parallel
-    /// from a clone of `init`; the per-shard partials are combined into the
-    /// final result with `combine`. Pattern of [`Base::scan_owned`]: a full
-    /// immutable-base walk used once per bootstrap (account-image
-    /// verification), never on the hot path.
+    /// append-vecs and dropped zero-lamport winners).
+    ///
+    /// Iteration is append-vec-major, not shard-major: a shard-major walk
+    /// dereferences pubkey-sorted entries across every landed append-vec, so
+    /// the ~10 accounts sharing each page are visited by different shards far
+    /// apart in time and the page is re-faulted (with readaround) many times
+    /// over — observed live as ~10x read amplification and a multi-hour
+    /// bootstrap verification window (2026-09-10 P1/A1 wedge). Instead, the
+    /// winner `(av_index, offset)` locations are first collected from the
+    /// index (sequential shard reads, exact-capacity per-av vectors), then
+    /// each append-vec's winners fold in ascending offset order, in parallel
+    /// across files. The folded record set is identical, and the accumulator
+    /// is order-independent, so the result is unchanged.
     pub(crate) fn fold_winners<T>(
         &self,
         init: T,
@@ -498,49 +506,112 @@ impl Base {
     where
         T: Send + Sync + Clone,
     {
-        let partials: Vec<T> = self
-            .shards
-            .par_iter()
-            .map(|shard| {
-                let mut acc = init.clone();
-                if let Some(mmap) = &shard.mmap {
-                    for entry in bytemuck::cast_slice::<u8, IndexEntry>(&mmap[..]) {
-                        let append_vec =
-                            self.append_vecs
-                                .get(entry.av_index as usize)
-                                .ok_or_else(|| {
-                                    StoreError::Corrupt(format!(
-                                        "base entry av_index {} out of range",
-                                        entry.av_index
-                                    ))
-                                })?;
-                        let rec = appendvec::parse_at(&append_vec.mmap, entry.offset as usize)
-                            .map_err(|reason| StoreError::Malformed {
-                                context: "base appendvec",
-                                reason: reason.into(),
-                            })?;
-                        debug_assert_eq!(
-                            &rec.pubkey, &entry.pubkey,
-                            "base index points at the wrong record"
-                        );
-                        step(
-                            &mut acc,
-                            BaseRecord {
-                                pubkey: Pubkey::new_from_array(rec.pubkey),
-                                lamports: rec.lamports,
-                                rent_epoch: rec.rent_epoch,
-                                owner: Pubkey::new_from_array(rec.owner),
-                                executable: rec.executable,
-                                data: rec.data,
-                            },
-                        );
-                    }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Pass 1: exact per-av winner counts (also validates every av_index).
+        let collect_start = std::time::Instant::now();
+        let mut counts = vec![0u64; self.append_vecs.len()];
+        for shard in &self.shards {
+            let entries: &[IndexEntry] = match &shard.mmap {
+                Some(m) => bytemuck::cast_slice(&m[..]),
+                None => continue,
+            };
+            for entry in entries {
+                let av = usize::try_from(entry.av_index).map_err(|_| {
+                    StoreError::Corrupt(format!(
+                        "base entry av_index {} out of range",
+                        entry.av_index
+                    ))
+                })?;
+                if av >= self.append_vecs.len() {
+                    return Err(StoreError::Corrupt(format!(
+                        "base entry av_index {} out of range",
+                        entry.av_index
+                    )));
                 }
-                Ok(acc)
+                counts[av] += 1;
+            }
+        }
+        let winners: u64 = counts.iter().sum();
+
+        // Pass 2: fill exact-capacity per-av offset lists.
+        let mut winner_offsets: Vec<Vec<u64>> = counts
+            .into_iter()
+            .map(|c| Vec::with_capacity(c as usize))
+            .collect();
+        for shard in &self.shards {
+            let entries: &[IndexEntry] = match &shard.mmap {
+                Some(m) => bytemuck::cast_slice(&m[..]),
+                None => continue,
+            };
+            for entry in entries {
+                winner_offsets[entry.av_index as usize].push(entry.offset);
+            }
+        }
+        tracing::info!(
+            winners,
+            append_vecs = self.append_vecs.len(),
+            elapsed_ms = collect_start.elapsed().as_millis() as u64,
+            "base fold: winner locations collected"
+        );
+        let sort_start = std::time::Instant::now();
+        winner_offsets.par_iter_mut().for_each(|offsets| {
+            offsets.sort_unstable();
+        });
+
+        // Fold each append-vec's winners in ascending offset order — pages
+        // are touched once, hot, while the file's winners parse.
+        let fold_start = std::time::Instant::now();
+        let progress = AtomicUsize::new(0);
+        let progress_stride = (self.append_vecs.len() / 10).max(1);
+        let partials: Vec<Option<T>> = winner_offsets
+            .par_iter()
+            .enumerate()
+            .map(|(av, offsets)| {
+                if offsets.is_empty() {
+                    return Ok(None);
+                }
+                let append_vec = &self.append_vecs[av];
+                let mut acc = init.clone();
+                for &offset in offsets {
+                    let rec = appendvec::parse_at(&append_vec.mmap, offset as usize).map_err(
+                        |reason| StoreError::Malformed {
+                            context: "base appendvec",
+                            reason: reason.into(),
+                        },
+                    )?;
+                    step(
+                        &mut acc,
+                        BaseRecord {
+                            pubkey: Pubkey::new_from_array(rec.pubkey),
+                            lamports: rec.lamports,
+                            rent_epoch: rec.rent_epoch,
+                            owner: Pubkey::new_from_array(rec.owner),
+                            executable: rec.executable,
+                            data: rec.data,
+                        },
+                    );
+                }
+                let done = progress.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(progress_stride) || done == self.append_vecs.len() {
+                    tracing::info!(
+                        done,
+                        total = self.append_vecs.len(),
+                        elapsed_s = fold_start.elapsed().as_secs(),
+                        "base fold: append-vecs verified"
+                    );
+                }
+                Ok(Some(acc))
             })
-            .collect::<Result<Vec<T>>>()?;
+            .collect::<Result<Vec<Option<T>>>>()?;
+        tracing::info!(
+            winners,
+            elapsed_s = fold_start.elapsed().as_secs(),
+            sort_ms = sort_start.elapsed().as_millis() as u64,
+            "base fold: winners folded"
+        );
         let mut acc = init;
-        for partial in partials {
+        for partial in partials.into_iter().flatten() {
             combine(&mut acc, partial);
         }
         Ok(acc)
