@@ -81,15 +81,6 @@ pub fn classify_gossip_effects(effects: GossipEffects) -> DecodedGossip {
     }
 }
 
-/// Decode one captured gossip payload into its CRDS values. Returns `None`
-/// for invalid payloads or non-push/pull messages (pings, prunes).
-pub fn decode_gossip_packet(payload: &[u8]) -> Option<Vec<GossipCrdsValue>> {
-    match decode_gossip_packet_detail(payload) {
-        DecodedGossip::Values(values) => Some(values),
-        _ => None,
-    }
-}
-
 /// Byte-level decode with the failure reason split: pings/prunes/pull
 /// requests are legitimate non-push/pull gossip traffic, not decode
 /// failures (the pre-split counter overcounted them).

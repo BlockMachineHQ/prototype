@@ -24,7 +24,7 @@
 //! with a different hash than bm's canonical bank, or a root off the
 //! chain, halts fatally with the extraction poisoned before any store
 //! mutation. The chain's own ambiguity counter surfaces the noisy shapes
-//! (`bm_replay_confirmed_ambiguous_total`).
+//! (`bm_replay_confirmed_violation_total`, one per sync with new ambiguity).
 
 use std::collections::BTreeMap;
 
@@ -32,9 +32,8 @@ use bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey;
 use solana_clock::{Epoch, Slot};
 use solana_hash::Hash;
 
-/// Recorded chain entries retained (matches the tracker's
-/// `CONFIRMED_RETENTION`; exceeding it is liveness evidence, never
-/// safety — the applied root retires entries in Phase 5).
+/// Maximum recorded chain entries. Capacity exhaustion asserts rather than
+/// discarding unadjudicated evidence; applied-root retirement releases entries.
 const CHAIN_RETENTION: usize = 8192;
 
 /// One confirmed slot's pending-root evidence.
@@ -57,8 +56,6 @@ pub struct ConfirmedEntry {
 /// Synchronous counters surfaced as metrics by the feed.
 #[derive(Default, Clone, Copy)]
 pub struct ConfirmedChainStats {
-    /// Entries evicted by the retention bound (liveness evidence).
-    pub evicted: u64,
     /// Entries recorded in an epoch ahead of the session base — the
     /// unrooted confirmed chain crossing an epoch boundary (operator
     /// decision 2026-09-04: speculation refuses boundary slots, so this
@@ -186,18 +183,6 @@ impl ConfirmedChain {
 
     pub fn get(&self, slot: Slot) -> Option<&ConfirmedEntry> {
         self.entries.get(&slot)
-    }
-
-    /// Entries in `(from, to]` — root application's verification range.
-    pub fn entries_between(
-        &self,
-        from: Slot,
-        to: Slot,
-    ) -> impl Iterator<Item = (&Slot, &ConfirmedEntry)> {
-        self.entries.range((
-            std::ops::Bound::Excluded(from),
-            std::ops::Bound::Included(to.max(from)),
-        ))
     }
 
     /// Retire entries at/below `root` (the applied root retired their
@@ -372,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn late_lower_entry_on_a_divergent_version_is_fatal() {
+    fn late_lower_entry_on_a_divergent_version_records_ambiguous() {
         // The late freeze at slot 3 is a DIFFERENT version than the tip's
         // line: the tip does not descend from it — the same test-9
         // contract in the out-of-order direction.

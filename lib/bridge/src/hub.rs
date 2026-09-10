@@ -27,8 +27,8 @@ pub use crossbeam_channel::RecvTimeoutError;
 
 /// Default per-subscriber backlog for slot-lifecycle events.
 ///
-/// Slot events are small and arrive at slot cadence (a handful per slot), so
-/// this is minutes of backlog headroom before eviction.
+/// Slot events are small; time to eviction depends on publication and drain
+/// rates, not solely on this event-count capacity.
 pub const DEFAULT_CAPACITY: usize = 8192;
 
 /// Broadcast side of the event bus.

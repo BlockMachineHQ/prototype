@@ -92,27 +92,15 @@ mod cache_admission_metrics;
 mod compiled_reuse;
 use compiled_reuse::{ActiveReuse, Discovery};
 
-/// Exact observed fork ancestry (Phase 2): the `(slot → parent)` edges the
-/// replay feed observes from block completions above the committed root,
-/// with everything at/below the root being the committed linear chain (bm
-/// commits only confirmed children, irreversibly, so ordering IS ancestry
-/// there). Answers the program cache's `ForkGraph` visibility surface
-/// exactly, replacing `SingleForkGraph`'s pure slot ordering: slots on
-/// unrelated fork branches never compare as ordering alone would claim, and
-/// never-observed slots answer `Unknown`.
+/// Slot-keyed ancestry adapter for the program cache's `ForkGraph` surface.
+/// Above the root it walks observed `(slot → parent)` edges; at/below the root
+/// it treats slot ordering as committed-chain ancestry. Missing edges can yield
+/// `Unknown`; private retained execution enables the strict fault guard.
 ///
-/// The `SingleForkGraph` infinite-`extract` hazard (a program deployed
-/// above the root whose deployment slot answered `Unknown` spun
-/// `assign_program` forever) cannot recur here: every deployment lives in a
-/// block the feed observed complete, so its slot carries an edge (directly
-/// or through its ancestors) down to the root or the executing frontier.
-/// `Unknown` is reserved for slots no completion ever named — cluster-
-/// skipped slots, which can host no deployments at all.
-///
-/// Version identity: one edge per slot — the first-completed version's
-/// parent, exactly the version `take_slot` serves on this runtime. A second
-/// completed version reporting a different parent classifies as sibling
-/// evidence in the feed and does not rewrite the edge.
+/// Existing limitation: this graph does not encode completion-version identity.
+/// `insert_edge` overwrites an existing parent for the same slot above the root;
+/// it does not enforce first-version-wins. Exact retained paths are supplied by
+/// callers. Changing the legacy graph/API contract is deferred (Tier3).
 pub struct ForkAncestry {
     /// Highest committed slot; the chain `[0, root]` is linear and exact by
     /// ordering. Advanced (and pruned below) at each durable commit.
@@ -144,8 +132,8 @@ impl ForkAncestry {
         }
     }
 
-    /// Record a completion's `(slot → parent)` edge (first version wins; see
-    /// the struct doc). Edges at/below the root are ignored — the committed
+    /// Record or overwrite a slot's parent (see the version-identity limitation
+    /// in the struct doc). Edges at/below the root are ignored — the committed
     /// chain answers by ordering.
     pub fn insert_edge(&mut self, slot: Slot, parent: Slot) {
         if slot > self.root {
@@ -262,7 +250,7 @@ pub(crate) struct TransactionPosition {
 }
 
 /// Checkpoint section carrying the RUNNING inflation curve (the bank value,
-/// post any boundary pico/full transition — bank.rs:5652-5661). A resume
+/// post boundary transitions — Bank::compute_and_apply_new_feature_activations). A resume
 /// restores it from here; a legacy checkpoint without the section is exact on
 /// the manifest value, because every binary that wrote such checkpoints
 /// refused inflation-transition boundaries outright.
@@ -322,7 +310,7 @@ pub struct BankHashSeed {
     /// block-height seed (incremented per produced block).
     pub block_height: u64,
     /// Genesis inflation curve + `slots_per_year` from the manifest — the
-    /// epoch-boundary inflation-reward total (`bank.rs:2526`) depends on both.
+    /// epoch-boundary total (`Bank::calculate_epoch_inflation_rewards`) depends on both.
     pub inflation: solana_inflation::Inflation,
     pub slots_per_year: f64,
     /// The real blockhash-validity window from the manifest's `blockhash_queue`
@@ -845,8 +833,8 @@ struct BankHashState {
     /// Pubkeys written during the current slot — used to decide whether the
     /// incinerator was credited (and must be zeroed at freeze).
     touched: HashSet<Pubkey>,
-    /// W1 deferred-lattice state for the current slot (agave
-    /// `calculate_delta_lt_hash`). `slot_initial` is each modified account's
+    /// bm's deferred-lattice adaptation for the current slot; pinned Agave uses
+    /// async enqueue/finish updates. `slot_initial` is each modified account's
     /// pre-slot ("parent") value, captured first-write-wins; `slot_final` is its
     /// net post-slot value (last-write-wins). At freeze, `mix_slot_delta` folds
     /// the net delta into `accumulator` ONCE per account — vs the old per-write
@@ -964,7 +952,7 @@ struct EpochContext {
     /// Inflation curve for this epoch — the manifest/checkpoint-seeded bank
     /// value (post any past transition), the reward multiplicand at a boundary.
     /// Moves only if `pico_inflation`/full-inflation newly activates
-    /// (bank.rs:5652-5661, `features::inflation_after_activations`); persisted
+    /// (Bank::compute_and_apply_new_feature_activations; bm's `features::inflation_after_activations`); persisted
     /// per checkpoint (`INFLATION_CHECKPOINT_SECTION`) so a resume restores the
     /// running value exactly.
     inflation: solana_inflation::Inflation,
@@ -991,7 +979,7 @@ struct EpochContext {
     new_warmup_cooldown_rate_epoch: Option<Epoch>,
     /// Historical slot-parameter archive for this epoch — the full transition
     /// map from slot 0, rebuilt at every boundary with the post-activation
-    /// feature set (agave `refresh_slot_params`, bank.rs:6088). Timestamps,
+    /// feature set (pinned `Bank::refresh_slot_params`, runtime/src/bank.rs). Timestamps,
     /// PoH hashes-per-tick, and inflation math look up per slot, so the swap
     /// only matters when a slot-time gate newly activates.
     slot_params: Arc<SlotParamsArchive>,
@@ -1031,9 +1019,10 @@ pub struct ReplayDriver {
     /// The active slot's private write view (Phase 2 scratch execution):
     /// created by `prepare_slot`, staged by `apply_writes` (SVM + direct
     /// writes), read scratch-first by the load callback and ALT loader, and
-    /// consumed by `promote_scratch` AFTER the bank-hash oracle reconciles —
-    /// only then does anything reach the overlay's pending buffer/flush
-    /// worker. `None` during construction/restore and between replay slots;
+    /// frozen into retained bank views in production. `observer_root` writes
+    /// the selected root path through `OverlayStore::commit_observer_bank`.
+    /// `promote_scratch` remains a legacy canonical/test path, not the live feed
+    /// writer. `None` during construction/restore and between replay slots;
     /// only construction/restore may stage directly to the overlay.
     active_scratch: Mutex<Option<Arc<crate::observer::SpeculativeScratch>>>,
     active_parent: Mutex<Option<Arc<crate::observer::FrozenAccountView>>>,
@@ -1049,11 +1038,10 @@ pub struct ReplayDriver {
     /// Serial speculative execution borrows the live stakes cache under sparse
     /// undo and uses a private processor/cache. No canonical publication occurs.
     speculative: AtomicBool,
-    /// The highest slot whose writes reached the durable store (Phase 5
-    /// root application): advances only on verified cluster supermajority
-    /// root evidence, one slot at a time, in order. Commits above it stay
-    /// in the overlay's unsealed RAM layer. Initialized at the
-    /// bootstrap/checkpoint slot.
+    /// Highest applied writer-root slot, initialized at the bootstrap/checkpoint
+    /// slot. Production `observer_root` commits the selected retained path through
+    /// `commit_observer_bank`, then adopts its root. Applied-root selection also
+    /// permits the local tower root; it is distinct from served finalized state.
     applied_root: AtomicU64,
     epoch: RwLock<Arc<EpochContext>>,
     /// Shared frozen stake catalog. Construction and every dormant boundary
@@ -1156,13 +1144,11 @@ struct BranchLocalState {
     /// blockhash and the `next_durable_nonce` seed; membership classifies a tx
     /// as normal-vs-durable-nonce. Updated at freeze (mode-independent).
     recent_blockhashes: Mutex<VecDeque<Hash>>,
-    /// Bridge account-batch source: this slot's net CHANGED write-set, stashed
-    /// at freeze (`mix_slot_delta` computes it for the lattice anyway — the
-    /// stash is a move, not a copy) and taken by the feed's ROOT-APPLICATION
-    /// publish (Phase 5: account updates ride root cadence). Per-slot map so
-    /// the unrooted window's deltas buffer between freeze and their root.
-    /// Mutex only for interior mutability under `&self`; the feed thread is
-    /// the sole accessor (freeze → apply are serial per slot).
+    /// Legacy canonical/test stash of net changed writes from `mix_slot_delta`.
+    /// The live retained feed does not consume `take_slot_write_delta`;
+    /// `observer_root` publishes from frozen bank views via `commit_observer_bank`.
+    /// Speculative freeze does not populate this slot-keyed map. It remains for
+    /// legacy callers/tests; API removal and retention changes are deferred.
     slot_write_delta: Mutex<BTreeMap<Slot, Vec<(Pubkey, AccountSharedData)>>>,
     /// Per-slot block-cost admission (agave `Bank::cost_tracker`, reset each
     /// bank): consumes the pinned `solana-cost-model` crate directly — exact
@@ -1999,7 +1985,7 @@ impl ReplayDriver {
         // runtime/src/slot_params.rs): rebuilt from the feature-gate accounts
         // at construction — a gate activating in epoch E is effective from the
         // first slot of E+1. Baseline selection mirrors agave
-        // `snapshot_restore_slot_params_baseline` (bank.rs:2775-2791): while
+        // `Bank::snapshot_restore_slot_params_baseline` (runtime/src/bank.rs): while
         // no reduction is effective the restored manifest timing is the
         // slot-0 truth; once one is, the mainnet-genesis (legacy) baseline
         // applies so pre-transition lookups stay correct.
@@ -2021,7 +2007,7 @@ impl ReplayDriver {
             restored_params,
         ));
         // Precise fail-closed replacing the previous broad slot-time halt
-        // (agave `assert_bank_matches_slot_params`, bank.rs:4860-4890): a
+        // (pinned `Bank::assert_bank_matches_slot_params`, runtime/src/bank.rs): a
         // snapshot whose manifest timing disagrees with the params effective
         // at its slot has an inconsistent history and must not replay.
         // A pristine snapshot carries current bank timing fields and must match
@@ -2805,7 +2791,7 @@ impl ReplayDriver {
             let vote_pubkey = stake.delegation.voter_pubkey;
             let Some(vote_account) = distribution_vote_accounts.get(&vote_pubkey) else {
                 // SIMD-0392 adjustment-only item for a vote account absent from
-                // the distribution snapshot (agave calculation.rs:569-617) —
+                // the distribution snapshot (Bank::redeem_delegation_rewards) —
                 // identical to the fresh-boundary branch.
                 if adjust_delegations_for_rent {
                     let status = crate::stakes::delegation_activation_status(
@@ -3116,17 +3102,17 @@ impl ReplayDriver {
         }
 
         // Rent + inflation transitions for features newly activating at this
-        // boundary (agave bank.rs:5612-5661); both carry forward unchanged
+        // boundary (Bank::compute_and_apply_new_feature_activations); both carry forward unchanged
         // otherwise — a no-op on current mainnet. The new values are installed
         // in the epoch context BEFORE `prepare_slot` runs the boundary block,
         // so the reward calculation and the rent sysvar write (which land in
         // that block) observe the post-activation state, exactly agave's
-        // activation-first ordering (process_new_epoch bank.rs:1749-1786).
+        // activation-first ordering (Bank::process_new_epoch in runtime/src/bank.rs).
         let inflation = features::inflation_after_activations(&pending_features, &feature_set)
             .unwrap_or(self.epoch_ctx().inflation);
         // Rebuild the slot-parameter archive with the post-activation feature
         // set, preserving the slot-0 baseline (agave `refresh_slot_params`,
-        // bank.rs:6088 runs unconditionally at every `process_new_epoch`). A
+        // Bank::compute_and_apply_new_feature_activations refreshes at each boundary). A
         // slot-time gate activated at this boundary becomes effective at the
         // first slot of the NEXT epoch; consumers look params up per slot, so
         // no further action is needed for the flip itself.
@@ -3311,7 +3297,7 @@ impl ReplayDriver {
     /// genesis constant; `hashes_per_tick` is looked up per slot from the
     /// historical slot-parameter archive (agave `Bank::hashes_per_tick()`,
     /// whose field flips at the effective epoch boundary,
-    /// `apply_slot_time_persistent_changes` bank.rs:4847-4857).
+    /// `Bank::apply_slot_time_persistent_changes` in runtime/src/bank.rs).
     pub fn tick_params(&self, slot: Slot) -> (u64, Option<u64>) {
         let hashes_per_tick = self.hashes_per_tick_enabled.then(|| {
             self.epoch_ctx()
@@ -3495,8 +3481,8 @@ impl ReplayDriver {
         }
         // Fresh private write view for the slot BEFORE anything can write:
         // every subsequent write this slot (sysvars, rewards, SVM groups)
-        // stages here and reaches the overlay only via `promote_scratch`
-        // after oracle reconciliation. Speculative windows use this same
+        // stages here. Production freezes retained views and `observer_root`
+        // commits the selected root path. Legacy `promote_scratch` uses this same
         // allocation point; no leftover scratch may be silently replaced.
         {
             let mut scratch = self.active_scratch.lock().unwrap();
@@ -3526,12 +3512,12 @@ impl ReplayDriver {
         // Fresh block-cost trackers per slot — agave banks own one per bank
         // (`Bank::new` → `CostTracker::default()`), then immediately apply
         // the slot's era limits
-        // (`apply_cost_tracker_limits_for_active_features`, bank.rs:4828-
-        // 4837: `params_at_slot(slot).cost_limits(feature_set.
-        // raise_block_limits_to_100m)` → `set_limits`). The crate-default
-        // limits reject essentially every mainnet slot by estimate
-        // (observed live: ~59.8M block cost vs the 48M default cap) — the
-        // archived per-era limits are the accurate admission envelope.
+        // (`Bank::apply_cost_tracker_limits_for_active_features` in runtime/src/bank.rs;
+        // `SlotParams::cost_limits` → `set_limits`). Pinned `CostTrackerLimits::default`
+        // uses MAX_BLOCK_UNITS = 60M (cost-model/src/block_cost_limits.rs).
+        // Historical observation under an older default: ~59.8M block cost
+        // exceeded the then-48M cap. It does not describe the current default;
+        // the effective archived limits remain the admission envelope.
         {
             let ec = self.epoch_ctx();
             let limits = ec
@@ -3569,7 +3555,7 @@ impl ReplayDriver {
         // execution scope. Sigverify publication belongs to root integration.
         //
         // Feature activation is the FIRST boundary action (agave
-        // `process_new_epoch` bank.rs:1749-1751 runs
+        // Pinned `Bank::process_new_epoch` in runtime/src/bank.rs runs
         // `compute_and_apply_new_feature_activations` before the stake/reward
         // machinery at :1753-1786): a feature activating at this boundary gates
         // the reward math computed moments later. bm reads that gating through
@@ -3656,20 +3642,20 @@ impl ReplayDriver {
         bh.slot_final.clear();
     }
 
-    /// The generic feature-activation gate-account write, ported verbatim from
+    /// The generic feature-activation gate-account write, adapted from pinned
     /// agave `Bank::compute_and_apply_new_feature_activations`
-    /// (bank.rs:5592-5603): every feature pending at this boundary gets
+    /// (runtime/src/bank.rs): every feature pending at this boundary gets
     /// `activated_at = Some(boundary_slot)` written into its gate account,
     /// staged into THIS slot's lattice fold (parent value via the non-SVM
     /// `apply_writes` capture — agave seeds the same lt-hash parent from
-    /// ancestors, bank.rs:1467-1485).
+    /// ancestors in Bank::new_from_parent).
     ///
     /// Lamports are unchanged, so there is no capitalization adjustment, and
     /// gate accounts are neither stake nor vote accounts, so the direct
     /// stakes-cache mirror ignores them.
     ///
     /// The reserved-account-keys refresh that follows in agave
-    /// (bank.rs:5605-5610) is covered structurally: `advance_epoch` rebuilt
+    /// (Bank::compute_and_apply_new_feature_activations) is covered structurally: `advance_epoch` rebuilt
     /// sanitize state via `derive_sanitize(post-activation feature_set)`,
     /// whose `ReservedAccountKeys::update_active_set` is the same call.
     fn apply_new_feature_activations(&self, slot: Slot) -> Result<(), OverlayError> {
@@ -3688,7 +3674,7 @@ impl ReplayDriver {
                 agave_feature_set::alpenglow::id(),
                 "pending Alpenglow activation reached boundary prepare"
             );
-            // agave bank.rs:5593-5602 verbatim: a missing or unparseable gate
+            // Bank::compute_and_apply_new_feature_activations: a missing or unparseable gate
             // account is skipped (tolerant), and the write lands only if the
             // serialized Feature fits the existing account data.
             if let Some(overlay) = self.active_view(feature_id, slot)? {
@@ -3726,16 +3712,16 @@ impl ReplayDriver {
         }
 
         // Builtin program transitions (agave
-        // `apply_new_builtin_program_feature_transitions`, bank.rs:5695-5755):
+        // `Bank::apply_new_builtin_program_feature_transitions`, runtime/src/bank.rs):
         // per builtin, first the enable, then a configured core-BPF migration;
         // then the stateless-builtin migrations; precompiles are assert-empty
-        // in 4.1.2 (guard-tested in `features`).
+        // at Cargo pin f03c7c3 (guard-tested in `features`).
         //
         // Enables: install each processor entry alongside its hash-bearing
         // ACCOUNT half, before that builtin's migration, as in native
         // `apply_new_builtin_program_feature_transitions` / `add_builtin_account`
-        // (bank.rs:5996-6036). A genuine native-loader-owned account is kept
-        // as-is; a squatter is burned + purged (bank.rs:2844-2853) and the
+        // (Bank::add_builtin). A genuine native-loader-owned account is kept
+        // as-is; a squatter is burned + purged (Bank::burn_and_purge_account) and the
         // bogus executable native account (data = name, inherited-lamports
         // fallback 1, INITIAL_RENT_EPOCH) is stored with
         // `store_account_and_update_capitalization`'s delta. The squatter's
@@ -3744,7 +3730,8 @@ impl ReplayDriver {
         // initial out and the final account in).
         //
         // Migrations: agave WARNS AND CONTINUES on a migration/upgrade failure
-        // (bank.rs:5726-5730, 5748-5752, 5677-5681; error-and-continue
+        // (Bank::apply_new_builtin_program_feature_transitions and
+        // Bank::compute_and_apply_new_feature_activations; error-and-continue
         // 5690-5691) — bm reproduces log-and-continue as a DOCUMENTED
         // exception to the hard-error rule (halting where agave proceeds would
         // itself be a divergence), with the
@@ -3766,7 +3753,7 @@ impl ReplayDriver {
                 if !genuine {
                     if let Some(account) = &existing {
                         // Malicious squatter at the program id: burn its
-                        // lamports (bank.rs:2844-2853).
+                        // lamports (Bank::burn_and_purge_account).
                         self.branch
                             .capitalization
                             .fetch_sub(account.lamports(), Ordering::Relaxed);
@@ -3774,7 +3761,7 @@ impl ReplayDriver {
                     let account = AccountSharedData::from(solana_account::Account {
                         // `inherit_specially_retained_account_fields(&None)`:
                         // RENT_UNADJUSTED_INITIAL_BALANCE = 1,
-                        // INITIAL_RENT_EPOCH = 0 (bank.rs:2232-2250).
+                        // INITIAL_RENT_EPOCH = 0 (Bank::add_builtin_account).
                         lamports: 1,
                         data: builtin.name.as_bytes().to_vec(),
                         owner: solana_sdk_ids::native_loader::id(),
@@ -3813,7 +3800,7 @@ impl ReplayDriver {
                     allow_prefunded,
                 )
             {
-                // agave bank.rs:5726-5730 — warn and continue.
+                // Bank::apply_new_builtin_program_feature_transitions — warn and continue.
                 counter!(crate::metrics::CORE_BPF_MIGRATION_FAILED).increment(1);
                 tracing::warn!(
                     name = builtin.name,
@@ -3833,7 +3820,7 @@ impl ReplayDriver {
                     allow_prefunded,
                 )
             {
-                // agave bank.rs:5748-5752 — warn and continue.
+                // Bank::apply_new_builtin_program_feature_transitions — warn and continue.
                 counter!(crate::metrics::CORE_BPF_MIGRATION_FAILED).increment(1);
                 tracing::warn!(
                     name = stateless.name,
@@ -3844,7 +3831,7 @@ impl ReplayDriver {
                 );
             }
         }
-        // p-token loader-v2 replacement (bank.rs:5668-5682) — warn-continue.
+        // p-token replacement (Bank::compute_and_apply_new_feature_activations) — warn-continue.
         if pending.contains(&agave_feature_set::replace_spl_token_with_p_token::id())
             && let Err(error) = self.upgrade_loader_v2_program_with_loader_v3_program(
                 slot,
@@ -3899,8 +3886,8 @@ impl ReplayDriver {
     }
 
     /// Verbatim `Bank::migrate_builtin_to_core_bpf`
-    /// (core_bpf_migration/mod.rs:228-316). agave's accounts-data-size delta
-    /// tracking (mod.rs:258-270, 312-313) is off-chain accounting bm does not
+    /// (runtime/src/bank/builtins/core_bpf_migration/mod.rs at f03c7c3).
+    /// Native accounts-data-size delta tracking in that method is off-chain accounting bm does not
     /// keep (non-hash). A store fault while STAGING the migration writes is a
     /// process fault (panic → the feed's catch_unwind goes fatal), never a
     /// warn-and-continue migration error.
@@ -3912,7 +3899,7 @@ impl ReplayDriver {
         allow_prefunded: bool,
     ) -> Result<(), crate::core_bpf_migration::CoreBpfMigrationError> {
         use crate::core_bpf_migration as mig;
-        // agave datapoint_info!(config.datapoint_name, slot) — mod.rs:234.
+        // Bank::migrate_builtin_to_core_bpf reports config.datapoint_name and slot.
         tracing::info!(
             name = config.datapoint_name,
             slot,
@@ -3935,7 +3922,7 @@ impl ReplayDriver {
             mig::SourceBuffer::new_checked(&reader, &config.source_buffer_address)?
         };
         let ec = self.epoch_ctx();
-        // Attempt serialization first before modifying anything (mod.rs:252-256).
+        // Bank::migrate_builtin_to_core_bpf: serialize before modifying anything.
         let new_target_program_account =
             mig::new_target_program_account(&ec.rent, &target.program_data_address)?;
         let new_target_program_data_account = mig::new_target_program_data_account(
@@ -3944,13 +3931,13 @@ impl ReplayDriver {
             &source,
             config.upgrade_authority_address,
         )?;
-        // ELF validation + program-cache deploy (mod.rs:272-278).
+        // Bank::migrate_builtin_to_core_bpf: ELF validation + program-cache deploy.
         self.directly_invoke_loader_v3_deploy(
             slot,
             &target.program_address,
             new_target_program_data_account.data(),
         )?;
-        // Capitalization burn/fund (mod.rs:280-295).
+        // Bank::migrate_builtin_to_core_bpf: capitalization burn/fund.
         let lamports_to_burn = mig::checked_add(
             target.program_account.lamports(),
             source.buffer_account.lamports(),
@@ -3962,7 +3949,7 @@ impl ReplayDriver {
         )?;
         self.update_migration_capitalization(lamports_to_burn, lamports_to_fund)?;
         // Store the new program accounts and clear the source buffer
-        // (mod.rs:297-303). The clear-to-default is a zero-lamport write =
+        // (Bank::migrate_builtin_to_core_bpf). Clear-to-default is a zero-lamport write =
         // deletion; the lattice mixes the buffer out.
         self.apply_writes(
             slot,
@@ -3977,7 +3964,7 @@ impl ReplayDriver {
             panic!("fatal store error staging core-BPF migration writes at slot {slot}: {error}")
         });
         // Remove the built-in from the processor's builtin registry
-        // (mod.rs:305-310).
+        // (Bank::migrate_builtin_to_core_bpf).
         self.processor
             .read()
             .unwrap()
@@ -3989,7 +3976,7 @@ impl ReplayDriver {
     }
 
     /// Verbatim `Bank::upgrade_core_bpf_program`
-    /// (core_bpf_migration/mod.rs:332-390).
+    /// (runtime/src/bank/builtins/core_bpf_migration/mod.rs at f03c7c3).
     fn upgrade_core_bpf_program(
         &self,
         slot: Slot,
@@ -4003,7 +3990,7 @@ impl ReplayDriver {
         let target = mig::TargetCoreBpf::new_checked(&reader, core_bpf_program_address)?;
         let source = mig::SourceBuffer::new_checked(&reader, source_buffer_address)?;
         let ec = self.epoch_ctx();
-        // Attempt serialization first (mod.rs:343-345); the upgrade keeps the
+        // Bank::upgrade_core_bpf_program serializes first; the upgrade keeps the
         // target's existing upgrade authority.
         let new_target_program_data_account = mig::new_target_program_data_account(
             &ec.rent,
@@ -4016,7 +4003,7 @@ impl ReplayDriver {
             &target.program_address,
             new_target_program_data_account.data(),
         )?;
-        // Capitalization (mod.rs:365-377): the program account is not
+        // Bank::upgrade_core_bpf_program capitalization: the program account is not
         // replaced — only the data account and the buffer are involved.
         let lamports_to_burn = mig::checked_add(
             target.program_data_account.lamports(),
@@ -4039,7 +4026,7 @@ impl ReplayDriver {
     }
 
     /// Verbatim `Bank::upgrade_loader_v2_program_with_loader_v3_program`
-    /// (core_bpf_migration/mod.rs:410-482).
+    /// (runtime/src/bank/builtins/core_bpf_migration/mod.rs at f03c7c3).
     fn upgrade_loader_v2_program_with_loader_v3_program(
         &self,
         slot: Slot,
@@ -4055,7 +4042,7 @@ impl ReplayDriver {
         let source = mig::SourceBuffer::new_checked(&reader, source_buffer_address)?;
         let ec = self.epoch_ctx();
         // Loader v2 programs have no upgrade authority — pass `None`
-        // (mod.rs:426-429).
+        // (Bank::upgrade_loader_v2_program_with_loader_v3_program).
         let new_target_program_account =
             mig::new_target_program_account(&ec.rent, &target.program_data_address)?;
         let new_target_program_data_account =
@@ -4090,7 +4077,8 @@ impl ReplayDriver {
         Ok(())
     }
 
-    /// Verbatim `Bank::update_captalization` [sic] (mod.rs:484-502).
+    /// Adapter of pinned `Bank::update_captalization` [sic]
+    /// (runtime/src/bank/builtins/core_bpf_migration/mod.rs).
     fn update_migration_capitalization(
         &self,
         lamports_to_burn: u64,
@@ -4120,7 +4108,7 @@ impl ReplayDriver {
     }
 
     /// Verbatim `Bank::directly_invoke_loader_v3_deploy`
-    /// (core_bpf_migration/mod.rs:132-226): validate the ELF against the
+    /// (runtime/src/bank/builtins/core_bpf_migration/mod.rs): validate the ELF against the
     /// epoch-selected runtime environment through the REAL loader-v3 deploy path and
     /// merge the produced entry into the global program cache — a migrated
     /// program missing from the cache would diverge every subsequent slot.
@@ -4134,7 +4122,7 @@ impl ReplayDriver {
         let programdata_metadata_size = UpgradeableLoaderState::size_of_programdata_metadata();
         let elf = &programdata[programdata_metadata_size..];
         // Set up the batch cache as if processing a new transaction batch
-        // (mod.rs:140-145).
+        // (Bank::directly_invoke_loader_v3_deploy).
         let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::new(slot);
         let proc = self.processor.read().unwrap();
         // Native selects a matching prediction, otherwise inherited CURRENT.
@@ -4144,7 +4132,7 @@ impl ReplayDriver {
             proc.program_runtime_environment_for_epoch(self.epoch_schedule.get_epoch(slot));
         {
             // agave: `self.compute_budget().unwrap_or(new_with_defaults(false))`
-            // (mod.rs:151-155) — the runtime-config override is None on a
+            // (Bank::directly_invoke_loader_v3_deploy) — the runtime-config override is None on a
             // validator; the fallback hardcodes `simd_0268_active = false`.
             let compute_budget = ComputeBudget::new_with_defaults(false);
             let mut sysvar_cache = SysvarCache::default();
@@ -4180,7 +4168,7 @@ impl ReplayDriver {
                     false,
                     &MockCallback {},
                     // agave recomputes `self.feature_set.runtime_features()`
-                    // (mod.rs:173); `ec.svm_feature_set` is that exact value.
+                    // (Bank::directly_invoke_loader_v3_deploy); `ec.svm_feature_set` is that value.
                     &ec.svm_feature_set,
                     &program_runtime_environments,
                     &sysvar_cache,
@@ -4196,19 +4184,19 @@ impl ReplayDriver {
                 dummy_invoke_context.program_cache_for_tx_batch,
                 ProgramRuntimeEnvironment::clone(&program_runtime_environment),
                 // explicitly continue to allow v0/v1/v2 for core migrations
-                // (mod.rs:201).
+                // (Bank::directly_invoke_loader_v3_deploy).
                 false,
                 program_id,
                 &solana_sdk_ids::bpf_loader_upgradeable::id(),
                 // Cache-entry size = program account + program data account
-                // (mod.rs:204-206).
+                // (Bank::directly_invoke_loader_v3_deploy).
                 UpgradeableLoaderState::size_of_program().saturating_add(data_len),
                 elf,
                 slot,
             )?;
             load_program_metrics.submit_datapoint(&mut dummy_invoke_context.timings);
         }
-        // Propagate the modified entries into the active cache (mod.rs:213-223).
+        // Propagate modified entries (Bank::directly_invoke_loader_v3_deploy).
         proc.global_program_cache.write().unwrap().merge(
             &proc.program_runtime_environment,
             slot,
@@ -4284,7 +4272,7 @@ impl ReplayDriver {
         Ok(())
     }
 
-    /// agave `get_inflation_start_slot` (bank.rs:2899-2912): the earliest
+    /// Pinned `Bank::get_inflation_start_slot` (runtime/src/bank.rs): the earliest
     /// full-inflation activation slot, else the `pico_inflation` activation,
     /// else 0.
     fn inflation_start_slot_raw(&self, feature_set: &FeatureSet) -> Slot {
@@ -4301,7 +4289,7 @@ impl ReplayDriver {
         })
     }
 
-    /// agave `inflation_start_slot_aligned_to_rewards` (bank.rs:2920-2928):
+    /// Pinned `Bank::inflation_start_slot_aligned_to_rewards` (runtime/src/bank.rs):
     /// the inflation start aligned to the first slot of the preceding epoch.
     fn inflation_start_slot_aligned_to_rewards(&self, feature_set: &FeatureSet) -> Slot {
         let activation = self.inflation_start_slot_raw(feature_set);
@@ -4309,7 +4297,7 @@ impl ReplayDriver {
             .get_first_slot_in_epoch(self.epoch_schedule.get_epoch(activation).saturating_sub(1))
     }
 
-    /// agave `get_inflation_num_slots` (`bank.rs:2915-2918`): slots from the
+    /// Pinned `Bank::get_inflation_num_slots` (runtime/src/bank.rs): slots from the
     /// normalized inflation-start to the first slot of the current epoch.
     fn inflation_num_slots(&self, feature_set: &FeatureSet, current_epoch: u64) -> u64 {
         let inflation_start_slot = self.inflation_start_slot_aligned_to_rewards(feature_set);
@@ -4383,15 +4371,15 @@ impl ReplayDriver {
         crate::sysvars::sysvar_account(template.as_ref(), epoch_rewards, &self.epoch_ctx().rent)
     }
 
-    /// agave `begin_partitioned_rewards` (`calculation.rs:107`): at the first slot
+    /// Pinned `Bank::begin_partitioned_rewards` (partitioned_epoch_rewards/calculation.rs): at the first slot
     /// of a new epoch, compute inflation rewards for `rewarded_epoch`, pay
     /// vote/commission accounts immediately, create the `EpochRewards` sysvar, and
     /// record the per-stake rewards for block-by-block distribution.
     ///
     /// NOTE (pending live 999+ boundary validation): when `delay_commission_updates`
     /// is active, the commission comes from the E2b prior-epoch snapshot below
-    /// (`snapshot → rewarded → live` fallback, agave `calculation.rs:487-501`);
-    /// points always use the live vote state (`calculation.rs:507`).
+    /// (`snapshot → rewarded → live` fallback in `Bank::redeem_delegation_rewards`);
+    /// points use the live vote state in that pinned function.
     fn begin_partitioned_rewards(
         &self,
         rewarded_epoch: u64,
@@ -4420,7 +4408,7 @@ impl ReplayDriver {
         // stake delegation participates in both the points denominator and the
         // reward pass. The ACCOUNT is retained: SIMD-0392's adjustment predicate
         // needs each stake's current lamports and rent minimum
-        // (agave calculation.rs:562-566 `StakeAccount::lamports/data_len`).
+        // (Bank::redeem_delegation_rewards uses StakeAccount::lamports/data_len).
         let stake_accounts: Vec<(Pubkey, (solana_account::AccountSharedData, StakeStateV2))> =
             cache.stake_accounts().into_iter().collect();
         let stake_history = cache.history();
@@ -4431,14 +4419,14 @@ impl ReplayDriver {
             feature_set.is_active(&agave_feature_set::commission_rate_in_basis_points::id());
         let custom_commission_collector =
             feature_set.is_active(&agave_feature_set::custom_commission_collector::id());
-        // SIMD-0392 (agave calculation.rs:541 `adjust_delegations_for_rent`,
+        // SIMD-0392 (Bank::redeem_delegation_rewards: `adjust_delegations_for_rent`,
         // read from the boundary bank's post-activation feature set).
         let adjust_delegations_for_rent =
             feature_set.is_active(&agave_feature_set::relax_post_exec_min_balance_check::id());
         // The boundary bank's post-activation rent (agave `self.rent_collector.rent`).
         let rent = ec.rent.clone();
 
-        // E2b — `delay_commission_updates` (agave calculation.rs:487-492). When
+        // E2b — `delay_commission_updates` (Bank::redeem_delegation_rewards). When
         // active, the reward split uses each vote account's commission from a
         // LAGGED epoch-stakes snapshot, not the live vote account (only the
         // commission source moves; the reward math still reads the live vote
@@ -4509,12 +4497,12 @@ impl ReplayDriver {
             );
         }
 
-        // Inflation pool (agave calculate_epoch_inflation_rewards, bank.rs:2939-2948).
+        // Inflation pool (Bank::calculate_epoch_inflation_rewards in runtime/src/bank.rs).
         // `slot_in_year` integrates PIECEWISE across historical slot-time
         // regimes from the inflation start (agave `slot_in_year_for_inflation`
-        // → `slot_range_duration_in_years`, bank.rs:2931-2935 + 2850-2874);
+        // → Bank::slot_range_duration_in_years in runtime/src/bank.rs);
         // `epoch_dur` uses the rewarded epoch's FIRST-slot params
-        // (`slots_per_year_for_epoch`, bank.rs:2844-2847 + 2882-2888).
+        // (Bank::slots_per_year_for_epoch and Bank::epoch_duration_in_years).
         let capitalization = self.capitalization();
         let current_epoch = self.epoch_schedule.get_epoch(boundary_slot);
         let slot_params = &self.epoch_ctx().slot_params;
@@ -4551,8 +4539,8 @@ impl ReplayDriver {
         // Redeem each stake: staker reward deferred, voter reward accrued to the
         // vote account's commission (paid now). With zero total points agave
         // never redeems at all — `calculate_reward_points_partitioned` returns
-        // `None` (calculation.rs:701) and `calculate_validator_rewards`
-        // `unwrap_or_default()`s to an EMPTY reward set (calculation.rs:338) —
+        // `None` (Bank::calculate_reward_points_partitioned) and
+        // Bank::calculate_validator_rewards defaults to an EMPTY reward set —
         // so no credits-only stake writes happen and `num_partitions` is
         // computed from the empty set (= 1). Running the redeem loop here with
         // `PointValue{0,0}` would instead emit force-credit updates for every
@@ -4571,7 +4559,7 @@ impl ReplayDriver {
             };
             let vote_pubkey = stake.delegation.voter_pubkey;
             let Some(va) = vote_accounts.get(&vote_pubkey) else {
-                // SIMD-0392 (agave calculation.rs:569-617): with no vote
+                // SIMD-0392 (Bank::redeem_delegation_rewards): with no vote
                 // account there is no payout, but the delegation may still
                 // need a rent cap at distribution — emit an adjustment-only
                 // item carrying the UNMODIFIED stake (no credits advance, no
@@ -4616,8 +4604,8 @@ impl ReplayDriver {
             let vsv = va.vote_state_view();
             // E2b: with `delay_commission_updates` active, split with the lagged
             // snapshot commission (snapshot → rewarded → live), else the live
-            // commission (agave calculation.rs:487-501). The reward MATH below
-            // still uses the live `vsv` (agave calculation.rs:507).
+            // commission (Bank::redeem_delegation_rewards). The reward MATH below
+            // still uses the live `vsv`, as in that pinned function.
             let cbps = if delay_commission {
                 rewards::delayed_commission_bps(
                     &snapshot_commissions,
@@ -4691,7 +4679,7 @@ impl ReplayDriver {
         // check the pool, grow capitalization, then create the rewards sysvar.
         self.apply_writes(boundary_slot, paid.accounts, None)?;
         // "verify that we didn't pay any more than we expected to" — agave
-        // distribute_reward_commissions (calculation.rs:249): the inflation
+        // Bank::distribute_reward_commissions in calculation.rs: the inflation
         // pool bounds commissions + deferred stake rewards.
         let total_stake_rewards: u64 = all_stake_rewards.iter().map(|item| item.stake_reward).sum();
         assert!(
@@ -4704,12 +4692,12 @@ impl ReplayDriver {
             .capitalization
             .fetch_add(minted_commissions, Ordering::Relaxed);
 
-        // Partition count + distribution schedule (agave get_reward_distribution_num_blocks;
-        // mainnet is past warmup so the warmup-forces-1 branch is omitted). The
+        // Partition count + distribution schedule (Bank::get_reward_distribution_num_blocks),
+        // including the warmup-forces-1 branch. The
         // stores-per-block budget comes from the boundary slot's effective
-        // params (agave `apply_partitioned_epoch_rewards_config_for_active_features`,
-        // bank.rs:4840-4844): 4096 legacy, 3584 once a slot-time reduction is
-        // effective at this boundary.
+        // params (Bank::apply_partitioned_epoch_rewards_config_for_active_features).
+        // SlotParams::partitioned_epoch_rewards_stake_account_stores_per_block
+        // in pinned runtime/src/slot_params.rs owns all five timing regimes.
         let slots_per_epoch = self.epoch_schedule.get_slots_in_epoch(current_epoch);
         let stores_per_block = self
             .epoch_ctx()
@@ -4727,9 +4715,9 @@ impl ReplayDriver {
                 stores_per_block,
             ) as usize
         };
-        // agave (partitioned_epoch_rewards/calculation.rs:118):
+        // Bank::begin_partitioned_rewards (partitioned_epoch_rewards/calculation.rs):
         //   distribution_starting_block_height = self.block_height() + REWARD_CALCULATION_NUM_BLOCKS
-        // where `REWARD_CALCULATION_NUM_BLOCKS == 1` (mod.rs:28) and `self` is the
+        // where partitioned_epoch_rewards::REWARD_CALCULATION_NUM_BLOCKS == 1 and `self` is the
         // BOUNDARY bank, whose block_height was already incremented at
         // `new_from_parent` construction (= parent_block_height + 1). bm instead
         // increments block_height at FINALIZE, so during this pre-execution
@@ -4749,7 +4737,7 @@ impl ReplayDriver {
             .front()
             .expect("recency window seeded");
 
-        // agave asserts this at sysvar creation (sysvar.rs:31) independently of
+        // Bank::create_epoch_rewards_sysvar asserts this independently of
         // the over-payment check above.
         assert!(
             point_value.rewards >= total_commissions,
@@ -4798,7 +4786,7 @@ impl ReplayDriver {
         Ok(())
     }
 
-    /// agave `distribute_partitioned_epoch_rewards` (`distribution.rs:45`): each
+    /// Pinned `Bank::distribute_partitioned_epoch_rewards` (partitioned_epoch_rewards/distribution.rs): each
     /// block after the boundary, pay one partition of stake accounts (indexed by
     /// block height), advance the sysvar, and on the last block deactivate it.
     fn distribute_partitioned_epoch_rewards(&self, slot: Slot) -> Result<(), OverlayError> {
@@ -4813,7 +4801,7 @@ impl ReplayDriver {
         // this pre-execution hook is `block_height() + 1` — the same convention
         // used to set `distribution_starting_block_height` in `begin` above, so
         // the comparison + `partition_index` below match agave
-        // (distribution.rs:55-56,110).
+        // (Bank::distribute_partitioned_epoch_rewards).
         let block_height = self.block_height() + 1;
         if block_height < active.distribution_starting_block_height {
             return Ok(());
@@ -4834,7 +4822,7 @@ impl ReplayDriver {
         });
         let num_partition_blocks = active.partitions.get().unwrap().len() as u64;
         // agave asserts the distribution fits inside one epoch of blocks
-        // (distribution.rs:102-108); the partition-count clamp guarantees it.
+        // (Bank::distribute_partitioned_epoch_rewards); the partition-count clamp guarantees it.
         assert!(
             self.epoch_schedule
                 .get_slots_in_epoch(self.epoch_schedule.get_epoch(slot))
@@ -4844,7 +4832,7 @@ impl ReplayDriver {
         );
         let distribution_end = active.distribution_starting_block_height + num_partition_blocks;
         let partition_index = (block_height - active.distribution_starting_block_height) as usize;
-        // SIMD-0392 (agave distribution.rs:326-329, read per distribution block
+        // SIMD-0392 (Bank::store_stake_accounts_in_partition, read per distribution block
         // from the current bank's feature snapshot; constant intra-epoch).
         let adjust_delegations_for_rent = self
             .epoch_ctx()
@@ -4885,8 +4873,8 @@ impl ReplayDriver {
                 };
                 // agave adds the reward lamports FIRST, then either caps the
                 // delegation against the account's CURRENT post-reward lamports
-                // and CURRENT rent minimum (SIMD-0392, distribution.rs:254-283)
-                // or asserts the legacy invariant (distribution.rs:274-282).
+                // and CURRENT rent minimum (SIMD-0392, Bank::build_updated_stake_reward)
+                // or asserts the legacy invariant in that function.
                 // The account may have been funded between the boundary
                 // calculation and this distribution block, so the cap must be
                 // recomputed here — never at calculation time.
@@ -4900,7 +4888,7 @@ impl ReplayDriver {
                 if adjust_delegations_for_rent {
                     let minimum_balance = rent.minimum_balance(acct.data().len());
                     // The rewarded epoch is right before the distribution epoch
-                    // (agave distribution.rs:261-262).
+                    // (Bank::build_updated_stake_reward).
                     let rewarded_epoch = self.epoch_schedule.get_epoch(slot).saturating_sub(1);
                     rewards::adjust_delegation_for_rent(
                         &mut new_stake.delegation,
@@ -4918,13 +4906,14 @@ impl ReplayDriver {
                     );
                 }
                 // Agave stores the new stake state IN PLACE (`account.set_state`,
-                // partitioned_epoch_rewards/distribution.rs:219-225): bincode into
+                // Bank::build_updated_stake_reward in partitioned_epoch_rewards/distribution.rs): bincode into
                 // the EXISTING data buffer, length unchanged. Canonical stake
                 // accounts are 200 bytes while `StakeStateV2::Stake` serializes to
                 // 197 — replacing the buffer (`set_data_from_slice`) would shrink
                 // the account and diverge the accounts lattice hash on the first
                 // nonempty reward partition. A failed in-place write burns the
-                // reward, exactly as agave (distribution.rs:288-294).
+                // reward, as in pinned Bank::store_stake_accounts_in_partition
+                // handling a Bank::build_updated_stake_reward error.
                 let new_state = StakeStateV2::Stake(meta, new_stake, flags);
                 if let Err(error) = serialize_stake_state_in_place(&mut acct, &new_state) {
                     tracing::error!(
@@ -5856,8 +5845,8 @@ impl ReplayDriver {
     /// SlotHistory, then compute + chain the bank hash. Returns the computed hash
     /// (the feed compares it against the vote oracle). `pool` is the exec pool
     /// the T1 parallel lattice fold runs on (idle at freeze — the slot's
-    /// handlers have joined), bm's analog of agave's `thread_pool_foreground`
-    /// (accounts_lt_hash.rs:192-197).
+    /// handlers have joined). This is bm's foreground net fold, not pinned
+    /// Agave's async enqueue/finish implementation in bank/accounts_lt_hash.rs.
     pub fn finalize_slot(
         &self,
         slot: Slot,
@@ -6035,10 +6024,10 @@ impl ReplayDriver {
             self.store_sysvar_account(slot, id, account)?;
         }
 
-        // Freeze: fold this slot's net account delta into the lattice ONCE (agave
-        // update_accounts_lt_hash), then assemble the bank hash from it. The
-        // canonical changed write-set is stashed for root-time bridge
-        // publication (see `take_slot_write_delta`). Speculative changes
+        // Freeze: fold bm's net delta ONCE, then assemble the bank hash. Pinned
+        // Bank::finish_accounts_lt_hash_updates instead joins async updates.
+        // The canonical changed write-set goes to the legacy/test stash
+        // (`take_slot_write_delta`), not the live root writer. Speculative changes
         // must not leak into this slot-keyed stash. The stash write happens with
         // the bank-hash lock released — never nest the two.
         let cached_timestamps = self.cached_vote_timestamps();
@@ -6143,7 +6132,7 @@ impl ReplayDriver {
             bincode::serialize(&fee_governor).expect("serialize fee governor"),
         ));
         // The running inflation curve travels with every checkpoint so a
-        // resume after an inflation-transition boundary (bank.rs:5652-5661)
+        // resume after a boundary (Bank::compute_and_apply_new_feature_activations)
         // restores the exact bank value instead of the manifest's.
         sections.push((
             INFLATION_CHECKPOINT_SECTION.to_string(),
@@ -7283,8 +7272,9 @@ impl ReplayDriver {
     }
 
     /// Stage writes into the active slot's scratch when one is live (the
-    /// canonical replay path — nothing reaches the overlay's pending buffer
-    /// until `promote_scratch`), else straight into the overlay (the
+    /// retained production path — root publication uses `observer_root` and
+    /// `commit_observer_bank`; legacy canonical callers use `promote_scratch`),
+    /// else straight into the overlay (the
     /// pre-feed construction/restore paths' original behavior). Last-write
     /// -wins per pubkey under both destinations, so semantics are
     /// identical; only the durability boundary moves.
@@ -7327,10 +7317,10 @@ impl ReplayDriver {
         }
     }
 
-    /// Promote the active slot's scratch delta into the overlay's pending
-    /// buffer — the ONLY path a scratch write reaches durable state, called
-    /// by the feed AFTER `reconcile_oracle` (a computed bank-hash mismatch
-    /// is fatal before any promote). Root application seals it later.
+    /// Legacy canonical/test promotion into the overlay's pending buffer,
+    /// requiring canonical authority. The production feed uses retained views
+    /// and `observer_root` calls `commit_observer_bank` for the selected root path;
+    /// it does not call this method. Legacy root application seals writes later.
     /// Deletes map to a zero-lamport account: the overlay's delete encoding
     /// (a canonical slot's SVM closes already arrive as zero-lamport writes, so the
     /// explicit-delete arm is the promote path's completeness guarantee).
@@ -7388,11 +7378,11 @@ impl ReplayDriver {
 
     /// The single chokepoint for staged account writes. Under W1 the lattice mix
     /// is **deferred to freeze** (`mix_slot_delta`): here we only capture each
-    /// account's pre-slot state ONCE (its parent value — mirroring agave
-    /// `inspect_account_for_accounts_lt_hash`'s first-seen-wins,
-    /// accounts_lt_hash.rs:284) and record its net post-slot value, then stage.
-    /// This replaces the old O(writes) per-write blake3 with agave's O(distinct
-    /// accounts) net delta computed once at freeze.
+    /// account's pre-slot state ONCE and record its net post-slot value, then stage.
+    /// This replaces bm's old per-write hashing with a net fold over distinct
+    /// accounts. It is an adaptation, not pinned Agave's async enqueue/finish
+    /// flow (Bank::{enqueue_on_chain_accounts_lt_hash_updates,
+    /// enqueue_off_chain_accounts_lt_hash_updates, finish_accounts_lt_hash_updates}).
     ///
     /// S2: `apply_writes` runs concurrently on the handler threads (the dataflow
     /// path commits each entry on the handler that executed it, off the feed
@@ -7404,12 +7394,12 @@ impl ReplayDriver {
     /// That is exactly the invariant the first-/last-write-wins capture needs.
     ///
     /// `initials` is D1's captured parent map for an SVM entry (`Some`) — the
-    /// pre-slot value of every writable loaded account, harvested at load via
+    /// first-loaded value of every writable loaded account, harvested at load via
     /// `inspect_account`, so no separate parent `store.get` is needed and the
     /// whole entry commits under ONE bankhash-lock acquisition (the map lookup is
     /// a cheap Arc-backed clone). `None` for the non-SVM sysvar/fee/incinerator/
-    /// reward writes, which never pass through the SVM: those read the parent
-    /// from the overlay, outside the lock (a handful per slot).
+    /// reward writes, which never pass through the SVM: those resolve the active
+    /// account view outside the lock when an initial value is still needed.
     pub(crate) fn apply_writes(
         &self,
         slot: Slot,
@@ -7567,35 +7557,36 @@ impl ReplayDriver {
     }
 
     /// Fold this slot's net accounts-delta lattice hash into the cumulative
-    /// accumulator ONCE, at freeze — a verbatim port of agave
-    /// `Bank::calculate_delta_lt_hash` + `update_accounts_lt_hash`
-    /// (runtime/src/bank/accounts_lt_hash.rs:27-277). Walks the slot's net
+    /// accumulator ONCE, at freeze — bm's adaptation of pinned Agave's account
+    /// hashing. Native `Bank::enqueue_on_chain_accounts_lt_hash_updates` and
+    /// `Bank::enqueue_off_chain_accounts_lt_hash_updates` submit async work;
+    /// `Bank::finish_accounts_lt_hash_updates` joins it at freeze
+    /// (runtime/src/bank/accounts_lt_hash.rs at f03c7c3). bm walks the slot's net
     /// write-set (one entry per modified pubkey); for each: if the account was
     /// alive before the slot and is byte-equal now (`accounts_equal`), it didn't
     /// actually change, so skip it; otherwise mix the previous state out and the
     /// current state in. A zero-lamport `curr` hashes to the lattice identity, so
     /// a deletion correctly contributes only `mix_out(prev)`. The cumulative
-    /// result is identical to the old per-write mixing (the lattice is
-    /// homomorphic) but costs O(distinct accounts), not O(writes).
+    /// fold costs O(distinct accounts), not O(writes). Regrouping the same
+    /// contributions is valid lattice algebra, but does not independently prove
+    /// bm's first-seen capture/input coverage equivalent to native execution.
     ///
-    /// T1 (docs/design/replay-seal-throughput.md): the fold runs in PARALLEL
-    /// 128-pubkey chunks, exactly as agave computes it — `par_iter()` +
-    /// `fold_chunks(128, LtHash::identity, ..)` + `reduce(mix_in)` on the
-    /// foreground pool (accounts_lt_hash.rs:102-197), then the slot's delta
-    /// mixes into the accumulator once (`update_accounts_lt_hash`, :27-31).
-    /// Byte-identical to the serial fold: the lattice is element-wise
+    /// bm runs the fold in parallel 128-pubkey chunks on the supplied pool,
+    /// then mixes the reduced delta once. This foreground chunking is not the
+    /// pinned async implementation. For the same inputs, chunking agrees with
+    /// the serial fold: the lattice is element-wise
     /// wrapping-add (commutative + associative), so chunking/reduction order
-    /// cannot change the result — the same property agave's own parallelism
-    /// relies on. This was the dominant serial cost inside `finalize_slot`
+    /// cannot change the result. Historically this was the dominant serial cost
+    /// inside `finalize_slot`
     /// (~24 ms/slot on the feed thread, 2026-07-14 live sample).
     ///
     /// Returns the slot's net CHANGED write-set (created, deleted, or
     /// byte-modified accounts — the exact accounts the lattice just mixed),
     /// sorted by pubkey for deterministic downstream consumption: the bridge
-    /// account-batch source. Unchanged (loaded-but-byte-equal) accounts are
-    /// excluded, mirroring agave's skip, so a store that wrote nothing
-    /// observable yields an empty vec. The return is a move of state this
-    /// function already consumed — zero added hot-path cost.
+    /// account-batch source for legacy callers. Unchanged (loaded-but-byte-equal)
+    /// accounts are excluded by bm's net comparison, so a store that wrote nothing
+    /// observable yields an empty vec. Returned accounts are moved from consumed
+    /// state; collecting, filtering and sorting still do work.
     fn mix_slot_delta(
         bh: &mut BankHashState,
         pool: &rayon::ThreadPool,
@@ -7612,7 +7603,7 @@ impl ReplayDriver {
                 update_vote_timestamp(&mut bh.vote_timestamps, pubkey, curr);
             }
         }
-        // Agave works chunks of 128 pubkeys = 4 KiB (accounts_lt_hash.rs:107).
+        // bm's foreground fold chunk size; pinned Agave uses async hash jobs.
         const CHUNK_SIZE: usize = 128;
         let mut items: Vec<(Pubkey, AccountSharedData)> = slot_final.into_iter().collect();
         let delta = pool.install(|| {
@@ -7622,8 +7613,7 @@ impl ReplayDriver {
                     let prev = slot_initial.get(pubkey).and_then(|prev| prev.as_ref());
                     if let Some(prev) = prev {
                         // Unmodified this slot (alive before AND byte-equal now)
-                        // contributes nothing — agave skips it
-                        // (accounts_lt_hash.rs:159-163).
+                        // contributes nothing to bm's net delta.
                         if accounts_equal(prev, curr) {
                             return accum;
                         }
@@ -7652,10 +7642,10 @@ impl ReplayDriver {
         items
     }
 
-    /// Take the stashed net changed write-set of the slot being committed.
-    /// `None` means no freeze stashed a delta since the last take — a commit
-    /// always follows its slot's freeze, so a `None` at publish time is a
-    /// sequencing bug the caller fails loud on.
+    /// Take a legacy canonical/test delta. `None` means no canonical freeze
+    /// stashed this slot since its last take (speculative freezes never stash).
+    /// The live retained feed does not consume this API; root writes come from
+    /// frozen bank views in `observer_root` through `commit_observer_bank`.
     pub fn take_slot_write_delta(&self, slot: Slot) -> Option<Vec<(Pubkey, AccountSharedData)>> {
         self.branch.slot_write_delta.lock().unwrap().remove(&slot)
     }
@@ -7734,7 +7724,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Verbatim `solana-account 4.3.1` `shared_serialize_data` (lib.rs:361-369),
 /// the implementation behind agave's `account.set_state` in partitioned reward
-/// distribution (distribution.rs:219-225): refuse a state larger than the
+/// distribution (Bank::build_updated_stake_reward): refuse a state larger than the
 /// existing buffer, else serialize into the buffer PREFIX — the account's data
 /// length (and any trailing bytes) is preserved. The `bincode` feature of
 /// `solana-account` is not enabled workspace-wide, so the exact semantics are
@@ -7975,10 +7965,12 @@ fn register_builtins(
     feature_set: &FeatureSet,
 ) {
     // agave additionally skips a builtin whose program account was core-BPF
-    // migrated (`builtin_is_bpf`, bank.rs:5841-5852). The 4.1.1 production
+    // migrated (`Bank::add_active_builtin_programs` in runtime/src/bank.rs).
+    // The Cargo-pin f03c7c3 production
     // BUILTINS list carries zero `core_bpf_migration_config` entries (the
     // stake/config/ALT migrations already shipped and were removed from the
-    // list), so the skip is statically dead here — but on a future agave
+    // list; builtins/src/lib.rs, without dev-context-only-utils), so the skip
+    // is statically dead here — but on a future agave
     // rebase that reintroduces a migration config, registering the native
     // builtin over a migrated BPF program would diverge every slot; re-check
     // this against bank.rs `add_active_builtin_programs` on every rebase.
@@ -12194,7 +12186,8 @@ mod tests {
             }
             fn extend_sigverify(&self, _: Epoch) {}
         }
-        // Upstream calculation.rs:3749: 100% commission at an invalid collector
+        // Pinned calculation::tests::test_invalid_inflation_rewards_collector_burns_sysvar_rewards:
+        // 100% commission at an invalid collector
         // consumes all distributed sysvar rewards but mints no capitalization.
         // Also exercise own vote, new/system, reserved, and incinerator targets.
         for kind in 0..6 {
@@ -13256,7 +13249,7 @@ mod tests {
     }
 
     /// C1 regression: partitioned reward distribution must write the new stake
-    /// state IN PLACE (agave `account.set_state`, distribution.rs:219-225).
+    /// state IN PLACE (pinned Bank::build_updated_stake_reward calls `account.set_state`).
     /// Replacing the data buffer shrinks the canonical 200-byte account to the
     /// 197-byte payload and diverges the accounts lattice hash.
     #[test]
@@ -13290,9 +13283,9 @@ mod tests {
     }
 
     /// D1 regression: with zero cluster-wide points agave never redeems —
-    /// `calculate_reward_points_partitioned` returns `None` (calculation.rs:701)
+    /// `Bank::calculate_reward_points_partitioned` returns `None`
     /// and `calculate_validator_rewards` `unwrap_or_default()`s to an EMPTY
-    /// reward set (calculation.rs:338). Running the redeem loop with
+    /// reward set (Bank::calculate_validator_rewards). Running the redeem loop with
     /// `PointValue{0,0}` instead emits a credits-only force-update per
     /// delegation — spurious stake writes agave never performs.
     #[test]

@@ -1,7 +1,7 @@
 //! Offline carving of the Phase 0 passive interface captures into fixture
 //! evidence: parse raw pcap files (classic pcap, `LINUX_SLL2` link type as
 //! produced by the 2026-08-31 P1/A1 tcpdump legs), classify UDP payloads by
-//! the bm ingress ports, and emit per-stream summaries plus (optionally) a
+//! fixture capture ports, and emit per-stream summaries plus (optionally) a
 //! raw payload corpus for offline fixture crafting.
 //!
 //! Deliberately dependency-free: pcap/SLL2/IP/UDP headers are small fixed
@@ -13,8 +13,8 @@
 //! is therefore probabilistic (collision probability is negligible for
 //! counting evidence, but it is not a byte-identity proof).
 //!
-//! Deep protocol decoding (shred framing, gossip vote transactions) is the
-//! next iteration; this cut answers the carving questions that gate it:
+//! Deep protocol decoding (shred framing, gossip vote transactions) lives in
+//! the `bm-parity` consumer. This crate answers the carving questions:
 //! what arrived, at what rate, in what sizes, from whom, and with how much
 //! duplication.
 //!
@@ -32,11 +32,11 @@ use serde::{Deserialize, Serialize};
 /// Classified capture streams, keyed by the ingress role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Stream {
-    /// Jito/turbine shred fanout (bm `--jito-bind`, default udp/8001).
+    /// Jito/turbine shred fanout (fixture capture port udp/8001).
     Shred,
-    /// Repair request/response traffic (bm `--repair-port`, default udp/9001).
+    /// Repair request/response traffic (fixture capture port udp/9001).
     Repair,
-    /// Gossip (bm `--gossip-host`, default udp/8002) — raw vote
+    /// Gossip (fixture capture port udp/8002) — raw vote
     /// transactions ride inside gossip messages.
     Gossip,
     /// Anything else the pcap contains.

@@ -7,9 +7,11 @@
 //! FeesOnly). A checkpoint is a rooted projection, never the selected frontier.
 //! Missing checkpoint sections must error; bootstrap input is not a fallback.
 //!
-//! Semantics: Agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a,
-//! runtime/src/status_cache.rs and bank.rs:3484-3512,
-//! bank/check_transactions.rs:274-319. Adaptation: exact (slot, protocol block ID)
+//! Semantics: Agave f03c7c3521c2fea0ca44507739ad7b1bf0afd374,
+//! `runtime/src/status_cache.rs` (`get_status`, `insert`, `add_root`),
+//! `bank.rs::update_transaction_statuses` (3473-3501), and
+//! `bank/check_transactions.rs::check_status_cache`/`get_processed_slot` (274-319).
+//! Adaptation: exact (slot, protocol block ID)
 //! ancestry instead of slot-only identities, because bm retains same-slot siblings.
 
 // Shared source leaf, not a bm-snapshot dependency (which would pull gossip into

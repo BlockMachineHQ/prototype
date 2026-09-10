@@ -1,35 +1,41 @@
 //! Base-store read cache — bm's analog of agave's `ReadOnlyAccountsCache`
-//! (`accounts-db/src/read_only_accounts_cache.rs`).
+//! (`accounts-db/src/read_only_accounts_cache.rs`, Agave pin
+//! `f03c7c3521c2fea0ca44507739ad7b1bf0afd374`).
 //!
 //! agave caches account reads so a hot account (read by many transactions across
-//! many entries) is deserialized at most once; every later read is an
+//! many entries) avoids repeated deserialization while cached; a hit is an
 //! `Arc<Vec<u8>>` clone (`AccountSharedData` data is `Arc`-backed). Without it,
 //! bm re-reads the mmap base + re-allocates the account on every base miss
 //! (`overlay::account_from_view`), pure repeated CPU even at `%iowait = 0`.
 //!
-//! This is a faithful port of agave's mechanism — a sharded concurrent map, a
+//! This adapts agave's mechanism — a sharded concurrent map, a
 //! byte-budget with lo/hi watermarks, and a background **sampled-LRU** evictor
-//! (agave `read_only_accounts_cache.rs:38,151-213,287-420`) — with two
-//! architectural adaptations to bm's overlay, each non-protocol:
+//! (pinned source: `load`, `store_with_timestamp`, `spawn_evictor`, `evict`).
+//! The implementation is not verbatim; local adaptations include:
 //!
-//! 1. **Keyed by pubkey only, invalidated on write, re-seeded on eviction.**
-//!    agave keys entries by `(pubkey, slot)` because its AccountsDb holds many
-//!    versions per account; `load(pubkey, slot)` hits only on an exact slot
-//!    match. bm's base store is single-version (the latest durable value), and
-//!    the overlay hot map already shadows it for the in-flight slot, so the cache
-//!    only ever holds the durable base value. It is invalidated the instant an
-//!    account is written (`OverlayStore::stage_commit`); until its hot entry is
-//!    evicted, reads are served from the hot map and never consult the cache — so
-//!    a written account can never be served stale. When the hot entry is finally
-//!    evicted (post-flush, once durable), `mark_durable_and_evict` re-seeds the
+//! 1. **Keyed by pubkey only, invalidated on staging, re-seeded after flush.**
+//!    Agave also keys its map by pubkey, but stores a slot in each entry and
+//!    `load(pubkey, slot)` requires an exact slot match. bm returns the stored
+//!    modification slot without a requested-slot check. Its durable store is
+//!    single-version (base plus delta), and rooted unflushed writes in the
+//!    overlay hot map shadow it, so the cache holds durable values. It is
+//!    invalidated the instant an account is staged (`stage_commit_inner`,
+//!    including `commit_observer_bank`); until its hot entry is removed,
+//!    overlay reads resolve there before the cache. Pinned historical readers
+//!    resolve saved preimages first. After a successful durable flush,
+//!    `complete_flush` removes the corresponding hot entry and re-seeds the
 //!    cache directly with that durable value (the warm hand-off): a durable hot
-//!    entry is byte-identical to `base.get`, so this spares the next reader the
-//!    guaranteed miss + mmap fault + re-materialize a hot account would otherwise
-//!    churn through on its way back into the cache.
-//! 2. **Fewer shards.** agave uses 65 536 shards sized to mainnet account counts
-//!    across hundreds of threads; bm's replay pool is ~10–30 threads, so a
-//!    smaller power-of-two suffices for the same low contention. Shard count is
-//!    a contention knob, not protocol.
+//!    entry is byte-identical to the durable store value. While it stays cached,
+//!    the next reader avoids rematerialization and any associated mmap faults.
+//! 2. **Map/sharding.** Agave uses an AHash DashMap with configurable shards
+//!    (65,536 by default in `accounts_db.rs`); bm uses 1,024 mutex HashMaps,
+//!    choosing a shard from the first two pubkey bytes. Equal contention is
+//!    not established by source similarity.
+//! 3. **Eviction cadence/sampling.** bm sleeps 100 ms; pinned Agave waits up to
+//!    10 ms with a shutdown-wake condvar. bm tries eight random shards, at most
+//!    one entry each, and stops a pass on an empty sample. Agave keeps sampling
+//!    until it collects its configured sample size. Zero evictions does not
+//!    prove occupancy was below the high watermark; inspect accounted bytes.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -44,8 +50,7 @@ use solana_account::{AccountSharedData, ReadableAccount};
 use solana_clock::Slot;
 use solana_pubkey::Pubkey;
 
-/// Number of cache shards (power of two). Far below agave's 65 536 because bm's
-/// replay pool is ~10–30 threads, not the hundreds agave serves; see module doc.
+/// Local shard count (power of two); see module doc for the Agave adaptation.
 const NUM_SHARDS: usize = 1024;
 const SHARD_MASK: usize = NUM_SHARDS - 1;
 
@@ -83,12 +88,16 @@ pub struct ReadCache {
     evictor: Option<JoinHandle<()>>,
 }
 
-/// Read-cache counters accumulated since the last [`ReadCache::take_stats`].
+/// Counter deltas since [`ReadCache::take_stats`], plus current accounted bytes.
 #[derive(Default)]
 pub struct ReadCacheStats {
     pub hits: u64,
     pub misses: u64,
     pub evicts: u64,
+    /// Data lengths plus entry/key overhead, loaded without resetting. This is
+    /// existing soft-watermark accounting, not exact allocated memory. Concurrent
+    /// map mutations and accounting updates are not one atomic snapshot.
+    pub data_size: u64,
 }
 
 impl Inner {
@@ -113,7 +122,7 @@ impl ReadCache {
     /// A/B baseline) — callers use `Option<ReadCache>` for that.
     pub fn new(max_bytes: usize) -> Self {
         let max_data_size_hi = max_bytes;
-        // ~3% hysteresis, matching agave's 3.0 GB lo / 3.1 GB hi gap.
+        // Local ~3% hysteresis; Agave accepts independently configured lo/hi.
         let max_data_size_lo = max_bytes - max_bytes / 32;
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         for _ in 0..NUM_SHARDS {
@@ -209,12 +218,13 @@ impl ReadCache {
         }
     }
 
-    /// Swap the counters to 0 and return the delta since the last call.
+    /// Swap counters to 0; load current occupancy without resetting it.
     pub fn take_stats(&self) -> ReadCacheStats {
         ReadCacheStats {
             hits: self.inner.hits.swap(0, Ordering::Relaxed),
             misses: self.inner.misses.swap(0, Ordering::Relaxed),
             evicts: self.inner.evicts.swap(0, Ordering::Relaxed),
+            data_size: self.inner.data_size.load(Ordering::Relaxed) as u64,
         }
     }
 }
@@ -229,7 +239,7 @@ impl Drop for ReadCache {
 }
 
 /// Background evictor: every 100 ms, if over the hi watermark, sampled-LRU-evict
-/// down to the lo watermark — agave `read_only_accounts_cache.rs:287-420`.
+/// down to the lo watermark. Pinned Agave uses a 10 ms condvar wait.
 fn spawn_evictor(inner: Arc<Inner>, exit: Arc<AtomicBool>) -> JoinHandle<()> {
     Builder::new()
         .name("bmReadCacheEvict".into())
@@ -239,8 +249,7 @@ fn spawn_evictor(inner: Arc<Inner>, exit: Arc<AtomicBool>) -> JoinHandle<()> {
                 if exit.load(Ordering::Relaxed) {
                     break;
                 }
-                // 100 ms ≈ 4× per slot — plenty, and keeps eviction off the
-                // hot load/store path (agave's reasoning verbatim).
+                // Local polling cadence; eviction remains off the load/store path.
                 std::thread::sleep(Duration::from_millis(100));
                 if inner.data_size.load(Ordering::Relaxed) <= inner.max_data_size_hi {
                     continue;
@@ -253,8 +262,8 @@ fn spawn_evictor(inner: Arc<Inner>, exit: Arc<AtomicBool>) -> JoinHandle<()> {
 
 /// Evict by sampled-LRU until `data_size <= max_data_size_lo`: repeatedly sample
 /// `EVICT_SAMPLE_SIZE` entries from random shards and drop the
-/// least-recently-used. Mirrors agave's `evict`, with an emptiness guard so a
-/// misconfigured (too-small) cache can't spin forever.
+/// least-recently-used sampled entry. Unlike Agave, an empty sample ends this
+/// pass even if unsampled shards still contain entries.
 fn evict(inner: &Inner, rng: &mut SmallRng) {
     while inner.data_size.load(Ordering::Relaxed) > inner.max_data_size_lo {
         let mut victim: Option<(usize, Pubkey)> = None;
@@ -274,7 +283,7 @@ fn evict(inner: &Inner, rng: &mut SmallRng) {
             }
         }
         if sampled == 0 {
-            // Cache emptied out from under us; nothing to evict.
+            // No candidate in these shards; the cache need not be empty.
             break;
         }
         if let Some((shard_idx, key)) = victim {
@@ -322,11 +331,35 @@ mod tests {
         let cache = ReadCache::new(1 << 20);
         let pk = Pubkey::new_unique();
         cache.store(pk, account(1, b"short"), 1);
-        let size_short = cache.inner.data_size.load(Ordering::Relaxed);
+        let size_short = cache.take_stats().data_size;
+        assert_eq!(size_short, (ENTRY_OVERHEAD + b"short".len()) as u64);
         cache.store(pk, account(1, b"a much longer payload"), 2);
-        let size_long = cache.inner.data_size.load(Ordering::Relaxed);
-        assert!(size_long > size_short, "overwrite must grow the budget");
+        let size_long = cache.take_stats().data_size;
+        assert_eq!(
+            size_long,
+            (ENTRY_OVERHEAD + b"a much longer payload".len()) as u64
+        );
+        assert!(size_long > size_short);
+        assert!(cache.load(&pk).is_some());
+        assert!(cache.load(&Pubkey::new_unique()).is_none());
+        let stats = cache.take_stats();
+        assert_eq!((stats.hits, stats.misses, stats.evicts), (1, 1, 0));
+        let reset = cache.take_stats();
+        assert_eq!((reset.hits, reset.misses, reset.evicts), (0, 0, 0));
+        assert_eq!(reset.data_size, size_long, "occupancy must not reset");
+        cache.store(pk, account(1, b"short"), 3);
+        assert_eq!(cache.take_stats().data_size, size_short);
+        let second = Pubkey::new_unique();
+        cache.store(second, account(1, b""), 3);
+        assert_eq!(
+            cache.take_stats().data_size,
+            size_short + ENTRY_OVERHEAD as u64
+        );
         cache.remove(&pk);
-        assert_eq!(cache.inner.data_size.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.take_stats().data_size, ENTRY_OVERHEAD as u64);
+        cache.remove(&pk); // idempotent removal does not subtract twice
+        assert_eq!(cache.take_stats().data_size, ENTRY_OVERHEAD as u64);
+        cache.remove(&second);
+        assert_eq!(cache.take_stats().data_size, 0);
     }
 }

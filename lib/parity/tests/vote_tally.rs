@@ -3,8 +3,9 @@
 //! `SlotVoteTracker::add_optimistic_vote` admission kernel, the
 //! confirmation-tracker source) against the vendored pinned-Agave
 //! `VoteStakeTracker::add_vote_pubkey` with `[SUPERMAJORITY_THRESHOLD,
-//! DUPLICATE_THRESHOLD]` — the exact call shape agave's
-//! `track_optimistic_confirmation_vote` uses. Both must report the same
+//! DUPLICATE_THRESHOLD]`. Pinned Agave's `THRESHOLDS_TO_CHECK` uses the reverse
+//! order; this test maps each returned index to its corresponding threshold.
+//! Both must report the same
 //! first-crossing vote index for each threshold under heterogeneous stakes,
 //! and a stake stream that never crosses must stay silent on both sides.
 //! The two-hash cases mirror the pin's per-hash `optimistic_votes_tracker`

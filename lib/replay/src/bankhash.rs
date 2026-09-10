@@ -1,16 +1,14 @@
-//! Bank-hash computation, byte-identical to agave `v4.1.2` (ported at
-//! v4.0.0-beta.7; hard-fork mixing added on the epoch line).
+//! Bank-hash assembly and account hashing based on pinned Agave `f03c7c3`.
 //!
-//! At this version the bank hash is purely the **accounts lattice hash** (the
+//! At this pin the account-state contribution is the **accounts lattice hash** (the
 //! older Merkle accounts-delta-hash is gone). The lattice hash is homomorphic,
 //! so the cumulative hash over the *entire* account state is maintained with a
 //! single 2 KiB accumulator: each modified account mixes its pre-image out and
 //! its post-image in. The accumulator is seeded once from the snapshot
-//! manifest's `accounts_lt_hash` (`bm_snapshot::ManifestSeed`), never by
-//! re-hashing the full account set.
+//! manifest's `accounts_lt_hash` (`bm_snapshot::ManifestSeed`). Snapshot
+//! admission separately verifies the full winner image before replay.
 //!
-//! Reference (agave v4.1.1, `runtime/src/bank.rs:4783-4809` — structure
-//! identical to the beta.7 original):
+//! References at the Cargo pin (whole-runtime acceptance remains in STATUS.md):
 //! - `runtime/src/bank.rs::hash_internal_state`
 //! - `accounts-db/src/accounts_db.rs::{lt_hash_account, hash_account_helper}`
 
@@ -66,13 +64,11 @@ impl AccountsLtHash {
     }
 
     /// Fold one slot's already-computed net delta lattice hash into the
-    /// cumulative accumulator — agave `update_accounts_lt_hash`
-    /// (`runtime/src/bank/accounts_lt_hash.rs:27-31`): the delta is computed
-    /// separately (in parallel 128-pubkey chunks there, and in
-    /// `ReplayDriver::mix_slot_delta` here since T1) and mixed in exactly once.
-    /// Byte-identity is guaranteed by the lattice's element-wise wrapping-add:
-    /// commutative + associative, so folding partials is the same as mixing each
-    /// account directly.
+    /// cumulative accumulator. bm computes it in `ReplayDriver::mix_slot_delta`;
+    /// pinned Agave enqueues async updates and joins them in
+    /// `Bank::finish_accounts_lt_hash_updates` (runtime/src/bank/accounts_lt_hash.rs).
+    /// Wrapping-add permits regrouping the same contributions; it does not prove
+    /// that bm's first-seen capture supplies the same inputs as the native flow.
     pub fn mix_in_delta(&mut self, delta: &LtHash) {
         self.0.mix_in(delta);
     }
@@ -122,7 +118,7 @@ impl AccountsLtHash {
 /// `hash = sha256(parent_hash ‖ signature_count_le ‖ last_blockhash)`, then
 /// `hash = sha256(hash ‖ accounts_lt_hash_bytes)`, then (only when one or more
 /// registered forks lie in `(parent_slot, slot]`) `hash = sha256(hash ‖
-/// fork_count_le)`. This is agave `hash_internal_state` bank.rs:4783-4809.
+/// fork_count_le)`. Source: pinned `Bank::hash_internal_state` in runtime/src/bank.rs.
 pub fn bank_hash(
     parent_hash: &Hash,
     signature_count: u64,

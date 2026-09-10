@@ -13,14 +13,14 @@ use solana_streamer::{
 };
 
 /// Matches agave's `SHRED_FETCH_CHANNEL_SIZE` (`pub(crate)` at
-/// `core/src/shred_fetch_stage.rs:34` in 4.1.1 — same value, not exported from
+/// `core/src/shred_fetch_stage.rs` at the Cargo pin — same value, not exported from
 /// any of our pinned crates). Tuned to absorb bursty turbine deliveries without
 /// applying backpressure to the kernel's UDP receive buffer.
 pub const SHRED_FETCH_CHANNEL_SIZE: usize = 1024 * 64;
 
-/// Coalesce PacketBatches for up to 1ms before delivering — matches the
-/// default agave validators use for turbine receivers. Trades a tiny bit of
-/// latency for far fewer channel sends under bursty leader broadcasts.
+/// Intentional bm setting: coalesce PacketBatches for up to 1ms. Pinned Agave's
+/// `ShredFetchStage` turbine receiver uses 5ms. This trades less batching for
+/// lower delivery latency; it is not an Agave default.
 const TURBINE_COALESCE: Duration = Duration::from_millis(1);
 
 pub struct ShredReceiver {

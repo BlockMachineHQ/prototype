@@ -78,7 +78,7 @@
   "timezone": "",
   "title": "BlockMachine bm \u2014 substrate health & fidelity",
   "uid": "bm-substrate",
-  "version": 20,
+  "version": 21,
   "weekStart": "",
   "panels": [
     {
@@ -722,7 +722,7 @@
     {
       "type": "stat",
       "title": "Prefetch faults (1h)",
-      "description": "take_slot reads that faulted to disk for a not-yet-promoted Zone-H slot (frontier-anchored shred ring), in the last hour \u2014 MUST stay 0; sustained nonzero means --shred-ram-slots (K) is too small for the current lag and the resident working set is starving, the leading indicator of the shred-window death-spiral. Windowed so historical accepted faults self-clear; the cumulative counter is bm_shred_prefetch_faults_total. See docs/design/frontier-anchored-shred-ring.md.",
+      "description": "Primary take_slot calls whose payload storage was spilled, in the last hour. This counter does not test Zone-H membership: a nonzero value may reflect a promotion race or an intentional take outside the resident range. Red at one is an operator investigation guide, not proof of undersized --shred-ram-slots or a replay failure. Correlate with promotion backlog, lag and replay progress. The cumulative counter is bm_shred_prefetch_faults_total.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1475,7 +1475,7 @@
     {
       "type": "timeseries",
       "title": "Replay bottleneck ratios",
-      "description": "Store-load, feed-serial, cache, and execution-utilization fractions, plus capacity pressure. exec pool busy = summed handler-thread work (svm+commit+check) \u00f7 exec pool threads: true thread-busy, yellow \u2265 0.75 and red \u2265 0.90 saturation. feed busy = non-idle feed-thread wall fraction: 1.0 means the single feed thread is saturated (the serial ceiling). The retained transaction-lock SVM-weighted DAG ceiling uses the right multiplier axis; this excludes commit, scheduling and verification work.",
+      "description": "Partial instrumented handler elapsed occupancy = rate(svm+commit+check ns) / (configured threads * 1e9), not CPU utilization or complete handler occupancy. Feed non-idle elapsed includes waits and does not establish saturation. Yellow >= 0.75 and red >= 0.90 are operator display guides for these series, not health thresholds or capacity guarantees. Load fraction includes scratch/retained-parent and overlay/base callback reads; coordinator dispatch is a serial subset of execute wall. The right-axis transaction-lock SVM-weighted DAG ceiling excludes commit, scheduling and verification.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1515,7 +1515,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "exec pool busy"
+              "options": "partial handler elapsed occupancy"
             },
             "properties": [
               {
@@ -1549,7 +1549,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "feed busy (non-idle)"
+              "options": "feed non-idle elapsed"
             },
             "properties": [
               {
@@ -1655,7 +1655,7 @@
           },
           "editorMode": "code",
           "expr": "(sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) + sum(rate(bm_replay_execute_commit_ns_total{instance=\"$instance\"}[$__rate_interval])) + sum(rate(bm_replay_execute_check_ns_total{instance=\"$instance\"}[$__rate_interval]))) / ((max(bm_replay_exec_pool_threads{instance=\"$instance\"}) > 0) * 1e9)",
-          "legendFormat": "exec pool busy",
+          "legendFormat": "partial handler elapsed occupancy",
           "refId": "D"
         },
         {
@@ -1675,7 +1675,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"feed\",stage!=\"idle\"}[$__rate_interval])) / 1e9",
-          "legendFormat": "feed busy (non-idle)",
+          "legendFormat": "feed non-idle elapsed",
           "refId": "F"
         }
       ]
@@ -1683,7 +1683,7 @@
     {
       "type": "timeseries",
       "title": "Replay wall cost per slot",
-      "description": "Amortized wall milliseconds per replayed slot for the main feed stages. The largest or rising line is the immediate replay bottleneck. The dashed execute_svm (core-ms/slot) contrast series is handler-thread work summed across the parallel exec pool, not wall: it exceeds execute wall by roughly the realized parallelism.",
+      "description": "Amortized elapsed milliseconds per replayed slot for selected stages, not per-slot latency. The largest line is not necessarily the bottleneck: scopes can overlap and include waits. Dashed execute_svm is summed handler-ms/slot, not CPU time or single-slot wall. take_slot measures only the selected payload peek (retrieval, validation and deserialization) propagated in returned retained successful outcomes; it excludes discarded peeks, failed/rejected/unretained attempts and later removal, overlaps candidate selection wall and precedes slot wall.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1717,15 +1717,19 @@
               }
             ]
           },
-          "unit": "none"
+          "unit": "suffix:ms/slot"
         },
         "overrides": [
           {
             "matcher": {
               "id": "byName",
-              "options": "execute_svm (core-ms/slot)"
+              "options": "execute_svm (handler-ms/slot)"
             },
             "properties": [
+              {
+                "id": "unit",
+                "value": "suffix:handler-ms/slot"
+              },
               {
                 "id": "custom.lineStyle",
                 "value": {
@@ -1774,7 +1778,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(bm_replay_take_slot_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e6",
-          "legendFormat": "take + deshred",
+          "legendFormat": "selected payload peek",
           "refId": "A"
         },
         {
@@ -1804,7 +1808,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(bm_replay_execute_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e6",
-          "legendFormat": "execute wall",
+          "legendFormat": "execute wall (ms/slot)",
           "refId": "D"
         },
         {
@@ -1824,7 +1828,7 @@
           },
           "editorMode": "code",
           "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e6",
-          "legendFormat": "execute_svm (core-ms/slot)",
+          "legendFormat": "execute_svm (handler-ms/slot)",
           "refId": "F"
         }
       ]
@@ -2297,7 +2301,7 @@
     {
       "type": "timeseries",
       "title": "Fidelity",
-      "description": "Exact-hash coverage and the bounded pending set. Mismatches or a nonzero accounting gap are invariant failures; age-outs are explicit nonfatal coverage gaps.",
+      "description": "Exact-hash coverage and the retention-bounded pending set. Pending includes computed hashes awaiting attestation plus confirmed cluster hashes awaiting computation; partial-only tallies are excluded. The accounting gap uses computed-pending only: computed minus matched, mismatched, aged-out computed and computed-pending. Non-atomic samples can create transient discrepancies. Mismatches are fatal (live reason observer_root_write); age-outs are explicit nonfatal coverage gaps.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2459,7 +2463,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "abs(sum(bm_bankhash_computed_total{instance=\"$instance\"}) - sum(bm_bankhash_matched_total{instance=\"$instance\"}) - sum(bm_bankhash_mismatched_total{instance=\"$instance\"}) - sum(bm_bankhash_computed_unreconciled_total{instance=\"$instance\"}) - max(bm_bankhash_pending{instance=\"$instance\"}))",
+          "expr": "abs(sum(bm_bankhash_computed_total{instance=\"$instance\"}) - sum(bm_bankhash_matched_total{instance=\"$instance\"}) - sum(bm_bankhash_mismatched_total{instance=\"$instance\"}) - sum(bm_bankhash_computed_unreconciled_total{instance=\"$instance\"}) - max(bm_bankhash_computed_pending{instance=\"$instance\"}))",
           "legendFormat": "accounting gap",
           "refId": "I"
         }
@@ -4625,7 +4629,7 @@
         {
           "type": "timeseries",
           "title": "Promotions & prefetch faults",
-          "description": "Zone C -> Zone H promotion rate (disk->RAM prefetch as the frontier advances \u2014 healthy background activity) vs prefetch-fault rate (take_slot faulting to disk for a not-yet-promoted Zone-H slot). Any sustained prefetch-fault rate means --shred-ram-slots is too small for the lag. pending_queue (right axis) = promotions queued off the feed thread awaiting the decode drain; should stay near 0.",
+          "description": "Zone C -> Zone H promotion rate (disk->RAM prefetch) versus primary takes from spilled storage. The take counter does not distinguish Zone-H promotion races from takes outside the resident range, so nonzero does not by itself prove insufficient --shred-ram-slots. pending_queue (right axis) is queued promotions awaiting the decode drain; correlate sustained backlog with lag and replay progress.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -5501,7 +5505,7 @@
         {
           "type": "timeseries",
           "title": "HSF selection transitions /s",
-          "description": "Observed retained HSF best-overall identity changes per second. This is selection activity, not a latch or independent-reference differential.",
+          "description": "Retained HSF best-overall identity changes sampled at selection. Intermediate changes between selections may not be counted; this is sampled selection activity, not every HSF mutation, a latch or independent-reference differential.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -6028,8 +6032,8 @@
       "panels": [
         {
           "type": "timeseries",
-          "title": "Replay CPU work by stage (cores busy)",
-          "description": "Average cores/threads busy per replay stage: stage work ms/s \u00f7 1000. Feed-thread stages (take_slot, prepare_slot, sanitize_verify, vote_scan, finalize_slot, feed_dispatch) are bounded by 1.0 = one continuously busy thread. Handler-thread totals (execute_svm, execute_commit, execute_check, commit_collect, transaction_locks) are summed across the parallel exec pool: compare them against the dashed exec pool cap, not 1.0. Stacked stages sum to total replay CPU cores in use; apply_writes is a nested subset of execute_commit and exec pool cap is a reference line, both dashed and excluded from the stack.",
+          "title": "Recorded stage elapsed time (thread-seconds/s)",
+          "description": "Recorded elapsed nanoseconds/s divided by 1e9, including waits, not CPU cores. Unstacked diagnostics mix feed/coordinator spans and summed handler timings; overlapping/nested stages are not additive. apply_writes and commit_collect are nested commit detail; transaction_locks is pre-dispatch admission work. The dashed pool width is only a configured handler-width reference, not a total-stage cap or CPU capacity guarantee. take_slot is the selected payload peek retrieval/validation/deserialization propagated in returned retained successful outcomes, not all window work; it overlaps candidate selection wall and precedes slot wall. Publication and scrape timing can distort short-window rates.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -6047,14 +6051,14 @@
                 "mode": "palette-classic"
               },
           "custom": {
-            "axisLabel": "cores",
+            "axisLabel": "thread-s/s",
             "drawStyle": "line",
-            "fillOpacity": 25,
+            "fillOpacity": 0,
             "lineWidth": 2,
             "showPoints": "never",
             "spanNulls": true,
             "stacking": {
-              "mode": "normal",
+              "mode": "none",
               "group": "A"
             }
           },
@@ -6068,7 +6072,7 @@
               }
             ]
           },
-          "unit": "none"
+          "unit": "suffix:thread-s/s"
         },
         "overrides": [
           {
@@ -6106,7 +6110,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "exec pool cap"
+              "options": "handler pool width reference"
             },
             "properties": [
               {
@@ -6283,28 +6287,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum(rate(bm_replay_oracle_reconcile_ns_total{instance=\"$instance\"}[$__rate_interval])) / 1e9",
-              "legendFormat": "oracle_reconcile",
-              "refId": "M"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(bm_replay_housekeeping_ns_total{instance=\"$instance\"}[$__rate_interval])) / 1e9",
-              "legendFormat": "housekeeping",
-              "refId": "N"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
               "expr": "max(bm_replay_exec_pool_threads{instance=\"$instance\"})",
-              "legendFormat": "exec pool cap",
+              "legendFormat": "handler pool width reference",
               "refId": "O"
             }
           ]
@@ -6312,7 +6296,7 @@
         {
           "type": "timeseries",
           "title": "Serial fractions \u2014 SVM load & feed dispatch",
-          "description": "load_fraction = rate(svm_load_ns)/rate(execute_svm_ns): account loads as a share of SVM execute time (the W2 read cache targets this; was 87% pre-cache, ~22% after). feed_dispatch_fraction = rate(feed_dispatch_ns)/rate(execute_ns): the slot-wall share the single feed thread serializes after handler-side commit.",
+          "description": "load_fraction = rate(svm_load_ns)/rate(execute_svm_ns): elapsed SVM callback reads including active scratch, retained-parent and overlay/base paths, not base-cache-eligible time alone. feed_dispatch_fraction = rate(feed_dispatch_ns)/rate(execute_ns): coordinator-serial dispatch-loop work excluding receive waits, nested within execute wall. These elapsed ratios are not CPU utilization. avg_load_latency is mean callback elapsed per account load.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -6421,7 +6405,7 @@
         {
           "type": "timeseries",
           "title": "Execution parallelism: realized \u00d7 vs transaction-DAG ceiling \u00d7",
-          "description": "realized = summed SVM handler work / execute wall. transaction-DAG ceiling = summed SVM handler work / transaction-lock SVM-weighted critical path. This is not the complete wall critical path: commit, scheduling and verification are excluded.",
+          "description": "realized = summed SVM handler elapsed / execute wall, an elapsed concurrency diagnostic including waits, not CPU parallelism. transaction-DAG ceiling = summed SVM handler elapsed / transaction-lock SVM-weighted critical path. This is not the complete wall critical path: commit, scheduling and verification are excluded.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -6582,8 +6566,8 @@
         },
         {
           "type": "timeseries",
-          "title": "Overlay read path \u2014 hot vs base mix + cache churn",
-          "description": "Where account loads are served: hot = the current slot's write buffer, base = fell through to the store (the read-cache candidates \u2014 hit rate to the left). cache_evicts/s = sampled-LRU byte-budget pressure; cache_seeds/s = warm hand-off of durable accounts into the read cache on hot-map eviction (keeps the way back hit-warm).",
+          "title": "Overlay reads: scratch, base fallback & cache",
+          "description": "scratch/s counts active scratch and resolving frozen-delta hits, including tombstones; pinned preimage hits are excluded. base fallback/s includes both read-cache and durable store lookups, not disk reads alone. These are not an exhaustive or SVM-only read mix; rooted unflushed hot-map reads are separate. cache_evicts/s and cache_seeds/s show cache churn and durable-account warm hand-off. Right axis: current accounted base-cache bytes, not allocator usage or RSS.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -6619,7 +6603,16 @@
               },
               "unit": "ops"
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": { "id": "byName", "options": "base cache bytes" },
+                "properties": [
+                  { "id": "unit", "value": "bytes" },
+                  { "id": "custom.axisPlacement", "value": "right" },
+                  { "id": "custom.axisLabel", "value": "cache bytes" }
+                ]
+              }
+            ]
           },
           "options": {
             "legend": {
@@ -6642,8 +6635,8 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum(rate(bm_overlay_get_hot_total{instance=\"$instance\"}[$__rate_interval]))",
-              "legendFormat": "hot/s",
+              "expr": "sum(rate(bm_overlay_get_scratch_total{instance=\"$instance\"}[$__rate_interval]))",
+              "legendFormat": "scratch/s",
               "refId": "A"
             },
             {
@@ -6653,7 +6646,7 @@
               },
               "editorMode": "code",
               "expr": "sum(rate(bm_overlay_get_base_total{instance=\"$instance\"}[$__rate_interval]))",
-              "legendFormat": "base/s",
+              "legendFormat": "base fallback/s",
               "refId": "B"
             },
             {
@@ -6675,6 +6668,16 @@
               "expr": "sum(rate(bm_overlay_base_cache_seed_total{instance=\"$instance\"}[$__rate_interval]))",
               "legendFormat": "cache_seeds/s",
               "refId": "D"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "max(bm_overlay_base_cache_bytes{instance=\"$instance\"})",
+              "legendFormat": "base cache bytes",
+              "refId": "E"
             }
           ]
         },
@@ -8187,7 +8190,7 @@
         {
           "type": "timeseries",
           "title": "Oracle pending, oldest age, age-outs & disagreements",
-          "description": "A small bounded pending set is normal because confirming votes arrive later. oldest_pending_age warns as the oldest computed hash approaches the 8192-slot retention bound; ageouts_total is the cumulative nonfatal coverage gap. disagreements counts slots with votes for multiple hashes.",
+          "description": "Pending includes computed hashes awaiting exact-hash >52% attestation and confirmed cluster hashes awaiting a computed counterpart; partial-only tallies are excluded. A bounded pending count is not a coverage or health guarantee. oldest_pending_age tracks the oldest computed hash toward the 8192-slot retention bound; ageouts_total is the cumulative nonfatal coverage gap. disagreements counts slots with votes for multiple hashes.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -8436,7 +8439,7 @@
         {
           "type": "stat",
           "title": "Fatal state & bank-hash mismatches",
-          "description": "Every emitted bm_fatal reason plus the cumulative reconciled bank-hash mismatch count. Any value of 1 or more is red; a mismatch or other fatal reason is emitted before exit.",
+          "description": "Every emitted bm_fatal reason plus the cumulative reconciled bank-hash mismatch count. Any value of 1 or more is red; a mismatch or other fatal reason is emitted before exit. Live root-writer mismatches use reason observer_root_write; bank_hash_mismatch is the legacy direct reconciliation path.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -8664,7 +8667,7 @@
     {
       "type": "timeseries",
       "title": "Cluster commitments \u2014 confirmed (exact-hash >2/3) and finalized (supermajority root) lag",
-      "description": "Distance from retained frozen execution to cluster-confirmed (exact (slot, bank hash) >2/3 votes) and cluster-finalized (selected-bank supermajority vote-account roots) evidence tips. Execution, selection and durability are distinct; persistent growth needs vote-supply, selection and retention diagnosis.",
+      "description": "Confirmed lag is served processed pin minus cluster-confirmed tip, saturated at zero, with bridge-root fallback when no processed pin exists. Live finalized lag is Tower processed slot minus published finalized slot, saturated at zero (legacy direct publication uses the bridge root). These are processed-selection-based lags, not frozen execution-frontier distances; execution, selection and durability are distinct.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -9089,6 +9092,7 @@
     {
       "id": 1093,
       "title": "Confirmed chain & pending-root window",
+      "description": "Retained confirmed-chain and pending-root observations. bm_replay_confirmed_violation_total records syncs with new ambiguous lineage evidence (one per sync, not per entry); it is nonfatal at sync and root application adjudicates the evidence.",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
@@ -9202,7 +9206,7 @@
         {
           "type": "timeseries",
           "title": "Feed loop wall breakdown (ms/s)",
-          "description": "Exclusive partition of the feed loop into fixed stages (ms of wall time per second). Reading rule for this row's ms/s panels: each scope is a single thread, so every stage is bounded by 1000 ms/s (1000 = continuously busy); these are absolute duty cycles, not % of elapsed. The nine stages stack to the independently measured elapsed denominator (dashed): at completed emission boundaries the stage sum equals elapsed, so a growing gap means an unclosed scope \u2014 first-class in 'Wall accounting closure by scope'. candidate and root are the complete nested lifecycles detailed in the panels below; idle is the actual no-work sleep. Verification runs inside candidate and is NOT idle.",
+          "description": "Exclusive feed-loop stages in recorded wall ms/s, including waits and idle sleep. The nine stages partition the independently measured elapsed denominator (dashed) over published intervals. A healthy continuously observed feed can sum to about 1000 ms/s even when idle; this is not CPU usage or a saturation test. Batched publication and scrape timing can produce sampled rates above 1000, so it is not a hard bound. Non-atomic emission/scrapes may cause transient closure gaps; unclosed or wholly missing scopes that publish neither counter are not detected. candidate and root are nested lifecycles, not additive to their detail panels; verification inside candidate is not idle.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -10493,7 +10497,7 @@
         {
           "type": "timeseries",
           "title": "Replay cost per transaction (\u00b5s/tx)",
-          "description": "Throughput-invariant replay cost per executed transaction. execute_svm (core-\u00b5s/tx) is handler-thread work summed across the exec pool; execute wall and feed serial (take+prepare+sanitize+finalize+dispatch) are single-thread wall. \u00b5s/tx separates 'we got slower' from 'the workload changed': wall per-tx cost rises with heavier slots, while core-\u00b5s/tx stays comparable across workload shifts. Cross-check workload shape in 'Replay output & workload shape'.",
+          "description": "Mean recorded elapsed time normalized by replayed transaction count, not transaction latency or a workload-invariant cost. SVM thread-\u00b5s/tx sums handler elapsed, including waits, not CPU time. All series depend on transaction mix, cache state and slot shape. Selected serial overhead sums take+prepare+sanitize+finalize+dispatch, only a subset of overhead, not total feed time; dispatch overlaps execute wall. take includes only the selected payload peek propagated in returned retained successful outcomes and overlaps candidate selection wall. Do not add these series; compare like workloads using the workload-shape panel.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -10527,9 +10531,16 @@
                   }
                 ]
               },
-              "unit": "\u00b5s"
+              "unit": "suffix:\u00b5s/tx"
             },
-            "overrides": []
+            "overrides": [
+              {
+                "matcher": { "id": "byName", "options": "execute_svm (thread-\u00b5s/tx)" },
+                "properties": [
+                  { "id": "unit", "value": "suffix:thread-\u00b5s/tx" }
+                ]
+              }
+            ]
           },
           "options": {
             "legend": {
@@ -10551,7 +10562,7 @@
               },
               "editorMode": "code",
               "expr": "sum(rate(bm_replay_execute_svm_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum(rate(bm_replay_transactions_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e3",
-              "legendFormat": "execute_svm (core-\u00b5s/tx)",
+              "legendFormat": "execute_svm (thread-\u00b5s/tx)",
               "refId": "A"
             },
             {
@@ -10571,7 +10582,7 @@
               },
               "editorMode": "code",
               "expr": "(sum(rate(bm_replay_take_slot_ns_total{instance=\"$instance\"}[$__rate_interval])) + sum(rate(bm_replay_prepare_slot_ns_total{instance=\"$instance\"}[$__rate_interval])) + sum(rate(bm_replay_sanitize_verify_ns_total{instance=\"$instance\"}[$__rate_interval])) + sum(rate(bm_replay_finalize_slot_ns_total{instance=\"$instance\"}[$__rate_interval])) + sum(rate(bm_replay_feed_dispatch_ns_total{instance=\"$instance\"}[$__rate_interval]))) / (sum(rate(bm_replay_transactions_total{instance=\"$instance\"}[$__rate_interval])) > 0) / 1e3",
-              "legendFormat": "feed serial (\u00b5s/tx)",
+              "legendFormat": "selected serial overhead (\u00b5s/tx)",
               "refId": "C"
             }
           ]
@@ -10579,7 +10590,7 @@
         {
           "type": "timeseries",
           "title": "Wall accounting closure by scope",
-          "description": "\u03a3 exclusive stage time \u00f7 independently measured elapsed per wall scope. Must hold 1.0: emission code asserts exact stage-sum = elapsed at every flush, so a sustained deviation outside the 0.98\u20131.02 green band means an unclosed or unemitted scope, not scrape noise. Promotes the accounting-gap check implied by the feed breakdown panel into a first-class series.",
+          "description": "Sum of exclusive stage rates / independently measured elapsed rate, matched by scope. Expected near 100% over published intervals. Counters emit sequentially, so non-atomic emission and scrapes can cause transient gaps; the 98-102% band is a display guide. This does not detect unclosed or wholly missing scopes that publish neither counter. Zero elapsed rates are omitted. Cross-scope elapsed is nested/concurrent and not additive.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -10646,69 +10657,9 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum without (stage) (rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"feed\"}[$__rate_interval])) / (sum(rate(bm_replay_wall_elapsed_ns_total{instance=\"$instance\",scope=\"feed\"}[$__rate_interval])) > 0)",
-              "legendFormat": "feed",
+              "expr": "sum by (scope) (rate(bm_replay_wall_stage_ns_total{instance=\"$instance\"}[$__rate_interval])) / (sum by (scope) (rate(bm_replay_wall_elapsed_ns_total{instance=\"$instance\"}[$__rate_interval])) > 0)",
+              "legendFormat": "{{scope}}",
               "refId": "A"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum without (stage) (rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"slot\"}[$__rate_interval])) / (sum(rate(bm_replay_wall_elapsed_ns_total{instance=\"$instance\",scope=\"slot\"}[$__rate_interval])) > 0)",
-              "legendFormat": "slot",
-              "refId": "B"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum without (stage) (rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"verify\"}[$__rate_interval])) / (sum(rate(bm_replay_wall_elapsed_ns_total{instance=\"$instance\",scope=\"verify\"}[$__rate_interval])) > 0)",
-              "legendFormat": "verify",
-              "refId": "C"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum without (stage) (rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"parent\"}[$__rate_interval])) / (sum(rate(bm_replay_wall_elapsed_ns_total{instance=\"$instance\",scope=\"parent\"}[$__rate_interval])) > 0)",
-              "legendFormat": "parent",
-              "refId": "D"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum without (stage) (rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"candidate\"}[$__rate_interval])) / (sum(rate(bm_replay_wall_elapsed_ns_total{instance=\"$instance\",scope=\"candidate\"}[$__rate_interval])) > 0)",
-              "legendFormat": "candidate",
-              "refId": "E"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum without (stage) (rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root\"}[$__rate_interval])) / (sum(rate(bm_replay_wall_elapsed_ns_total{instance=\"$instance\",scope=\"root\"}[$__rate_interval])) > 0)",
-              "legendFormat": "root",
-              "refId": "F"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum without (stage) (rate(bm_replay_wall_stage_ns_total{instance=\"$instance\",scope=\"root_write\"}[$__rate_interval])) / (sum(rate(bm_replay_wall_elapsed_ns_total{instance=\"$instance\",scope=\"root_write\"}[$__rate_interval])) > 0)",
-              "legendFormat": "root_write",
-              "refId": "G"
             }
           ]
         }

@@ -121,6 +121,7 @@ impl FrozenAccountView {
         loop {
             match view.delta.writes.get(pubkey) {
                 Some(ScratchDelta::Write(account)) => {
+                    view.anchor.record_scratch_hit();
                     return Ok((
                         Some(OverlayAccount {
                             account: account.clone(),
@@ -129,7 +130,10 @@ impl FrozenAccountView {
                         OverlayAccountLocation::Scratch,
                     ));
                 }
-                Some(ScratchDelta::Delete) => return Ok((None, OverlayAccountLocation::Scratch)),
+                Some(ScratchDelta::Delete) => {
+                    view.anchor.record_scratch_hit();
+                    return Ok((None, OverlayAccountLocation::Scratch));
+                }
                 None => match &view.parent {
                     Some(parent) => view = parent,
                     None => return view.anchor.get_with_location(pubkey),
@@ -139,11 +143,13 @@ impl FrozenAccountView {
     }
 }
 
-/// Retention cap for speculative observer banks (operator-accepted design
-/// default, 2026-09-02: 8,192 banks / 512 branch depth / 8 GiB delta union).
+/// Retained observer-bank count cap; separate from depth and shared byte limits.
 pub const MAX_OBSERVER_BANKS: usize = 8_192;
 
-/// Shared account, preimage, metadata and branch-state retention ceiling.
+/// Legacy default alias used by tests, not an independently enforced delta-union
+/// cap. Runtime reservations use the shared retained budget and its live limit,
+/// including all owner classes (accounts, preimages, branch/status/commitment
+/// metadata, program-cache ownership and other charged allocations).
 pub const MAX_DELTA_UNION_BYTES: u64 = crate::overlay::MAX_RETAINED_BYTES;
 
 /// Maximum actual retained account-parent links, checked before execution.
@@ -185,7 +191,8 @@ pub struct BankScalars {
 /// Private slot writes with read-your-writes and terminal deletes. Canonical
 /// scratch falls through to the live overlay; retained execution falls through
 /// its exact frozen parent and pinned anchor. Private values never seed W2.
-/// Only canonical promotion can hand writes to the overlay/flush worker.
+/// Live root application hands frozen writes to `commit_observer_bank`.
+/// `ReplayDriver::promote_scratch` is the compatibility/test canonical path.
 ///
 /// Thread-safe: the canonical replay path stages entry-group writes from
 /// concurrent handler threads while other threads' load callbacks read
@@ -335,7 +342,8 @@ impl SpeculativeScratch {
     /// Read through the scratch: a private write shadows the shared overlay
     /// (with the speculative bank's slot as the modification slot); a
     /// private delete shadows it absent; everything else resolves against
-    /// the shared overlay's committed view.
+    /// the exact frozen parent and pinned anchor when retained, otherwise the
+    /// shared overlay's committed view.
     pub fn get(&self, pubkey: &Pubkey, bank_slot: Slot) -> StoreResult<Option<OverlayAccount>> {
         self.get_with_location(pubkey, bank_slot)
             .map(|(account, _)| account)
@@ -354,14 +362,20 @@ impl SpeculativeScratch {
             self.id
         );
         match state.writes.get(pubkey) {
-            Some(ScratchDelta::Write(account)) => Ok((
-                Some(OverlayAccount {
-                    account: account.clone(),
-                    slot: bank_slot,
-                }),
-                OverlayAccountLocation::Scratch,
-            )),
-            Some(ScratchDelta::Delete) => Ok((None, OverlayAccountLocation::Scratch)),
+            Some(ScratchDelta::Write(account)) => {
+                self.shared.record_scratch_hit();
+                Ok((
+                    Some(OverlayAccount {
+                        account: account.clone(),
+                        slot: bank_slot,
+                    }),
+                    OverlayAccountLocation::Scratch,
+                ))
+            }
+            Some(ScratchDelta::Delete) => {
+                self.shared.record_scratch_hit();
+                Ok((None, OverlayAccountLocation::Scratch))
+            }
             None => {
                 drop(state);
                 match &self.parent {
@@ -513,7 +527,7 @@ impl SpeculativeScratch {
         state.writes.drain().collect()
     }
 
-    /// Live private byte total (against the delta-union retention budget).
+    /// Live private payload-byte diagnostic, not retention-budget usage.
     /// Read under the same lock as writes and lifecycle transitions.
     pub fn bytes(&self) -> u64 {
         self.state.lock().unwrap().bytes
@@ -920,8 +934,9 @@ impl ObserverForks {
 
     /// Mark a candidate frozen with its computed bank hash (speculative
     /// execution succeeded). Returns false for an unknown/absent identity.
-    /// Freezing retains the bank's scratch write-set, so retention
-    /// (including the delta-union budget) re-enforces here.
+    /// Retains the already-charged frozen execution and re-enforces the bank
+    /// count cap. Byte reservations are enforced by the shared retained budget
+    /// at allocation, not by an independent delta-union check here.
     pub(crate) fn mark_frozen(&mut self, execution: Arc<crate::driver::RetainedExecution>) -> bool {
         let slot = execution.metadata.slot;
         let root = execution.metadata.version_tag;
@@ -1315,6 +1330,106 @@ impl ObserverForks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_read_stats_count_active_and_frozen_hits_once() {
+        let shared = test_overlay();
+        let key = Pubkey::new_unique();
+        let deleted = Pubkey::new_unique();
+        let hot = Pubkey::new_unique();
+        let absent = Pubkey::new_unique();
+        let account = AccountSharedData::new(42, 8, &Pubkey::default());
+        shared
+            .stage_commit(1, vec![(hot, account.clone()), (deleted, account.clone())])
+            .unwrap();
+        let anchor = FrozenAccountView::anchor(1, shared.pin_current().unwrap()).unwrap();
+        let scratch = SpeculativeScratch::for_bank(shared.clone(), 2, true).with_parent(anchor);
+        scratch.stage_write(key, account.clone());
+        scratch.stage_delete(deleted);
+        shared.take_read_stats();
+
+        let (got, location) = scratch.get_with_location(&key, 2).unwrap();
+        assert_eq!(got.unwrap().account, account);
+        assert_eq!(location, OverlayAccountLocation::Scratch);
+        let (got, location) = scratch.get_with_location(&deleted, 2).unwrap();
+        assert!(got.is_none());
+        assert_eq!(location, OverlayAccountLocation::Scratch);
+        let stats = shared.take_read_stats();
+        assert_eq!(
+            (stats.get_scratch, stats.get_hot, stats.get_base),
+            (2, 0, 0)
+        );
+        assert_eq!(shared.take_read_stats().get_scratch, 0);
+
+        scratch.freeze(&HashMap::from([
+            (key, account.clone()),
+            (deleted, AccountSharedData::default()),
+        ]));
+        let parent = scratch.take_frozen_view().unwrap();
+        let intermediate =
+            SpeculativeScratch::for_bank(shared.clone(), 3, true).with_parent(parent);
+        intermediate.freeze(&HashMap::new());
+        let frozen = intermediate.take_frozen_view().unwrap();
+        // Direct frozen reads traverse an empty descendant before resolving.
+        assert_eq!(frozen.get(&key).unwrap().unwrap().slot, 2);
+        assert!(frozen.get(&deleted).unwrap().is_none());
+        let child = SpeculativeScratch::for_bank(shared.clone(), 4, true).with_parent(frozen);
+        assert_eq!(child.get(&key, 4).unwrap().unwrap().slot, 2);
+        assert!(child.get(&deleted, 4).unwrap().is_none());
+        let stats = shared.take_read_stats();
+        assert_eq!(
+            (stats.get_scratch, stats.get_hot, stats.get_base),
+            (4, 0, 0)
+        );
+
+        // A miss through all private deltas reaches hot/base exactly once.
+        assert_eq!(
+            child.get_with_location(&hot, 4).unwrap().1,
+            OverlayAccountLocation::Hot
+        );
+        assert_eq!(
+            child.get_with_location(&absent, 4).unwrap().1,
+            OverlayAccountLocation::Absent
+        );
+        let stats = shared.take_read_stats();
+        assert_eq!(
+            (stats.get_scratch, stats.get_hot, stats.get_base),
+            (0, 1, 1)
+        );
+        assert_eq!(stats.base_cache_bytes, 0);
+
+        // Staging captures both a historical value and a historical absence.
+        shared
+            .stage_commit(
+                5,
+                vec![
+                    (hot, AccountSharedData::default()),
+                    (absent, account.clone()),
+                ],
+            )
+            .unwrap();
+        shared.take_read_stats(); // exclude staging's preimage-resolution reads
+        let (got, location) = child.get_with_location(&hot, 4).unwrap();
+        assert_eq!(got.unwrap().account, account);
+        assert_eq!(location, OverlayAccountLocation::PinnedPreimage);
+        let (got, location) = child.get_with_location(&absent, 4).unwrap();
+        assert!(got.is_none());
+        assert_eq!(location, OverlayAccountLocation::PinnedPreimage);
+        let stats = shared.take_read_stats();
+        assert_eq!(
+            (stats.get_scratch, stats.get_hot, stats.get_base),
+            (0, 0, 0)
+        );
+
+        // Compatibility scratch without a frozen parent shares the same atomics.
+        let active = SpeculativeScratch::for_slot(shared.clone(), 6);
+        active.stage_write(key, account);
+        active.stage_delete(deleted);
+        assert!(active.get(&key, 6).unwrap().is_some());
+        assert!(active.get(&deleted, 6).unwrap().is_none());
+        assert_eq!(shared.take_read_stats().get_scratch, 2);
+        assert_eq!(shared.take_read_stats().get_scratch, 0);
+    }
 
     #[test]
     fn discovery_cursor_bounds_large_slot_map_visits() {

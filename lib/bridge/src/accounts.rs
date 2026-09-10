@@ -1,7 +1,8 @@
 //! Owned account values and the legacy mutable account-reader interface.
 //!
-//! Existing substrate wiring may install [`AccountReader`], but it supplies
-//! no bank identity or immutability guarantee. RPC/stream never read it. Their
+//! [`AccountReader`] is reserved legacy API with no production installer in
+//! this tree. It supplies no bank identity or immutability guarantee.
+//! RPC/stream never read it. Their
 //! account/context queries use [`crate::BankSnapshot`] and its separate
 //! [`crate::BankAccountReader`] contract instead. An owned `BridgeAccount`
 //! alone is not a commitment-consistent snapshot.

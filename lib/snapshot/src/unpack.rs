@@ -13,8 +13,8 @@
 //! overlaps the download, and the compressed archive never lands). The
 //! `snapshots/<slot>/<slot>` bank manifest is captured INLINE during this
 //! single pass — agave writes it before the `accounts/` section
-//! (`snapshots/src/archive.rs:105`), so a separate re-decode just to read
-//! the manifest would decode-discard the entire (huge) accounts section a
+//! (`snapshots/src/archive.rs::archive_snapshot`), so a separate re-decode to
+//! read the manifest would decode-discard the entire (huge) accounts section a
 //! second time over the non-seekable zstd stream.
 
 use std::collections::HashSet;
@@ -60,8 +60,8 @@ pub(super) struct UnpackOutput {
 /// it in the zstd decoder here.
 ///
 /// `manifest_tx`: mid-stream manifest hook. The manifest sits BEFORE the huge
-/// `accounts/` section in the tar (agave `snapshots/src/archive.rs:105`), so a
-/// capture here fires minutes into a network stream, hours before the walk
+/// `accounts/` section in the tar (agave `snapshots/src/archive.rs::archive_snapshot`),
+/// so a capture here fires minutes into a network stream, hours before the walk
 /// finishes — the spool bootstrap builds its leader schedule from it while the
 /// download continues. `try_send` on purpose: a capacity-1 channel makes the
 /// first capture win and later re-fires (peer retries, the incremental's

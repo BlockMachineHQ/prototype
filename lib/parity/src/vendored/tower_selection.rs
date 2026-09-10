@@ -1,21 +1,22 @@
 //! Tower processing-selection checks (Phase 3 `processed` selection).
 //!
-//! Vendored from pinned BlockMachineHQ/agave `3e516432e5d4029c16ee88c59a9bda02e997cb5a`
-//! (= upstream `v4.2.1 @ c4b48df`), `core/src/consensus.rs` and
+//! Original vendoring origin: BlockMachineHQ/agave `3e516432e5d4029c16ee88c59a9bda02e997cb5a`
+//! (based on upstream `v4.2.1 @ c4b48df`), `core/src/consensus.rs` and
 //! `core/src/consensus/progress_map.rs`. This is an adapted source cut,
-//! NOT a verbatim copy. The exact cut and adaptations are in DEPENDENCIES.md.
+//! NOT a verbatim copy. SOURCE_MANIFEST.txt records the current Cargo pin and
+//! checked source identities; the cut and adaptations are in DEPENDENCIES.md.
 //!
 //! `[bm-parity]` adaptations:
 //! - Upstream these are methods on `Tower`; here they are free functions
-//!   over the vendored `TowerVoteState` (the vote stack) plus explicit
+//!   over the shared runtime `TowerVoteState` (the vote stack) plus explicit
 //!   parameters for the two `Tower` config fields the checks read
 //!   (`threshold_depth`, `threshold_size`) and the stray-last-vote flag
 //!   (`Tower::is_stray_last_vote`). Bank/storage-coupled Tower state does
 //!   not exist in bm (the observer profile keeps a session-local shadow
 //!   Tower by design).
 //! - `VOTE_THRESHOLD_SIZE` is re-declared from
-//!   `runtime/src/commitment.rs:9` (the value upstream constructs
-//!   every `Tower` with); solana-runtime is deliberately not a dependency.
+//!   `runtime/src/commitment.rs::VOTE_THRESHOLD_SIZE` (the value upstream
+//!   constructs every `Tower` with); source provenance checks this local constant.
 //! - Upstream trace/diagnostic logging is omitted; comment typos are corrected.
 //! - The simulated threshold stack has a distinct local name so the optimistic
 //!   bypass still reads the PRE-vote stack, as `self.vote_state` does upstream.

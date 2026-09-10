@@ -1,7 +1,6 @@
 //! Reconstruct the real `FeatureSet` active at the replay slot from the
 //! snapshot store's feature-gate accounts, mirroring agave
-//! `Bank::compute_active_feature_set` (runtime/src/bank.rs; ported at
-//! v4.0.0-beta.7, unchanged at the 4.1.1 baseline).
+//! `Bank::compute_active_feature_set` (runtime/src/bank.rs at Cargo pin f03c7c3).
 //!
 //! This replaces `SVMFeatureSet::all_enabled()`: `all_enabled` activates
 //! features that are NOT yet live on the cluster at the replay slot, which
@@ -80,7 +79,8 @@ pub(crate) fn compute_feature_set_from(
 }
 
 /// Apply the rent feature gates of agave
-/// `compute_and_apply_new_feature_activations` (bank.rs:5612-5650) for the
+/// `Bank::compute_and_apply_new_feature_activations` (runtime/src/bank.rs), using
+/// shared `sysvar_updates::rent_activation_updates` for the
 /// features newly activating at this boundary: SIMD-0194 first, then the five
 /// SIMD-0437 `set_lamports_per_byte_*` gates in agave's listed order, then the
 /// SIMD-0438 safeguard reset to 6960. The safeguard must win if it activates in
@@ -97,7 +97,7 @@ pub fn rent_after_activations(
 }
 
 /// Apply the inflation feature transitions of agave
-/// `compute_and_apply_new_feature_activations` (bank.rs:5652-5661): a newly
+/// `Bank::compute_and_apply_new_feature_activations` (runtime/src/bank.rs): a newly
 /// activated `pico_inflation` selects `Inflation::pico()`, and a newly
 /// activated member of the ENABLED full-inflation set (vote + enable both
 /// active in `feature_set` — which already includes this boundary's
@@ -146,10 +146,10 @@ mod tests {
     }
 
     /// Every BUILTINS/STATELESS_BUILTINS transition (enable or migration) is
-    /// handled generically by the driver's boundary loops, and every 4.1.2
-    /// precompile ships `feature: None` (precompiles/src/lib.rs:54-72) — a
-    /// rebase that introduces a feature-gated PRECOMPILE (bank.rs:5757-5763,
-    /// `add_precompiled_account` is unported) must fail this guard.
+    /// handled generically by the driver's boundary loops, and every pinned
+    /// precompile ships `feature: None` (`get_precompiles`, precompiles/src/lib.rs).
+    /// A rebase introducing a gated precompile (`Bank::apply_new_builtin_program_feature_transitions`
+    /// calls `Bank::add_precompile`, unported here) must fail this guard.
     #[test]
     fn builtin_transitions_are_generic_and_precompiles_stay_ungated() {
         let alpenglow = agave_feature_set::alpenglow::id();
@@ -187,7 +187,7 @@ mod tests {
         }
     }
 
-    /// SIMD-0194 deprecation math (rent_collector.rs:50-58) on the
+    /// SIMD-0194 deprecation math (`sysvar_updates::deprecate_rent_exemption_threshold`) on the
     /// mainnet-shaped rent: 3480 lamports/byte-year at threshold 2.0 folds to
     /// 6960 lamports/byte at threshold 1.0.
     #[test]
@@ -209,7 +209,7 @@ mod tests {
         assert!(rent_after_activations(&mainnet, &[]).is_none());
     }
 
-    /// SIMD-0437 gates apply in agave's table order (bank.rs:5618-5650): with
+    /// SIMD-0437 gates apply in `sysvar_updates::rent_activation_updates` order: with
     /// several active in one boundary the lowest table value wins, and the
     /// deprecation composes before them.
     #[test]
@@ -255,7 +255,7 @@ mod tests {
         );
     }
 
-    /// Inflation transition order (bank.rs:5652-5661): pico first, a
+    /// `Bank::compute_and_apply_new_feature_activations` inflation order: pico first, a
     /// fully-enabled full-inflation pair second — full wins when both fire.
     #[test]
     fn inflation_transitions_apply_in_agave_order() {

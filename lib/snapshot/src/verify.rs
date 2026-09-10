@@ -6,7 +6,7 @@
 //! `calculate_capitalization_at_startup_from_index`).
 //!
 //! Per-account hashing is the pinned native implementation
-//! (`AccountsDb::lt_hash_account`, accounts-db/src/accounts_db.rs:4371):
+//! (`accounts-db/src/accounts_db.rs::AccountsDb::lt_hash_account`):
 //! blake3 over `lamports ‖ data ‖ executable ‖ owner ‖ pubkey` (data leaves
 //! the small-buffer path above 200 bytes), folded into an order-independent
 //! `LtHash` accumulator (`mix_in` is commutative wrapping addition). A
@@ -95,8 +95,9 @@ impl ImageFold {
 
     /// Fold one account exactly like the pinned native startup hash:
     /// `AccountsDb::lt_hash_account` (zero-lamports → identity element), with
-    /// capitalization/data-length accounting that skips zero-lamport
-    /// accounts (agave `calculate_capitalization_at_startup_from_index`).
+    /// capitalization accounting that skips zero-lamport accounts (agave
+    /// `calculate_capitalization_at_startup_from_index`). Data length and winner
+    /// count include every supplied record, including zero-lamport records.
     pub(super) fn mix_account(
         &mut self,
         pubkey: &Pubkey,
@@ -137,7 +138,7 @@ impl ImageFold {
         );
     }
 
-    /// Combine a per-shard partial. LtHash addition is commutative, so shard
+    /// Combine a per-append-vec partial. LtHash addition is commutative, so file
     /// order cannot affect the result.
     fn merge(&mut self, partial: ImageFold) {
         self.lt.mix_in(&partial.lt);

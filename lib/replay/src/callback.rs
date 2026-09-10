@@ -31,17 +31,18 @@ pub struct StoreCallback {
     /// Agave's `current_epoch_stakes()` context, keyed by the bank's leader-
     /// schedule epoch (normally bank epoch + 1), for the epoch-stake syscalls.
     svm_stakes: Arc<EpochStakeContext>,
-    /// Phase 0 instrumentation: nanoseconds + call count spent in the store load
-    /// path (`OverlayStore::get`) servicing the SVM's account loads for one entry.
-    /// Read back by `execute_entry` after `load_and_execute` to split `svm_ns`
-    /// into load-vs-execute — the hinge for sizing the W2 read cache. One
-    /// callback per entry per thread, so `Relaxed` is uncontended.
+    /// Nanoseconds + call count around account resolution: scratch, retained
+    /// parents and writer anchor, or direct `OverlayStore::get` without scratch.
+    /// Read back after the SVM call; this nested elapsed scope is not a measure
+    /// of disk I/O alone or an additive split of execution CPU time.
     pub load_ns: AtomicU64,
     pub load_count: AtomicU64,
-    /// D1: the pre-slot ("parent") value of every WRITABLE account this entry
+    /// D1: the first-loaded value of every WRITABLE account this entry
     /// loads, captured first-seen-wins during account loading via
-    /// `inspect_account` — a verbatim analog of agave
-    /// `inspect_account_for_accounts_lt_hash` (`runtime/src/bank/accounts_lt_hash.rs:284`).
+    /// `inspect_account`. This is bm's first-seen capture adaptation. Pinned
+    /// Agave uses `Bank::enqueue_on_chain_accounts_lt_hash_updates` and
+    /// `Bank::enqueue_off_chain_accounts_lt_hash_updates`, then waits in
+    /// `Bank::finish_accounts_lt_hash_updates` (runtime/src/bank/accounts_lt_hash.rs).
     /// `None` == the account did not exist (agave `AccountState::Dead`). This is
     /// the lattice initial-state, harvested by `execute_entry` into `EntryExec`
     /// so commit no longer needs a separate parent `store.get`. One callback per
@@ -163,20 +164,19 @@ impl TransactionProcessingCallback for StoreCallback {
         Some((entry.account, entry.slot))
     }
 
-    /// D1 — capture the pre-slot ("parent") value of each writable account the
-    /// first time it is loaded this entry, mirroring agave
-    /// `inspect_account_for_accounts_lt_hash` (`accounts_lt_hash.rs:284`):
+    /// D1 — capture each writable account's first-loaded value in this entry:
     /// read-only accounts cannot be modified (skip), and only the *first*
     /// sighting is kept — the value *before* any modification (within an entry
     /// the SVM's `AccountLoader` caches writes, so a later tx's load would see
     /// the modified value). The SVM inspects every account that can end up in
     /// the write set — regular loads, the fee payer, and the durable-nonce
     /// account all go through `load_transaction_account`
-    /// (`svm/src/account_loader.rs:219`). agave's frozen-bank guard does not
-    /// apply — bm inspects strictly mid-execute, before freeze. Agave's cache is
-    /// slot-wide; bm's is per-entry, and the slot-wide first-seen-wins is
+    /// (`AccountLoader::load_transaction_account` in svm/src/account_loader.rs).
+    /// bm captures mid-execute, before freeze. Capture here is per-entry;
+    /// the slot-wide first-seen-wins is
     /// enforced at commit by `slot_initial` (same-account entries commit in slot
-    /// order by scheduler discipline).
+    /// order by scheduler discipline). This plus the net fold is an adaptation
+    /// of the pinned async enqueue/finish flow, not independently proved equivalence.
     fn inspect_account(&self, address: &Pubkey, account_state: AccountState, is_writable: bool) {
         if !is_writable {
             return;

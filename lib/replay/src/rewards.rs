@@ -31,8 +31,10 @@ use solana_runtime::inflation_rewards::{
     redeem_rewards_for_tower,
 };
 
-/// Pinned Agave 3e51643 partitioned_epoch_rewards::{RewardCommission,
-/// accumulate_lamports}. This plan is boundary-local, not checkpoint data.
+/// Adaptation of pinned Agave `f03c7c3` partitioned_epoch_rewards::RewardCommission
+/// and calculation::accumulate_lamports. This plan is boundary-local, not checkpoint
+/// data. Native `commission_bps` is omitted: it feeds reward-history metadata,
+/// which bm does not serve (analogous to the retained field on `StakeRewardItem`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RewardCommission {
     pub commission_lamports: u64,
@@ -75,8 +77,9 @@ pub(crate) struct RewardCommissionAccounts {
     pub burned_lamports: u64,
 }
 
-/// Pinned calculation.rs:986-1101. Load CURRENT accounts after VAT mutations,
-/// then credit and validate. Reuse the fee path's identical collector checks.
+/// Pinned `Bank::load_and_reward_commission_accounts` in
+/// runtime/src/bank/partitioned_epoch_rewards/calculation.rs. Load CURRENT accounts
+/// after VAT mutations, then credit and validate using the fee-path collector adapter.
 pub(crate) fn load_and_reward_commission_accounts<E>(
     commissions: &HashMap<Pubkey, RewardCommission>,
     custom_commission_collector: bool,
@@ -199,7 +202,8 @@ pub fn calculate_points(
 }
 
 /// The commission in basis points for the reward split, from a vote account —
-/// agave `calculation.rs:483-489`. When `commission_rate_in_basis_points` is
+/// pinned `Bank::redeem_delegation_rewards` in partitioned_epoch_rewards/calculation.rs.
+/// When `commission_rate_in_basis_points` is
 /// active use the bps directly; else the legacy percent (0-100) scaled ×100.
 pub fn commission_bps(vote_state: &VoteStateView, commission_rate_in_basis_points: bool) -> u16 {
     if commission_rate_in_basis_points {
@@ -210,7 +214,8 @@ pub fn commission_bps(vote_state: &VoteStateView, commission_rate_in_basis_point
 }
 
 /// Commission precedence when `delay_commission_updates` is active — agave
-/// `calculation.rs:487-492`. The reward split uses the commission from the
+/// `Bank::redeem_delegation_rewards` in partitioned_epoch_rewards/calculation.rs.
+/// The reward split uses the commission from the
 /// lagged epoch-stakes snapshot rather than the live vote account: prefer the
 /// `snapshot`-epoch value (`snapshot_epoch_vote_accounts`), then the
 /// `rewarded`-epoch value (`rewarded_epoch_vote_accounts`), then `live_bps` (a
@@ -229,10 +234,12 @@ pub fn delayed_commission_bps(
         .unwrap_or(live_bps)
 }
 
-/// The epoch's total validator inflation reward pool, agave `bank.rs:2526-2527`:
+/// The epoch's total validator inflation reward pool, pinned
+/// `Bank::calculate_epoch_inflation_rewards` (runtime/src/bank.rs):
 /// `(validator_rate * capitalization as f64 * epoch_duration_in_years) as u64`
 /// — the f64→u64 truncation is load-bearing. `slot_in_year` and
-/// `epoch_duration_in_years` are agave `bank.rs:2503-2508` / `2465-2470`.
+/// `epoch_duration_in_years` come from `Bank::slot_in_year_for_inflation` and
+/// `Bank::epoch_duration_in_years` in that same source.
 pub fn inflation_validator_rewards(
     inflation: &Inflation,
     capitalization: u64,
@@ -243,15 +250,16 @@ pub fn inflation_validator_rewards(
     (validator_rate * capitalization as f64 * epoch_duration_in_years) as u64
 }
 
-/// `epoch_duration_in_years` — agave `bank.rs:2882-2888`: `slots_in_epoch /
+/// `Bank::epoch_duration_in_years` (runtime/src/bank.rs): `slots_in_epoch /
 /// slots_per_year_for_epoch`, where the caller passes the REWARDED EPOCH's
-/// first-slot `slots_per_year` (agave `slots_per_year_for_epoch`,
-/// bank.rs:2844-2847) — that value changes across a slot-time transition.
+/// first-slot `slots_per_year` (`Bank::slots_per_year_for_epoch` in that source)
+/// — that value changes across a slot-time transition.
 pub fn epoch_duration_in_years(slots_in_epoch: u64, slots_per_year: f64) -> f64 {
     slots_in_epoch as f64 / slots_per_year
 }
 
-/// Verbatim port of agave `epoch_rewards_hasher.rs:6-24` `hash_rewards_into_partitions`:
+/// Adapter of pinned partitioned_epoch_rewards/epoch_rewards_hasher.rs
+/// `hash_rewards_into_partitions`:
 /// assign each stake reward (by pubkey) to one of `num_partitions` buckets via
 /// the SDK `EpochRewardsHasher` (SipHasher13 seeded on `parent_blockhash`).
 /// `indices[p]` holds the positions (into the caller's reward vec) landing in
@@ -273,8 +281,9 @@ pub fn hash_rewards_into_partitions(
 /// Legacy (pre-slot-time-reduction) partitioned-rewards stores-per-block
 /// budget — the mainnet-restored slot-0 value of the same name in agave
 /// `SlotParams`. The EFFECTIVE per-boundary value is looked up from the
-/// slot-parameter archive (`SlotParamsArchive::params_at_slot`): 4096 legacy,
-/// 3584 from the first effective slot of the 350 ms regime.
+/// slot-parameter archive (`SlotParamsArchive::params_at_slot`), then
+/// `SlotParams::partitioned_epoch_rewards_stake_account_stores_per_block`.
+/// Pinned runtime/src/slot_params.rs owns all five timing regimes.
 pub const STAKE_ACCOUNT_STORES_PER_BLOCK: u64 = 4096;
 
 pub fn reward_distribution_num_blocks(
@@ -287,14 +296,15 @@ pub fn reward_distribution_num_blocks(
 }
 
 /// One stake account's computed reward, staged at the boundary and paid at its
-/// partition's distribution block (agave `PartitionedStakeReward`, mod.rs:30-41).
+/// partition's distribution block (pinned partitioned_epoch_rewards::PartitionedStakeReward).
 pub struct StakeRewardItem {
     pub stake_pubkey: Pubkey,
     /// Post-reward `Stake` to store (delegation.stake + credits_observed advanced).
     pub new_stake: Stake,
     /// Lamports added to the account at distribution.
     pub stake_reward: u64,
-    /// Vote commission bps. Mirrors agave `PartitionedStakeReward`'s field; in
+    /// Vote commission bps. Mirrors pinned `PartitionedStakeReward::inflation`'s
+    /// `InflationReward::commission_bps` field; in
     /// agave it only feeds `RewardInfo` (RPC block-rewards history), which bm
     /// doesn't serve — kept for struct-shape parity with the port source.
     #[allow(dead_code)]
@@ -543,7 +553,7 @@ mod tests {
     #[test]
     fn commission_reload_matches_pinned_post_vat_balance() {
         use solana_account::{AccountSharedData, ReadableAccount};
-        // Exact arithmetic from pinned calculation.rs:3418-3467.
+        // Arithmetic from pinned calculation::tests::test_load_and_reward_commission_accounts_reflects_vat_burn.
         let burn = crate::slot_params::LEGACY_SLOT_PARAMS.vat_to_burn_per_epoch();
         let pre_burn = 10 * burn;
         let commission_lamports = 12_345;
@@ -933,7 +943,7 @@ mod tests {
         assert_eq!(total, 1000, "every reward lands in exactly one partition");
     }
 
-    // agave calculation.rs:487-492 — commission precedence under
+    // Pinned Bank::redeem_delegation_rewards — commission precedence under
     // `delay_commission_updates`: snapshot > rewarded > live, per vote pubkey.
     #[test]
     fn delayed_commission_prefers_snapshot_then_rewarded_then_live() {
@@ -1043,8 +1053,8 @@ mod tests {
         ));
     }
 
-    /// Distribution-time cap (agave `adjust_delegation_for_rent`,
-    /// distribution.rs:55-76): cap to post-reward lamports minus current
+    /// Distribution-time cap (native inflation_rewards::adjust_delegation_for_rent,
+    /// called by Bank::build_updated_stake_reward): cap to post-reward lamports minus current
     /// minimum, immediate deactivation at zero.
     #[test]
     fn distribution_cap_and_immediate_deactivation() {
@@ -1093,7 +1103,7 @@ mod tests {
         )
     }
 
-    /// agave mod.rs:146-168 — under `adjust_delegations_for_rent`:
+    /// Native inflation_rewards::redeem_rewards_for_tower — under `adjust_delegations_for_rent`:
     /// - a payout emits an item even with no adjustment needed (delegation
     ///   advanced by a SATURATING add, UNCAPPED at calculation);
     /// - no payout + no adjustment → None;

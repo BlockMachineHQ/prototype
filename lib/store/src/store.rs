@@ -146,8 +146,10 @@ pub struct Checkpoint {
     pub running_state: Vec<u8>,
     /// Named opaque extension sections, persisted verbatim with the checkpoint.
     /// Forward-extensible without a schema bump: a reader ignores names it does
-    /// not know. Consumers: the oracle's pending-reconciliation state (Backlog
-    /// #6); the status cache lands here later (Backlog #13).
+    /// not know. Status-cache persistence is already implemented. Current
+    /// restart requirements are owned by [STATUS.md](../../../STATUS.md);
+    /// section codecs and required-section validation are owned by replay's
+    /// checkpoint consumers.
     pub sections: Vec<(String, Vec<u8>)>,
 }
 
@@ -627,12 +629,13 @@ impl AccountsStore {
     /// Fold `init` over every immutable base-index winner WITHOUT consulting
     /// the delta: this is the exact merged snapshot account image the
     /// bootstrap pipeline landed (one record per pubkey; zero-lamport winners
-    /// were dropped at build). Shards fold on rayon from `init.clone()` and
+    /// were dropped at build). Append-vecs fold on rayon from `init.clone()` and
     /// the partials are merged with `combine` — for order-independent
-    /// accumulators (e.g. LtHash, sums) the result cannot depend on shard
-    /// order. `init` MUST be a `combine`-identity: every shard partial is
+    /// accumulators (e.g. LtHash, sums) the result cannot depend on file
+    /// order. `init` MUST be a `combine`-identity: every nonempty file partial is
     /// seeded from it, so a non-identity value would be counted once per
-    /// shard plus once more. A store with no base yields `init` unchanged.
+    /// nonempty append-vec plus once more. Winners within each file are visited
+    /// in ascending offset order. A store with no base yields `init` unchanged.
     /// Used once per bootstrap by snapshot account-image verification; not a
     /// hot path.
     pub fn fold_base_winners<T>(

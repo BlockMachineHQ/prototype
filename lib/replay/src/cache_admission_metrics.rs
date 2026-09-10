@@ -1,5 +1,7 @@
 //! Freeze-boundary lifecycle accounting, not transaction or compilation counts.
 //! Stack-local accumulation adds no clocks, atomics, or per-program registry calls.
+//! Drop emits aggregate counters through the metrics recorder; the no-atomics
+//! statement applies to accumulation, not recorder internals or cache admission.
 
 #[derive(Clone, Copy)]
 pub(super) enum Outcome {

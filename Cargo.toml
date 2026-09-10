@@ -27,7 +27,8 @@ bm-store = { path = "lib/store" }
 # Shared pinned-Agave runtime consensus, adapted Tower selection and fixtures.
 bm-parity = { path = "lib/parity" }
 # SVM-direct replay layer: consumes decoded FEC sets, executes transactions
-# against bm-store via solana-svm, and produces verified bit-identical state.
+# against bm-store via solana-svm, targeting bit-identical state. Validation is
+# limited to the evidence named in STATUS.md; independent parity acceptance is open.
 bm-replay = { path = "lib/replay" }
 # env / logging / shared infra
 dotenvy = "0.15"

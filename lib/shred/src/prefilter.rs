@@ -164,9 +164,10 @@ impl ShredFilterState {
 
     pub fn set_root(&self, slot: Slot) {
         // The spool's temporary tip-band floor can exceed the snapshot root.
-        // fetch_max here prevents handoff from admitting near-snapshot repair and
-        // even peeking already-complete spool blocks. The window independently
-        // enforces its monotone real root through validate_at_root's minimum.
+        // Using fetch_max instead of store would prevent handoff from admitting
+        // near-snapshot repair and even peeking already-complete spool blocks.
+        // The atomic store intentionally permits reanchoring downward. The window
+        // independently enforces its monotone real root through validate_at_root's minimum.
         self.inner.root.store(slot, Ordering::Relaxed);
     }
 

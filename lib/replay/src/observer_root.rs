@@ -1,6 +1,9 @@
 //! Observer-selected root application through the existing single flush worker.
 //! Feed acquires this capability before retained replay and supplies exact frozen
 //! ancestry and current confirmation evidence on every root application.
+//! The live account-write handoff is `OverlayStore::commit_observer_bank`:
+//! stage rooted writes, then seal to the flush queue. `promote_scratch` remains
+//! a compatibility/test API and is disabled after this authority transfer.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -4199,12 +4202,14 @@ mod tests {
         assert!(writer.driver().promote_scratch(2).is_err());
         assert!(writer.driver().store.stage_commit(2, vec![]).is_err());
         assert!(writer.driver().seal_slot(1).is_err());
-        assert!(
+        assert!(matches!(
             writer
                 .driver()
-                .checkpoint_on_shutdown(1, writer.driver().shutdown_checkpoint(1))
-                .is_err()
-        );
+                .checkpoint_on_shutdown(1, writer.driver().shutdown_checkpoint(1)),
+            Err(OverlayError::Authority(
+                "canonical checkpoint disabled after observer authority transfer"
+            ))
+        ));
         assert_eq!(writer.driver().current_bank_id(), id);
         writer.finish().unwrap();
         drop(driver);

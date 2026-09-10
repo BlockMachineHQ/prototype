@@ -49,12 +49,11 @@ use crate::metrics::{
     REPLAY_ENTRIES, REPLAY_EXEC_GROUPS, REPLAY_EXEC_POOL_THREADS, REPLAY_EXECUTE_BATCHES,
     REPLAY_EXECUTE_CHECK_NS, REPLAY_EXECUTE_COMMIT_NS, REPLAY_EXECUTE_NS, REPLAY_EXECUTE_SVM_NS,
     REPLAY_EXECUTED_FRONTIER, REPLAY_FEED_DISPATCH_NS, REPLAY_FINALIZE_SLOT_NS,
-    REPLAY_FRONTIER_STALL_SECONDS, REPLAY_HEARTBEAT, REPLAY_HOUSEKEEPING_NS, REPLAY_LAG_SLOTS,
-    REPLAY_ORACLE_RECONCILE_NS, REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL,
-    REPLAY_PREPARE_SLOT_NS, REPLAY_PROMOTE_SCRATCH_NS, REPLAY_SANITIZE_VERIFY_NS,
-    REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC, REPLAY_STAGED_WRITES,
-    REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS, REPLAY_TAKE_SLOT_NS,
-    REPLAY_TRANSACTION_LOCKS_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
+    REPLAY_FRONTIER_STALL_SECONDS, REPLAY_HEARTBEAT, REPLAY_LAG_SLOTS,
+    REPLAY_ORACLE_RECONCILED_FRONTIER, REPLAY_PARENT_STALL, REPLAY_PREPARE_SLOT_NS,
+    REPLAY_SANITIZE_VERIFY_NS, REPLAY_SIBLING_COMPLETIONS, REPLAY_SLOTS, REPLAY_SLOTS_PER_SEC,
+    REPLAY_STAGED_WRITES, REPLAY_STALE_SETS, REPLAY_SVM_LOAD_COUNT, REPLAY_SVM_LOAD_NS,
+    REPLAY_TAKE_SLOT_NS, REPLAY_TRANSACTION_LOCKS_NS, REPLAY_TRANSACTIONS, REPLAY_VOTE_SCAN_NS,
     REPLAY_VOTE_TIMESTAMP_NS, ROOT_APPLIED_SUPERMAJORITY_TOTAL, ROOT_APPLIED_TOWER_TOTAL,
     SHADOW_HSF_BEST_SLOT, SHADOW_HSF_TRANSITIONS, SHADOW_PROCESSED_SELECTED, SHADOW_PROCESSED_SLOT,
     SHADOW_SWITCH_PROOFS, SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT, SHADOW_VETO_RECENT,
@@ -72,9 +71,8 @@ const LOG_CADENCE: Duration = Duration::from_secs(10);
 /// Sized to hold a full parallel-bootstrap spool: replay starts at the snapshot
 /// slot `S` and must buffer every completed slot up to the live tip
 /// (~download-window slots, a few thousand) while repair fills the `[S, T0]`
-/// seed gap that gates parent-contiguous progress. 8192 covers a long download
-/// with margin; only a replay that falls permanently behind real-time (a
-/// separate go/no-go failure) would exceed it.
+/// seed gap that gates parent-contiguous progress. The 524,288-entry bound
+/// accommodates long catch-up windows; exceeding it is a liveness failure.
 /// Feed-side completion map bound. The map mirrors the shred window's span
 /// above the replay root (one `(slot, parent)` pair per completed slot, a few
 /// dozen bytes each) and MUST be large enough to hold every completion of a
@@ -344,6 +342,8 @@ pub(crate) enum ReplayFeedError {
     /// (core/src/validator.rs) refuse to proceed past a frozen bank whose hash
     /// fails verification — they do not log-and-continue. `actual` is bm's
     /// computed hash, `expected` is the cluster's attested hash.
+    /// This is the legacy direct reconciliation error. Live selected-root
+    /// mismatches propagate through `RootWrite` (`observer_root_write`).
     #[error("bank hash mismatch for slot {slot}: actual={computed}, expected={cluster}")]
     BankHashMismatch {
         slot: Slot,
@@ -405,9 +405,9 @@ struct SlotProfile {
     execute_ns: u64,
     execute_check_ns: u64,
     execute_svm_ns: u64,
-    /// Phase 0: nanoseconds of `execute_svm_ns` spent in the store load path
-    /// (the SVM callback's `OverlayStore::get`), and the load count. Load
-    /// fraction = svm_load_ns / execute_svm_ns sizes the W2 read cache.
+    /// Nanoseconds inside the SVM account callback and its load count, including
+    /// active scratch/retained-parent reads as well as the overlay/base path.
+    /// This is not a measurement of base-cache-eligible reads alone.
     svm_load_ns: u64,
     svm_load_count: u64,
     /// Phase 0: the true-DAG critical path — the longest weighted (svm_ns)
@@ -415,21 +415,10 @@ struct SlotProfile {
     /// dataflow scheduler approaches. True-DAG ceiling = execute_svm_ns /
     /// critical_path_dag_ns.
     critical_path_dag_ns: u64,
-    /// T0: previously-untimed feed-thread-serial residue, itemized so the
-    /// timed stages sum to ~the whole slot wall (what's left is genuine idle /
-    /// gate wait). transaction_locks_ns: admission and transaction lockset builds.
+    /// Admission and transaction lockset builds.
     /// dag_calc_ns: computing the transaction DAG after execute.
     transaction_locks_ns: u64,
     dag_calc_ns: u64,
-    /// T0: per-pass feed-loop residue outside `replay_slot`. harvest_votes_ns
-    /// accumulates across selection passes (including Wait passes), so per-slot
-    /// division is amortized. oracle_reconcile_ns: `reconcile_oracle` (hash
-    /// record + vote tally + retro reconciliation). housekeeping_ns:
-    /// set_slot / flush-error check / prefilter root / window prune /
-    /// fork-choice root / harvested retain.
-    oracle_reconcile_ns: u64,
-    promote_scratch_ns: u64,
-    housekeeping_ns: u64,
     execute_commit_ns: u64,
     commit_collect_ns: u64,
     apply_writes_ns: u64,
@@ -467,10 +456,6 @@ impl SlotProfile {
             .transaction_locks_ns
             .saturating_add(other.transaction_locks_ns);
         self.dag_calc_ns = self.dag_calc_ns.saturating_add(other.dag_calc_ns);
-        self.oracle_reconcile_ns = self
-            .oracle_reconcile_ns
-            .saturating_add(other.oracle_reconcile_ns);
-        self.housekeeping_ns = self.housekeeping_ns.saturating_add(other.housekeeping_ns);
         self.execute_commit_ns = self
             .execute_commit_ns
             .saturating_add(other.execute_commit_ns);
@@ -506,7 +491,7 @@ struct FeedStats {
     async_profiles: Receiver<SlotProfile>,
     /// Frontier-advance tracker (single source of truth, shared by the periodic
     /// `frontier_stall_seconds` metric AND the run-loop wedge check). Updated the
-    /// instant the frontier advances in `replay_ready_slots`; NOT reset per log
+    /// instant the retained execution frontier advances in `run`; NOT reset per log
     /// interval. A long elapsed here is a benign confirmation wait, or — near
     /// `STALL_WEDGE_TIMEOUT` — a genuine wedge.
     last_advance_at: Instant,
@@ -875,7 +860,7 @@ fn run(
             select_processed_bank(
                 &bridge,
                 &confirmed_chain.frozen,
-                &shadow,
+                &mut shadow,
                 &mut shadow_tower,
                 &commitment,
             )?;
@@ -1277,10 +1262,13 @@ fn publish_processed_bank(
 pub(crate) fn select_processed_bank(
     bridge: &Bridge,
     frozen: &crate::frozen_banks::FrozenBanks,
-    shadow: &crate::shadow::ShadowSelector,
+    shadow: &mut crate::shadow::ShadowSelector,
     tower: &mut crate::shadow::ShadowTower,
     commitment: &Mutex<CommitmentTracker>,
 ) -> Result<(), ReplayFeedError> {
+    // Sample every live Tower selection attempt, including vetoed attempts;
+    // periodic metric emission must not determine which transitions are seen.
+    shadow.record_selection();
     let Some(selected) = tower.select(shadow) else {
         return publish_processed_bank(bridge, frozen, tower);
     };
@@ -1784,7 +1772,8 @@ fn ensure_frozen_epochs(
 /// crossing (agave `notify_or_defer`'s freeze-gated publication — slot-keyed,
 /// bm serves whatever bank it froze at the slot), then pull-sync the RAM
 /// confirmed chain from the tracker's crossings. Ambiguous lineages record
-/// as evidence (`bm_replay_confirmed_ambiguous_total`); root application
+/// as evidence (`bm_replay_confirmed_violation_total`, one per sync with new
+/// ambiguity); root application
 /// is the fatal adjudicator.
 #[allow(clippy::too_many_arguments)]
 fn note_frozen_and_sync(
@@ -1852,13 +1841,13 @@ fn emit_confirmed_chain_metrics(chain: &crate::confirmed::ConfirmedChain, driver
     }
     gauge!(crate::metrics::GOSSIP_RETAINED_ENTRIES).set(chain.frozen.gossip_len() as f64);
     let evidence = chain.frozen.evidence.stats();
-    counter!("bm_replay_identity_computed_total").absolute(evidence.computed);
-    counter!("bm_replay_identity_canonical_total").absolute(evidence.canonical);
-    counter!("bm_replay_identity_rooted_total").absolute(evidence.rooted);
-    counter!("bm_replay_identity_duplicate_dumped_total").absolute(evidence.duplicate_dumped);
-    counter!("bm_replay_identity_orphaned_total").absolute(evidence.orphaned);
-    counter!("bm_replay_identity_overcost_total").absolute(evidence.overcost);
-    gauge!("bm_replay_identity_retained").set(chain.frozen.evidence.len() as f64);
+    counter!(crate::metrics::IDENTITY_COMPUTED).absolute(evidence.computed);
+    counter!(crate::metrics::IDENTITY_CANONICAL).absolute(evidence.canonical);
+    counter!(crate::metrics::IDENTITY_ROOTED).absolute(evidence.rooted);
+    counter!(crate::metrics::IDENTITY_DUPLICATE_DUMPED).absolute(evidence.duplicate_dumped);
+    counter!(crate::metrics::IDENTITY_ORPHANED).absolute(evidence.orphaned);
+    counter!(crate::metrics::IDENTITY_OVERCOST).absolute(evidence.overcost);
+    gauge!(crate::metrics::IDENTITY_RETAINED).set(chain.frozen.evidence.len() as f64);
     if let Some(tip) = chain.tip() {
         gauge!(CONFIRMED_CHAIN_TIP).set(tip as f64);
     }
@@ -2167,6 +2156,9 @@ const SPECULATIVE_SELECTION_STEPS: usize = 32;
 struct SpeculativeWork {
     metadata: bm_shred::CompletedSlotVersion,
     entries: Vec<Entry>,
+    /// Only the peek that produced these entries (retrieval, validation and
+    /// deserialization). Excludes discovery peeks and selection/admission work.
+    take_slot_ns: u64,
     parent: Arc<crate::driver::FrozenBank>,
 }
 
@@ -2221,10 +2213,13 @@ fn select_speculative_work(
             metadata
         } else {
             *peeks += 1;
-            match window.peek_slot_version(slot, tag) {
+            let take_start = Instant::now();
+            let taken = window.peek_slot_version(slot, tag);
+            let take_slot_ns = elapsed_ns(take_start);
+            match taken {
                 Ok(Some((metadata, entries))) => {
                     forks.cache_metadata(metadata);
-                    payload = Some(entries);
+                    payload = Some((entries, take_slot_ns));
                     metadata
                 }
                 Ok(None) => continue,
@@ -2296,21 +2291,24 @@ fn select_speculative_work(
         }) {
             continue;
         }
-        let entries = if let Some(entries) = payload {
-            entries
+        let (entries, take_slot_ns) = if let Some(payload) = payload {
+            payload
         } else {
             if *peeks == SPECULATIVE_PEEKS_PER_WAIT {
                 break;
             }
             *peeks += 1;
-            match window.peek_slot_version(slot, tag) {
+            let take_start = Instant::now();
+            let taken = window.peek_slot_version(slot, tag);
+            let take_slot_ns = elapsed_ns(take_start);
+            match taken {
                 Ok(Some((observed, entries))) => {
                     if observed != metadata {
                         return Err(ReplayFeedError::RetainedInvariant(
                             "cached candidate identity changed before execution",
                         ));
                     }
-                    entries
+                    (entries, take_slot_ns)
                 }
                 Ok(None) => continue,
                 Err(error @ bm_shred::WindowError::Io(_)) => return Err(error.into()),
@@ -2336,6 +2334,7 @@ fn select_speculative_work(
         return Ok(Some(SpeculativeWork {
             metadata,
             entries,
+            take_slot_ns,
             parent,
         }));
     }
@@ -2425,6 +2424,7 @@ pub(crate) fn run_speculative_step(
     let SpeculativeWork {
         metadata,
         entries,
+        take_slot_ns,
         parent,
     } = match selection {
         Ok(Some(work)) => {
@@ -2466,7 +2466,7 @@ pub(crate) fn run_speculative_step(
             pool,
             exec_pool,
             exec_threads,
-            0,
+            take_slot_ns,
         )
     });
     wall.enter(2);
@@ -2679,6 +2679,8 @@ pub(crate) fn run_speculative_step(
     Ok(None)
 }
 
+/// Legacy direct replay/test helper; live selected-root reconciliation belongs
+/// to `ObserverRootWriter` and propagates `RootWrite` errors instead.
 /// Feed a finished slot's computed hash + harvested votes into the oracle. A
 /// mismatch is FATAL and returns `BankHashMismatch`, matching agave's refusal to
 /// proceed past a frozen bank whose hash fails verification (agave's verify is
@@ -3090,9 +3092,13 @@ pub(crate) fn replay_slot(
             .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
         Ok(())
     });
+    // post_execute covers native cache sample emission and execution-result
+    // propagation. Stage indices are labels, not chronological ordering.
     wall.enter(6);
     drop(cache_sample);
     execution_result?;
+    // freeze includes DAG-job/outcome construction and vote projection as well
+    // as finalize_slot; keep this scope through the successful return.
     wall.enter(5);
     let dag_job = DagJob {
         _charge: dag_charge,
@@ -3975,12 +3981,11 @@ fn emit_log(
     counter!(REPLAY_CRITICAL_PATH_DAG_NS).increment(stats.profile.critical_path_dag_ns);
     counter!(REPLAY_TRANSACTION_LOCKS_NS).increment(stats.profile.transaction_locks_ns);
     counter!(REPLAY_DAG_CALC_NS).increment(stats.profile.dag_calc_ns);
-    counter!(REPLAY_ORACLE_RECONCILE_NS).increment(stats.profile.oracle_reconcile_ns);
-    counter!(REPLAY_PROMOTE_SCRATCH_NS).increment(stats.profile.promote_scratch_ns);
-    counter!(REPLAY_HOUSEKEEPING_NS).increment(stats.profile.housekeeping_ns);
     counter!(REPLAY_SVM_LOAD_NS).increment(stats.profile.svm_load_ns);
     counter!(REPLAY_SVM_LOAD_COUNT).increment(stats.profile.svm_load_count);
     let read_stats = driver.store.take_read_stats();
+    counter!(crate::metrics::OVERLAY_GET_SCRATCH).increment(read_stats.get_scratch);
+    gauge!(crate::metrics::OVERLAY_BASE_CACHE_BYTES).set(read_stats.base_cache_bytes as f64);
     counter!(OVERLAY_GET_HOT).increment(read_stats.get_hot);
     counter!(OVERLAY_GET_BASE).increment(read_stats.get_base);
     counter!(OVERLAY_BASE_CACHE_HIT).increment(read_stats.base_cache_hit);
@@ -4058,8 +4063,6 @@ fn emit_log(
             / (stats.profile.critical_path_dag_ns.max(1) as f64)),
         transaction_locks_ms = ns_to_ms(stats.profile.transaction_locks_ns),
         dag_calc_ms = ns_to_ms(stats.profile.dag_calc_ns),
-        oracle_reconcile_ms = ns_to_ms(stats.profile.oracle_reconcile_ns),
-        housekeeping_ms = ns_to_ms(stats.profile.housekeeping_ns),
         // Summed SVM work / parallel execute wall.
         realized_parallelism =
             (stats.profile.execute_svm_ns as f64 / (stats.profile.execute_ns.max(1) as f64)),
@@ -6424,6 +6427,26 @@ mod tests {
         )
         .unwrap()
         .expect("no-vote sparse child executes");
+        assert!(
+            result.profile.take_slot_ns > 0,
+            "the selected on-disk payload peek must reach the returned profile"
+        );
+        assert_eq!(
+            shadow.transitions, 1,
+            "a vetoed live selection still samples HSF"
+        );
+        select_processed_bank(
+            &bridge,
+            &confirmed.frozen,
+            &mut shadow,
+            &mut tower,
+            &commitment,
+        )
+        .unwrap();
+        assert_eq!(
+            shadow.transitions, 1,
+            "reselecting the same head is not a transition"
+        );
         assert_eq!(driver.current_slot(), 2);
         assert!(
             shadow

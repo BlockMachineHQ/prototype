@@ -324,13 +324,14 @@ fn direction_aware_decode_excludes_host_outbound_and_mines_misdirected_shreds() 
     ));
     // A misdirected shred feed on the gossip port: version 2 arriving at
     // udp/8002 — mined as a conflict against version 1, counted as
-    // misdirected rather than a gossip decode failure.
+    // misdirected rather than a gossip decode failure. Source port 8001 makes
+    // the symmetric carve heuristic disagree with the destination-aware stream.
     records.push(sll2_udp_record(
         2000,
         2,
         f1,
         host,
-        1,
+        8001,
         8002,
         v2_data[0].payload(),
     ));
@@ -379,7 +380,36 @@ fn direction_aware_decode_excludes_host_outbound_and_mines_misdirected_shreds() 
     let event: serde_json::Value =
         serde_json::from_str(events_text.lines().next().unwrap()).unwrap();
     assert_eq!(event["class"], "data_conflict");
+    assert_eq!(event["stream"], "Gossip");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direction_aware_repair_overrides_symmetric_shred_source_port() {
+    let [(v1, _), (v2, _)] = shred_versions(701, 700);
+    let host = [10, 0, 0, 2];
+    let peer = [10, 0, 0, 3];
+    let records = vec![
+        sll2_udp_record(2000, 0, peer, host, 8001, 9001, v1[0].payload()),
+        sll2_udp_record(2000, 1, peer, host, 8001, 9001, v2[0].payload()),
+        sll2_udp_record(2000, 2, peer, host, 8001, 9001, &[0xAB; 48]),
+    ];
+    let dir = std::env::temp_dir().join("bm-parity-conflict-repair-direction-701");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("repair.pcap");
+    std::fs::write(&path, pcap(&records)).unwrap();
+    let opts = bm_parity::conflict::DecodeOptions { host: Some(host) };
+    let counters = bm_parity::conflict::decode_capture_opts(&path, &dir, &opts).unwrap();
+    assert_eq!(counters.repair_shreds, 2);
+    assert_eq!(counters.turbine_shreds, 0);
+    assert_eq!(counters.repair_non_shred, 1);
+    assert_eq!(counters.shred_parse_failed, 0);
+    assert_eq!(counters.conflict_events, 1);
+    let text = std::fs::read_to_string(dir.join("repair.shred_conflicts.ndjson")).unwrap();
+    let event: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(event["stream"], "Repair");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

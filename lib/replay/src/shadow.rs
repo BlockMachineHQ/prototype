@@ -33,8 +33,9 @@ use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
 /// One gossip-listener tick's verified votes (voter, voted slot, attested
-/// bank hash) — the full ungated stream; the vendored parking structure
-/// itself decides what becomes a frozen-bank vote.
+/// bank hash). Production forwarding is admission-gated by the listener and
+/// feed (new positive-stake votes, slot/root bounds and retention capacity);
+/// the vendored parking structure then waits for an exact frozen bank.
 pub type GossipVoteBatch = Vec<(Pubkey, Slot, Hash)>;
 
 /// Unsimulated landed vote-account root, captured from one live bank cache.
@@ -429,9 +430,8 @@ impl ShadowSelector {
     }
 
     /// Feed one gossip-listener tick of verified votes into the vendored
-    /// parking structure (the full ungated stream — agave parks votes for
-    /// unfrozen banks instead of window-dropping them; the retired
-    /// `HARVEST_WINDOW` gate was a latch-input concern and is gone).
+    /// parking structure after listener/feed admission. Unknown exact banks
+    /// park until freeze, subject to the caller's slot/stake/capacity gates.
     /// Hash-exact frozen lookups, as `add_replayed_votes` documents.
     pub fn add_gossip_votes(&mut self, batch: &[(Pubkey, Slot, Hash)]) {
         for &(voter, slot, hash) in batch {
@@ -566,7 +566,8 @@ impl ShadowSelector {
         Some(progress)
     }
 
-    /// Record a best-overall selection sample and count identity transitions.
+    /// Record a best-overall sample at each live Tower selection attempt and
+    /// count changes from the previous sampled identity (initially the seed).
     pub fn record_selection(&mut self) -> SlotHashKey {
         let best = self.hsf.best_overall_slot();
         if best != self.last_best {
@@ -670,9 +671,11 @@ pub struct ShadowTower {
     pub vetoed_recent: u64,
     pub vetoed_voted: u64,
     pub vetoed_lockout: u64,
+    /// Depth >= 8 threshold failures or missing/uncomputed/zero-stake bank stats.
     pub vetoed_threshold: u64,
-    /// Diverging switches the assembled proof could not justify
-    /// (`FailedSwitchThreshold` + duplicate-rollback outcomes).
+    /// Diverging switches refused for missing/zero epoch stake, unresolved
+    /// progress, hash-exact divergence with slot-keyed SameFork, or a failed
+    /// switch predicate (including duplicate rollback).
     pub switch_refused: u64,
     /// Diverging switches taken WITH an assembled switch proof.
     pub switch_proofs: u64,

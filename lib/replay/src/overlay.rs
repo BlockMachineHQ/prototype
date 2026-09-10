@@ -297,10 +297,11 @@ pub struct OverlayAccount {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OverlayAccountLocation {
+    /// Rooted, not yet flushed writes in live observer replay (not active-slot scratch).
     Hot,
     HotTombstone,
-    /// Resolved from the active slot's speculative scratch (canonical
-    /// replay's private write view), never from the overlay itself.
+    /// Active private scratch or a retained frozen ancestor delta, including
+    /// tombstones. Pinned canonical preimages are a separate location.
     Scratch,
     /// Historical canonical value (or saved absence) retained by a RAM pin.
     PinnedPreimage,
@@ -345,13 +346,11 @@ struct OverlayInner {
     base: Arc<AccountsStore>,
     writes: RwLock<HotState>,
     retained: Arc<RetainedBudget>,
-    /// Per-slot net write-sets, accumulated across every `stage_commit`
-    /// (prepare-sysvars + per-entry commits + finalize fees) and drained
-    /// one-per-slot by `seal_slot` at root application. Slot-granular
-    /// flushing is what keeps `bank_slot` on a full-slot boundary and
-    /// collapses the ~hundreds of per-entry commits to one `commit_slot`
-    /// per slot. The unsealed entries above the sealed floor are the
-    /// unrooted RAM layer. Only the single feed thread touches it.
+    /// Per-slot net write-sets drained one-per-slot by sealing. The live
+    /// `commit_observer_bank` stages an authenticated rooted bank then seals
+    /// immediately. Compatibility canonical staging may accumulate writes
+    /// before sealing. Active retained-slot writes live in private scratch and
+    /// frozen views, not here. Only the single feed thread touches this buffer.
     pending: Mutex<BTreeMap<Slot, PendingSlot>>,
     /// The highest sealed slot (monotone). Staging at/below it is a
     /// halt-on-bug (a re-staged sealed slot would double-commit).
@@ -365,8 +364,9 @@ struct OverlayInner {
     read_cache: Option<ReadCache>,
     /// Phase 0 read-path counters (cumulative; the feed swaps them to 0 at its
     /// log cadence and increments the facade counters by the delta — no
-    /// hot-path facade emit). `get_hot`/`get_base` split reads by where they
-    /// were served; the base-cache hit/miss/evict split comes from the cache.
+    /// hot-path facade emit). `get_scratch` counts active/frozen delta hits;
+    /// `get_hot` counts rooted unflushed hits in live replay; `get_base` counts
+    /// durable fallback attempts (including cache). Preimages are separate.
     read_stats: ReadStats,
     /// Cumulative `commit_slot` nanoseconds (flush worker), swapped out at the
     /// feed's metrics cadence — no per-flush facade emit on the write path.
@@ -383,6 +383,7 @@ pub(crate) struct ObserverStoreAuthority(Arc<()>);
 
 #[derive(Default)]
 struct ReadStats {
+    get_scratch: AtomicU64,
     get_hot: AtomicU64,
     get_base: AtomicU64,
     /// Flushed accounts seeded into the read cache during the warm hand-off.
@@ -390,25 +391,27 @@ struct ReadStats {
 }
 
 /// A snapshot of the overlay read-path counters accumulated since the last
-/// [`OverlayStore::take_read_stats`] call.
+/// [`OverlayStore::take_read_stats`] call, plus current cache occupancy.
 #[derive(Default)]
 pub struct ReadStatsSnapshot {
+    /// Active scratch/frozen-delta hits, including tombstones; swap-delta.
+    pub get_scratch: u64,
     pub get_hot: u64,
     pub get_base: u64,
     pub base_cache_hit: u64,
     pub base_cache_miss: u64,
     pub base_cache_evicts: u64,
     pub base_cache_seed: u64,
+    /// Current accounted cache bytes, not a delta or allocator/RSS measurement.
+    pub base_cache_bytes: u64,
 }
 
 /// Net write-set buffered per slot until `seal_slot`. Keyed by pubkey so
 /// repeated writes to the same account within a slot telescope to the
 /// final value (last-write-wins), matching the single per-slot
-/// `commit_slot`. Phase 5: MULTIPLE slots may buffer between promote
-/// (RAM, read-visible through the hot tier) and root application (seal →
-/// flush → the durable delta) — the unsealed map is the unrooted RAM
-/// layer, and nothing above the highest applied root ever reaches the
-/// store.
+/// `commit_slot`. Live observer root application stages and seals each rooted
+/// bank; compatibility canonical staging can buffer multiple unsealed slots.
+/// Unrooted retained execution remains in scratch/frozen views.
 #[derive(Default)]
 struct PendingSlot {
     actions: HashMap<Pubkey, PendingAction>,
@@ -441,8 +444,9 @@ enum HotEntry {
     },
 }
 
-/// Account changes not yet handed off to the canonical delta. Unsealed root-lag
-/// state can outlive the bounded flush queue; pins retain their own history.
+/// Account changes not yet handed off to the durable delta: rooted unflushed
+/// values in live observer replay. Compatibility staging may also leave unsealed
+/// entries here. Pins retain their own history.
 #[derive(Default)]
 struct HotState {
     entries: HashMap<Pubkey, HotEntry>,
@@ -560,6 +564,14 @@ impl OverlayInner {
 }
 
 impl PinnedOverlayReader {
+    /// Count only the resolving frozen delta, never a pinned preimage/fallback.
+    pub(crate) fn record_scratch_hit(&self) {
+        self.inner
+            .read_stats
+            .get_scratch
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Preserve the complete account and its original modification slot. A
     /// saved absence terminates lookup; it never falls through to newer state.
     pub fn get(&self, pubkey: &Pubkey) -> StoreResult<Option<OverlayAccount>> {
@@ -928,9 +940,19 @@ impl OverlayStore {
         Ok(out)
     }
 
+    /// Count only the resolving active scratch entry, including a tombstone.
+    pub(crate) fn record_scratch_hit(&self) {
+        self.inner
+            .read_stats
+            .get_scratch
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Swap the read-path counters to 0 and return the delta since the last
     /// call. Emitted at the feed's log cadence (not per read) so the hot path
-    /// stays an atomic add. See [`ReadStats`].
+    /// stays an atomic add. Cache bytes are loaded, not reset. Zero hot hits in
+    /// a sample does not imply hot lookup is impossible: pins can fall through
+    /// to rooted writes while a flush is pending. See [`ReadStats`].
     pub fn take_read_stats(&self) -> ReadStatsSnapshot {
         let s = &self.inner.read_stats;
         let cache = self
@@ -940,12 +962,14 @@ impl OverlayStore {
             .map(|c| c.take_stats())
             .unwrap_or_default();
         ReadStatsSnapshot {
+            get_scratch: s.get_scratch.swap(0, Ordering::Relaxed),
             get_hot: s.get_hot.swap(0, Ordering::Relaxed),
             get_base: s.get_base.swap(0, Ordering::Relaxed),
             base_cache_hit: cache.hits,
             base_cache_miss: cache.misses,
             base_cache_evicts: cache.evicts,
             base_cache_seed: s.base_cache_seed.swap(0, Ordering::Relaxed),
+            base_cache_bytes: cache.data_size,
         }
     }
 
@@ -1177,11 +1201,13 @@ impl OverlayStore {
 
     /// Queue the one reusable checkpoint after every sealed slot write. FIFO
     /// ordering makes the checkpoint and account image describe the same slot.
+    /// Compatibility canonical authority only; live observer shutdown uses
+    /// `checkpoint_observer` with the writer capability.
     pub fn checkpoint_on_shutdown(&self, slot: Slot, checkpoint: Checkpoint) -> Result<()> {
         let authority = self.inner.authority.lock().unwrap();
         if !matches!(*authority, WriteAuthority::Canonical) {
             return Err(OverlayError::Authority(
-                "checkpoint requires observer-root capability",
+                "canonical checkpoint disabled after observer authority transfer",
             ));
         }
         self.checkpoint_inner(slot, checkpoint)
@@ -1344,7 +1370,7 @@ impl OverlayStore {
         &self.inner.base
     }
 
-    /// Bounded summaries of the hot (unsealed) tier for the fatal-evidence
+    /// Bounded summaries of the hot (not yet flushed) tier for the fatal-evidence
     /// artifact, plus the complete staged-key count.
     pub fn hot_summaries(&self, limit: usize) -> (usize, Vec<(Pubkey, HotTierSummary)>) {
         let hot = self.inner.writes.read().unwrap();
@@ -2706,7 +2732,14 @@ mod tests {
         overlay.stage_commit(5, vec![(pk_a, a)]).unwrap();
         overlay.seal_slot(5).unwrap();
         flush_request(overlay.inner.as_ref(), flush_rx.try_recv().unwrap()).unwrap();
-        assert_eq!(overlay.take_read_stats().base_cache_seed, 1);
+        let seeded = overlay.take_read_stats();
+        assert_eq!(seeded.base_cache_seed, 1);
+        let one_account_bytes = seeded.base_cache_bytes;
+        assert!(one_account_bytes > b"acct-a".len() as u64);
+        assert_eq!(
+            overlay.take_read_stats().base_cache_bytes,
+            one_account_bytes
+        );
         assert!(overlay.is_empty());
 
         // A remains available from the read cache after later writes.
@@ -2728,6 +2761,7 @@ mod tests {
         );
         let stats = overlay.take_read_stats();
         assert_eq!(stats.base_cache_seed, 1, "flushed B seeds the cache");
+        assert_eq!(stats.base_cache_bytes, 2 * one_account_bytes);
 
         // The next read of A is a read-cache HIT (no base miss), byte-identical
         // to the value it was committed with — the churn is gone.
@@ -2743,6 +2777,26 @@ mod tests {
             "served from cache, not a base miss"
         );
         assert_eq!(stats.base_cache_miss, 0);
+        assert_eq!(stats.get_scratch, 0);
+        assert_eq!(stats.base_cache_bytes, 2 * one_account_bytes);
+        let reset = overlay.take_read_stats();
+        assert_eq!(
+            (reset.get_base, reset.base_cache_hit, reset.base_cache_seed),
+            (0, 0, 0)
+        );
+        assert_eq!(reset.base_cache_bytes, stats.base_cache_bytes);
+        // Staging invalidates A; deleting B removes the remaining cache entry.
+        overlay
+            .stage_commit(7, vec![(pk_a, AccountSharedData::default())])
+            .unwrap();
+        assert_eq!(
+            overlay.take_read_stats().base_cache_bytes,
+            one_account_bytes
+        );
+        overlay
+            .stage_commit(7, vec![(pk_b, AccountSharedData::default())])
+            .unwrap();
+        assert_eq!(overlay.take_read_stats().base_cache_bytes, 0);
 
         drop(overlay);
         drop(flush_rx);
@@ -2757,6 +2811,7 @@ mod tests {
         let owner = Pubkey::new_unique();
         let pubkey = Pubkey::new_unique();
         let (overlay, flush_rx) = overlay_without_worker(base.clone());
+        assert_eq!(overlay.take_read_stats().base_cache_bytes, 0);
         overlay
             .stage_commit(5, vec![(pubkey, AccountSharedData::new(10, 0, &owner))])
             .unwrap();
@@ -2767,6 +2822,10 @@ mod tests {
             overlay.get(&pubkey).unwrap().unwrap().account.lamports(),
             10
         );
+        let stats = overlay.take_read_stats();
+        assert_eq!(stats.base_cache_bytes, 0);
+        assert_eq!(stats.get_base, 1);
+        assert_eq!((stats.base_cache_hit, stats.base_cache_miss), (0, 0));
 
         drop(overlay);
         drop(flush_rx);

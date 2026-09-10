@@ -19,19 +19,19 @@ const SWITCH_FORK_THRESHOLD: f64 = 0.38;
 /// agave `replay_stage::DUPLICATE_LIVENESS_THRESHOLD`.
 const DUPLICATE_LIVENESS_THRESHOLD: f64 = 0.1;
 /// agave `replay_stage::DUPLICATE_THRESHOLD` (= 0.52), defined from the two
-/// constants above exactly as agave does (`core/src/replay_stage.rs:115`). A
-/// `const_assert!(DUPLICATE_THRESHOLD > 0.5)` in agave guarantees at most one
-/// version of a slot — and thus one child of a parent — can ever cross it.
+/// constants above exactly as agave does (`core/src/replay_stage.rs`). Agave
+/// asserts this exceeds 0.5; conflicting crossings still require fail-closed
+/// handling when voters attest multiple hashes.
 pub const DUPLICATE_THRESHOLD: f64 = 1.0 - SWITCH_FORK_THRESHOLD - DUPLICATE_LIVENESS_THRESHOLD;
-/// agave `consensus::SUPERMAJORITY_THRESHOLD` (`2f64 / 3f64`), the
-/// optimistic-confirmation denominator (`core/src/cluster_info_vote_listener.rs`).
+/// agave `runtime::commitment::VOTE_THRESHOLD_SIZE` (`2f64 / 3f64`), used by
+/// `core/src/cluster_info_vote_listener.rs::THRESHOLDS_TO_CHECK`.
 pub const SUPERMAJORITY_THRESHOLD: f64 = 2.0 / 3.0;
 /// agave `MAX_VOTE_HASHES_PER_PUBKEY_PER_SLOT`
-/// (`core/src/cluster_info_vote_listener.rs:66`): a voter may attest at most
+/// (`core/src/cluster_info_vote_listener.rs`): a voter may attest at most
 /// this many distinct hashes per slot. Any further hash from that voter is
 /// dropped ENTIRELY before the per-hash tracker is consulted — no tally
 /// insert, no crossing, no latch change, no budget consumption
-/// (`add_optimistic_vote` :105-108).
+/// (`SlotVoteTracker::add_optimistic_vote`).
 pub const MAX_VOTE_HASHES_PER_PUBKEY_PER_SLOT: u8 = 2;
 
 /// `(total_active_stake * DUPLICATE_THRESHOLD) as u64`, the precomputed
@@ -42,7 +42,7 @@ pub fn threshold_stake(total_stake: u64) -> u64 {
 }
 
 /// `(total_active_stake * SUPERMAJORITY_THRESHOLD) as u64` — agave
-/// `threshold_stake(total_stake, SUPERMAJORITY_THRESHOLD)`. The truncated
+/// computes this cutoff inline in `VoteStakeTracker::add_vote_pubkey`. The truncated
 /// crossing test is `old_stake <= floor(total * 2/3) < new_stake`
 /// (`vote_stake_tracker.rs`): a `(slot, hash)` optimistically confirms only
 /// when its tallied stake is strictly greater than this cutoff.

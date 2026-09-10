@@ -21,8 +21,8 @@
 //! plugins. [`SlotPhase::Confirmed`] reports exact-hash >2/3 cluster
 //! confirmation, separately from the selected commitment bank pin.
 //!
-//! Legacy watermarks ([`view`]) and [`AccountReader`] are retained for existing
-//! substrate callers, not unary serving. Actual replay publication must use
+//! Legacy watermarks ([`view`]) remain available; [`AccountReader`] is reserved
+//! legacy API with no production installer in this tree. Replay publication uses
 //! [`Bridge::publish_bank`]; missing banks fail closed. `ADAPTER.md` names the
 //! startup, selection, confirmed/root and strict-capture producer hooks.
 
@@ -52,9 +52,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 ///
 /// One batch carries a whole slot's net account delta (mainnet: thousands of
 /// updates, potentially megabytes), unlike the tiny slot-lifecycle events on
-/// [`Bridge::hub`]. A bounded backlog of 64 batches keeps a slow consumer's
-/// worst-case retained memory in the hundreds of megabytes while still
-/// allowing minutes of catch-up before the loud eviction.
+/// [`Bridge::hub`]. The backlog is bounded to 64 batches, not a byte or time
+/// bound: retained memory depends on batch sizes, and time to eviction depends
+/// on publication and consumer drain rates.
 pub const ACCOUNTS_HUB_CAPACITY: usize = 64;
 
 /// The bridge handle shared with the plugins.

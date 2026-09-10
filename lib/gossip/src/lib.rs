@@ -18,9 +18,8 @@ use solana_signer::Signer;
 /// How often to poll CRDS while waiting for peers.
 const PEER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-// Connects to the gossip network
-// to pull in the `ClusterInfo` table
-// Uses public IP
+/// Connects to gossip to populate `ClusterInfo`. The caller supplies the bind
+/// and advertised address; this type does not discover or guarantee a public IP.
 pub struct GossipTable {
     cluster_info: Arc<ClusterInfo>,
     handle: GossipService,
@@ -138,7 +137,8 @@ impl GossipTable {
         })
     }
 
-    /// Poll CRDS until `PEER_TARGET_COUNT` peers are visible or `PEER_WAIT_TIMEOUT` elapses.
+    /// Poll CRDS until `discovery_target` peers are visible, `discovery_timeout`
+    /// elapses, or shutdown is requested.
     pub fn wait_for_peers(&self, discovery_target: usize, discovery_timeout: Duration) {
         let deadline = Instant::now() + discovery_timeout;
 

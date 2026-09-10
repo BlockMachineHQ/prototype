@@ -22,7 +22,7 @@ use solana_fee_structure::FeeDetails;
 use solana_rent::Rent;
 
 /// `solana_fee_calculator::DEFAULT_BURN_PERCENT`, inlined: agave's
-/// `Bank::burn_percent` (beta.7 through 4.1.1) returns this constant directly
+/// `Bank::burn_percent` at the Cargo pin returns this constant directly
 /// rather than consulting the FeeRateGovernor.
 const DEFAULT_BURN_PERCENT: u64 = 50;
 
@@ -107,7 +107,7 @@ pub fn incinerated() -> AccountSharedData {
     AccountSharedData::default()
 }
 
-/// agave `DepositFeeError` (fee_distribution.rs:22-31) — why a fee deposit was
+/// agave `DepositFeeError` (runtime/src/bank/fee_distribution.rs) — why a fee deposit was
 /// burned instead of credited.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DepositFeeError {
@@ -122,9 +122,9 @@ pub enum DepositFeeError {
 }
 
 /// The SIMD-0232 (`custom_commission_collector`) branch of agave
-/// `Bank::deposit_fees` (fee_distribution.rs:184-199): unconditionally credit,
-/// then validate with `check_collector_account` UNLESS depositing to the
-/// leader's own vote account (`collector_id == leader.vote_address`, :190).
+/// `Bank::deposit_fees` (runtime/src/bank/fee_distribution.rs): credit, then
+/// validate via bm's adapter of `Bank::collector_type_checked` UNLESS depositing
+/// to the leader's own vote account (`collector_id == leader.vote_address`).
 /// Returns the updated collector account, or the burn reason.
 pub fn deposit_to_collector(
     collector_id: &solana_pubkey::Pubkey,
@@ -154,7 +154,10 @@ pub fn deposit_to_collector(
     Ok(updated)
 }
 
-/// Verbatim `Bank::check_collector_account` (fee_distribution.rs:231-257):
+/// Semantic adapter of pinned `Bank::collector_type_checked`
+/// (runtime/src/bank/fee_distribution.rs), not a verbatim port: bm uses a
+/// `HashSet` of reserved keys and returns `()` rather than `ExternalCollectorType`.
+/// The checks require:
 /// system-owned, not reserved, and rent-exempt after the deposit — except the
 /// incinerator (always allowed; it is cleaned right after), and, with
 /// `relax_post_exec_min_balance_check`, any account that was already funded

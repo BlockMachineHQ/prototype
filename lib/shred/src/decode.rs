@@ -80,7 +80,7 @@ pub fn spawn(
     window: ShredWindow,
     exit: Arc<AtomicBool>,
 ) -> ShredDecode {
-    // Unbounded: a `SlotComplete` is 16 bytes and losing one is fatal under fork
+    // Unbounded: a `SlotComplete` is 48 bytes and losing one is fatal under fork
     // choice (the feed would never harvest votes for or select that slot), so the
     // completion stream must never drop. The window itself is disk-capped, so this
     // queue can't grow the on-disk footprint; only tiny tuples buffer here.

@@ -55,7 +55,7 @@ pub struct ManifestSeed {
     /// The gossip vote listener verifies each vote tx was signed by the epoch's
     /// authorized voter before it may weight fork choice — the same check agave's
     /// `ClusterInfoVoteListener::filter_verified_votes` performs
-    /// (`core/src/cluster_info_vote_listener.rs:548-555`).
+    /// (`core/src/cluster_info_vote_listener.rs::ClusterInfoVoteListener::filter_verified_votes`).
     pub epoch_authorized_voters: HashMap<Epoch, HashMap<Pubkey, Pubkey>>,
     /// Mutable live stake cache at the snapshot bank. Unlike frozen
     /// `versioned_epoch_stakes`, this carries every live delegation plus the
@@ -302,10 +302,11 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
 
 /// Agave's snapshot `VoteAccounts` deserializer DROPS entries whose account
 /// fails `VoteAccount::try_from` with a warning instead of erroring
-/// (`deserialize_accounts_hash_map`, vote/src/vote_account.rs:504-549 — a
+/// (`vote/src/vote_account.rs::deserialize_accounts_hash_map` — a
 /// compatibility shim for pre-PR#2659 snapshots that could carry invalid vote
-/// accounts). It covers both the live bank stakes (serde_stakes.rs:189-190)
-/// and every frozen `versioned_epoch_stakes` entry (epoch_stakes.rs:414-415),
+/// accounts). It covers `VoteAccounts` in the live bank stakes
+/// (`runtime/src/stakes/serde_stakes.rs::DeserializableStakes`) and frozen
+/// `VersionedEpochStakes` (`runtime/src/epoch_stakes.rs`),
 /// so bm reproduces the drop at its single manifest-parse boundary and every
 /// downstream `try_from` stays a hard internal invariant.
 ///
@@ -693,7 +694,7 @@ struct SnapshotExtraFields {
     _unused_epoch_accounts_hash: Option<Hash>,
     versioned_epoch_stakes: Vec<(u64, SnapshotVersionedEpochStakes)>,
     accounts_lt_hash: Option<AccountsLtHashSeed>,
-    // Agave 3e516432 runtime/src/serde_snapshot.rs ExtraFields, after lt-hash.
+    // Pinned Agave runtime/src/serde_snapshot.rs::ExtraFields, after lt-hash.
     // Deliberately no default_on_eof: replay cannot invent a legacy identity.
     block_id: Option<Hash>,
 }
@@ -961,7 +962,7 @@ mod tests {
         AccountSharedData::from(account)
     }
 
-    /// Agave `deserialize_accounts_hash_map` parity (vote_account.rs:504-549):
+    /// Agave `vote/src/vote_account.rs::deserialize_accounts_hash_map` parity:
     /// invalid vote accounts drop with a warning instead of refusing the
     /// snapshot — except a frozen-epoch drop that carries stake, which would
     /// silently shift bm's recomputed 52% denominators and must refuse loud.

@@ -18,7 +18,8 @@
 //! [`vendored`] preserves historical consumer paths through runtime reexports.
 //! Only Tower selection retains an adapted local body and origin header.
 //! Current runtime implementations, native core reexports and adapted Tower
-//! projections have distinct provenance checks. Native unit tests stay upstream.
+//! projections have distinct provenance checks. Native dependency unit tests
+//! stay upstream and are not executed by bm's gate.
 //!
 //! ## Differential contract
 //!

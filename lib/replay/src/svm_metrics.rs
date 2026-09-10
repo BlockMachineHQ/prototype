@@ -1,5 +1,7 @@
 //! Returned-call timing aggregation. TLS is private to one scoped handler; no
 //! clock, shared atomic, or registry operation is added to singleton execution.
+//! These are nested elapsed scopes, not additive CPU costs. `account_lookup`
+//! includes callback resolution through scratch, retained parents and writer anchor.
 use std::cell::RefCell;
 
 const STAGES: [&str; 15] = [

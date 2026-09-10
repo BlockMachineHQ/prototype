@@ -67,8 +67,8 @@ pub const WINDOW_RESIDENT_BYTES: &str = "bm_shred_resident_bytes";
 pub const WINDOW_RESIDENT_SLOTS: &str = "bm_shred_zone_h_resident_slots";
 /// Zone C → Zone H promotions (disk→RAM prefetch as the frontier advances).
 pub const WINDOW_PROMOTIONS: &str = "bm_shred_promotions_total";
-/// `take_slot` reads that faulted to disk for a not-yet-promoted Zone-H slot
-/// (a promotion race). Nonzero ⇒ `--shred-ram-slots` too small for the lag.
+/// Primary takes served from spilled storage, including slots outside Zone H.
+/// This counts disk fallback, not exclusively missed Zone-H promotions.
 pub const WINDOW_PREFETCH_FAULTS: &str = "bm_shred_prefetch_faults_total";
 // ---- sibling-version retention (Phase 1 / P0-10) ----
 /// Slots that ever retained a conflicting block version.
@@ -157,7 +157,7 @@ pub fn describe() {
     );
     describe_counter!(
         PREFILTER_SLOT_ABOVE_WINDOW,
-        "Shreds discarded for being above the prefilter window (wasted live-tip ingest during catch-up)"
+        "Shreds above the prefilter forward window (far-future spam or forward-window tracking lag)"
     );
 
     describe_counter!(SIGVERIFY_PACKETS, "Packets sigverify inspected");
@@ -236,11 +236,33 @@ pub fn describe() {
     );
     describe_counter!(
         WINDOW_PREFETCH_FAULTS,
-        "take_slot disk faults for a not-yet-promoted Zone-H slot (should stay ~0)"
+        "Primary takes served from spilled storage, including slots outside Zone H"
     );
     describe_gauge!(
         WINDOW_PENDING_PROMOTIONS,
         "Zone-H crossings queued for the decode thread's disk->RAM promotion (spill-regime backlog)"
+    );
+
+    describe_counter!(
+        WINDOW_SIBLING_SLOTS,
+        "Slots that retained a conflicting block version"
+    );
+    describe_counter!(WINDOW_SIBLING_SHREDS, "Conflicting-version shreds retained");
+    describe_counter!(
+        WINDOW_SIBLING_DROPS,
+        "Conflicting-version shreds dropped at retention caps"
+    );
+    describe_counter!(
+        WINDOW_SIBLING_COMPLETIONS,
+        "Sibling versions that assembled completely"
+    );
+    describe_counter!(
+        WINDOW_SIBLING_PROMOTIONS,
+        "Siblings promoted into primary accumulation"
+    );
+    describe_gauge!(
+        WINDOW_SIBLING_BYTES,
+        "Bytes currently held for retained siblings"
     );
 
     describe_counter!(REPAIR_REQUESTS, "Repair requests sent");
@@ -321,11 +343,11 @@ pub fn describe() {
     );
     describe_gauge!(
         REPAIR_LAST_TARGET_FIRST_SLOT,
-        "Lowest repair target slot on the latest repair tick"
+        "First repair target slot in dispatch order on the latest tick (0 if empty)"
     );
     describe_gauge!(
         REPAIR_LAST_TARGET_LAST_SLOT,
-        "Highest repair target slot on the latest repair tick"
+        "Last repair target slot in dispatch order on the latest tick (0 if empty)"
     );
     describe_counter!(
         REPAIR_REQUESTS_EXPIRED,

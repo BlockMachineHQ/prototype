@@ -1,6 +1,8 @@
 //! Snapshot status-cache wire leaf, adapted from Agave (Apache-2.0)
-//! 3e516432e5d4029c16ee88c59a9bda02e997cb5a:
-//! runtime/src/serde_snapshot/status_cache.rs and snapshot_bank_utils.rs:522-639.
+//! originally at 3e516432e5d4029c16ee88c59a9bda02e997cb5a, checked against the
+//! current Cargo pin: `runtime/src/serde_snapshot/status_cache.rs` and
+//! `runtime/src/snapshot_bank_utils.rs::{verify_slot_deltas_structural,
+//! verify_slot_deltas_with_history}`.
 //! The private error mirrors are essential: BorshIoError carries a legacy String
 //! on snapshot wire, unlike the current SDK error. Maps are decoded as entry
 //! vectors (identical wincode layout), preserving order and detecting duplicate
@@ -18,7 +20,8 @@ use wincode::{SchemaRead, SchemaWrite};
 
 pub const CACHED_KEY_SIZE: usize = 20;
 pub const MAX_ROOT_ENTRIES: usize = MAX_RECENT_BLOCKHASHES;
-// runtime/src/serde_snapshot.rs:80-81, not wincode's default 4-MiB limit.
+// runtime/src/serde_snapshot.rs::{MAX_STREAM_SIZE, MaxStreamSizeConfig},
+// not wincode's default 4-MiB limit.
 pub type SnapshotConfig = wincode::config::Configuration<true, { 32 * 1024 * 1024 * 1024 }>;
 pub type KeySlice = [u8; CACHED_KEY_SIZE];
 pub type StatusResult = Result<(), SnapshotTransactionError>;

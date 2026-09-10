@@ -39,14 +39,21 @@ pub const OBSERVER_MAX_BRANCH_DEPTH: &str = "bm_replay_observer_max_branch_depth
 pub const OBSERVER_LIVE_VIEWS: &str = "bm_replay_observer_live_views";
 /// Live SpeculativeScratch instances (constructed minus dropped).
 pub const OBSERVER_LIVE_SCRATCHES: &str = "bm_replay_observer_live_scratches";
-/// Banks held by the ObserverForks registry (canonical + pending + dead-ledger).
+/// Banks held by ObserverForks (canonical + pending/frozen versions; excludes
+/// the separate dead-candidate ledger).
 pub const OBSERVER_BANK_COUNT: &str = "bm_replay_observer_bank_count";
 // Retained primary/sibling execution.
 pub const SPECULATIVE_EXECUTED: &str = "bm_replay_speculative_executed_total";
 pub const SPECULATIVE_FAILED: &str = "bm_replay_speculative_failed_total";
 pub const SPECULATIVE_SKIPPED: &str = "bm_replay_speculative_skipped_total";
-pub const SPECULATIVE_HASH_AGREE: &str = "bm_replay_speculative_hash_agree_total";
-pub const SPECULATIVE_HASH_DISAGREE: &str = "bm_replay_speculative_hash_disagree_total";
+// Exact (slot, bank hash, protocol block ID) evidence accounting.
+pub const IDENTITY_COMPUTED: &str = "bm_replay_identity_computed_total";
+pub const IDENTITY_CANONICAL: &str = "bm_replay_identity_canonical_total";
+pub const IDENTITY_ROOTED: &str = "bm_replay_identity_rooted_total";
+pub const IDENTITY_DUPLICATE_DUMPED: &str = "bm_replay_identity_duplicate_dumped_total";
+pub const IDENTITY_ORPHANED: &str = "bm_replay_identity_orphaned_total";
+pub const IDENTITY_OVERCOST: &str = "bm_replay_identity_overcost_total";
+pub const IDENTITY_RETAINED: &str = "bm_replay_identity_retained";
 // Observer HSF/Tower selection (existing shadow-prefixed series names).
 pub const SHADOW_HSF_BEST_SLOT: &str = "bm_replay_shadow_hsf_best_slot";
 pub const SHADOW_HSF_TRANSITIONS: &str = "bm_replay_shadow_hsf_transitions_total";
@@ -82,9 +89,8 @@ pub const REPLAY_STAGED_WRITES: &str = "bm_replay_staged_writes_total";
 // execute floor the dataflow scheduler approaches. True-DAG ceiling =
 // rate(execute_svm_ns)/rate(critical_path_dag_ns).
 pub const REPLAY_CRITICAL_PATH_DAG_NS: &str = "bm_replay_transaction_critical_path_dag_ns_total";
-// Phase 0: load fraction of SVM execution. rate(svm_load_ns)/rate(execute_svm_ns)
-// is the share of execute time spent in the store load path — the hinge for
-// whether the W2 read cache is a major lever or a rounding error.
+// Account callback load fraction of SVM execution, including scratch/retained
+// parent reads; not a base-store or read-cache-only measurement.
 pub const REPLAY_SVM_LOAD_NS: &str = "bm_replay_svm_load_ns_total";
 pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
 /// Returned SVM calls, including subsequently rejected/unretained banks. Stages
@@ -98,14 +104,10 @@ pub const PROGRAM_CACHE_DISCOVERY: &str = "bm_replay_program_cache_discovery_tot
 pub const PROGRAM_CACHE_ADMISSION: &str = "bm_replay_program_cache_admission_total";
 pub const PROGRAM_CACHE_ADMISSION_BYTES: &str = "bm_replay_program_cache_admission_bytes_total";
 pub const PROGRAM_CACHE_REFUSED: &str = "bm_replay_program_cache_reservation_refused_total";
-// T0: previously-untimed feed-thread-serial residue, itemized. Together with
-// the existing take/prepare/sanitize/execute/finalize counters these should
-// account for ~the whole per-slot wall; what remains is idle/input wait.
+// Selected operation timings, not an exhaustive or additive wall partition.
+// Lifecycle wall metrics account separately for failed/deferred work.
 pub const REPLAY_TRANSACTION_LOCKS_NS: &str = "bm_replay_transaction_locks_ns_total";
 pub const REPLAY_DAG_CALC_NS: &str = "bm_replay_transaction_dag_calc_ns_total";
-pub const REPLAY_ORACLE_RECONCILE_NS: &str = "bm_replay_oracle_reconcile_ns_total";
-pub const REPLAY_PROMOTE_SCRATCH_NS: &str = "bm_replay_promote_scratch_ns_total";
-pub const REPLAY_HOUSEKEEPING_NS: &str = "bm_replay_housekeeping_ns_total";
 pub const REPLAY_EXEC_POOL_THREADS: &str = "bm_replay_exec_pool_threads";
 // Fatal-halt flag, labeled by cause (`bm_fatal{reason=...}`). Set to 1 the
 // moment the feed declares a fatal divergence — BEFORE process exit — so the
@@ -122,7 +124,7 @@ pub const REPLAY_FRONTIER_STALL_SECONDS: &str = "bm_replay_frontier_stall_second
 pub const CLUSTER_CONFIRMED_TOTAL: &str = "bm_replay_cluster_confirmed_total";
 pub const CLUSTER_CONFIRMED_TIP: &str = "bm_replay_cluster_confirmed_tip";
 pub const CLUSTER_CONFIRMED_PENDING: &str = "bm_replay_cluster_confirmed_pending";
-/// Retained frozen execution frontier minus cluster-confirmed tip.
+/// Served processed pin minus cluster-confirmed tip, saturating at zero.
 pub const CLUSTER_CONFIRMED_LAG_SLOTS: &str = "bm_replay_cluster_confirmed_lag_slots";
 pub const CLUSTER_FINALIZED_TIP: &str = "bm_replay_cluster_finalized_tip";
 pub const CLUSTER_FINALIZED_LAG_SLOTS: &str = "bm_replay_cluster_finalized_lag_slots";
@@ -202,12 +204,14 @@ pub const OVERLAY_DELTA_REUSED_ALLOCATIONS: &str = "bm_overlay_delta_reused_allo
 pub const OVERLAY_FLUSH_COMMIT_NS: &str = "bm_overlay_flush_commit_ns_total";
 pub const STORE_DISK_AVAILABLE_BYTES: &str = "bm_store_disk_available_bytes";
 pub const REPLAY_VOTE_TIMESTAMP_NS: &str = "bm_replay_vote_timestamp_ns_total";
-// ---- overlay read path (Phase 0 hot-vs-base split + W2 read-cache effect) ----
-// get_hot: served from the current slot's hot write buffer. get_base: fell
-// through to the base store. base_cache_hit/miss: of the base reads, how many
-// the W2 read cache served (hit) vs went to the mmap base + parse (miss).
+// ---- overlay read path ----
+// get_scratch: reads served by speculative scratch/retained-parent writes. get_hot:
+// rooted unflushed writes. get_base: durable base fallback (snapshot + delta),
+// split by read-cache hit/miss. These are path counts, not transaction counts.
+pub const OVERLAY_GET_SCRATCH: &str = "bm_overlay_get_scratch_total";
 pub const OVERLAY_GET_HOT: &str = "bm_overlay_get_hot_total";
 pub const OVERLAY_GET_BASE: &str = "bm_overlay_get_base_total";
+pub const OVERLAY_BASE_CACHE_BYTES: &str = "bm_overlay_base_cache_bytes";
 pub const OVERLAY_BASE_CACHE_HIT: &str = "bm_overlay_base_cache_hit_total";
 pub const OVERLAY_BASE_CACHE_MISS: &str = "bm_overlay_base_cache_miss_total";
 pub const OVERLAY_BASE_CACHE_EVICTS: &str = "bm_overlay_base_cache_evicts_total";
@@ -298,7 +302,19 @@ pub fn describe() {
     );
     describe_gauge!(
         OBSERVER_MAX_BRANCH_DEPTH,
-        "Longest executable retained account-parent chain; maximum depth 512 is enforced before execution"
+        "Longest executable retained account-parent chain; the configured BM_MAX_BRANCH_DEPTH limit is enforced before execution (default and minimum 512)"
+    );
+    describe_gauge!(
+        OBSERVER_LIVE_VIEWS,
+        "Live FrozenAccountView instances (constructed minus dropped), including views retained outside the bank registry"
+    );
+    describe_gauge!(
+        OBSERVER_LIVE_SCRATCHES,
+        "Live SpeculativeScratch instances (constructed minus dropped)"
+    );
+    describe_gauge!(
+        OBSERVER_BANK_COUNT,
+        "Bank records held by ObserverForks: canonical plus pending/frozen versions; excludes the separate dead-candidate ledger"
     );
     describe_counter!(
         SPECULATIVE_EXECUTED,
@@ -313,12 +329,32 @@ pub fn describe() {
         "Speculative attempts deferred by eligibility or retention capacity, without declaring a dead bank"
     );
     describe_counter!(
-        SPECULATIVE_HASH_AGREE,
-        "Frozen speculative hashes equal to the canonical computed hash at the same slot"
+        IDENTITY_COMPUTED,
+        "Computed exact bank identities recorded in retained evidence, including the trusted seed and identities later rejected or retired"
     );
     describe_counter!(
-        SPECULATIVE_HASH_DISAGREE,
-        "Frozen speculative hashes differing from the canonical computed hash at the same slot (expected for genuine duplicate versions)"
+        IDENTITY_CANONICAL,
+        "Exact bank identities marked canonical in retained evidence, including the trusted seed"
+    );
+    describe_counter!(
+        IDENTITY_ROOTED,
+        "Exact bank identities marked rooted in retained evidence, including the trusted seed"
+    );
+    describe_counter!(
+        IDENTITY_DUPLICATE_DUMPED,
+        "Exact bank identities marked duplicate-dumped in retained evidence"
+    );
+    describe_counter!(
+        IDENTITY_ORPHANED,
+        "Exact bank identities marked orphaned in retained evidence"
+    );
+    describe_counter!(
+        IDENTITY_OVERCOST,
+        "Exact bank identities marked overcost in retained evidence"
+    );
+    describe_gauge!(
+        IDENTITY_RETAINED,
+        "Exact bank identity records currently held by retained evidence; not the frozen-bank registry count"
     );
     describe_gauge!(
         SHADOW_HSF_BEST_SLOT,
@@ -326,7 +362,7 @@ pub fn describe() {
     );
     describe_counter!(
         SHADOW_HSF_TRANSITIONS,
-        "Observed HSF best-overall identity transitions (seed-root-relative; not a reference differential)"
+        "HSF best-overall identity changes sampled at each live Tower selection attempt, including vetoes (seed-root-relative; not every intermediate HSF mutation or a reference differential)"
     );
     describe_gauge!(
         SHADOW_PROCESSED_SLOT,
@@ -346,15 +382,15 @@ pub fn describe() {
     );
     describe_counter!(
         SHADOW_VETO_LOCKOUT,
-        "Shadow Tower lockout vetoes (an ancestor is in the tower's lockout window)"
+        "Shadow Tower lockout vetoes, including candidates outside the Tower root ancestry"
     );
     describe_counter!(
         SHADOW_VETO_THRESHOLD,
-        "Shadow Tower vote-threshold vetoes (depth-8 FailedThreshold decisions; the shallow 4/5-depth experiment checks are log-only upstream)"
+        "Shadow Tower vetoes for depth >= 8 FailedThreshold decisions or missing, uncomputed or zero-stake bank statistics; shallow depth-4/5 checks do not veto"
     );
     describe_counter!(
         SHADOW_SWITCH_REFUSED,
-        "Shadow Tower diverging switches the assembled switch proof could not justify (FailedSwitchThreshold / duplicate rollback)"
+        "Shadow Tower diverging switches refused: missing/zero epoch stake, unresolved duplicate progress, hash-exact divergence with slot-keyed SameFork, or failed switch predicate including duplicate rollback"
     );
     describe_counter!(
         SHADOW_SWITCH_PROOFS,
@@ -408,6 +444,10 @@ pub fn describe() {
         "Optional cache lifetime subquota by owner: compiled payload 7/64, metadata 1/64 of the unchanged global retained limit; usage is in retained_bytes_owner"
     );
     describe_counter!(
+        PROGRAM_CACHE_DISCOVERY,
+        "Optional retained compiled-payload discovery events by result (hit, miss, on_load, refused); refused can overlap miss or on_load; not native private-cache misses, JIT compilations or transaction counts"
+    );
+    describe_counter!(
         PROGRAM_CACHE_ADMISSION,
         "Freeze retention candidates (unique pubkeys with loaded versions), first exclusion or final admission outcome; missing_receipt overlaps retained outcomes; bank-boundary counts, not loads or transactions"
     );
@@ -421,7 +461,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_SVM_TIMING_NS,
-        "Returned SVM batch handler nanoseconds by fixed stage and mode; includes rejected/retried work, excludes panics; execute includes program_cache, filtering and execution; program_cache includes loading/compilation/locks/cooperative waits; load measures transaction-account loading and account_lookup overlaps multiple stages; not additive CPU/slot wall or a pure wait measurement; upstream microseconds scaled to nanoseconds"
+        "Returned SVM batch handler nanoseconds by fixed stage and mode; includes rejected/retried work, excludes panics; execute includes program_cache, filtering and execution; program_cache includes loading/compilation/locks/cooperative waits; load measures transaction-account loading and account_lookup overlaps multiple stages; not additive CPU/slot wall or pure wait; 13 pinned upstream microsecond stages scaled to ns, plus call and account_lookup measured natively in ns"
     );
     describe_counter!(
         REPLAY_SVM_TIMING_BATCHES,
@@ -429,7 +469,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_TAKE_SLOT_NS,
-        "Nanoseconds spent taking and decoding completed slots from the shred window"
+        "Nanoseconds in the payload peek supplying entries to retained replay (retrieval, validation and deserialization); propagated once in retained successful slot profiles; excludes discovery/discarded peeks, selection/admission, failed/rejected/unretained attempts and later window removal; overlaps candidate selection wall, precedes slot wall"
     );
     describe_counter!(
         REPLAY_PREPARE_SLOT_NS,
@@ -500,7 +540,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_SVM_LOAD_NS,
-        "Nanoseconds within execute_svm_ns spent in the store load path (SVM callback OverlayStore::get). Load fraction = rate(svm_load_ns)/rate(execute_svm_ns) sizes the W2 read cache"
+        "Nanoseconds inside the SVM account callback, including active scratch/retained-parent and overlay/base reads; overlaps execute_svm_ns and is not base-cache-eligible time alone"
     );
     describe_counter!(
         REPLAY_SVM_LOAD_COUNT,
@@ -513,18 +553,6 @@ pub fn describe() {
     describe_counter!(
         REPLAY_DAG_CALC_NS,
         "Nanoseconds computing the transaction-lock SVM-weighted DAG after execute; bmReplayStats worker time with inline fallback on spawn failure, queue saturation, or disconnect"
-    );
-    describe_counter!(
-        REPLAY_ORACLE_RECONCILE_NS,
-        "Nanoseconds reconciling rooted selected-lineage bank hashes against the exact-hash 52% cluster oracle"
-    );
-    describe_counter!(
-        REPLAY_PROMOTE_SCRATCH_NS,
-        "Nanoseconds promoting rooted selected-lineage retained deltas into the overlay pending buffer"
-    );
-    describe_counter!(
-        REPLAY_HOUSEKEEPING_NS,
-        "Nanoseconds of replay/root housekeeping (flush-error checks, applied-root publication and retention pruning)"
     );
     describe_gauge!(
         REPLAY_EXEC_POOL_THREADS,
@@ -545,7 +573,7 @@ pub fn describe() {
     );
     describe_gauge!(
         CLUSTER_CONFIRMED_LAG_SLOTS,
-        "Retained frozen execution frontier minus cluster-confirmed tip"
+        "Served processed pin minus cluster-confirmed tip, saturating at zero; falls back to the bridge root slot when no processed pin exists"
     );
     describe_gauge!(
         CLUSTER_FINALIZED_TIP,
@@ -553,7 +581,7 @@ pub fn describe() {
     );
     describe_gauge!(
         CLUSTER_FINALIZED_LAG_SLOTS,
-        "Retained frozen execution frontier minus cluster-finalized evidence tip"
+        "Live selected-root publication: Tower processed slot minus the published finalized slot, saturating at zero; legacy direct publication uses the bridge root slot instead"
     );
     describe_counter!(
         ROOT_APPLIED_SUPERMAJORITY_TOTAL,
@@ -589,7 +617,7 @@ pub fn describe() {
     );
     describe_gauge!(
         RETAINED_BYTES_OWNER,
-        "Retained-byte reservations by diagnostic owner (anchor_meta, anchor_preimage, pending_write, scratch_write, frozen_view, bank_state, selection, status_bank, registry, commitment, evidence, gossip, other); sums approximately to bm_replay_retained_bytes"
+        "Retained-byte reservations by diagnostic owner (anchor_meta, anchor_preimage, pending_write, scratch_write, frozen_view, bank_state, program_cache, program_cache_metadata, selection, status_bank, registry, commitment, evidence, gossip, other); sums approximately to bm_replay_retained_bytes"
     );
     describe_gauge!(
         UNROOTED_SPAN_SLOTS,
@@ -633,7 +661,7 @@ pub fn describe() {
     );
     describe_counter!(
         CONFIRMED_VIOLATION,
-        "Confirmed-chain lineage breaks (fatal, extraction poisoned): a confirmed bank outside the chain's exact lineage"
+        "Confirmed-chain syncs recording new ambiguous lineage evidence (one per sync, not per entry); nonfatal at sync, root application adjudicates"
     );
     describe_gauge!(
         OVERLAY_UNSEALED_SLOTS,
@@ -646,7 +674,7 @@ pub fn describe() {
 
     describe_gauge!(
         BM_FATAL,
-        "1 when the replay feed declared a fatal halt, labeled by reason (bank_hash_mismatch, svm_panic, ambiguous_parent, ...); absent otherwise"
+        "1 when the replay feed declared a fatal halt, labeled by stable reason; live root-writer bank-hash mismatches route through observer_root_write, while bank_hash_mismatch labels the legacy direct reconciliation error; absent otherwise"
     );
     describe_counter!(
         REPLAY_VOTE_CANDIDATES,
@@ -668,7 +696,7 @@ pub fn describe() {
     );
     describe_counter!(
         BANKHASH_MISMATCHED,
-        "Rooted selected-lineage bank-hash mismatches against exact-hash >52% attestation (must stay 0; fatal). Emitted at reconciliation time, not only at periodic cadence"
+        "Rooted selected-lineage bank-hash mismatches against exact-hash >52% attestation (must stay 0; fatal). Live root-writer failures use bm_fatal reason observer_root_write; emitted at comparison time"
     );
     describe_counter!(
         BANKHASH_CLUSTER_ONLY,
@@ -680,7 +708,7 @@ pub fn describe() {
     );
     describe_gauge!(
         BANKHASH_PENDING,
-        "Oracle slots awaiting a rooted selected-lineage computed hash or exact-hash >52% attestation, including partial tallies; retention-bounded, not a health or coverage guarantee"
+        "Computed hashes awaiting exact-hash >52% attestation plus confirmed cluster hashes awaiting a computed counterpart; excludes partial-only tallies; retention-bounded, not a health or coverage guarantee"
     );
     describe_gauge!(
         BANKHASH_COMPUTED_PENDING,
@@ -700,7 +728,7 @@ pub fn describe() {
     );
     describe_counter!(
         BANKHASH_RECONCILED,
-        "Rooted selected-lineage computed hashes exactly reconciled against >52% epoch-stake hash attestation"
+        "Rooted selected-lineage bank-hash comparison outcomes against >52% epoch-stake attestation: matched plus mismatched, not successful matches alone"
     );
     describe_counter!(
         BANKHASH_COMPUTED_UNRECONCILED,
@@ -713,7 +741,7 @@ pub fn describe() {
 
     describe_gauge!(
         OVERLAY_HOT_ACCOUNTS,
-        "Accounts in the overlay hot write buffer"
+        "Accounts in the rooted unflushed overlay write buffer; active scratch and retained frozen branches are separate"
     );
     describe_gauge!(
         OVERLAY_FLUSH_BACKLOG,
@@ -768,12 +796,20 @@ pub fn describe() {
         "Nanoseconds in the WS1 in-RAM vote-timestamp path; confirms the old serial vote-account store scan is gone"
     );
     describe_counter!(
+        OVERLAY_GET_SCRATCH,
+        "Reads served by speculative scratch or retained-parent writes, including tombstones; excludes reads falling through to rooted hot writes or the durable base"
+    );
+    describe_gauge!(
+        OVERLAY_BASE_CACHE_BYTES,
+        "Current accounted bytes in the durable-base read cache; occupancy gauge, not a cumulative allocation counter or RSS"
+    );
+    describe_counter!(
         OVERLAY_GET_HOT,
-        "Overlay reads served from the current slot's hot write buffer"
+        "Overlay reads served from rooted unflushed writes; excludes active speculative scratch"
     );
     describe_counter!(
         OVERLAY_GET_BASE,
-        "Overlay reads that fell through to the base store (read-cache candidates)"
+        "Overlay reads reaching durable-base fallback (snapshot plus delta), including base read-cache hits and misses"
     );
     describe_counter!(
         OVERLAY_BASE_CACHE_HIT,

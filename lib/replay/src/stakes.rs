@@ -289,7 +289,8 @@ impl ReplayStakesCache {
             })
             .collect::<Result<_, _>>()?;
 
-        // runtime/src/stakes.rs:261-296 uses Rayon fold/reduce while loading
+        // Pinned Stakes::load_from_deserialized_delegations (runtime/src/stakes.rs)
+        // uses Rayon fold/reduce while loading
         // every full stake account and checking the serialized delegation.
         let loaded_stake_accounts = stake_delegations
             .into_par_iter()
@@ -316,7 +317,7 @@ impl ReplayStakesCache {
         let stake_accounts = loaded_stake_accounts.into_iter().collect::<HashMap<_, _>>();
 
         // The raw account, not merely its parsed vote state, must match the
-        // manifest cache exactly (runtime/src/stakes.rs:298-311).
+        // manifest cache exactly (Stakes::load_from_deserialized_delegations).
         for (&pubkey, (_, vote_account)) in &vote_accounts {
             let account =
                 load_account(&pubkey).ok_or(ReplayStakesError::VoteAccountNotFound(pubkey))?;
@@ -787,7 +788,7 @@ impl ReplayStakesCache {
         }
     }
 
-    /// Applies one replayed account write using Agave 4.1.1's owner-directed
+    /// Applies one replayed account write using pinned Agave's owner-directed
     /// cache update behavior.
     pub fn check_and_store(
         &self,
@@ -2683,7 +2684,7 @@ mod tests {
             false,
         );
 
-        // Agave 4.1.1 dispatches only on the replacement's owner and therefore
+        // Pinned Agave dispatches only on the replacement's owner and therefore
         // does not evict either old cache entry when the owner changes.
         assert_eq!(cache.vote_accounts(), before_votes);
         assert_eq!(cache.stake_accounts(), before_stakes);

@@ -9,7 +9,8 @@
 use ::metrics::{describe_counter, describe_gauge};
 
 /// Per-archive download progress percent (0..100), labeled by `kind`
-/// (`"full"` / `"incremental"`).
+/// (`"full"` / `"incremental"`). Local archives and clean store reuse publish
+/// synthetic 100% completion; this does not prove a network transfer occurred.
 pub const DOWNLOAD_PCT: &str = "bm_download_pct";
 
 /// Decompressed bytes extracted from the snapshot tar stream (cumulative).
@@ -34,7 +35,7 @@ pub const BASE_MMAP_MS: &str = "bm_base_mmap_ms";
 pub fn describe() {
     describe_gauge!(
         DOWNLOAD_PCT,
-        "Snapshot archive download progress percent (0-100), by kind"
+        "Snapshot archive download progress percent (0-100), by kind; synthetic 100 for local archives and clean store reuse"
     );
     describe_counter!(
         EXTRACT_BYTES,

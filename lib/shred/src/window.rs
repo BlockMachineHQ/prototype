@@ -32,10 +32,9 @@ const RECORD_HEADER_LEN: u64 = 8 + 4 + 1 + 4;
 const DATA_SHRED_PARENT_OFFSET_START: usize = 83;
 const DATA_SHRED_PARENT_OFFSET_END: usize = 85;
 /// `CodingShredHeader.num_data_shreds` (u16, LE) — sits right after the 83-byte
-/// common header. Reading the batch's data count from a coding shred is how a
-/// FEC set learns how many data shreds it needs even when the `data_complete`
-/// data shred (which carries the same fact for received-only completion) was the
-/// one lost in transit.
+/// common header. The coding paths retain a fallback read for an unknown batch
+/// count, but `FecBatch::default` seeds the fixed 32-data-shred count. Normal
+/// batches do not learn their size from coding headers or DATA_COMPLETE flags.
 const CODING_NUM_DATA_OFFSET_START: usize = 83;
 const CODING_NUM_DATA_OFFSET_END: usize = 85;
 
@@ -93,6 +92,8 @@ pub struct SlotComplete {
 
 /// Identity of the exact payload returned by [`ShredWindow::peek_slot_version`].
 /// Block IDs follow pinned Agave's TowerBFT last-shred chaining, not bank hashes.
+/// See `ledger/src/blockstore.rs::Blockstore::get_block_id`: the double-Merkle
+/// branch is selected by Alpenglow migration status, which bm does not support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompletedSlotVersion {
     pub slot: Slot,
@@ -287,9 +288,9 @@ struct WindowInner {
     recovered_shreds: u64,
     /// Cumulative Zone C → Zone H promotions (disk→RAM prefetch as root advances).
     promotions: u64,
-    /// Cumulative `take_slot` reads that hit a still-spilled Zone-H slot (a
-    /// promotion race). A nonzero rate means `ram_slots` is too small for the
-    /// current lag/throughput — the K-ahead prefetch is not landing before replay.
+    /// Cumulative primary takes whose storage is still spilled. This includes
+    /// slots outside Zone H and does not by itself diagnose a promotion race
+    /// or insufficient `ram_slots`.
     prefetch_faults: u64,
     /// Slots that crossed into Zone H (root advanced) but are still spilled —
     /// queued by `prune_below` (feed thread, index-only) and drained by
@@ -658,8 +659,9 @@ const MAX_SIBLING_BYTES_PER_SLOT: u64 = 8 * 1024 * 1024;
 #[derive(Debug)]
 struct FecBatch {
     generation: u64,
-    /// Number of data shreds in the set — learned from a coding shred's header
-    /// or from the `data_complete` data shred, whichever arrives first.
+    /// Number of data shreds in the set, initialized to the fixed
+    /// `DATA_SHREDS_PER_FEC_BLOCK` (32). Coding-header fallback only applies to
+    /// `None`; DATA_COMPLETE does not update this field.
     num_data: Option<u32>,
     /// Count of distinct data shreds buffered for this set (received indexes are
     /// deduped by `SlotMeta::received` before they reach here, so a plain counter
@@ -910,8 +912,8 @@ impl ShredWindow {
         self.inner.lock().unwrap().promotions
     }
 
-    /// Cumulative `take_slot` reads that faulted to disk for a not-yet-promoted
-    /// Zone-H slot (a promotion race). Should stay ~0; nonzero ⇒ `ram_slots` too small.
+    /// Cumulative primary takes served from spilled storage, inside or outside
+    /// Zone H. A nonzero value alone does not establish a missed promotion.
     pub fn prefetch_faults_total(&self) -> u64 {
         self.inner.lock().unwrap().prefetch_faults
     }
@@ -2649,8 +2651,8 @@ impl WindowInner {
                 }
                 sibling.note_tail_index(index);
                 // Feed the sibling's own per-set recovery batch (same
-                // discipline as the primary: buffer while unresolved, learn
-                // the set's data count from the DATA_COMPLETE shred).
+                // discipline as the primary: buffer while unresolved with the
+                // fixed data count initialized by FecBatch::default).
                 let batch = sibling.batches.entry(fec_set_index).or_default();
                 if !batch.resolved {
                     batch.data_count = batch.data_count.saturating_add(1);

@@ -45,7 +45,7 @@ use solana_pubkey::Pubkey;
 
 /// Canonical merkle shred payload sizes from the pinned Agave wire layout
 /// (`ledger/src/shred/wire.rs::get_shred_size`, const-asserted 1203/1228 at
-/// `3e51643`). Runtime intake (`layout::get_shred` /
+/// the Cargo pin). Runtime intake (`layout::get_shred` /
 /// `get_shred_and_repair_nonce` in bm's decode/repair) slices each datagram
 /// to its canonical shred before parsing: trailing bytes — the repair
 /// nonce, forwarder padding — are not part of the shred and must not reach
@@ -492,8 +492,7 @@ pub fn decode_capture_opts(
                         // one; mine it and count it as what it is.
                         if let Some(shred) = parse_wire_shred(&p.payload) {
                             c.misdirected_shreds += 1;
-                            if let Some(event) =
-                                classifier.on_shred(&shred, p.stream, p.src, p.ts_us)
+                            if let Some(event) = classifier.on_shred(&shred, stream, p.src, p.ts_us)
                             {
                                 let line = serde_json::to_value(&event).expect("event serializes");
                                 writeln!(conflicts_f, "{line}").ok();
@@ -507,19 +506,19 @@ pub fn decode_capture_opts(
             Stream::Shred | Stream::Repair => {
                 c.shred_packets += 1;
                 let Some(shred) = parse_wire_shred(&p.payload) else {
-                    if p.stream == Stream::Shred {
+                    if stream == Stream::Shred {
                         c.shred_parse_failed += 1;
                     } else {
                         c.repair_non_shred += 1;
                     }
                     return;
                 };
-                match p.stream {
+                match stream {
                     Stream::Shred => c.turbine_shreds += 1,
                     Stream::Repair => c.repair_shreds += 1,
                     _ => unreachable!(),
                 }
-                if let Some(event) = classifier.on_shred(&shred, p.stream, p.src, p.ts_us) {
+                if let Some(event) = classifier.on_shred(&shred, stream, p.src, p.ts_us) {
                     let line = serde_json::to_value(&event).expect("event serializes");
                     writeln!(conflicts_f, "{line}").ok();
                 }

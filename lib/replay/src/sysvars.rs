@@ -71,7 +71,7 @@ pub struct SlotSysvars {
     epoch_schedule: EpochSchedule,
     /// Historical slot-parameter archive: the timestamp estimate's PoH offset
     /// is integrated piecewise across slot-time regimes (agave
-    /// `Bank::get_timestamp_estimate`, bank.rs:2981-2989). Rebuilt at each
+    /// `Bank::get_timestamp_estimate`, runtime/src/bank.rs at f03c7c3). Rebuilt at each
     /// epoch-boundary swap.
     slot_params: Arc<SlotParamsArchive>,
     clock: Clock,
@@ -236,7 +236,7 @@ impl SlotSysvars {
             fast: MAX_ALLOWABLE_DRIFT_PERCENTAGE_FAST,
             slow: MAX_ALLOWABLE_DRIFT_PERCENTAGE_SLOW_V2,
         };
-        // agave `get_timestamp_estimate` (bank.rs:2981-2989): the elapsed
+        // Pinned `Bank::get_timestamp_estimate` (runtime/src/bank.rs): the elapsed
         // PoH duration covers slots `(from_slot, to_slot]`, integrated
         // piecewise across historical slot-time regimes.
         let slot_params = self.slot_params.clone();
@@ -286,7 +286,8 @@ impl SlotSysvars {
 /// the account is owned by the sysvar program, non-executable, its data is the
 /// bincode serialization front-loaded into a zero-filled buffer of the golden
 /// `size_of` length, and its lamports are `max(rent_min(data_len),
-/// inherited_lamports)`. `rent_epoch` is inherited but is irrelevant — the
+/// inherited_lamports, 1)` via pinned `sysvar_updates::adjust_sysvar_balance_for_rent`.
+/// `rent_epoch` is inherited but is irrelevant — the
 /// lattice does not hash it.
 pub(crate) fn sysvar_account<T: solana_sysvar::SysvarSerialize>(
     current: Option<&AccountSharedData>,

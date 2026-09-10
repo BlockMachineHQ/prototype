@@ -1,5 +1,12 @@
 # bm v0.1 project tracker
 
+**lib honesty audit (2026-09-11, local):** prose and observational fixes passed
+`make gate`; dead timing series removed, selected-payload timing/HSF sampling
+wired, scratch-hit/cache-occupancy metrics added, and dashboard v21 semantics
+corrected. Behavioral/API decisions remain open (including ForkAncestry parent
+overwrite, legacy write-delta stash, and carve `--packets`). See the
+[audit evidence, corrected false positives and remediation inventory](docs/reports/2026-09-11-lib-honesty-audit.md).
+
 **Catch-up night in progress (2026-09-10/11):** operator authorized sudo profiling,
 patch/commit/push and clean-stop/gate/resume iterations on P1/A1 using branch
 `0.1-replay-perf-catchup`. Fresh f48f415 baselines reached replay but measured only

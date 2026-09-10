@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-11 (lib honesty audit, local)
+
+- Corrected stale source/metric contracts across lib against the actual locked
+  Agave revision. Added scratch/frozen-delta hit and accounted cache-byte metrics;
+  wired selected-payload peek timing and sampled HSF transitions; removed dead
+  timing/profile declarations and unused helpers. Added diagnostic regressions.
+- Dashboard v21 corrects the earlier v20 CPU-core/true-utilization claims:
+  elapsed spans include waits and overlap. It fixes scope-label matching in
+  closure queries and uses computed-pending for computed oracle accounting.
+  Zero eviction counts and hot-hit observations do not prove dead code; slot
+  wall-stage ordering was verified intentional and preserved.
+- Targeted tests and full local `make gate` passed (replay459 passed,2 manual
+  tests ignored). Live rendering/overhead unmeasured; Tier3 behavior decisions
+  remain open. [Evidence and dispositions](docs/reports/2026-09-11-lib-honesty-audit.md).
+
 ## 2026-09-11 (catch-up night, local candidates)
 
 - Opt-in `BM_TRACE_BIRTHS=1` removes default recent-birth trace locking/logging;

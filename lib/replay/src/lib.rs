@@ -18,7 +18,7 @@ pub mod slot_params;
 pub mod stakes;
 pub mod status_cache;
 
-// Internal-only helpers — not part of the crate's public API.
+// Private helpers below use `mod`; observer modules use `pub mod` and are public.
 mod alt;
 mod callback;
 mod core_bpf_migration;

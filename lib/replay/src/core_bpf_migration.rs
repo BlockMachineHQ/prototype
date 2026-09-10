@@ -1,5 +1,7 @@
 //! Shared Agave Core-BPF checks and synthesis. Driver owns deployment, cache,
 //! capitalization and writes; its AccountReader adapter treats store I/O as fatal.
+//! Source at Cargo pin f03c7c3: runtime/src/bank/builtins/core_bpf_migration,
+//! exported as `solana_runtime::core_bpf_migration`.
 
 use solana_account::AccountSharedData;
 use solana_pubkey::Pubkey;
@@ -310,7 +312,7 @@ mod tests {
         assert_eq!(buffer.buffer_address, address);
 
         // Verified build hash: sha256 of the ELF (trailing zeros stripped,
-        // source_buffer.rs:61-64).
+        // SourceBuffer::new_checked_with_verified_build_hash in source_buffer.rs).
         let expected = solana_sha256_hasher::hash(&elf);
         assert!(
             SourceBuffer::new_checked_with_verified_build_hash(&reader, &address, expected).is_ok()
@@ -329,7 +331,7 @@ mod tests {
     fn target_builtin_stateless_checks() {
         let program_address = Pubkey::new_unique();
 
-        // A stateless target must NOT exist (target_builtin.rs:45-52).
+        // A stateless target must NOT exist (TargetBuiltin::new_checked in target_builtin.rs).
         let reader = MapReader(HashMap::from([(
             program_address,
             AccountSharedData::from(Account {
@@ -368,7 +370,7 @@ mod tests {
 
         // A pre-existing program data account refuses without
         // `allow_prefunded`, and returns its lamports (to burn) with it when
-        // system-owned (target_builtin.rs:57-82).
+        // system-owned (TargetBuiltin::new_checked in target_builtin.rs).
         let program_data_address = get_program_data_address(&program_address);
         let prefunded = AccountSharedData::from(Account {
             lamports: 42,
@@ -409,7 +411,7 @@ mod tests {
             buffer_account: buffer_account(Some(authority), &elf),
         };
 
-        // Authority mismatch (mod.rs:86-93).
+        // Authority mismatch (native::new_target_program_data_account).
         let other = Pubkey::new_unique();
         assert!(matches!(
             new_target_program_data_account(&rent, slot, &source, Some(other)),
@@ -441,7 +443,7 @@ mod tests {
         }
 
         // A `None` provided authority ignores the buffer authority and writes
-        // `None` (mod.rs:69-75 doc contract).
+        // `None` (native::new_target_program_data_account doc contract).
         let account = new_target_program_data_account(&rent, slot, &source, None).unwrap();
         match bincode::deserialize::<UpgradeableLoaderState>(&account.data()[..metadata_size])
             .unwrap()

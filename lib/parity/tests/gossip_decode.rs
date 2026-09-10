@@ -3,7 +3,7 @@
 //! wincode-transaction + protosol extraction path, and assert the full
 //! `(voter, slot, hash, root)` recovery bm's runtime listener discards.
 
-use bm_parity::gossip_decode::extract_records;
+use bm_parity::gossip_decode::{DecodedGossip, decode_gossip_packet_detail, extract_records};
 use protosol::protos::{GossipCrdsData, GossipCrdsValue, gossip_crds_data};
 use solana_hash::Hash;
 use solana_keypair::Keypair;
@@ -11,6 +11,23 @@ use solana_signer::Signer;
 use solana_transaction::Transaction;
 use solana_vote::vote_transaction::new_tower_sync_transaction;
 use solana_vote_program::vote_state::TowerSync;
+
+#[test]
+fn detail_decode_distinguishes_non_push_pull_from_invalid_wire() {
+    // Pinned gossip/src/protocol.rs::Protocol::PingMessage is variant 4,
+    // with Ping<32>. Serialize the native payload behind its wire discriminant.
+    let ping = solana_gossip::ping_pong::Ping::new([7u8; 32], &Keypair::new());
+    let wire = wincode::serialize(&(4u32, ping)).unwrap();
+    assert_eq!(
+        decode_gossip_packet_detail(&wire),
+        DecodedGossip::NonPushPull
+    );
+    assert_eq!(
+        decode_gossip_packet_detail(&wire[..wire.len() - 1]),
+        DecodedGossip::Invalid
+    );
+    assert_eq!(decode_gossip_packet_detail(&[]), DecodedGossip::Invalid);
+}
 
 #[test]
 fn tower_sync_vote_recovers_slot_hash_and_root() {
