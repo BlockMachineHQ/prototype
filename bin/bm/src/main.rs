@@ -18,6 +18,7 @@ mod cli;
 mod epoch_source;
 mod leaders;
 mod metrics;
+mod shutdown;
 mod tip;
 mod vote_listener;
 
@@ -88,10 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = dotenvy::dotenv();
     init_tracing();
 
-    // Install process signals before parsing or bootstrap so systemd stop and
-    // operator interrupts reach every lifecycle phase. Bootstrap workers share
-    // `exit`; the channel retains the signal until the replay join/persist path
-    // is ready to consume it.
+    // Install before bootstrap. Confirmed SIGINT and lifecycle signals share
+    // the existing cancellation/drain path; one accidental Ctrl+C does nothing.
     let exit = Arc::new(AtomicBool::new(false));
     let fatal = Arc::new(AtomicBool::new(false));
     let ingress_lifetime = IngressLifetime::new();
@@ -106,14 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         previous_panic_hook(info);
     }));
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
-    let signal_exit = exit.clone();
-    ctrlc::set_handler(move || {
-        signal_exit.store(true, Ordering::Relaxed);
-        let _ = shutdown_tx.send(());
-    })
-    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-        format!("install process signal handler: {e}").into()
-    })?;
+    let _signals = shutdown::install(exit.clone(), shutdown_tx)?;
 
     tracing::info!(
         allocator = if cfg!(all(

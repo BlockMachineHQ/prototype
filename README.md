@@ -134,6 +134,9 @@ clean checkpoint, `bm` resumes it. A dirty, interrupted, mismatched, or incompat
 store fails closed with a fresh-snapshot requirement; it is not replaced
 automatically. The operator must explicitly authorize and select the fresh path.
 
+For graceful shutdown and the timed Ctrl+C confirmation, see
+[stop inputs](docs/development/hosts.md#stop-inputs).
+
 Remote-host work is separate from local development. Read the
 [`host safety guide`](docs/development/hosts.md),
 [`P1 summary`](docs/machines/bm-eu-p1.md), and

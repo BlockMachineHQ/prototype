@@ -50,6 +50,39 @@ application, host administration, and using either machine for unrelated work.
 The shared firewall may be inspected read-only; applying it remains a separate
 operator action.
 
+## Stop inputs
+
+The signal policy is implemented in `bin/bm/src/shutdown.rs` and installed before
+bootstrap. It requests the existing cancellation/drain path; a request alone is
+not proof of clean checkpoint publication.
+
+| Input to bm | Behavior |
+|---|---|
+| First Ctrl+C / SIGINT | Keep running; prompt for a second press within two seconds. |
+| Second SIGINT within two seconds | Request graceful shutdown. An expired window re-arms on the next press. |
+| SIGTERM or SIGHUP | Request graceful shutdown immediately, without confirmation. |
+| Further handled signals during shutdown | Continue the same shutdown, without escalation. |
+| SIGQUIT or other unhandled terminating signals; SIGKILL | Default termination, without a clean-checkpoint guarantee. |
+
+`make run` builds first, then launches bm directly with a SIGINT-trapping shell
+and an interrupt-resistant log sink. This protects a running bm's interactive
+confirmation; Ctrl+C during the build can still interrupt the build. After a
+terminal interrupt, `make` itself may report interruption even when bm finished
+cleanly: the log's `[bm] exited status=...` records bm's result. A zero exit alone
+is insufficient to authorize reuse; checkpoint checks still apply.
+
+For managed host operations, continue to use `make stop` from a separate shell
+in the same unchanged checkout. It sends one direct SIGTERM, waits without
+escalation, and verifies the exit/checkpoint. Its Linux `/proc` identity check
+requires that the running executable has not been replaced. Run-log and ledger
+selection still use the Makefile's configured paths; supply matching overrides
+when the run used non-default paths.
+
+Local signal/process-group regression: `python3 ops/test_shutdown.py`. This runs
+a synthetic drain using the production signal handler and Makefile, without
+launching replay or touching a ledger. It does not validate Linux `/proc` stop
+verification or live checkpoint publication.
+
 ## Data-state rules
 
 Reuse is clean-only. Read `lib/store/src/store.rs`, `bin/bm/src/main.rs`, and the

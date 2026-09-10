@@ -8,6 +8,17 @@ behavior is defined by Rust code and tests.
 
 **Last updated:** 2026-09-10, both hosts live on patched revisions (P1 `5a22784` replaying, A1 `43311d8` bootstrapping); base verify-fold wedge fixed and the account-image gate passed live for the first time. Live bootstrap/replay acceptance and throughput remain open. Historical host observations below are not current host clearance.
 
+**Stop-input hardening (2026-09-10, local):** accidental SIGINT now requires timed
+confirmation; lifecycle signals request the existing graceful path and repeated
+handled signals never escalate. The launcher keeps its log pipeline alive across
+foreground-group SIGINT; scripted stop bypasses confirmation. Operator behavior:
+[stop inputs](docs/development/hosts.md#stop-inputs). Full local `make gate` and
+production-handler/Makefile subprocess fixtures passed on macOS. Linux `/proc`
+stop verification and live signal-to-checkpoint/reopen acceptance remain open;
+no host run was changed. This fixes input routing, not existing long-running
+bootstrap cancellation or root-drain completion limits, and does not make abrupt
+termination reusable.
+
 **Base verify-fold wedge (2026-09-10, fixed + live-validated):** the first live
 mainnet-scale exercise of the account-image verification gate wedged both hosts
 at `58ce2e2` in a multi-hour silent phase-5 fold (shard-major page thrash,

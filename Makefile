@@ -56,7 +56,7 @@ BM_FLAGS ?= --ingress jito \
 # Ad-hoc passthrough for run, e.g. EXTRA_FLAGS="--identity <path>"
 EXTRA_FLAGS ?=
 
-# stop: seconds to wait after one direct SIGINT before failing. Never
+# stop: seconds to wait after one direct SIGTERM before failing. Never
 # escalates — a checkpoint stop can legitimately take tens of seconds.
 STOP_TIMEOUT ?= 900
 
@@ -77,23 +77,26 @@ build: ## cargo build (release, locked)
 	cargo build --workspace --release --locked
 
 run: ## run bm (release, BM_FLAGS; tee to ~/.blockmachine/logs/bm-<stamp>.log)
+	cargo build -p bm --release --locked
 	@mkdir -p $(LOGS_DIR)
-	@LOG=$(LOGS_DIR)/bm-$$(date -u +%Y%m%dT%H%M%SZ).log; \
+	@trap ':' INT; \
+	LOG=$(LOGS_DIR)/bm-$$(date -u +%Y%m%dT%H%M%SZ).log; \
 	echo "log: $$LOG"; \
-	cargo run -p bm --release --locked -- $(BM_FLAGS) $(EXTRA_FLAGS) 2>&1 | tee "$$LOG"; \
+	echo "stop: make stop (separate shell), or Ctrl+C twice within 2 seconds"; \
+	./target/release/bm $(BM_FLAGS) $(EXTRA_FLAGS) 2>&1 | tee -i "$$LOG"; \
 	st=$${PIPESTATUS[0]}; \
-	printf '[bm] exited status=%s\n' "$$st" | tee -a "$$LOG"; \
+	printf '[bm] exited status=%s\n' "$$st" | tee -i -a "$$LOG"; \
 	exit $$st
 
-# Checkpoint-safe stop, ported from the proven D1 `d1-stop` (69fca45): a
-# terminal Ctrl+C SIGINTs the whole `make run` foreground group (make,
-# cargo, tee), so bm is torn down with the pipeline or drains with its
-# output lost and no checkpoint is published. This target signals ONLY
+# The run shell traps (rather than inherits SIG_IGN for) SIGINT, and tee -i
+# keeps logging while bm handles foreground-group Ctrl+C itself. Launch bm
+# directly after building so cargo cannot interfere with its signal policy.
+# Scripted stop bypasses interactive confirmation with one SIGTERM to ONLY
 # the bm process whose /proc/<pid>/exe is exactly this checkout's binary,
-# once, then waits without escalation and verifies the clean checkpoint.
+# then waits without escalation and verifies the clean checkpoint.
 # Stop bm before rebuilding: a replaced binary no longer matches exactly
 # and this target refuses to signal it.
-stop: ## signal bm directly (one SIGINT), wait, verify its clean checkpoint
+stop: ## signal bm directly (one SIGTERM), wait, verify its clean checkpoint
 	@set -u; \
 	[ -d /proc ] || { echo "ERROR: make stop requires /proc (Linux host)"; exit 1; }; \
 	BIN=$(CURDIR)/target/release/bm; \
@@ -110,8 +113,8 @@ stop: ## signal bm directly (one SIGINT), wait, verify its clean checkpoint
 	if [ "$$matches" -ne 1 ]; then echo "ERROR: found $$matches processes using $$BIN; refusing to signal"; exit 1; fi; \
 	LOG=$$(ls -t $(LOGS_DIR)/*.log 2>/dev/null | head -n 1); \
 	[ -n "$$LOG" ] || { echo "ERROR: no run log under $(LOGS_DIR); refusing to signal"; exit 1; }; \
-	kill -INT "$$pid"; \
-	echo "sent SIGINT directly to bm pid=$$pid; waiting up to $(STOP_TIMEOUT)s"; \
+	kill -TERM "$$pid" || exit 1; \
+	echo "sent SIGTERM directly to bm pid=$$pid; waiting up to $(STOP_TIMEOUT)s"; \
 	elapsed=0; \
 	while kill -0 "$$pid" 2>/dev/null; do \
 	  if [ "$$elapsed" -ge "$(STOP_TIMEOUT)" ]; then \

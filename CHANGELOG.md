@@ -1,5 +1,29 @@
 # bm — changelog
 
+## 2026-09-10 (Confirmed Ctrl+C and graceful lifecycle signals, local)
+
+- Replace the undifferentiated ctrlc callback with a signal-aware worker using
+  the already-locked signal-hook 0.4.4. SIGINT needs two presses within two seconds;
+  SIGTERM/SIGHUP request graceful shutdown immediately. Repeated handled signals
+  never escalate. Unhandled terminating signals retain their default behavior.
+- Launch bm directly after building, trap SIGINT in the run shell and keep tee
+  alive through interrupts. `make stop` now sends one direct SIGTERM, bypassing
+  interactive confirmation while retaining its wait and checkpoint checks.
+- Remove the unused ctrlc dependency and its orphaned Apple dependencies from
+  the lockfile; no remaining dependency version or Agave revision changes.
+- Validation: full local `make gate` passed, including 56 bm tests and existing
+  checkpoint/restart regressions. `python3 ops/test_shutdown.py` passed four
+  production-handler/Makefile fixture cases: timed foreground-group confirmation,
+  direct TERM, abnormal exit, and abnormal exit after an accidental Ctrl+C.
+  Rust subprocess coverage also checks HUP, repeated signals during a simulated
+  drain, and default termination. The ignored signal-child test is invoked by
+  these fixtures, not a skipped acceptance test.
+- On macOS, make can itself report SIGINT after bm exits cleanly; bm's exit
+  marker and log survive. Linux `/proc` stop verification and live checkpoint
+  acceptance were not exercised (local container runtime unavailable). No host
+  or store was operated. Input policy and limitations:
+  [stop inputs](docs/development/hosts.md#stop-inputs).
+
 ## 2026-09-10 (Phase 1 dashboard row)
 
 - Add the "Replay wall accounting" row (dashboard v19, ids 1095-1107) covering
