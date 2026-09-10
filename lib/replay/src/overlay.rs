@@ -639,29 +639,48 @@ fn account_trace_set() -> &'static HashSet<Pubkey> {
 
 /// Runtime trace additions: a bounded recent-birth ring, not proof of retention
 /// until durability. Missing later trace lines can reflect ring eviction.
-fn runtime_trace_set() -> &'static RwLock<HashSet<Pubkey>> {
-    static SET: OnceLock<RwLock<HashSet<Pubkey>>> = OnceLock::new();
-    SET.get_or_init(|| RwLock::new(HashSet::new()))
+/// Opt in with exactly `BM_TRACE_BIRTHS=1`; sampled once on first use.
+fn runtime_trace_set() -> Option<&'static RwLock<HashSet<Pubkey>>> {
+    static SET: OnceLock<Option<RwLock<HashSet<Pubkey>>>> = OnceLock::new();
+    SET.get_or_init(|| new_birth_trace_set(std::env::var("BM_TRACE_BIRTHS").ok().as_deref()))
+        .as_ref()
 }
 
-/// Trace `pubkey` until the ring rolls it out (recent births).
+fn new_birth_trace_set(value: Option<&str>) -> Option<RwLock<HashSet<Pubkey>>> {
+    (value == Some("1")).then(|| RwLock::new(HashSet::new()))
+}
+
+/// With `BM_TRACE_BIRTHS=1`, trace `pubkey` until the ring rolls it out.
 pub fn trace_birth(pubkey: Pubkey) {
+    let Some(runtime) = runtime_trace_set() else {
+        return;
+    };
     const BIRTH_RING: usize = 256;
     static RING: Mutex<VecDeque<Pubkey>> = Mutex::new(VecDeque::new());
     let mut ring = RING.lock().unwrap();
     if ring.len() == BIRTH_RING
         && let Some(evicted) = ring.pop_front()
     {
-        runtime_trace_set().write().unwrap().remove(&evicted);
+        runtime.write().unwrap().remove(&evicted);
         tracing::debug!(%evicted, "birth trace evicted from bounded ring");
     }
     ring.push_back(pubkey);
-    runtime_trace_set().write().unwrap().insert(pubkey);
+    runtime.write().unwrap().insert(pubkey);
 }
 
-/// Whether `pubkey` is traced (env set or recent-birth ring).
+/// Whether `pubkey` is traced (named env set or opt-in recent-birth ring).
 pub fn account_traced(pubkey: &Pubkey) -> bool {
-    account_trace_set().contains(pubkey) || runtime_trace_set().read().unwrap().contains(pubkey)
+    account_traced_in(pubkey, account_trace_set(), runtime_trace_set())
+}
+
+fn account_traced_in(
+    pubkey: &Pubkey,
+    named: &HashSet<Pubkey>,
+    runtime: Option<&RwLock<HashSet<Pubkey>>>,
+) -> bool {
+    // Disabled births never acquire a runtime lock; named traces still work.
+    named.contains(pubkey)
+        || runtime.is_some_and(|runtime| runtime.read().unwrap().contains(pubkey))
 }
 
 impl OverlayStore {
@@ -1557,6 +1576,44 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn birth_trace_requires_exact_opt_in() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some(" 1"),
+            Some("1 "),
+        ] {
+            assert!(new_birth_trace_set(value).is_none(), "{value:?}");
+        }
+        let runtime = new_birth_trace_set(Some("1")).unwrap();
+        assert!(runtime.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn account_trace_named_and_opt_in_birth_selection() {
+        let named_key = Pubkey::new_unique();
+        let birth = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let named = HashSet::from([named_key]);
+        assert!(account_traced_in(&named_key, &named, None));
+        assert!(!account_traced_in(&birth, &named, None));
+        assert!(!account_traced_in(&other, &HashSet::new(), None));
+
+        let runtime = new_birth_trace_set(Some("1")).unwrap();
+        runtime.write().unwrap().insert(birth);
+        assert!(account_traced_in(&birth, &named, Some(&runtime)));
+        assert!(!account_traced_in(&other, &named, Some(&runtime)));
+        runtime.write().unwrap().remove(&birth);
+        assert!(!account_traced_in(&birth, &named, Some(&runtime)));
+
+        // Named membership short-circuits even when the birth lock is held.
+        let _writer = runtime.write().unwrap();
+        assert!(account_traced_in(&named_key, &named, Some(&runtime)));
+    }
 
     #[test]
     fn cache_lifetime_subquotas_are_atomic_separate_and_refunded() {
