@@ -1,10 +1,24 @@
 # bm v0.1 project tracker
 
-**Iteration 4 candidate (2026-09-10):** ranked desired-set selection now stops
+**Latest — iteration 4 live (2026-09-10, `51cf342`):** ranked desired-set selection now stops
 propagating lower-ranked compiled owners while preserving every ancestor/private
 lease and its charge. Same quotas and protocol fences. Real-SVM 96-bank fixture
 reduces cold loads 96→43 only after actual old-owner release, identical hashes
-and accounts; full local gate passed (448 replay tests). Host rollout pending.
+and accounts; x86 actual JIT compilations also fall 96→43. Full local/P1/A1 gates
+passed (448 replay tests). Both hosts clean-stopped `0d49e39`, gated and resumed
+their selected existing stores; old default A1 terminal ledger stayed untouched.
+The fresh paired ten-minute sample (18:45:45–18:55:45 UTC) measured **P1 1.335/s,
+A1 2.169/s** processed-slot advancement, increasing lag, below **3.333/s**.
+A1 admitted 182 new payloads/181.47 MB with near-flat ownership under the same
+quota; P1 admitted zero. Cold-load notifications remained 69,931/71,660 alongside
+large ranked-out populations; these counters are not a per-program join.
+No causal live speedup or throughput acceptance is claimed.
+Mismatch/prefetch/flush errors stayed zero; unreconciled P1 held 52, A1 grew 3→7.
+At 18:56:43 UTC both processes were advancing on clean `51cf342` checkouts in
+`bm-p1-51cf342`/`bm-a1-51cf342`, default P1 and existing perf-4d22b6a-a1 paths.
+Next investigation: persistent lower-score cold reloads, native statistics
+continuity and effective selection under the byte cap. Target/oracle coverage
+and sustained gates remain open.
 [Evidence](docs/reports/2026-09-10-ranked-cache-replacement-iteration4.md).
 
 This file is the project manager's tracker for current state, targets, urgent
@@ -13,7 +27,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-10, cache-admission iteration 3 (`0d49e39`) gated locally
+**Iteration 3 historical handoff:** 2026-09-10, cache-admission iteration 3 (`0d49e39`) gated locally
 and on P1/A1, then resumed on both after successful exact-path clean stops. The
 18:07–18:12 UTC sample measured processed-slot advancement **P1 1.239/s, A1
 1.796/s**, below the **300 ms/slot (3.333/s)** target, with increasing lag.

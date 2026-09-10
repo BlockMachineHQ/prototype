@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-10 (ranked replacement iteration 4, live)
+
+- `51cf342` passed P1/A1 full Linux gates after successful exact-path clean stops
+  on `0d49e39`, then resumed P1 checkpoint 445902842 and A1 checkpoint 445944987.
+  P1 x86 real-SVM benchmark passed: actual loads/JIT compilations both 96→43.
+- Fresh ten-minute paired sample: P1 1.335/s, A1 2.169/s processed advancement,
+  increasing lag. A1 admitted 182 payloads/181.47 MB within unchanged lifetime
+  quota; P1 admitted none. Large cold-load populations remain; no causal live
+  speedup or target acceptance. Zero mismatch/prefetch/flush counters; P1
+  unreconciled held 52, A1 3→7. Both runs remain live at explicit handoff.
+  [Exact evidence, limits and next work](docs/reports/2026-09-10-ranked-cache-replacement-iteration4.md).
+
 ## 2026-09-10 (ranked cache replacement iteration 4, local)
 
 - Select the desired per-bank compiled set by native scores within the existing
