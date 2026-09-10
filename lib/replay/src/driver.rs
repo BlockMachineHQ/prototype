@@ -230,6 +230,7 @@ impl ForkGraph for ForkAncestry {
     }
 }
 
+/// Ordinary FeeStructure pricing; blockhash/nonce fees come from the governor.
 pub const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 pub const EPOCH_SOURCE_CHECKPOINT_SECTION: &str = "epoch_artifacts_v1";
 const MAX_ALPENGLOW_VOTE_ACCOUNTS: usize = 2_000;
@@ -284,6 +285,7 @@ const CHAIN_RETAIN: Slot = 512;
 
 /// Manifest-derived inputs that enable bit-identical bank-hash tracking.
 pub struct BankHashSeed {
+    pub fee_governor: crate::fee_governor::FeeGovernorState,
     pub snapshot_slot: Slot,
     /// Frozen accounts lattice hash from the manifest — the accumulator seed.
     pub accounts_lt_hash: [u16; 1024],
@@ -291,8 +293,8 @@ pub struct BankHashSeed {
     /// startup self-check.
     pub bank_hash: Hash,
     /// Snapshot bank's parent hash / per-slot signature count / final
-    /// blockhash — only used by the startup self-check (recompute the
-    /// snapshot's own bank hash from the seed and confirm it matches).
+    /// blockhash — used by the startup self-check. The signature count also
+    /// drives the first child bank's fee governor.
     pub parent_hash: Hash,
     pub parent_slot: Slot,
     pub signature_count: u64,
@@ -341,6 +343,7 @@ pub struct BankHashSeed {
 /// `self_check` runs — it validates the manifest snapshot
 /// seed, which is irrelevant when seeding from a persisted checkpoint.
 pub struct ResumeSeed {
+    pub fee_governor: crate::fee_governor::FeeGovernorState,
     /// The durable checkpoint slot (== store `bank_slot`); replay resumes at its
     /// first child.
     pub resume_slot: Slot,
@@ -506,6 +509,7 @@ impl DriverSeed {
 /// Inherited frozen state. Slot-local fees, costs and hash scratch never inherit.
 #[derive(Clone)]
 struct FrozenBranchState {
+    fee_governor: crate::fee_governor::FeeGovernorState,
     slot: Slot,
     execution: Option<(StatusBankId, Option<Slot>)>,
     completion: Option<CompletedSlotVersion>,
@@ -819,6 +823,7 @@ pub(crate) struct SpeculativeSnapshot {
 }
 
 struct BankHashState {
+    fee_governor: crate::fee_governor::FeeGovernorState,
     /// Cumulative accounts lattice hash, mixed incrementally each slot.
     accumulator: AccountsLtHash,
     /// slot → bank hash (the verified-or-computed chain). Seeded with the
@@ -1288,6 +1293,7 @@ pub(crate) struct SlotExecEnv {
     /// The PARENT slot's blockhash (agave's `bank.last_blockhash()` during slot
     /// execution); held constant for the whole slot.
     exec_blockhash: Hash,
+    blockhash_fee: u64,
     /// The blockhash-queue validity window, used to classify a tx as
     /// normal-vs-durable-nonce.
     recent_set: HashSet<Hash>,
@@ -2137,13 +2143,14 @@ impl ReplayDriver {
                 bank_hashes.insert(seed.snapshot_slot, seed.bank_hash);
                 let vote_timestamps = seed_vote_timestamps(&store, &bank_epoch_stakes);
                 BankHashState {
+                    fee_governor: seed.fee_governor,
                     accumulator,
                     bank_hashes,
                     epoch_stakes: bank_epoch_stakes,
                     leaders: seed.leaders,
                     vote_timestamps,
                     fee_collector: FeeCollector::default(),
-                    signature_count: 0,
+                    signature_count: seed.signature_count,
                     touched: HashSet::new(),
                     slot_initial: HashMap::new(),
                     slot_final: HashMap::new(),
@@ -2168,13 +2175,14 @@ impl ReplayDriver {
                 );
                 let vote_timestamps = seed_vote_timestamps(&store, &bank_epoch_stakes);
                 BankHashState {
+                    signature_count: resume.fee_governor.signature_count,
+                    fee_governor: resume.fee_governor,
                     accumulator,
                     bank_hashes,
                     epoch_stakes: bank_epoch_stakes,
                     leaders: resume.leaders,
                     vote_timestamps,
                     fee_collector: FeeCollector::default(),
-                    signature_count: 0,
                     touched: HashSet::new(),
                     slot_initial: HashMap::new(),
                     slot_final: HashMap::new(),
@@ -3630,6 +3638,8 @@ impl ReplayDriver {
         self.branch.oracle_votes.lock().unwrap().clear();
         let mut bh = lock_recover(&self.branch.bankhash);
         bh.fee_collector.reset();
+        let parent_signature_count = bh.signature_count;
+        bh.fee_governor.derive_child(parent_signature_count);
         bh.signature_count = 0;
         bh.touched.clear();
         bh.slot_initial.clear();
@@ -3687,6 +3697,14 @@ impl ReplayDriver {
             }
         }
         self.apply_writes(slot, writes, None)?;
+
+        if features::inflation_after_activations(&pending, &self.epoch_ctx().feature_set).is_some()
+        {
+            lock_recover(&self.branch.bankhash)
+                .fee_governor
+                .governor
+                .burn_percent = solana_fee_calculator::DEFAULT_BURN_PERCENT;
+        }
 
         // Each step must inherit the balance funded by its predecessor, even
         // though preflight has already installed the final epoch-context rent.
@@ -5188,6 +5206,9 @@ impl ReplayDriver {
         let next_durable_nonce = DurableNonce::from_blockhash(&exec_blockhash);
         SlotExecEnv {
             exec_blockhash,
+            blockhash_fee: lock_recover(&self.branch.bankhash)
+                .fee_governor
+                .last_blockhash_fee,
             recent_set,
             next_durable_nonce,
         }
@@ -5319,7 +5340,7 @@ impl ReplayDriver {
                 .get_epoch(slot.saturating_add(DELAY_VISIBILITY_SLOT_OFFSET));
             let environment = TransactionProcessingEnvironment {
                 blockhash: env.exec_blockhash,
-                blockhash_lamports_per_signature: LAMPORTS_PER_SIGNATURE,
+                blockhash_lamports_per_signature: env.blockhash_fee,
                 // bm replays pre-alpenglow mainnet history; agave derives this
                 // from `get_alpenglow_genesis_certificate().is_some()`, false here.
                 alpenglow_migration_succeeded: false,
@@ -5984,9 +6005,16 @@ impl ReplayDriver {
         self.apply_writes(slot, writes, None)?;
         let history = self.active_view(&sysvar::slot_history::id(), slot)?;
         let recent = self.active_view(&sysvar::recent_blockhashes::id(), slot)?;
+        let blockhash_fee = {
+            let mut bh = lock_recover(&self.branch.bankhash);
+            let fee = bh.fee_governor.governor.lamports_per_signature;
+            bh.fee_governor.last_blockhash_fee = fee;
+            fee
+        };
         let sysvar_writes = self.branch.sysvars.lock().unwrap().finalize(
             slot,
             last_blockhash,
+            blockhash_fee,
             &ec.rent,
             [
                 history.as_ref().map(|a| &a.account),
@@ -6064,6 +6092,8 @@ impl ReplayDriver {
         let bh = &*guard;
         let lt_hash = bh.accumulator.to_bytes().to_vec();
         let bank_hashes = bincode::serialize(&bh.bank_hashes).expect("serialize bank-hash chain");
+        let mut fee_governor = bh.fee_governor.clone();
+        fee_governor.signature_count = bh.signature_count;
         drop(guard);
 
         // Read the window blob without holding the bank-hash lock (separate
@@ -6098,6 +6128,10 @@ impl ReplayDriver {
                 source.checkpoint_blob(),
             ));
         }
+        sections.push((
+            crate::fee_governor::CHECKPOINT_SECTION.into(),
+            bincode::serialize(&fee_governor).expect("serialize fee governor"),
+        ));
         // The running inflation curve travels with every checkpoint so a
         // resume after an inflation-transition boundary (bank.rs:5652-5661)
         // restores the exact bank value instead of the manifest's.
@@ -6216,6 +6250,10 @@ impl ReplayDriver {
     fn capture_branch_state(&self, slot: Slot) -> FrozenBranchState {
         let bh = lock_recover(&self.branch.bankhash);
         FrozenBranchState {
+            fee_governor: crate::fee_governor::FeeGovernorState {
+                signature_count: bh.signature_count,
+                ..bh.fee_governor.clone()
+            },
             program_cache: self.branch.program_cache.lock().unwrap().clone(),
             slot,
             execution: *self.branch.execution.lock().unwrap(),
@@ -6276,6 +6314,8 @@ impl ReplayDriver {
         *lock_recover(&self.branch.sysvars) = state.sysvars;
         let mut bh = lock_recover(&self.branch.bankhash);
         bh.epoch_stakes = state.epoch_stakes;
+        bh.signature_count = state.fee_governor.signature_count;
+        bh.fee_governor = state.fee_governor;
         bh.leaders = state.leaders;
         bh.accumulator = state.accumulator;
         bh.bank_hashes = state.bank_hashes;
@@ -8009,6 +8049,7 @@ mod tests {
     include!("reward_integration_tests.rs");
     include!("migration_env.rs");
     include!("program_cache_retention_tests.rs");
+    include!("fee_governor_tests.rs");
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -8969,6 +9010,7 @@ mod tests {
             epoch_stake_catalog,
             Some(cache.clone()),
             DriverSeed::Manifest(Box::new(BankHashSeed {
+                fee_governor: Default::default(),
                 snapshot_slot: 1,
                 accounts_lt_hash,
                 bank_hash,

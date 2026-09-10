@@ -1238,10 +1238,6 @@ fn init_replay(
     read_cache_bytes: usize,
     spool_catalog: Option<&bm_shred::EpochStakeCatalog>,
 ) -> Result<ReplayInit, Box<dyn std::error::Error + Send + Sync>> {
-    // Also gate direct ManifestSeed callers and mandatory checkpoint resumes
-    // before any initialization. Public DriverSeed lacks the governor fields
-    // and cannot enforce this admission contract on its own.
-    manifest_seed.validate_supported_fees()?;
     let bootstrap = bm_snapshot::load_bootstrap_status_cache(
         extract_dir,
         manifest_seed.bank_slot,
@@ -1473,6 +1469,13 @@ fn init_replay(
             "resuming replay from persisted checkpoint (no re-extract)",
         );
         bm_replay::DriverSeed::Resume(Box::new(bm_replay::ResumeSeed {
+            fee_governor: {
+                let blob = store
+                    .checkpoint_section(bm_replay::fee_governor::CHECKPOINT_SECTION)
+                    .ok_or("checkpoint missing fee_governor_v1; start from a fresh snapshot")?;
+                bm_replay::fee_governor::FeeGovernorState::from_checkpoint(&blob)
+                    .map_err(|error| format!("corrupt fee_governor_v1 checkpoint: {error}"))?
+            },
             resume_slot,
             accounts_lt_hash_bytes,
             bank_hashes_bytes,
@@ -1512,6 +1515,17 @@ fn init_replay(
             })?;
         let last_blockhash = recent_blockhashes[0];
         bm_replay::DriverSeed::Manifest(Box::new(bm_replay::BankHashSeed {
+            fee_governor: bm_replay::fee_governor::FeeGovernorState {
+                governor: manifest_seed.restored_fee_rate_governor(),
+                signature_count: manifest_seed.signature_count,
+                last_blockhash_fee: manifest_seed
+                    .blockhash_queue
+                    .hashes
+                    .iter()
+                    .find(|entry| entry.hash == last_blockhash)
+                    .expect("validated manifest queue")
+                    .lamports_per_signature,
+            },
             snapshot_slot: bank_slot,
             accounts_lt_hash: manifest_seed.accounts_lt_hash.0,
             bank_hash: manifest_seed.bank_hash,

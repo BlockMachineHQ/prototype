@@ -4387,6 +4387,7 @@ mod tests {
             epoch_stake_catalog,
             Some(Arc::new(cache)),
             DriverSeed::Manifest(Box::new(BankHashSeed {
+                fee_governor: Default::default(),
                 snapshot_slot: 1,
                 accounts_lt_hash,
                 bank_hash,

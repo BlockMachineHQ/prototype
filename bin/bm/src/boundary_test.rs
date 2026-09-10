@@ -1834,7 +1834,7 @@ fn run_leg(
 }
 
 #[test]
-fn replay_init_refuses_unsupported_fees_before_initialization_and_resume() {
+fn replay_init_restores_dynamic_fees_and_checkpoint_state() {
     let fixture = build_fixture();
     for checkpoint in [None, Some(43)] {
         let dir = tempfile::tempdir().unwrap();
@@ -1855,43 +1855,47 @@ fn replay_init_refuses_unsupported_fees_before_initialization_and_resume() {
         assert_eq!(store.bank_slot(), slot);
         assert_eq!(store.checkpoint_slot(), checkpoint);
         let running_before = store.running_state_blob();
-        for (current, target, signatures) in
-            [(5000, 5000, 20_000), (5000, 7000, 0), (7000, 5000, 0)]
-        {
+        for (current, target, signatures) in [
+            (5000, 10_000, 20_000),
+            (5000, 5000, 20_000),
+            (5000, 7000, 0),
+            (7000, 5000, 0),
+        ] {
             let mut manifest = fixture.manifest.clone();
             manifest.lamports_per_signature = current;
             manifest.fee_rate_governor.target_lamports_per_signature = target;
             manifest.fee_rate_governor.target_signatures_per_slot = signatures;
-            // Preserve the old boundary fixture's min=max=5000 negative case.
+            // Serialized min/max do not disable governor adjustment.
             assert_eq!(manifest.fee_rate_governor.min_lamports_per_signature, 5000);
             assert_eq!(manifest.fee_rate_governor.max_lamports_per_signature, 5000);
-            // The nonexistent extraction also proves fee admission precedes
-            // bootstrap status loading, not merely eventual driver construction.
-            for extract_dir in [dir.path().to_path_buf(), dir.path().join("missing")] {
-                match init_replay(&store, &extract_dir, &manifest, slot, 0, None) {
-                    Err(error) => {
-                        let error = error.to_string();
-                        assert!(error.contains("unsupported manifest fees"), "{error}");
-                        for input in [
-                            format!("lamports_per_signature={current}"),
-                            format!("target_lamports_per_signature={target}"),
-                            format!("target_signatures_per_slot={signatures}"),
-                        ] {
-                            assert!(error.contains(&input), "{error}");
-                        }
-                    }
-                    Ok(init) => {
-                        drop(init.driver);
-                        drop(init.overlay_store);
-                        init.overlay_flush.join().unwrap();
-                        panic!("accepted unsupported fees at checkpoint {checkpoint:?}");
-                    }
-                }
-                assert_eq!(store.bank_slot(), slot);
-                assert_eq!(store.checkpoint_slot(), checkpoint);
-                assert_eq!(store.running_state_blob(), running_before);
-                assert!(!dir.path().join("db/delta/dirty").exists());
+            let init = init_replay(&store, dir.path(), &manifest, slot, 0, None).unwrap();
+            let saved = init.driver.shutdown_checkpoint(slot);
+            let fee_blob = &saved
+                .sections
+                .iter()
+                .find(|(name, _)| name == bm_replay::fee_governor::CHECKPOINT_SECTION)
+                .unwrap()
+                .1;
+            let fees: bm_replay::fee_governor::FeeGovernorState =
+                bincode::deserialize(fee_blob).unwrap();
+            if checkpoint.is_some() {
+                // A modified/stale manifest must never replace the durable governor.
+                assert_eq!(
+                    *fee_blob,
+                    store
+                        .checkpoint_section(bm_replay::fee_governor::CHECKPOINT_SECTION)
+                        .unwrap()
+                );
+            } else {
+                assert_eq!(fees.governor, manifest.restored_fee_rate_governor());
+                assert_eq!(fees.signature_count, manifest.signature_count);
             }
+            drop(init.driver);
+            drop(init.overlay_store);
+            init.overlay_flush.join().unwrap();
+            assert_eq!(store.bank_slot(), slot);
+            assert_eq!(store.checkpoint_slot(), checkpoint);
+            assert_eq!(store.running_state_blob(), running_before);
         }
     }
 }
@@ -1939,7 +1943,28 @@ fn replay_init_refuses_missing_live_stake_capture_before_execution() {
 
 #[test]
 fn integrated_boundary_replay_restart_is_deterministic() {
-    let fixture = build_fixture();
+    boundary_replay_restart_with_governor(false);
+}
+
+#[test]
+fn dynamic_fee_governor_boundary_replay_restart_is_deterministic() {
+    boundary_replay_restart_with_governor(true);
+}
+
+fn boundary_replay_restart_with_governor(dynamic: bool) {
+    let mut fixture = build_fixture();
+    if dynamic {
+        // Low target exercises adjustment with the fixture's real vote/transfer
+        // signatures, including epoch transitions and multiple clean reopens.
+        fixture
+            .manifest
+            .fee_rate_governor
+            .target_lamports_per_signature = 10_000;
+        fixture
+            .manifest
+            .fee_rate_governor
+            .target_signatures_per_slot = 1;
+    }
 
     // Run A: straight through both boundaries, one process lifetime.
     let dir_a = tempfile::tempdir().unwrap();
@@ -2001,6 +2026,16 @@ fn integrated_boundary_replay_restart_is_deterministic() {
             .expect("clean fixture checkpoint must be reusable");
         assert_eq!(store.bank_slot(), LAST_SLOT);
         assert_eq!(store.checkpoint_slot(), Some(LAST_SLOT));
+        let fees: bm_replay::fee_governor::FeeGovernorState = bincode::deserialize(
+            &store
+                .checkpoint_section(bm_replay::fee_governor::CHECKPOINT_SECTION)
+                .unwrap(),
+        )
+        .unwrap();
+        if dynamic {
+            assert!(fees.governor.lamports_per_signature > 5000);
+            assert_eq!(fees.governor.target_signatures_per_slot, 1);
+        }
         assert!(
             store
                 .checkpoint_section(bm_replay::STAKES_CHECKPOINT_SECTION)
@@ -2031,7 +2066,7 @@ fn integrated_boundary_replay_restart_is_deterministic() {
 #[test]
 fn replay_init_requires_exact_root_status_identity_ages_and_slot_history() {
     let fixture = build_fixture();
-    for case in 0..6 {
+    for case in 0..9 {
         let dir = tempfile::tempdir().unwrap();
         build_store_dir(
             dir.path(),
@@ -2048,6 +2083,7 @@ fn replay_init_requires_exact_root_status_identity_ages_and_slot_history() {
             bm_replay::STAKES_CHECKPOINT_SECTION,
             bm_replay::EPOCH_SOURCE_CHECKPOINT_SECTION,
             bm_replay::INFLATION_CHECKPOINT_SECTION,
+            bm_replay::fee_governor::CHECKPOINT_SECTION,
             bm_replay::APPLIED_ROOT_CHECKPOINT_SECTION,
             bm_replay::driver::EXECUTED_ROOT_CHECKPOINT_SECTION,
             bm_replay::driver::BLOCKHASH_AGES_CHECKPOINT_SECTION,
@@ -2105,7 +2141,27 @@ fn replay_init_requires_exact_root_status_identity_ages_and_slot_history() {
                     .push(1);
                 "status-cache"
             }
-            _ => "SlotHistory",
+            5 => "SlotHistory",
+            6 => {
+                checkpoint
+                    .sections
+                    .retain(|(key, _)| key != bm_replay::fee_governor::CHECKPOINT_SECTION);
+                "fee_governor_v1"
+            }
+            _ => {
+                let bytes = &mut checkpoint
+                    .sections
+                    .iter_mut()
+                    .find(|(name, _)| name == bm_replay::fee_governor::CHECKPOINT_SECTION)
+                    .unwrap()
+                    .1;
+                if case == 7 {
+                    bytes.truncate(1);
+                } else {
+                    bytes.push(1);
+                }
+                "corrupt fee_governor_v1"
+            }
         };
         let mut wrong_history = bm_replay::driver::SlotHistory::default();
         for slot in 1..=42 {

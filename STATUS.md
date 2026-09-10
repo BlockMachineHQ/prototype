@@ -6,7 +6,7 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-09, native transaction scheduling gate-green locally (813 top-level tests, 433 replay); entry-wide scheduling barriers removed, throughput acceptance remains open. Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-10, dynamic fee-governor fix validated locally (815 top-level tests, 434 replay) after the operator-reported A1 snapshot admission failure. Live bootstrap/replay acceptance and throughput remain open. Historical host observations below are not current host clearance.
 
 ### Runtime imports branch note (2026-09-09)
 
@@ -21,7 +21,7 @@ native core and bm use the same runtime implementations without adding core's
 validator-service dependencies. Core-BPF checked inputs/synthesis and snapshot
 archive admission now also use shared native implementations. Shared sysvar
 inheritance/funding and ordered rent transitions are integrated; the latest full
-local gate passed 813 top-level tests (433 replay). The prior consensus slice's
+local gate stages passed 815 top-level tests (434 replay). The prior consensus slice's
 14 leaf tests moved upstream and nine grouped consumer tests replace their public
 coverage; that slice's native tests passed separately. All 75 Agave patch
 sources move coherently; no package versions change and the production runtime
@@ -99,10 +99,22 @@ branch-cached and Alpenglow stays unsupported. Snapshot reuse verification,
 bootstrap cancellation/retry policy and the remaining plan gates are not altered
 by this slice. No live throughput or historical incident resolution is claimed.
 
-**Fee, migration and rejection repair (local):** supported manifest/startup/resume
-fee inputs now require current and target fee 5000 with governor adjustment
-disabled. This is an explicit support restriction, not dynamic-governor support;
-no live snapshot was checked for compatibility. Migration now runs against the
+**Fee governor correction (2026-09-10, local):** the operator's A1 run exited at
+2026-09-09T16:33:01Z because snapshot admission required static fees while the
+manifest reported current=5000, target=10000, target signatures/slot=20000. BM now
+restores the native governor and derives each child from its exact parent's
+signature count with the pinned SDK implementation. Nonce execution uses the
+parent blockhash's registered fee; freeze registers the child governor fee in
+RecentBlockhashes. Ordinary FeeStructure pricing remains distinct. Retained forks,
+rollback and clean resume preserve governor state. The mandatory `fee_governor_v1`
+checkpoint section includes the current fee (skipped by native governor serde),
+signature count and last-blockhash fee; older checkpoints require a fresh snapshot.
+Local coverage includes the reported manifest tuple, changing fees on retained
+siblings/descendants, real nonce writes and dynamic-fee epoch-boundary restart
+equivalence. All local gate stages passed; no host was accessed for this fix and
+live bootstrap/replay acceptance remains open.
+
+**Migration and rejection repair (local):** migration now runs against the
 native epoch-selected environment before current-environment installation, while
 cache merging retains native inherited-current semantics. Independent native Bank
 and bm real-ELF fixtures establish the named ten-case loader-v2 migration matrix,

@@ -1018,6 +1018,12 @@ mod tests {
             let epoch_stakes = source.epoch_stakes(clock.epoch).unwrap().vote_stakes;
             let seed = if store.checkpoint_slot().is_some() {
                 DriverSeed::Resume(Box::new(ResumeSeed {
+                    fee_governor: bincode::deserialize(
+                        &store
+                            .checkpoint_section(crate::fee_governor::CHECKPOINT_SECTION)
+                            .unwrap(),
+                    )
+                    .unwrap(),
                     resume_slot: slot,
                     accounts_lt_hash_bytes: store.lt_hash_blob().unwrap(),
                     bank_hashes_bytes: store.bank_hashes_blob().unwrap(),
@@ -1040,6 +1046,7 @@ mod tests {
                 }))
             } else {
                 DriverSeed::Manifest(Box::new(BankHashSeed {
+                    fee_governor: Default::default(),
                     snapshot_slot: 1,
                     accounts_lt_hash: self.lt_hash,
                     bank_hash: self.root_hash,

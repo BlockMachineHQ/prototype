@@ -36,6 +36,7 @@ solana-epoch-rewards = { workspace = true }
 solana-epoch-rewards-hasher = { workspace = true }
 solana-epoch-schedule = { workspace = true }
 solana-fee-structure = { workspace = true }
+solana-fee-calculator = { workspace = true }
 solana-hash = { workspace = true }
 solana-hard-forks = { workspace = true }
 solana-inflation = { workspace = true }

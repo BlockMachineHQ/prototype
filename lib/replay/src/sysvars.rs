@@ -22,7 +22,7 @@
 //!   intra-epoch. 40 bytes.
 //! - **SlotHistory** (at freeze) — `add(slot)` for the current slot. 131 097 bytes.
 //! - **RecentBlockhashes** (at the block boundary) — `register_recent_blockhash`
-//!   prepends the slot's blockhash (newest-first, lamports_per_signature 5000)
+//!   prepends the slot's blockhash with its derived governor fee (newest-first)
 //!   and rewrites the account. Deprecated for execution READS, but agave STILL
 //!   rewrites the ACCOUNT every slot (`update_recent_blockhashes`), so it is part
 //!   of the slot's accounts-delta and MUST be reproduced for the bank hash to
@@ -63,8 +63,8 @@ const SLOT_HISTORY_LEN: usize = solana_slot_history::SIZE;
 /// × `40` (32-byte hash + 8-byte lamports_per_signature) = 6008.
 pub(crate) const RECENT_BLOCKHASHES_LEN: usize = 6008;
 pub(crate) const MAX_RECENT_BLOCKHASHES: usize = 150;
-/// mainnet `fee_rate_governor.lamports_per_signature`, registered with every
-/// blockhash (constant; the fee governor has not moved off the default).
+/// Static fee used by the standalone sysvar fixtures.
+#[cfg(test)]
 const LAMPORTS_PER_SIGNATURE: u64 = 5000;
 
 pub struct SlotSysvars {
@@ -171,6 +171,7 @@ impl SlotSysvars {
         &mut self,
         slot: Slot,
         blockhash: Hash,
+        lamports_per_signature: u64,
         rent: &Rent,
         current: [Option<&AccountSharedData>; 2],
     ) -> Vec<(Pubkey, AccountSharedData)> {
@@ -185,7 +186,7 @@ impl SlotSysvars {
         // Prepend this slot's blockhash (newest-first) and re-serialize. `old`
         // entries past 150 fall off the back, matching the BlockhashQueue ring.
         self.recent_blockhashes
-            .push_front((blockhash, LAMPORTS_PER_SIGNATURE));
+            .push_front((blockhash, lamports_per_signature));
         self.recent_blockhashes.truncate(MAX_RECENT_BLOCKHASHES);
         let recent_blockhashes_account = sysvar_account_from_bytes(
             current[1],
@@ -474,6 +475,7 @@ mod tests {
         writes.extend(sysvars.finalize(
             slot + 1,
             Hash::new_unique(),
+            LAMPORTS_PER_SIGNATURE,
             &rent,
             [Some(&current[2]), Some(&current[3])],
         ));
@@ -497,6 +499,7 @@ mod tests {
         next.extend(sysvars.finalize(
             slot + 2,
             Hash::new_unique(),
+            LAMPORTS_PER_SIGNATURE,
             &free,
             [Some(&writes[2].1), Some(&writes[3].1)],
         ));
@@ -525,6 +528,7 @@ mod tests {
             writes.extend(sysvars.finalize(
                 slot + 1,
                 Hash::new_unique(),
+                LAMPORTS_PER_SIGNATURE,
                 &Rent::free(),
                 [current; 2],
             ));
@@ -643,7 +647,7 @@ mod tests {
         let rent = Rent::default();
         let slot = seed_slot + 5;
         let blockhash = Hash::new_unique();
-        let writes = sysvars.finalize(slot, blockhash, &rent, [None; 2]);
+        let writes = sysvars.finalize(slot, blockhash, LAMPORTS_PER_SIGNATURE, &rent, [None; 2]);
 
         // SlotHistory marks the slot present, padded to the golden length.
         assert_eq!(writes[0].0, sysvar::slot_history::id());

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+solana-fee-calculator = { workspace = true }
 agave-snapshots = { workspace = true }
 bm-gossip = { workspace = true }
 bm-metrics = { workspace = true }

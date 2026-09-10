@@ -76,27 +76,17 @@ pub struct LiveStakesSeed {
 pub struct AccountsLtHashSeed(pub [u16; LT_HASH_ELEMENTS]);
 
 impl ManifestSeed {
-    /// Admit only the static fee regime implemented by bm. At Agave 2299355,
-    /// Bank derives each child's governor with solana-fee-calculator 3.2.2
-    /// `new_derived`: even disabled adjustment adopts the target fee. Serialized
-    /// min/max are overwritten; burn_percent does not affect this derivation.
-    /// Ordinary transaction fees use FeeStructure, while blockhash registration
-    /// and nonce fees use the governor. This is not dynamic-governor support.
-    pub fn validate_supported_fees(&self) -> Result<()> {
-        let governor = &self.fee_rate_governor;
-        anyhow::ensure!(
-            self.lamports_per_signature == 5000
-                && governor.target_signatures_per_slot == 0
-                && governor.target_lamports_per_signature == 5000,
-            "unsupported manifest fees: lamports_per_signature={}, \
-             target_signatures_per_slot={}, target_lamports_per_signature={}; \
-             bm requires current=5000, target_signatures_per_slot=0, target=5000 \
-             (static blockhash/nonce fees; dynamic governor unsupported)",
-            self.lamports_per_signature,
-            governor.target_signatures_per_slot,
-            governor.target_lamports_per_signature,
-        );
-        Ok(())
+    /// Restore the current fee from ExtraFields, matching Agave snapshot restore.
+    pub fn restored_fee_rate_governor(&self) -> solana_fee_calculator::FeeRateGovernor {
+        let seed = &self.fee_rate_governor;
+        solana_fee_calculator::FeeRateGovernor {
+            lamports_per_signature: self.lamports_per_signature,
+            target_lamports_per_signature: seed.target_lamports_per_signature,
+            target_signatures_per_slot: seed.target_signatures_per_slot,
+            min_lamports_per_signature: seed.min_lamports_per_signature,
+            max_lamports_per_signature: seed.max_lamports_per_signature,
+            burn_percent: seed.burn_percent,
+        }
     }
 
     /// The snapshot-archive identity hash of this bank: the checksum of its
@@ -307,7 +297,6 @@ pub fn parse_manifest_bytes(manifest_slot: Slot, bytes: &[u8]) -> Result<Manifes
         epoch_authorized_voters,
         live_stakes,
     };
-    seed.validate_supported_fees()?;
     Ok(seed)
 }
 
@@ -843,11 +832,12 @@ mod tests {
 
     #[test]
     fn manifest_supported_fee_matrix() {
-        for (current, target, signatures, accepted) in [
-            (5000, 5000, 0, true),
-            (5000, 5000, 20_000, false),
-            (5000, 7000, 0, false),
-            (7000, 5000, 0, false),
+        for (current, target, signatures, child_fee) in [
+            (5000, 5000, 0, 5000),
+            (5000, 10_000, 20_000, 5000),
+            (5000, 5000, 20_000, 4750),
+            (5000, 7000, 0, 7000),
+            (7000, 5000, 0, 5000),
         ] {
             // SDK 3.2.2 new_derived source goldens at parent signature_count=0:
             // (current,target,signatures) -> child current:
@@ -862,19 +852,18 @@ mod tests {
                     1,
                     (current, target, signatures, min, max, burn),
                 );
-                let result = parse_manifest_bytes(10, &bytes);
-                if accepted {
-                    result.unwrap().validate_supported_fees().unwrap();
-                } else {
-                    let error = result.unwrap_err().to_string();
-                    for input in [
-                        format!("lamports_per_signature={current}"),
-                        format!("target_signatures_per_slot={signatures}"),
-                        format!("target_lamports_per_signature={target}"),
-                    ] {
-                        assert!(error.contains(&input), "{error}");
-                    }
-                }
+                let governor = parse_manifest_bytes(10, &bytes)
+                    .unwrap()
+                    .restored_fee_rate_governor();
+                assert_eq!(governor.lamports_per_signature, current);
+                assert_eq!(governor.min_lamports_per_signature, min);
+                assert_eq!(governor.max_lamports_per_signature, max);
+                assert_eq!(governor.burn_percent, burn);
+                assert_eq!(
+                    solana_fee_calculator::FeeRateGovernor::new_derived(&governor, 0)
+                        .lamports_per_signature,
+                    child_fee
+                );
             }
         }
     }

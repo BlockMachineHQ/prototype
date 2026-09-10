@@ -104,8 +104,8 @@ pub fn rent_after_activations(
 /// activations) selects `Inflation::full()`, in that order (full wins when
 /// both fire at one boundary). agave also resets
 /// `fee_rate_governor.burn_percent` to `DEFAULT_BURN_PERCENT` (= 50) — bm's
-/// fee burn is the same hardcoded 50% (`fees::DEFAULT_BURN_PERCENT`), so that
-/// half is structurally covered. Returns `Some(new_inflation)` iff a
+/// fee burn is the same hardcoded 50% (`fees::DEFAULT_BURN_PERCENT`), and the
+/// driver also resets the retained governor field. Returns `Some(new_inflation)` iff a
 /// transition fired.
 pub fn inflation_after_activations(
     newly_activated: &[Pubkey],

@@ -1,5 +1,24 @@
 # bm — changelog
 
+## 2026-09-10 (dynamic snapshot fee governor)
+
+- Fix the operator-reported A1 bootstrap exit rejecting current=5000,
+  target=10000, target signatures/slot=20000. Restore the snapshot governor and
+  derive child fees with the already-locked `solana-fee-calculator` 3.2.2.
+- Preserve exact-parent signature counts and governor state through retained
+  forks and rollback. SVM nonce writes use the fee registered with the execution
+  blockhash; freeze writes the child governor fee into RecentBlockhashes. Ordinary
+  transaction pricing remains FeeStructure-based.
+- Require `fee_governor_v1` on resume, explicitly persisting the current fee that
+  native serde skips, the frozen signature count and last-blockhash fee. Missing,
+  truncated and trailing-byte checkpoint sections are refused; older checkpoints
+  require a fresh snapshot.
+- Targeted manifest, real-SVM nonce/fork, and dynamic-fee multi-restart boundary
+  tests passed. All local gate stages passed: fmt, all-target check, strict clippy,
+  815 top-level release tests (434 replay), and workspace release build. The first
+  `make gate` hit the tool's 120-second timeout during tests; `make test build`
+  completed with a longer timeout. No remote run or package-version/pin change.
+
 ## 2026-09-09 (native transaction-granularity scheduling)
 
 - Published Agave `f03c7c3521c2fea0ca44507739ad7b1bf0afd374`: public FIFO

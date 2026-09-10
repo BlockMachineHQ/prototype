@@ -367,6 +367,7 @@ fn program_cache_retention_repeat_workload_baseline() {
         catalog,
         Some(stakes.clone()),
         DriverSeed::Manifest(Box::new(BankHashSeed {
+            fee_governor: Default::default(),
             snapshot_slot: 1,
             accounts_lt_hash: [0; 1024],
             bank_hash: root_hash,

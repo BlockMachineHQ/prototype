@@ -9,6 +9,7 @@ pub mod bankhash;
 pub mod commitment;
 pub mod confirmed;
 pub mod driver;
+pub mod fee_governor;
 pub mod feed;
 mod frozen_banks;
 pub mod metrics;
