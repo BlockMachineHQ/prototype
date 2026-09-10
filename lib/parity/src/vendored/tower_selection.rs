@@ -256,10 +256,11 @@ pub fn check_vote_stake_thresholds(
     threshold_decisions
 }
 
-/// The switch-threshold kernel: whether the accumulated locked-out stake
-/// fraction exceeds the switch threshold. `core/src/consensus.rs:1212`
-/// (embedded in the switch-proof accumulation loop).
-pub fn switch_threshold_exceeded(locked_out_stake: Stake, total_stake: Stake) -> bool {
+/// Test-only boundary fixture for the inline switch-proof comparisons in
+/// `core/src/consensus.rs` at Agave f03c7c3521c2fea0ca44507739ad7b1bf0afd374
+/// (lines 1212 and 1265). Production keeps those comparisons inline.
+#[cfg(test)]
+fn switch_threshold_exceeded(locked_out_stake: Stake, total_stake: Stake) -> bool {
     (locked_out_stake as f64 / total_stake as f64) > SWITCH_FORK_THRESHOLD
 }
 
@@ -738,7 +739,7 @@ mod tests {
     fn switch_threshold_kernel() {
         assert!(!switch_threshold_exceeded(38, 100));
         assert!(switch_threshold_exceeded(39, 100));
-        assert!(switch_threshold_exceeded(0, 0) == false);
+        assert!(!switch_threshold_exceeded(0, 0));
     }
 
     #[test]

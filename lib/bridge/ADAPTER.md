@@ -2,9 +2,9 @@
 
 `Bridge::pin_bank` is the only RPC/stream unary state source. Until replay
 publishes the requested bank, queries return an error. `BridgeView` watermarks
-and `install_accounts` remain for existing substrate callers only; neither is a
-fallback. The driver, main and feed now implement the hooks below. This document
-defines the adapter contract; current validation and remaining gates are owned
+remain for substrate diagnostics only and are not a fallback. The driver, main
+and feed now implement the hooks below. This document defines the adapter
+contract; current validation and remaining gates are owned
 by `STATUS.md` and its linked integration report.
 
 ## Replay Hooks
@@ -16,7 +16,7 @@ by `STATUS.md` and its linked integration report.
    execution or an exactly registered `PinnedOverlayReader` for the bootstrap
    root. Do not use `OverlayReader`, `OverlayStore`, or a mutable store fallback.
    Preserve the underlying retention charges and tombstones for the whole pin's
-   lifetime. This trait is deliberately NOT implemented for `AccountReader`.
+   lifetime.
 2. Supply `Vec<BankBlockhash>` newest-first from that bank's full recency window.
    Pinned Agave `runtime/src/bank.rs::get_blockhash_last_valid_block_height`
    uses bank height + bank max processing age - hash age, and
@@ -25,9 +25,8 @@ by `STATUS.md` and its linked integration report.
    never infer registration slots from height or invent a seed hash.
 3. In `bin/bm/src/main.rs`, after validated bootstrap/restart and before plugins
    spawn, explicitly publish the bootstrap bank for all three `Commitment`
-   values with `bridge.publish_bank(level, bank.clone(), None)?`. Replace the
-   mutable `OverlayAccountReader` wiring; the old watermark writes may remain
-   as substrate diagnostics. Failure to obtain an exact pin must fail startup,
+   values with `bridge.publish_bank(level, bank.clone(), None)?`. Watermark writes
+   remain as substrate diagnostics. Failure to obtain an exact pin must fail startup,
    not expose a fabricated or mutable bank.
 4. In `lib/replay/src/feed.rs`, call
    `bridge.publish_bank(Commitment::Processed, selected_bank, None)?` at every

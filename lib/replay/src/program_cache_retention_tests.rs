@@ -54,6 +54,14 @@ fn rediscovered_payload_outlives_source_bank_until_private_teardown() {
     driver.set_slot(2);
     driver.note_canonical_block(driver.completed_metadata(), hash);
     let anchor = driver.pin_current_bank().unwrap();
+    // Conflicting completion-parent hints must not contaminate a retained
+    // processor, including native program loading and rediscovery below.
+    {
+        let mut graph = driver.fork_graph.write().unwrap();
+        graph.insert_edge(3, 2);
+        graph.insert_edge(3, 1);
+        assert_eq!(graph.relationship(2, 3), BlockRelation::Unknown);
+    }
     let checkpoint = driver.shutdown_checkpoint(2);
     let budget = driver.store.retention_budget();
     let payload_before = budget.owner_bytes(ProgramCache);
@@ -95,7 +103,20 @@ fn rediscovered_payload_outlives_source_bank_until_private_teardown() {
         let (metadata, entries) = inputs(&anchor, 3);
         let mut source = driver
             .with_retained_parent(&anchor, metadata, || {
-                crate::feed::replay_slot(3, 2, entries, &driver, &pool, &pool, 2, 0)
+                let result = crate::feed::replay_slot(3, 2, entries, &driver, &pool, &pool, 2, 0);
+                assert_eq!(
+                    driver
+                        .active_fork_graph
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .read()
+                        .unwrap()
+                        .relationship(2, 3),
+                    BlockRelation::Ancestor
+                );
+                result
             })
             .unwrap()
             .unwrap()

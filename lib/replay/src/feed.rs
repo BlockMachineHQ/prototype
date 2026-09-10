@@ -343,7 +343,8 @@ pub(crate) enum ReplayFeedError {
     /// fails verification — they do not log-and-continue. `actual` is bm's
     /// computed hash, `expected` is the cluster's attested hash.
     /// This is the legacy direct reconciliation error. Live selected-root
-    /// mismatches propagate through `RootWrite` (`observer_root_write`).
+    /// mismatches propagate through typed `RootWrite::BankHashMismatch` with
+    /// the same `bank_hash_mismatch` fatal reason.
     #[error("bank hash mismatch for slot {slot}: actual={computed}, expected={cluster}")]
     BankHashMismatch {
         slot: Slot,
@@ -602,7 +603,6 @@ pub fn spawn_feed(
     exit: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
-    legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
     shadow_votes: Receiver<crate::shadow::GossipVoteBatch>,
 ) -> JoinHandle<FeedExit> {
     Builder::new()
@@ -623,7 +623,6 @@ pub fn spawn_feed(
                     exit,
                     fatal,
                     exec_threads,
-                    legacy_stake_weights,
                     shadow_votes,
                 )
             }));
@@ -688,7 +687,6 @@ fn run(
     exit: Arc<AtomicBool>,
     fatal: Arc<AtomicBool>,
     exec_threads: usize,
-    legacy_stake_weights: Option<(HashMap<Pubkey, u64>, u64)>,
     shadow_votes: Receiver<crate::shadow::GossipVoteBatch>,
 ) -> FeedExit {
     let root_drain_timeout = Duration::from_secs(
@@ -769,8 +767,6 @@ fn run(
     let mut stats = FeedStats::new(driver.current_slot(), async_profiles);
 
     // The mutable borrow is acquired inside the owning thread, never in main.
-    // Catalog-qualified checkpoints do not use the legacy single-epoch weights.
-    drop(legacy_stake_weights);
     let mut writer = match crate::observer_root::ObserverRootWriter::enable(driver) {
         Ok(writer) => writer,
         Err(error) => {
@@ -1027,8 +1023,11 @@ fn fatal_halt(exit: &Arc<AtomicBool>, fatal: &Arc<AtomicBool>, reason: &'static 
 }
 
 /// Stable, low-cardinality `bm_fatal{reason=…}` label for a feed error.
-fn fatal_reason(error: &ReplayFeedError) -> &'static str {
+pub(crate) fn fatal_reason(error: &ReplayFeedError) -> &'static str {
     match error {
+        ReplayFeedError::RootWrite(crate::observer_root::RootWriteError::BankHashMismatch {
+            ..
+        }) => "bank_hash_mismatch",
         ReplayFeedError::RootWrite(_) => "observer_root_write",
         ReplayFeedError::FrozenCapacity(_) => "retained_capacity_stalled",
         ReplayFeedError::BankEvidence(_) => "bank_evidence",
@@ -1614,26 +1613,6 @@ fn retire_rooted_execution(
         forks.canonical = None;
     }
     Ok(())
-}
-
-/// Publish a cluster supermajority-root advance (agave `finalized`
-/// semantics from vote-account root aggregation): advance the view's
-/// cluster-finalized tip (monotone max) and emit the tip gauge.
-pub fn publish_cluster_finalized(
-    bridge: &Bridge,
-    slot: Slot,
-    commitment: &Mutex<CommitmentTracker>,
-) {
-    bridge.view.advance_cluster_finalized_slot(slot);
-    let tracker = commitment.lock().unwrap();
-    ::metrics::gauge!(CLUSTER_FINALIZED_TIP).set(tracker.finalized_slot() as f64);
-    ::metrics::gauge!(CLUSTER_FINALIZED_LAG_SLOTS).set(
-        bridge
-            .view
-            .root_slot()
-            .saturating_sub(tracker.finalized_slot()) as f64,
-    );
-    tracing::info!(slot, "cluster finalized (supermajority root)");
 }
 
 /// Publish cluster-optimistically-confirmed slots (agave `confirmed`
@@ -8289,6 +8268,7 @@ mod tests {
 
     #[test]
     fn retained_empty_two_generations_match_straight_line_sysvars_and_hashes() {
+        use solana_program_runtime::loaded_programs::{BlockRelation, ForkGraph};
         let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
         let (control, control_worker, control_dir, _) = replay_test_driver_with_accounts(&[], 2);
         let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
@@ -8305,6 +8285,37 @@ mod tests {
             .clone();
         let cached_sysvars = format!("{:?}", driver.processor.read().unwrap().sysvar_cache());
         let mut last_hash = driver.last_blockhash().unwrap();
+        let bridge = Bridge::new();
+        let mut slots = BTreeMap::new();
+        let mut slot_roots = BTreeMap::new();
+        let (_, profiles) = DagState::new();
+        let mut stats = FeedStats::new(2, profiles);
+        let primary = Hash::new_unique();
+        let sibling = Hash::new_unique();
+        for (parent_slot, merkle_root) in [(2, primary), (1, sibling), (2, primary)] {
+            admit_completion(
+                SlotComplete {
+                    slot: 3,
+                    parent_slot,
+                    merkle_root,
+                },
+                &mut slots,
+                &mut slot_roots,
+                &driver,
+                &bridge,
+                &mut stats,
+            )
+            .unwrap();
+        }
+        assert_eq!(stats.sibling_completions, 1);
+        assert_eq!(slots.get(&3), Some(&2));
+        assert_eq!(
+            driver.fork_graph.read().unwrap().relationship(2, 3),
+            BlockRelation::Unknown
+        );
+        // Both generations below execute from exact retained parents despite
+        // conflicting shared completion edges. Hashes and all sysvars must match
+        // the canonical control; the poisoned graph must never be copied in.
         for slot in 3..=4 {
             let metadata = retained_metadata(slot, slot - 1, parent.metadata.block_id);
             let entries = retained_entries(last_hash, None);

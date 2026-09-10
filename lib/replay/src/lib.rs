@@ -74,8 +74,8 @@ pub use driver::{
     EpochSource, EpochStakes, INFLATION_CHECKPOINT_SECTION, ReplayDriver, ResumeSeed,
 };
 pub use feed::{
-    FeedExit, ReplayHarness, forward_prefilter_max, publish_cluster_confirmed,
-    publish_cluster_finalized, spawn_feed, spawn_spool_collector,
+    FeedExit, ReplayHarness, forward_prefilter_max, publish_cluster_confirmed, spawn_feed,
+    spawn_spool_collector,
 };
 pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayReader, OverlayStore};
 pub use stakes::{

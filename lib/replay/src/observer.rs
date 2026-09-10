@@ -247,12 +247,14 @@ fn entry_bytes_of(entry: Option<&ScratchDelta>) -> u64 {
 }
 
 impl SpeculativeScratch {
+    #[cfg(test)]
     pub fn new(shared: Arc<OverlayStore>) -> Self {
         Self::for_bank(shared, Slot::MAX, true)
     }
 
     /// The scratch for `slot` (canonical replay) — tagged so staging-site
     /// asserts can catch a foreign-scratch write.
+    #[cfg(test)]
     pub fn for_slot(shared: Arc<OverlayStore>, slot: Slot) -> Self {
         Self::for_bank(shared, slot, false)
     }
@@ -918,6 +920,7 @@ impl ObserverForks {
     /// `parent`, oldest-born first — the speculative scheduler's selection
     /// surface. Duplicate-slot children of the committed frontier are
     /// exactly the versions whose parent state exists to execute against.
+    #[cfg(test)]
     pub fn pending_children_of(&self, parent: Slot) -> Vec<(Slot, Hash)> {
         let mut candidates: Vec<&ObserverBank> = self
             .banks
@@ -1189,6 +1192,7 @@ impl ObserverForks {
     /// Frozen speculative hashes at `slot`: `(version root, computed bank
     /// hash)` pairs — the divergence-evidence surface compared against the
     /// canonical computed hash (and, via the oracle, the cluster's).
+    #[cfg(test)]
     pub fn frozen_hashes_at(&self, slot: Slot) -> Vec<(Hash, Hash)> {
         self.banks
             .get(&slot)

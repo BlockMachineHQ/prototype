@@ -31,12 +31,6 @@ const OWNERSHIP_MARKER: &str = ".bm-shred-window";
 const RECORD_HEADER_LEN: u64 = 8 + 4 + 1 + 4;
 const DATA_SHRED_PARENT_OFFSET_START: usize = 83;
 const DATA_SHRED_PARENT_OFFSET_END: usize = 85;
-/// `CodingShredHeader.num_data_shreds` (u16, LE) — sits right after the 83-byte
-/// common header. The coding paths retain a fallback read for an unknown batch
-/// count, but `FecBatch::default` seeds the fixed 32-data-shred count. Normal
-/// batches do not learn their size from coding headers or DATA_COMPLETE flags.
-const CODING_NUM_DATA_OFFSET_START: usize = 83;
-const CODING_NUM_DATA_OFFSET_END: usize = 85;
 
 fn next_generation() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -656,13 +650,15 @@ const MAX_SIBLING_BYTES_PER_SLOT: u64 = 8 * 1024 * 1024;
 /// buffer is freed. Recovered *data* shreds are written to the slot's store via
 /// the normal data path so the rest of the window (completion, `take_slot`)
 /// treats them identically to received ones; coding shreds never persist.
+/// Recovery needs `DATA_SHREDS_PER_FEC_BLOCK` distinct inputs: admission enforces
+/// pinned `ledger/src/shred/filter.rs::ShredFilterContext::should_discard_shred`'s
+/// fixed-FEC layout and 32/32 coding configuration before primary/sibling routing.
+/// Native recovery reconstructs data within that admitted set, including the
+/// historical recovered-data filter bypass. Neither coding arrival nor
+/// DATA_COMPLETE learns a new batch width.
 #[derive(Debug)]
 struct FecBatch {
     generation: u64,
-    /// Number of data shreds in the set, initialized to the fixed
-    /// `DATA_SHREDS_PER_FEC_BLOCK` (32). Coding-header fallback only applies to
-    /// `None`; DATA_COMPLETE does not update this field.
-    num_data: Option<u32>,
     /// Count of distinct data shreds buffered for this set (received indexes are
     /// deduped by `SlotMeta::received` before they reach here, so a plain counter
     /// matches the old `BTreeSet` length).
@@ -677,7 +673,6 @@ impl Default for FecBatch {
     fn default() -> Self {
         Self {
             generation: next_generation(),
-            num_data: Some(DATA_SHREDS_PER_FEC_BLOCK as u32),
             data_count: 0,
             coding_indexes: BTreeSet::new(),
             buffered: Vec::new(),
@@ -873,8 +868,15 @@ impl ShredWindow {
             .duplicate_admission(payload, ticket)
     }
 
-    /// Recheck current selection at the single-inserter boundary; a verified
-    /// response may have queued while duplicate validity or the root changed.
+    /// Supported public test-harness adapter for a bare, already authenticated
+    /// data shred. Kept public for cross-crate replay tests: a dependency is not
+    /// compiled with `cfg(test)` when its consumer's tests run.
+    ///
+    /// Rechecks wire admission, root and current selection, qualifying a known
+    /// primary when no selection is installed. It carries no original request
+    /// generation and performs no nonce, peer or signature authentication.
+    /// Production repair uses decode's local `RepairPayload` envelope and
+    /// `insert_repair_response` to preserve the verified request's generation.
     pub fn insert_repair_payload(&self, payload: &[u8]) -> Result<InsertResult> {
         self.insert_repair_response(payload, None)
     }
@@ -2447,8 +2449,8 @@ impl WindowInner {
         Ok(())
     }
 
-    /// Record a coding shred — buffered in memory for FEC recovery only, never
-    /// persisted. Learns the set's data count from the coding header. A coding
+    /// Record an admitted coding shred — buffered for FEC recovery only, never
+    /// persisted. Admission has already checked its 32/32 erasure config. A coding
     /// shred of a conflicting version (set root differing from the primary's)
     /// is retained as sibling evidence and never enters the primary's erasure
     /// set — mixing versions into one Reed-Solomon decode corrupts recovery.
@@ -2474,7 +2476,6 @@ impl WindowInner {
         {
             return self.record_sibling_coding(slot, root, index, fec_set_index, payload);
         }
-        let num_data = coding_num_data(payload);
         if self.slots.get(&slot).is_some_and(SlotMeta::is_complete) {
             return Ok(RecordStatus::Ignored);
         }
@@ -2494,9 +2495,6 @@ impl WindowInner {
         }
         if !batch.coding_indexes.insert(index) {
             return Ok(RecordStatus::Duplicate);
-        }
-        if batch.num_data.is_none() {
-            batch.num_data = num_data;
         }
         batch.buffered.push(payload.to_vec());
         Ok(RecordStatus::New)
@@ -2651,8 +2649,8 @@ impl WindowInner {
                 }
                 sibling.note_tail_index(index);
                 // Feed the sibling's own per-set recovery batch (same
-                // discipline as the primary: buffer while unresolved with the
-                // fixed data count initialized by FecBatch::default).
+                // discipline as the primary: buffer while unresolved for the
+                // fixed-width recovery threshold).
                 let batch = sibling.batches.entry(fec_set_index).or_default();
                 if !batch.resolved {
                     batch.data_count = batch.data_count.saturating_add(1);
@@ -2810,16 +2808,12 @@ impl WindowInner {
                         .chained_merkle_root()
                         .unwrap(),
                 );
-                let num_data = coding_num_data(payload);
                 let batch = sibling.batches.entry(fec_set_index).or_default();
                 if batch.resolved {
                     return Ok(RecordStatus::Ignored);
                 }
                 if !batch.coding_indexes.insert(index) {
                     return Ok(RecordStatus::Duplicate);
-                }
-                if batch.num_data.is_none() {
-                    batch.num_data = num_data;
                 }
                 batch.buffered.push(payload.to_vec());
                 sibling.coding_bytes += added;
@@ -3421,7 +3415,7 @@ impl WindowInner {
         if batch.resolved {
             return None;
         }
-        let num_data = batch.num_data?;
+        let num_data = DATA_SHREDS_PER_FEC_BLOCK as u32;
         let have_data = batch.data_count;
         if have_data >= num_data {
             // Every data shred already in hand — nothing to recover; free RAM.
@@ -3551,17 +3545,14 @@ impl WindowInner {
             let batch = sibling.batches.get(&fec_set_index)?;
             if batch.resolved {
                 Decision::Skip
+            } else if batch.data_count >= DATA_SHREDS_PER_FEC_BLOCK as u32 {
+                Decision::NothingToRecover
+            } else if batch.data_count + batch.coding_indexes.len() as u32
+                >= DATA_SHREDS_PER_FEC_BLOCK as u32
+            {
+                Decision::Take
             } else {
-                match batch.num_data {
-                    None => Decision::Skip,
-                    Some(num_data) if batch.data_count >= num_data => Decision::NothingToRecover,
-                    Some(num_data)
-                        if batch.data_count + batch.coding_indexes.len() as u32 >= num_data =>
-                    {
-                        Decision::Take
-                    }
-                    Some(_) => Decision::NotYetRecoverable,
-                }
+                Decision::NotYetRecoverable
             }
         };
         match decision {
@@ -4004,11 +3995,6 @@ fn parse_parent_slot(payload: &[u8], slot: Slot) -> Result<Slot> {
     }
     slot.checked_sub(Slot::from(parent_offset))
         .ok_or(WindowError::InvalidShred("parent offset underflow"))
-}
-
-fn coding_num_data(payload: &[u8]) -> Option<u32> {
-    let bytes = payload.get(CODING_NUM_DATA_OFFSET_START..CODING_NUM_DATA_OFFSET_END)?;
-    Some(u32::from(u16::from_le_bytes(bytes.try_into().ok()?)))
 }
 
 fn read_payloads(segments_dir: &Path, locations: &[(u32, ShredLocation)]) -> Result<Vec<Vec<u8>>> {
@@ -4714,6 +4700,125 @@ mod tests {
             ));
         }
         assert_eq!(window.completed_versions(20), vec![tag]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn non_fixed_coding_is_refused_before_primary_or_sibling_recovery() {
+        for filter_recovered in [None, Some(false), Some(true)] {
+            let dir = temp_dir();
+            let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+            if let Some(discard_unexpected_data_complete) = filter_recovered {
+                let filter = crate::prefilter::ShredFilterState::new(0);
+                filter.set_root(19);
+                filter.set_admission_rules(
+                    0,
+                    crate::prefilter::ShredAdmissionRules {
+                        discard_unexpected_data_complete,
+                        ..Default::default()
+                    },
+                );
+                window.set_filter_state(filter);
+            }
+            let versions = [
+                build_version(20, 19, 100, Hash::new_unique()),
+                build_version(20, 19, 200, Hash::new_unique()),
+            ];
+            for (data, _, _) in &versions {
+                window.insert_payload(data[0].payload()).unwrap();
+            }
+            let resident_bytes = window.resident_bytes();
+            let sibling_bytes = window.sibling_stats().bytes;
+            for (_, coding, _) in &versions {
+                // CodingShredHeader's two u16 counts follow the 83-byte common
+                // header. Like the pin's filter tests, mutate wire counts to
+                // prove refusal at admission, before signature/recovery work.
+                for offset in [83, 85] {
+                    for count in [0u16, 16, 31, 33, u16::MAX] {
+                        let mut payload = coding[0].payload().to_vec();
+                        payload[offset..offset + 2].copy_from_slice(&count.to_le_bytes());
+                        assert!(matches!(
+                            window.insert_payload(&payload),
+                            Err(WindowError::InvalidShred("non-fixed erasure config"))
+                        ));
+                    }
+                }
+            }
+            assert_eq!(window.resident_bytes(), resident_bytes);
+            assert_eq!(window.sibling_stats().bytes, sibling_bytes);
+            assert_eq!(window.recovered_total(), 0);
+            assert!(window.completed_versions(20).is_empty());
+
+            // The rejected headers must not poison either version's batch.
+            // One data + 30 coding inputs is insufficient; a duplicate cannot
+            // supply the 32nd shard. The next distinct coding input recovers
+            // exactly the other 31 data shreds, never the other version's bytes.
+            for (n, (data, coding, entries)) in versions.iter().enumerate() {
+                for shred in &coding[..30] {
+                    window.insert_payload(shred.payload()).unwrap();
+                }
+                assert_eq!(window.recovered_total(), n as u64 * 31);
+                assert_eq!(
+                    window.insert_payload(coding[0].payload()).unwrap(),
+                    InsertResult::Duplicate
+                );
+                assert_eq!(window.recovered_total(), n as u64 * 31);
+                window.insert_payload(coding[30].payload()).unwrap();
+                assert_eq!(window.recovered_total(), (n as u64 + 1) * 31);
+                let tag = data[0].merkle_root().unwrap();
+                assert_eq!(
+                    window.peek_slot_version(20, tag).unwrap().unwrap().1,
+                    *entries
+                );
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn raw_repair_harness_adapter_validates_and_completes_data_only() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let (data, coding, entries) = build_version(20, 19, 100, Hash::new_unique());
+        for payload in [coding[0].payload().as_ref(), &data[0].payload()[..82]] {
+            assert_eq!(
+                window.insert_repair_payload(payload).unwrap(),
+                InsertResult::Ignored
+            );
+        }
+        assert!(!window.inner.lock().unwrap().slots.contains_key(&20));
+        assert_eq!(
+            window.insert_repair_payload(data[0].payload()).unwrap(),
+            InsertResult::Inserted
+        );
+        assert_eq!(
+            window.insert_repair_payload(data[0].payload()).unwrap(),
+            InsertResult::Duplicate
+        );
+        let mut completed = None;
+        for shred in &data[1..] {
+            if let InsertResult::Completed(value) =
+                window.insert_repair_payload(shred.payload()).unwrap()
+            {
+                assert!(completed.replace(value).is_none());
+            }
+        }
+        assert_eq!(
+            completed,
+            Some(SlotComplete {
+                slot: 20,
+                parent_slot: 19,
+                merkle_root: data[0].merkle_root().unwrap(),
+            })
+        );
+        assert_eq!(window.recovered_total(), 0);
+        assert_eq!(window.take_slot(20).unwrap().unwrap().1, entries);
+        window.prune_below(20).unwrap();
+        assert_eq!(
+            window.insert_repair_payload(data[0].payload()).unwrap(),
+            InsertResult::Ignored
+        );
+        assert!(!window.inner.lock().unwrap().slots.contains_key(&20));
         fs::remove_dir_all(dir).unwrap();
     }
 

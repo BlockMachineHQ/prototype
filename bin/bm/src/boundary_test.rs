@@ -1202,7 +1202,6 @@ fn run_leg(
         mut driver,
         overlay_store,
         overlay_flush,
-        clock: _,
         epoch_schedule: init_epoch_schedule,
         runtime_epoch_vote_stakes,
         restored_epoch_artifacts,

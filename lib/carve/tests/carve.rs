@@ -4,6 +4,49 @@
 //! timestamps, payload bytes, and duplicate accounting.
 
 use bm_carve::{Stream, carve_bytes};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct CaptureFile(PathBuf);
+
+impl CaptureFile {
+    fn new(bytes: &[u8]) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "bm-carve-cli-{}-{}-{}.pcap",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let capture = Self(path);
+        file.write_all(bytes).unwrap();
+        capture
+    }
+
+    fn run(&self, packets: bool) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bm-carve"));
+        if packets {
+            command.arg("--packets");
+        }
+        command.arg(&self.0).output().unwrap()
+    }
+}
+
+impl Drop for CaptureFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 fn sll2_udp_record(
     ts_sec: u32,
@@ -122,4 +165,89 @@ fn carve_skips_non_udp_and_truncated_tail() {
     bytes.truncate(bytes.len() - 20); // tear the last record
     let summary = carve_bytes(&bytes, "torn.pcap").expect("carve");
     assert_eq!(summary.packets.len(), 0); // TCP skipped, tail torn
+}
+
+#[test]
+fn cli_packets_opt_in_keeps_real_datagrams_without_changing_summary() {
+    let src = [10, 0, 0, 1];
+    let dst = [10, 0, 0, 2];
+    let records = [
+        sll2_udp_record(1000, 42, src, dst, 40000, 8001, &[0, 128, 255]),
+        sll2_udp_record(1001, 43, src, dst, 40000, 8001, &[0, 128, 255]),
+        sll2_udp_record(1002, 44, dst, src, 9001, 8901, &[1, 2, 3, 4]),
+    ];
+    let capture = CaptureFile::new(&pcap(&records));
+    let default = capture.run(false);
+    let with_packets = capture.run(true);
+    for output in [&default, &with_packets] {
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+    }
+    let default: serde_json::Value = serde_json::from_slice(&default.stdout).unwrap();
+    let mut detailed: serde_json::Value = serde_json::from_slice(&with_packets.stdout).unwrap();
+    assert_eq!(default["packets"], serde_json::json!([]));
+    assert_eq!(default["streams"]["Shred"]["packets"], 2);
+    assert_eq!(default["streams"]["Shred"]["duplicate_payloads"], 1);
+    assert_eq!(default["streams"]["Repair"]["packets"], 1);
+    assert_eq!(
+        detailed["packets"],
+        serde_json::json!([
+            {"stream": "Shred", "ts_us": 1_000_000_042u64, "src": src, "dst": dst,
+             "src_port": 40000, "dst_port": 8001, "payload": [0, 128, 255]},
+            {"stream": "Shred", "ts_us": 1_001_000_043u64, "src": src, "dst": dst,
+             "src_port": 40000, "dst_port": 8001, "payload": [0, 128, 255]},
+            {"stream": "Repair", "ts_us": 1_002_000_044u64, "src": dst, "dst": src,
+             "src_port": 9001, "dst_port": 8901, "payload": [1, 2, 3, 4]},
+        ])
+    );
+    detailed["packets"] = serde_json::json!([]);
+    assert_eq!(default, detailed, "only the packet corpus changes");
+}
+
+#[test]
+fn cli_requires_files_and_refuses_invalid_captures() {
+    for args in [vec![], vec!["--packets"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_bm-carve"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr).unwrap().contains("usage:"));
+    }
+    let mut wrong_link = pcap(&[]);
+    wrong_link[20..24].copy_from_slice(&1u32.to_be_bytes());
+    let mut oversized = pcap(&[]);
+    let mut record_header = [0u8; 16];
+    record_header[8..12].copy_from_slice(&((1u32 << 24) + 1).to_be_bytes());
+    oversized.extend_from_slice(&record_header);
+    for (bytes, reason) in [
+        (vec![0; 3], "truncated pcap: global header"),
+        (vec![0; 24], "unsupported pcap magic"),
+        (wrong_link, "unsupported link type 1"),
+        (oversized, "implausible record length"),
+    ] {
+        let capture = CaptureFile::new(&bytes);
+        for packets in [false, true] {
+            let output = capture.run(packets);
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains(reason), "{stderr}");
+            assert!(stderr.contains(capture.0.to_str().unwrap()), "{stderr}");
+        }
+    }
+    let missing = CaptureFile::new(&[]);
+    std::fs::remove_file(&missing.0).unwrap();
+    for packets in [false, true] {
+        let output = missing.run(packets);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("io error:")
+        );
+    }
 }

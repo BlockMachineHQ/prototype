@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bm_bridge::{
-    AccountReadError, AccountReader, BankAccountReader, BankBlockhash, BankIdentity, BankSnapshot,
-    Bridge, BridgeAccount, BridgeEvent, Commitment, RecvTimeoutError, SlotPhase,
+    AccountReadError, BankAccountReader, BankBlockhash, BankIdentity, BankSnapshot, Bridge,
+    BridgeAccount, BridgeEvent, Commitment, RecvTimeoutError, SlotPhase,
 };
 
 struct Accounts(u8);
@@ -156,15 +156,8 @@ fn confirmed_served_and_attested_hashes_are_separate() {
 }
 
 #[test]
-fn legacy_watermarks_and_mutable_readers_never_create_query_banks() {
-    struct Mutable;
-    impl AccountReader for Mutable {
-        fn get(&self, _: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
-            panic!("legacy read")
-        }
-    }
+fn legacy_watermarks_never_create_query_banks() {
     let bridge = Bridge::new();
-    assert!(bridge.install_accounts(Arc::new(Mutable)).is_ok());
     bridge.view.set_root_slot(100);
     bridge.view.advance_processed_slot(200);
     bridge.view.advance_cluster_confirmed_slot(150);
@@ -177,6 +170,44 @@ fn legacy_watermarks_and_mutable_readers_never_create_query_banks() {
         assert!(bridge.pin_bank(level).is_err());
     }
     assert!(bridge.start_bank_capture(4).is_err());
+}
+
+#[test]
+fn pinned_store_read_failures_propagate_as_errors_not_absence() {
+    struct Failing;
+    impl BankAccountReader for Failing {
+        fn get(&self, _: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
+            Err(AccountReadError::Store("corrupt slab".to_owned()))
+        }
+    }
+    let bridge = Bridge::new();
+    let snapshot = Arc::new(
+        BankSnapshot::new(
+            BankIdentity {
+                slot: 10,
+                bank_hash: [1; 32],
+            },
+            Some(8),
+            100,
+            1_000,
+            vec![BankBlockhash {
+                hash: [1; 32],
+                last_valid_block_height: 250,
+            }],
+            Arc::new(Failing),
+        )
+        .unwrap(),
+    );
+    for level in [
+        Commitment::Processed,
+        Commitment::Confirmed,
+        Commitment::Finalized,
+    ] {
+        bridge.publish_bank(level, snapshot.clone(), None).unwrap();
+        let pin = bridge.pin_bank(level).unwrap();
+        let error = pin.bank.account(&[1; 32]).unwrap_err();
+        assert_eq!(error.reason(), "corrupt slab");
+    }
 }
 
 #[test]

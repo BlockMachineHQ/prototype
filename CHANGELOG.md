@@ -1,5 +1,19 @@
 # bm — changelog
 
+## 2026-09-11 (lib honesty audit Tier3, local)
+
+- Conflicting slot-parent hints remain ambiguous until pruning; private retained
+  ancestry stays exact. Eliminated production legacy write-delta stash and
+  unused mutable bridge reader/finalized publisher/discarded stake plumbing;
+  retained required cross-crate harness seams explicitly.
+- Fixed carve `--packets`, typed both rooted bank-hash mismatch paths while
+  preserving storage/adoption ordering, aligned Turbine coalescing to pinned5ms,
+  and removed unreachable fixed-FEC size-learning state with regressions.
+- Replaced synthetic download completion with explicit acquisition mode;
+  dashboard v22 shows skips separately from actual progress. Full local
+  `make gate` passed (replay461 passed,2 manual tests ignored; shred100 passed).
+  No live performance claim. [Evidence](docs/reports/2026-09-11-lib-honesty-tier3.md).
+
 ## 2026-09-11 (lib honesty audit, local)
 
 - Corrected stale source/metric contracts across lib against the actual locked

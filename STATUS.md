@@ -1,11 +1,15 @@
 # bm v0.1 project tracker
 
-**lib honesty audit (2026-09-11, local):** prose and observational fixes passed
-`make gate`; dead timing series removed, selected-payload timing/HSF sampling
-wired, scratch-hit/cache-occupancy metrics added, and dashboard v21 semantics
-corrected. Behavioral/API decisions remain open (including ForkAncestry parent
-overwrite, legacy write-delta stash, and carve `--packets`). See the
-[audit evidence, corrected false positives and remediation inventory](docs/reports/2026-09-11-lib-honesty-audit.md).
+**lib honesty audit Tier3 (2026-09-11, local):** deferred audit decisions resolved;
+full `make gate` passed (replay461 passed,2 manual tests ignored). Conflicting
+slot-parent hints now remain ambiguous; exact private ancestry is preserved.
+Production legacy delta stash/mutable bridge reader removed, carve `--packets`
+fixed, rooted mismatch errors typed with original failure ordering, receiver
+coalescing aligned to pinned5ms, and dashboard v22 distinguishes skipped download
+from actual network progress. Required cross-crate harness seams and100ms local
+cache eviction cadence remain documented choices. Live performance/acceptance
+remain open. [Tier3 dispositions and validation](docs/reports/2026-09-11-lib-honesty-tier3.md);
+[original audit evidence](docs/reports/2026-09-11-lib-honesty-audit.md).
 
 **Catch-up night in progress (2026-09-10/11):** operator authorized sudo profiling,
 patch/commit/push and clean-stop/gate/resume iterations on P1/A1 using branch

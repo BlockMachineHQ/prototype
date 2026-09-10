@@ -97,16 +97,16 @@ use compiled_reuse::{ActiveReuse, Discovery};
 /// it treats slot ordering as committed-chain ancestry. Missing edges can yield
 /// `Unknown`; private retained execution enables the strict fault guard.
 ///
-/// Existing limitation: this graph does not encode completion-version identity.
-/// `insert_edge` overwrites an existing parent for the same slot above the root;
-/// it does not enforce first-version-wins. Exact retained paths are supplied by
-/// callers. Changing the legacy graph/API contract is deferred (Tier3).
+/// The shared graph cannot encode completion-version identity. Conflicting
+/// parents poison that slot until root pruning: no observation order selects a
+/// winner. Private execution builds a separate graph from the exact retained
+/// parent's ancestry, never from this ambiguous completion inventory.
 pub struct ForkAncestry {
     /// Highest committed slot; the chain `[0, root]` is linear and exact by
     /// ordering. Advanced (and pruned below) at each durable commit.
     root: Slot,
     /// Observed `slot → parent` edges for slots strictly above `root`.
-    parents: HashMap<Slot, Slot>,
+    parents: HashMap<Slot, Option<Slot>>,
     /// A private cache contains only one exact retained path. Unknown visibility
     /// there is an account/ancestry fault, not permission to retry forever.
     strict: bool,
@@ -132,12 +132,19 @@ impl ForkAncestry {
         }
     }
 
-    /// Record or overwrite a slot's parent (see the version-identity limitation
-    /// in the struct doc). Edges at/below the root are ignored — the committed
-    /// chain answers by ordering.
+    /// Record a parent, or permanently mark the slot ambiguous on conflict.
+    /// One optional edge per slot bounds ambiguity storage to the edge inventory.
+    /// Edges at/below the root are ignored — the committed chain answers by ordering.
     pub fn insert_edge(&mut self, slot: Slot, parent: Slot) {
         if slot > self.root {
-            self.parents.insert(slot, parent);
+            self.parents
+                .entry(slot)
+                .and_modify(|known| {
+                    if *known != Some(parent) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(parent));
         }
     }
 
@@ -148,6 +155,9 @@ impl ForkAncestry {
     }
 
     fn relation(&self, a: Slot, b: Slot) -> BlockRelation {
+        if self.parents.get(&a) == Some(&None) || self.parents.get(&b) == Some(&None) {
+            return BlockRelation::Unknown;
+        }
         if a == b {
             return BlockRelation::Equal;
         }
@@ -191,7 +201,7 @@ impl ForkAncestry {
                 };
             }
             match self.parents.get(&cur) {
-                Some(&parent) if parent < cur => cur = parent,
+                Some(&Some(parent)) if parent < cur => cur = parent,
                 _ => return BlockRelation::Unknown,
             }
         }
@@ -1144,11 +1154,9 @@ struct BranchLocalState {
     /// blockhash and the `next_durable_nonce` seed; membership classifies a tx
     /// as normal-vs-durable-nonce. Updated at freeze (mode-independent).
     recent_blockhashes: Mutex<VecDeque<Hash>>,
-    /// Legacy canonical/test stash of net changed writes from `mix_slot_delta`.
-    /// The live retained feed does not consume `take_slot_write_delta`;
-    /// `observer_root` publishes from frozen bank views via `commit_observer_bank`.
-    /// Speculative freeze does not populate this slot-keyed map. It remains for
-    /// legacy callers/tests; API removal and retention changes are deferred.
+    /// Unit-test adapter for canonical freeze assertions. Production retains
+    /// account deltas only in the budgeted frozen bank views.
+    #[cfg(test)]
     slot_write_delta: Mutex<BTreeMap<Slot, Vec<(Pubkey, AccountSharedData)>>>,
     /// Per-slot block-cost admission (agave `Bank::cost_tracker`, reset each
     /// bank): consumes the pinned `solana-cost-model` crate directly — exact
@@ -1438,6 +1446,7 @@ impl ReplayDriver {
         self.install_branch_state(bank.state.clone());
         *self.processor.write().unwrap() = processor;
         self.canonical_block.lock().unwrap().take();
+        #[cfg(test)]
         self.branch.slot_write_delta.lock().unwrap().clear();
         self.advance_status_root(bank)?;
         self.set_applied_root(bank.id.slot);
@@ -2247,6 +2256,7 @@ impl ReplayDriver {
                 bankhash: Mutex::new(bankhash),
                 vote_timestamp_ns: AtomicU64::new(0),
                 recent_blockhashes: Mutex::new(recent_blockhashes),
+                #[cfg(test)]
                 slot_write_delta: Mutex::new(BTreeMap::new()),
                 cost_tracker: Mutex::new(CostTracker::default()),
                 actual_cost_tracker: Mutex::new(CostTracker::default()),
@@ -6026,10 +6036,8 @@ impl ReplayDriver {
 
         // Freeze: fold bm's net delta ONCE, then assemble the bank hash. Pinned
         // Bank::finish_accounts_lt_hash_updates instead joins async updates.
-        // The canonical changed write-set goes to the legacy/test stash
-        // (`take_slot_write_delta`), not the live root writer. Speculative changes
-        // must not leak into this slot-keyed stash. The stash write happens with
-        // the bank-hash lock released — never nest the two.
+        // Live root publication uses frozen account root_delta. Only unit tests
+        // retain the canonical fold output, after releasing the bank-hash lock.
         let cached_timestamps = self.cached_vote_timestamps();
         let changed = {
             let mut guard = lock_recover(&self.branch.bankhash);
@@ -6063,6 +6071,9 @@ impl ReplayDriver {
                 .retain(|chained, _| *chained + CHAIN_RETAIN >= slot);
             changed
         };
+        #[cfg(not(test))]
+        drop(changed);
+        #[cfg(test)]
         if !self.is_speculative() {
             self.branch
                 .slot_write_delta
@@ -7324,6 +7335,8 @@ impl ReplayDriver {
     /// Deletes map to a zero-lamport account: the overlay's delete encoding
     /// (a canonical slot's SVM closes already arrive as zero-lamport writes, so the
     /// explicit-delete arm is the promote path's completeness guarantee).
+    /// Kept public for the cross-crate `bm` boundary parity harness: dependencies
+    /// of a binary test are compiled without this library's `cfg(test)`.
     pub fn promote_scratch(&self, slot: Slot) -> Result<(), OverlayError> {
         self.store.require_canonical_authority()?;
         assert!(
@@ -7642,10 +7655,11 @@ impl ReplayDriver {
         items
     }
 
-    /// Take a legacy canonical/test delta. `None` means no canonical freeze
+    /// Unit-test-only canonical freeze adapter. `None` means no canonical freeze
     /// stashed this slot since its last take (speculative freezes never stash).
-    /// The live retained feed does not consume this API; root writes come from
+    /// This API and its storage do not exist in production; root writes come from
     /// frozen bank views in `observer_root` through `commit_observer_bank`.
+    #[cfg(test)]
     pub fn take_slot_write_delta(&self, slot: Slot) -> Option<Vec<(Pubkey, AccountSharedData)>> {
         self.branch.slot_write_delta.lock().unwrap().remove(&slot)
     }
@@ -8474,6 +8488,39 @@ mod tests {
     }
 
     #[test]
+    fn fork_ancestry_conflicts_are_order_independent_sticky_and_private_fail_closed() {
+        for parents in [[101, 102], [102, 101]] {
+            let mut graph = ForkAncestry::new(100);
+            graph.insert_edge(101, 100);
+            graph.insert_edge(102, 100);
+            graph.insert_edge(104, 103);
+            for parent in parents {
+                graph.insert_edge(103, parent);
+            }
+            // Re-observation cannot silently repair an ambiguous completion.
+            graph.insert_edge(103, parents[0]);
+            assert_eq!(graph.parents.len(), 4);
+            for (a, b) in [(101, 103), (102, 103), (100, 104), (103, 103), (103, 104)] {
+                assert_eq!(graph.relationship(a, b), BlockRelation::Unknown);
+                assert_eq!(graph.relationship(b, a), BlockRelation::Unknown);
+            }
+            // The same predicate called by pinned ProgramCache::extract and
+            // finish_cooperative_loading_task must fault in a private cache,
+            // before an unknown deployment can cause a cooperative reload loop.
+            graph.strict = true;
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    graph.relationship(101, 104)
+                }))
+                .is_err()
+            );
+            graph.set_root(103);
+            assert_eq!(graph.relationship(103, 104), BlockRelation::Ancestor);
+            assert_eq!(graph.parents.len(), 1);
+        }
+    }
+
+    #[test]
     fn fork_ancestry_root_advance_prunes_and_linearizes() {
         let mut ancestry = ForkAncestry::new(100);
         ancestry.insert_edge(101, 100);
@@ -8490,10 +8537,10 @@ mod tests {
         assert_eq!(ancestry.relation(99, 101), BlockRelation::Ancestor);
         // The subsumed interior edges dropped; the still-unrooted 110 branch
         // keeps its edge (it remains a live fork off the rooted chain).
-        assert_eq!(ancestry.parents, HashMap::from([(110, 100)]));
+        assert_eq!(ancestry.parents, HashMap::from([(110, Some(100))]));
         // Edges at/below the root are inert.
         ancestry.insert_edge(101, 99);
-        assert_eq!(ancestry.parents, HashMap::from([(110, 100)]));
+        assert_eq!(ancestry.parents, HashMap::from([(110, Some(100))]));
     }
 
     #[test]

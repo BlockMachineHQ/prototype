@@ -7,9 +7,10 @@
 //! Deliberately dependency-free: pcap/SLL2/IP/UDP headers are small fixed
 //! layouts and hand-rolled here so the tool builds in seconds anywhere the
 //! captures live (P1/A1) without pulling a packet-crates dependency into
-//! the lock. [`carve_file`] streams the pcap and aggregates with bounded
-//! memory (the captures are multi-GB and P1 runs a memory-pressured soak
-//! alongside); duplicate-payload accounting uses 64-bit payload digests and
+//! the lock. [`carve_file`] streams the pcap with bounded packet buffering;
+//! peer and payload-digest sets still grow with distinct inputs. Opting into
+//! [`CarveOptions::keep_packets`] additionally retains every parsed payload.
+//! Duplicate-payload accounting uses 64-bit payload digests and
 //! is therefore probabilistic (collision probability is negligible for
 //! counting evidence, but it is not a byte-identity proof).
 //!
@@ -95,8 +96,11 @@ pub struct CarveSummary {
 /// Port layout used for classification (P1/A1 2026-08-31 captures).
 pub const CAPTURE_PORTS: (u16, u16, u16) = (8001, 9001, 8002);
 
-/// Carving options: `keep_packets` retains every parsed datagram (fine for
-/// small files and tests); the default aggregates with bounded memory.
+/// Carving options: `keep_packets` retains every parsed datagram with no packet
+/// limit, so memory grows with total parsed payload bytes and packet metadata.
+/// The default bounds packet buffering, retaining only aggregates and peer/digest
+/// sets (which still grow with distinct inputs). The CLI's `--packets` also
+/// materializes the full serialized JSON in memory.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CarveOptions {
     pub keep_packets: bool,
@@ -289,7 +293,8 @@ impl Folder {
 }
 
 /// Parse a classic pcap file (LINKTYPE_LINUX_SLL2, IPv4/UDP records only)
-/// with bounded memory.
+/// with bounded packet buffering and no retained payload corpus. Peer/digest
+/// sets grow with distinct inputs.
 pub fn carve_file(path: &Path) -> Result<CarveSummary, CarveError> {
     carve_file_opts(path, CarveOptions::default())
 }

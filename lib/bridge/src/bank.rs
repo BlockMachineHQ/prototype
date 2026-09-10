@@ -50,9 +50,9 @@ pub struct BankIdentity {
 /// Implementations MUST retain a pinned base plus frozen deltas, including
 /// tombstones, for their entire lifetime. No live overlay/store fallback, flush
 /// sender, driver/fork-choice lock, or re-selection during `get` is allowed.
-/// Internal storage/preimage locks are allowed. This separate trait deliberately
-/// has no blanket implementation for the shipped mutable `AccountReader`.
+/// Internal storage/preimage locks are allowed.
 pub trait BankAccountReader: Send + Sync {
+    /// `Ok(None)` means absent/deleted; store failures must propagate as `Err`.
     fn get(&self, pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError>;
 }
 

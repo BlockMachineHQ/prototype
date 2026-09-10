@@ -3,10 +3,13 @@
 //! `bm-carve [--packets] <pcap-file>...` prints one JSON `CarveSummary` per
 //! file (per-stream stats only; `--packets` includes every parsed datagram).
 //! Run where the captures live; summaries are small enough to copy anywhere.
+//! `--packets` retains all parsed payloads and serializes the full JSON in memory;
+//! memory and output grow with the capture, without a packet limit. The default
+//! bounds packet buffering, but peer/digest sets grow with distinct inputs.
 
 use std::path::PathBuf;
 
-use bm_carve::carve_file;
+use bm_carve::{CarveOptions, carve_file_opts};
 
 fn main() {
     let mut with_packets = false;
@@ -23,19 +26,19 @@ fn main() {
     }
     let mut failed = false;
     for file in files {
-        match carve_file(&file) {
-            Ok(mut summary) => {
-                if !with_packets {
-                    summary.packets.clear();
+        match carve_file_opts(
+            &file,
+            CarveOptions {
+                keep_packets: with_packets,
+            },
+        ) {
+            Ok(summary) => match serde_json::to_string(&summary) {
+                Ok(json) => println!("{json}"),
+                Err(e) => {
+                    failed = true;
+                    eprintln!("{}: serialize: {e}", file.display());
                 }
-                match serde_json::to_string(&summary) {
-                    Ok(json) => println!("{json}"),
-                    Err(e) => {
-                        failed = true;
-                        eprintln!("{}: serialize: {e}", file.display());
-                    }
-                }
-            }
+            },
             Err(e) => {
                 failed = true;
                 eprintln!("{}: {e}", file.display());

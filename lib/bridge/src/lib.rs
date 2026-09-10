@@ -21,8 +21,7 @@
 //! plugins. [`SlotPhase::Confirmed`] reports exact-hash >2/3 cluster
 //! confirmation, separately from the selected commitment bank pin.
 //!
-//! Legacy watermarks ([`view`]) remain available; [`AccountReader`] is reserved
-//! legacy API with no production installer in this tree. Replay publication uses
+//! Legacy watermarks ([`view`]) remain available. Replay publication uses
 //! [`Bridge::publish_bank`]; missing banks fail closed. `ADAPTER.md` names the
 //! startup, selection, confirmed/root and strict-capture producer hooks.
 
@@ -34,7 +33,7 @@ pub mod hub;
 pub mod view;
 
 pub use crate::account_batch::{AccountBatch, AccountUpdate};
-pub use crate::accounts::{AccountReadError, AccountReader, BridgeAccount};
+pub use crate::accounts::{AccountReadError, BridgeAccount};
 pub use crate::bank::{
     BankAccountReader, BankBlockhash, BankCapture, BankError, BankIdentity, BankSelection,
     BankSnapshot, BankTransition, Commitment,
@@ -45,7 +44,6 @@ pub use crate::view::{BlockhashEntry, BridgeView};
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Per-subscriber backlog for account batches on [`Bridge::accounts_hub`].
@@ -81,10 +79,6 @@ pub struct Bridge {
     /// bm does not track one, so this is a bridge-assigned global sequence —
     /// consistent across every subscriber, but not comparable to agave's.
     write_version: AtomicU64,
-    /// Legacy mutable account source, installed once at startup (`OnceLock` so the
-    /// `Default` derive stays available for tests, which simply leave it
-    /// unset and read `None`).
-    accounts: OnceLock<Arc<dyn AccountReader>>,
 }
 
 impl std::fmt::Debug for Bridge {
@@ -93,10 +87,6 @@ impl std::fmt::Debug for Bridge {
             .field("hub", &self.hub)
             .field("accounts_hub", &self.accounts_hub)
             .field("view", &self.view)
-            .field(
-                "accounts",
-                &self.accounts.get().is_some().then_some("installed"),
-            )
             .finish()
     }
 }
@@ -110,7 +100,6 @@ impl Bridge {
             banks: Mutex::default(),
             serving_stopped: AtomicBool::new(false),
             write_version: AtomicU64::new(0),
-            accounts: OnceLock::new(),
         })
     }
 
@@ -152,28 +141,5 @@ impl Bridge {
             slot,
             updates: Arc::from(updates.to_vec().into_boxed_slice()),
         });
-    }
-
-    /// Legacy substrate wiring, NOT used by RPC/stream commitment queries.
-    /// Install the committed-account reader. Startup wiring: the first install
-    /// wins and later attempts fail loudly rather than silently swapping the
-    /// query surface under live plugins.
-    pub fn install_accounts(
-        &self,
-        reader: Arc<dyn AccountReader>,
-    ) -> Result<(), Arc<dyn AccountReader>> {
-        self.accounts.set(reader)
-    }
-
-    /// Legacy mutable read; never pair this with a commitment context.
-    /// The account at `pubkey`: `Ok(None)` when absent, deleted,
-    /// or (fail-closed) no reader installed; `Err` when the installed
-    /// reader's store read failed — surfaced by the query surface rather
-    /// than conflated with absence.
-    pub fn account(&self, pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
-        match self.accounts.get() {
-            Some(reader) => reader.get(pubkey),
-            None => Ok(None),
-        }
     }
 }

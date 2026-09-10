@@ -1,10 +1,7 @@
-//! Owned account values and the legacy mutable account-reader interface.
+//! Owned account values and read errors for immutable bank queries.
 //!
-//! [`AccountReader`] is reserved legacy API with no production installer in
-//! this tree. It supplies no bank identity or immutability guarantee.
-//! RPC/stream never read it. Their
-//! account/context queries use [`crate::BankSnapshot`] and its separate
-//! [`crate::BankAccountReader`] contract instead. An owned `BridgeAccount`
+//! RPC/stream account/context queries use [`crate::BankSnapshot`] and its
+//! [`crate::BankAccountReader`] contract. An owned `BridgeAccount`
 //! alone is not a commitment-consistent snapshot.
 
 /// An owned committed-account snapshot served across the bridge.
@@ -34,98 +31,6 @@ impl AccountReadError {
     pub fn reason(&self) -> &str {
         match self {
             AccountReadError::Store(reason) => reason,
-        }
-    }
-}
-
-/// Read-only committed-account source, installed once by the substrate at
-/// startup.
-///
-/// Containment contract: implementations run on plugin threads inside request
-/// handlers — they must be lock-cheap (store-internal shard locks at worst,
-/// the same locks SVM loads take) and must never take driver, overlay, or
-/// fork-choice locks.
-pub trait AccountReader: Send + Sync {
-    /// The committed account at `pubkey`: `Ok(None)` when absent/deleted,
-    /// `Err` when the underlying store read failed. Implementations must
-    /// not conflate the two.
-    fn get(&self, pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError>;
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::Bridge;
-
-    struct Fake {
-        lamports: u64,
-    }
-
-    impl AccountReader for Fake {
-        fn get(&self, pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
-            Ok((pubkey[0] != 0).then(|| BridgeAccount {
-                lamports: self.lamports,
-                rent_epoch: 0,
-                owner: [7; 32],
-                executable: false,
-                data: vec![1, 2, 3],
-            }))
-        }
-    }
-
-    #[test]
-    fn account_reads_go_through_the_installed_reader() {
-        let bridge = Bridge::new();
-        assert!(
-            bridge.account(&[9; 32]).unwrap().is_none(),
-            "no reader installed -> fail closed"
-        );
-
-        assert!(
-            bridge
-                .install_accounts(Arc::new(Fake { lamports: 42 }))
-                .is_ok(),
-            "first install succeeds"
-        );
-        let account = bridge
-            .account(&[9; 32])
-            .expect("installed reader serves")
-            .expect("account present");
-        assert_eq!(account.lamports, 42);
-        assert_eq!(account.owner, [7; 32]);
-        assert!(bridge.account(&[0; 32]).unwrap().is_none());
-
-        // Second install is refused: the reader is startup wiring, not
-        // runtime-mutable state.
-        assert!(
-            bridge
-                .install_accounts(Arc::new(Fake { lamports: 1 }))
-                .is_err()
-        );
-        let unchanged = bridge
-            .account(&[9; 32])
-            .expect("unchanged")
-            .expect("account present");
-        assert_eq!(unchanged.lamports, 42);
-    }
-
-    struct Failing;
-
-    impl AccountReader for Failing {
-        fn get(&self, _pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {
-            Err(AccountReadError::Store("corrupt slab".to_owned()))
-        }
-    }
-
-    #[test]
-    fn store_read_failures_propagate_as_errors_not_absence() {
-        let bridge = Bridge::new();
-        assert!(bridge.install_accounts(Arc::new(Failing)).is_ok());
-        match bridge.account(&[1; 32]) {
-            Err(error) => assert_eq!(error.reason(), "corrupt slab"),
-            Ok(account) => panic!("expected store error, got {account:?}"),
         }
     }
 }

@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey;
+use solana_clock::Slot;
+use solana_hash::Hash;
 use thiserror::Error;
 
 use crate::commitment::CommitmentTracker;
@@ -53,8 +55,12 @@ pub enum RootWriteError {
     Invalid(String),
     #[error("authenticated root/confirmed contradiction: {0}")]
     Contradiction(String),
-    #[error("observer selected-root oracle mismatch: {0}")]
-    OracleMismatch(String),
+    #[error("rooted bank hash mismatch at {slot}: computed {computed}, cluster {cluster}")]
+    BankHashMismatch {
+        slot: Slot,
+        computed: Hash,
+        cluster: Hash,
+    },
     #[error(transparent)]
     Storage(#[from] OverlayError),
     #[error("observer root publication/adoption: {0}")]
@@ -359,9 +365,15 @@ impl<'a> ObserverRootWriter<'a> {
             &self.driver.store,
         ) {
             Ok(proof) => proof,
-            Err(error @ EvidenceError::Mismatch { .. }) => {
+            Err(EvidenceError::Mismatch { bank, attested }) => {
                 self.poison();
-                return Err(RootWriteError::OracleMismatch(error.to_string()));
+                // This proof has its own bank population; do not add its
+                // failures to the persistent oracle's computed accounting.
+                return Err(RootWriteError::BankHashMismatch {
+                    slot: bank.slot,
+                    computed: bank.bank_hash,
+                    cluster: attested,
+                });
             }
             Err(error) => return Err(RootWriteError::Invalid(error.to_string())),
         };
@@ -427,27 +439,38 @@ impl<'a> ObserverRootWriter<'a> {
                 // verified proof above; losing branches never enter the checkpoint.
                 wall.enter(5);
                 for bank in &root_path {
-                    if matches!(
-                        self.oracle.observe_computed(bank.id.slot, bank.hash),
-                        Some(Reconcile::Mismatch { .. })
-                    ) {
-                        return Err(RootWriteError::State(
-                            "rooted oracle bank hash mismatch".into(),
-                        ));
+                    if let Some(Reconcile::Mismatch {
+                        slot,
+                        computed,
+                        cluster,
+                    }) = self.oracle.observe_computed(bank.id.slot, bank.hash)
+                    {
+                        metrics::counter!(crate::metrics::BANKHASH_MISMATCHED)
+                            .absolute(self.oracle.stats().mismatched);
+                        return Err(RootWriteError::BankHashMismatch {
+                            slot,
+                            computed,
+                            cluster,
+                        });
                     }
                 }
                 for bank in &source_path {
                     for &(voter, slot, hash) in bank.oracle_votes() {
                         if slot >= prior.id.slot
                             && slot <= root.id.slot
-                            && matches!(
-                                self.oracle.observe_cluster_vote(voter, slot, hash),
-                                Some(Reconcile::Mismatch { .. })
-                            )
+                            && let Some(Reconcile::Mismatch {
+                                slot,
+                                computed,
+                                cluster,
+                            }) = self.oracle.observe_cluster_vote(voter, slot, hash)
                         {
-                            return Err(RootWriteError::State(
-                                "rooted oracle vote mismatch".into(),
-                            ));
+                            metrics::counter!(crate::metrics::BANKHASH_MISMATCHED)
+                                .absolute(self.oracle.stats().mismatched);
+                            return Err(RootWriteError::BankHashMismatch {
+                                slot,
+                                computed,
+                                cluster,
+                            });
                         }
                     }
                 }
@@ -1518,6 +1541,10 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(1))
             .unwrap();
         assert_eq!(batch.slot, 2);
+        assert!(
+            writer.driver().take_slot_write_delta(2).is_none(),
+            "live root account events are published from retained root_delta, without the unit-test canonical stash"
+        );
         assert!(
             batch
                 .updates
@@ -3469,6 +3496,96 @@ mod tests {
     }
 
     #[test]
+    fn persistent_oracle_mismatch_is_typed_and_terminal_after_adoption() {
+        let fixture = Fixture::new(1024);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        let root = fixture.execute(
+            writer.driver(),
+            &base,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+        );
+        let middle = fixture.execute(writer.driver(), &root, 3, vec![]);
+        let source = fixture.execute(
+            writer.driver(),
+            &middle,
+            4,
+            vec![fixture.vote_root(&middle, 2)],
+        );
+        let evidence = fixture.evidence(writer.driver(), &source, 2);
+        // Model an inconsistent pending persistent-oracle attestation. All
+        // executed banks, the lineage proof and root authorization remain real.
+        let cluster = Hash::new_unique();
+        assert!(
+            writer
+                .oracle
+                .observe_cluster_vote(fixture.vote.pubkey(), 2, cluster)
+                .is_none()
+        );
+        let before_computed = writer.oracle.stats().computed;
+        let before_checkpoint = writer
+            .driver()
+            .store
+            .base()
+            .checkpoint_section(crate::driver::EXECUTED_ROOT_CHECKPOINT_SECTION);
+        // Authorization failures retain precedence and do not consume or
+        // reconcile the inconsistent pending oracle state.
+        assert!(matches!(
+            writer.apply_authorized_root(
+                &root,
+                &source,
+                std::slice::from_ref(&middle),
+                &evidence,
+                RootAuthorization::Tower {
+                    voted: (999, Hash::default())
+                }
+            ),
+            Err(RootWriteError::Invalid(_))
+        ));
+        let metrics = bm_metrics::Collector::default();
+        let error = metrics::with_local_recorder(&metrics, || {
+            writer.apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, RootWriteError::BankHashMismatch { slot: 2, computed, cluster: actual }
+            if computed == root.hash && actual == cluster)
+        );
+        assert_eq!(
+            crate::feed::fatal_reason(&crate::feed::ReplayFeedError::RootWrite(error)),
+            "bank_hash_mismatch"
+        );
+        assert!(metrics.render().contains("bm_bankhash_mismatched_total 1"));
+        assert_eq!(writer.oracle.stats().computed, before_computed + 1);
+        assert_eq!(writer.oracle.stats().mismatched, 1);
+        // The established sequence adopts the durable accounts before updating
+        // the persistent oracle. Failure must refuse a reusable checkpoint,
+        // not pretend the already-drained root writes were rolled back.
+        assert_eq!(writer.driver().store.base().bank_slot(), root.id.slot);
+        assert_eq!(writer.driver().chain_head(), (root.id.slot, root.hash));
+        assert_eq!(writer.driver().store.unsealed_slots(), 0);
+        fixture.assert_root_accounts_hash(writer.driver());
+        assert_eq!(
+            writer
+                .driver()
+                .store
+                .base()
+                .checkpoint_section(crate::driver::EXECUTED_ROOT_CHECKPOINT_SECTION),
+            before_checkpoint
+        );
+        assert!(writer.driver().store.base().persist_on_shutdown().is_err());
+        assert!(matches!(writer.finish(), Err(RootWriteError::Failed)));
+        drop((base, root, middle, source, driver));
+        worker.join().unwrap();
+        assert!(matches!(
+            AccountsStore::open(&fixture.dir.join("db")),
+            Err(bm_store::StoreError::FreshSnapshotRequired { .. })
+        ));
+    }
+
+    #[test]
     fn injected_oracle_capture_mismatch_is_terminal_before_writes_or_checkpoint() {
         for resume in [false, true] {
             for repeated in [false, true] {
@@ -3515,21 +3632,32 @@ mod tests {
                 // Negative capture fixture, NOT a successfully executed bad-hash
                 // vote: SVM rejects such a transaction. Only the capture is corrupted;
                 // all bank identities, account images, ancestry and root votes are real.
+                let attested = Hash::new_unique();
                 Arc::get_mut(&mut source)
                     .unwrap()
-                    .inject_oracle_vote_for_test(
-                        fixture.vote.pubkey(),
-                        root.id.slot,
-                        Hash::new_unique(),
-                    );
+                    .inject_oracle_vote_for_test(fixture.vote.pubkey(), root.id.slot, attested);
                 assert_eq!(
                     writer.driver().observer_root_votes(&source).unwrap(),
                     before_votes
                 );
-                assert!(matches!(
-                    writer.apply_root(&root, &source, std::slice::from_ref(&middle), &evidence),
-                    Err(RootWriteError::OracleMismatch(_))
-                ));
+                let before_oracle_stats = writer.oracle.stats().clone();
+                let metrics = bm_metrics::Collector::default();
+                let error = metrics::with_local_recorder(&metrics, || {
+                    writer.apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
+                })
+                .unwrap_err();
+                assert!(matches!(error,
+                    RootWriteError::BankHashMismatch { slot, computed, cluster }
+                    if slot == root.id.slot && computed == root.hash && cluster == attested));
+                assert_eq!(
+                    crate::feed::fatal_reason(&crate::feed::ReplayFeedError::RootWrite(error)),
+                    "bank_hash_mismatch"
+                );
+                assert_eq!(*writer.oracle.stats(), before_oracle_stats);
+                assert!(
+                    !metrics.render().contains("bm_bankhash_mismatched_total"),
+                    "evidence-proof failures do not belong to persistent-oracle computed accounting"
+                );
                 assert!(
                     matches!(
                         writer.apply_root(&root, &source, std::slice::from_ref(&middle), &evidence),

@@ -674,7 +674,7 @@ pub fn describe() {
 
     describe_gauge!(
         BM_FATAL,
-        "1 when the replay feed declared a fatal halt, labeled by stable reason; live root-writer bank-hash mismatches route through observer_root_write, while bank_hash_mismatch labels the legacy direct reconciliation error; absent otherwise"
+        "1 when the replay feed declared a fatal halt, labeled by stable reason; bank_hash_mismatch covers selected-lineage evidence and persistent-oracle bank-hash mismatches (including harness reconciliation), observer_root_write covers other root-writer failures; absent otherwise"
     );
     describe_counter!(
         REPLAY_VOTE_CANDIDATES,
@@ -696,7 +696,7 @@ pub fn describe() {
     );
     describe_counter!(
         BANKHASH_MISMATCHED,
-        "Rooted selected-lineage bank-hash mismatches against exact-hash >52% attestation (must stay 0; fatal). Live root-writer failures use bm_fatal reason observer_root_write; emitted at comparison time"
+        "Persistent Oracle computed-bank mismatches against exact-hash >52% attestation (must stay 0; fatal), including harness reconciliation. Excludes selected-lineage evidence-proof failures, which share bm_fatal reason bank_hash_mismatch but belong to a separate bank population"
     );
     describe_counter!(
         BANKHASH_CLUSTER_ONLY,

@@ -215,6 +215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     metrics::set_stage(metrics::stage::STORE_OPEN, false);
     let (store, spool): (AccountsStore, Option<Spool>) =
         if probe.as_ref().is_some_and(|store| store.bank_slot() != 0) {
+            metrics::set_snapshot_acquisition(metrics::SnapshotAcquisition::Reuse);
             let probe = probe.take().expect("checked populated probe");
             ::metrics::gauge!(bm_snapshot::metrics::BASE_MMAP_MS)
                 .set(probe_open.elapsed().as_millis() as f64);
@@ -229,6 +230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             && let Some(archive_paths) = bm_snapshot::find_archive(&snapshot_archives_dir)
         {
             drop(probe.take());
+            metrics::set_snapshot_acquisition(metrics::SnapshotAcquisition::LocalArchive);
             tracing::info!(
                 archives = archive_paths.len(),
                 "matching snapshot archive pair present; skipping gossip + download",
@@ -237,6 +239,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             (bm_snapshot::unpack(&archive_paths, &extract_dir)?, None)
         } else {
             drop(probe.take());
+            metrics::set_snapshot_acquisition(metrics::SnapshotAcquisition::Network);
             metrics::set_phase(metrics::Phase::Gossip);
             // Gossip stays alive through the whole bootstrap (spool needs the
             // advertised socket); its lane is closed at hand-off.
@@ -370,11 +373,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let bank_slot = store.bank_slot();
     tracing::info!(bank_slot, accounts = store.len(), "snapshot store ready",);
 
-    // The store is up, so the download (if any) is complete — pin the progress
-    // gauges at 100 (covers the reuse / local-archive paths where fetch never
-    // ran), publish the landed bank slot, and advance the phase.
-    ::metrics::gauge!(bm_snapshot::metrics::DOWNLOAD_PCT, "kind" => "full").set(100.0);
-    ::metrics::gauge!(bm_snapshot::metrics::DOWNLOAD_PCT, "kind" => "incremental").set(100.0);
+    // Download progress is emitted only by actual network fetches. Reuse and
+    // local archives explicitly skip acquisition; phase progression is common.
     metrics::set_bank_slot(bank_slot);
     metrics::set_phase(metrics::Phase::InitReplay);
     metrics::set_stage(metrics::stage::INIT_REPLAY, true);
@@ -390,13 +390,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         mut driver,
         overlay_store,
         overlay_flush,
-        clock,
         epoch_schedule,
         runtime_epoch_vote_stakes,
         restored_epoch_artifacts,
         slot_pubkeys,
         epoch_stake_catalog,
-        total_effective_stake,
+        ..
     } = init_replay(
         &store,
         &extract_dir,
@@ -681,13 +680,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Wire the epoch-advance source so boundaries use manifest-frozen contexts
     // first, then generated/restored epoch artifacts. Missing structural state
     // still clean-halts before taking the boundary block.
-    // Captured before the map moves into the epoch source: the full-map legacy
-    // weights that verify a pre-catalog (v1) oracle checkpoint on warm resume.
-    let legacy_stake_weights = legacy_oracle_stake_weights(
-        &runtime_epoch_vote_stakes,
-        clock.epoch,
-        total_effective_stake,
-    );
     attach_epoch_source(
         &mut driver,
         runtime_epoch_vote_stakes,
@@ -729,7 +721,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         exit.clone(),
         fatal.clone(),
         replay_exec_threads,
-        legacy_stake_weights,
         shadow_votes_rx,
     );
     metrics::set_phase(metrics::Phase::Replay);
@@ -1207,12 +1198,12 @@ struct ReplayInit {
     driver: bm_replay::ReplayDriver,
     overlay_store: Arc<bm_replay::OverlayStore>,
     overlay_flush: bm_replay::OverlayFlushWorker,
-    clock: Clock,
     epoch_schedule: EpochSchedule,
     runtime_epoch_vote_stakes: epoch_source::EpochVoteStakes,
     restored_epoch_artifacts: std::collections::BTreeMap<Epoch, epoch_source::EpochArtifact>,
     slot_pubkeys: bm_shred::SlotPubkeys,
     epoch_stake_catalog: bm_shred::EpochStakeCatalog,
+    #[cfg(test)]
     total_effective_stake: u64,
 }
 
@@ -1699,12 +1690,12 @@ fn init_replay(
         driver,
         overlay_store,
         overlay_flush,
-        clock,
         epoch_schedule,
         runtime_epoch_vote_stakes,
         restored_epoch_artifacts,
         slot_pubkeys,
         epoch_stake_catalog,
+        #[cfg(test)]
         total_effective_stake: stats.total_effective_stake,
     })
 }
@@ -1841,23 +1832,6 @@ fn epoch_stakes_for(
         .filter(|(_, stake, _)| *stake != 0)
         .map(|(pk, stake, _)| (*pk, (*stake, ())))
         .collect())
-}
-
-/// The UNfiltered `(vote_pubkey → stake)` map (zero-stake entries included) plus
-/// the effective total for `epoch` — the exact shape pre-catalog builds
-/// fingerprinted into their v1 oracle checkpoints (`Oracle::new(...,
-/// epoch_stake_weights())` hashed the full map). Needed only to verify a legacy
-/// v1 checkpoint on upgrade; new checkpoints fingerprint catalog contexts.
-fn legacy_oracle_stake_weights(
-    epoch_vote_stakes: &HashMap<Epoch, Vec<(Pubkey, u64, AccountSharedData)>>,
-    epoch: Epoch,
-    total_effective_stake: u64,
-) -> Option<(HashMap<Pubkey, u64>, u64)> {
-    let votes = epoch_vote_stakes.get(&epoch)?;
-    Some((
-        votes.iter().map(|(pk, stake, _)| (*pk, *stake)).collect(),
-        total_effective_stake,
-    ))
 }
 
 fn build_replay_stakes_cache(

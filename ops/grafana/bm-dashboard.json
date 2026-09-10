@@ -78,7 +78,7 @@
   "timezone": "",
   "title": "BlockMachine bm \u2014 substrate health & fidelity",
   "uid": "bm-substrate",
-  "version": 21,
+  "version": 22,
   "weekStart": "",
   "panels": [
     {
@@ -2301,7 +2301,7 @@
     {
       "type": "timeseries",
       "title": "Fidelity",
-      "description": "Exact-hash coverage and the retention-bounded pending set. Pending includes computed hashes awaiting attestation plus confirmed cluster hashes awaiting computation; partial-only tallies are excluded. The accounting gap uses computed-pending only: computed minus matched, mismatched, aged-out computed and computed-pending. Non-atomic samples can create transient discrepancies. Mismatches are fatal (live reason observer_root_write); age-outs are explicit nonfatal coverage gaps.",
+      "description": "Persistent Oracle exact-hash coverage and the retention-bounded pending set. Pending includes computed hashes awaiting attestation plus confirmed cluster hashes awaiting computation; partial-only tallies are excluded. The accounting gap uses computed-pending only: computed minus matched, mismatched, aged-out computed and computed-pending. Non-atomic samples can create transient discrepancies. Mismatches are fatal (reason bank_hash_mismatch); pre-write bank-evidence mismatches share that fatal reason but are excluded from this Oracle population and counter. The fatal panel catches both. Age-outs are explicit nonfatal coverage gaps.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2931,16 +2931,16 @@
         },
         {
           "type": "timeseries",
-          "title": "Download progress over time",
-          "description": "Per-archive download %, full vs incremental.",
+          "title": "Network download progress over time",
+          "description": "Actual network archive progress by kind (full / incremental), never synthesized from acquisition mode. Local archives and store reuse skip download and have no progress series; see the companion acquisition stat. Network mode selects the path, not success: discovery or an in-progress download without Content-Length can have no progress yet; retries/failures can leave partial progress. Use stage lanes and process logs to distinguish activity from failure. 100% is per-archive progress, not bootstrap success. Network MB/s is logged, not exported as a metric.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
           "gridPos": {
             "h": 7,
-            "w": 12,
-            "x": 0,
+            "w": 8,
+            "x": 4,
             "y": 71
           },
           "id": 1021,
@@ -2954,7 +2954,7 @@
                 "fillOpacity": 10,
                 "lineWidth": 2,
                 "showPoints": "never",
-                "spanNulls": true
+                "spanNulls": false
               },
               "mappings": [],
               "thresholds": {
@@ -3004,6 +3004,128 @@
               "expr": "max(bm_download_pct{instance=\"$instance\",kind=\"incremental\"})",
               "legendFormat": "incremental",
               "refId": "B"
+            }
+          ]
+        },
+        {
+          "type": "stat",
+          "title": "Snapshot acquisition path",
+          "description": "Selected startup path from the one-hot bm_snapshot_acquisition mode label. local_archive and reuse explicitly skip network download; neither means a downloaded archive reached 100%. network means the network path was selected, including discovery, download in progress, retries or failure; it does not indicate success. Check network progress, stage lanes and process logs for the outcome. No data means no current mode sample, not a skipped or successful download.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 4,
+            "x": 0,
+            "y": 71
+          },
+          "id": 1110,
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              },
+              "mappings": [],
+              "unit": "none"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "network"
+                },
+                "properties": [
+                  {
+                    "id": "mappings",
+                    "value": [
+                      {
+                        "type": "value",
+                        "options": {
+                          "1": {
+                            "text": "Network selected",
+                            "index": 0
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "local_archive"
+                },
+                "properties": [
+                  {
+                    "id": "mappings",
+                    "value": [
+                      {
+                        "type": "value",
+                        "options": {
+                          "1": {
+                            "text": "Local archive: download skipped",
+                            "index": 0
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "reuse"
+                },
+                "properties": [
+                  {
+                    "id": "mappings",
+                    "value": [
+                      {
+                        "type": "value",
+                        "options": {
+                          "1": {
+                            "text": "Store reuse: download skipped",
+                            "index": 0
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "value"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "max by (mode) (bm_snapshot_acquisition{instance=\"$instance\"}) == 1",
+              "legendFormat": "{{mode}}",
+              "instant": true,
+              "range": false,
+              "refId": "A"
             }
           ]
         },
@@ -8006,7 +8128,7 @@
         {
           "type": "timeseries",
           "title": "Oracle coverage rate - computed, reconciled, and age-outs",
-          "description": "Rooted selected-lineage computed hashes (including the trusted seed) are the coverage denominator, not all frozen banks. Reconciled hashes exactly matched >52% epoch-stake hash attestation, distinct from the removed subtree latch and >2/3 confirmed commitment. aged_out is a nonfatal coverage gap at the oracle retention bound; mismatched is fatal. cluster_only aged out without a rooted computed counterpart.",
+          "description": "Persistent Oracle rooted selected-lineage computed hashes (including the trusted seed) are the coverage denominator, not all frozen banks. Reconciled counts comparison outcomes (matched plus mismatched) against exact-hash >52% epoch-stake attestation, distinct from the removed subtree latch and >2/3 confirmed commitment. aged_out is a nonfatal coverage gap at the oracle retention bound; mismatched is fatal. Pre-write bank-evidence mismatches are outside this population and counter; both mismatch paths emit bm_fatal reason bank_hash_mismatch. cluster_only aged out without a rooted computed counterpart.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -8439,7 +8561,7 @@
         {
           "type": "stat",
           "title": "Fatal state & bank-hash mismatches",
-          "description": "Every emitted bm_fatal reason plus the cumulative reconciled bank-hash mismatch count. Any value of 1 or more is red; a mismatch or other fatal reason is emitted before exit. Live root-writer mismatches use reason observer_root_write; bank_hash_mismatch is the legacy direct reconciliation path.",
+          "description": "Every emitted bm_fatal reason plus the cumulative persistent Oracle bank-hash mismatch count. Any value of 1 or more is red; a mismatch or other fatal reason is emitted before exit. Live pre-write selected-lineage bank-evidence mismatches and post-adoption persistent Oracle reconciliation mismatches both use reason bank_hash_mismatch (also used by harness reconciliation). The persistent Oracle counter excludes pre-write evidence mismatches, a separate bank population; the fatal gauge catches both. observer_root_write is reserved for other root-writer failures.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -8506,7 +8628,7 @@
               },
               "editorMode": "code",
               "expr": "sum(bm_bankhash_mismatched_total{instance=\"$instance\"})",
-              "legendFormat": "bank_hash_mismatches",
+              "legendFormat": "persistent_oracle_mismatches",
               "refId": "B"
             }
           ]
