@@ -258,6 +258,24 @@ independent same-input parity, at-tip hold and 48-hour acceptance remain open.
 
 ## Current state
 
+### Iteration 3 correction and admission diagnosis (2026-09-10)
+
+**Correction to the opening iteration-2 summary:** the claimed causal speedup,
+1.75x execution concurrency, and no_work/high-water root-evidence attribution are
+withdrawn. Unequal workload samples and nested elapsed counters do not prove
+those claims. The old sample values remain historical observations only.
+See the explicit correction in the iteration-1/2 report and
+[iteration-3 evidence](docs/reports/2026-09-10-cache-admission-iteration3.md).
+
+Next candidate adds freeze-boundary admission counts/bytes and a real-SVM
+quota-pressure workload under unchanged caps, to distinguish never-admitted
+payloads from expiry and metadata/visibility exclusions before changing policy.
+No cache speedup is claimed. The selected P1 default and A1 perf-4d22b6a-a1 legs
+were independently found running clean-checkout `0a3324f`; rollout requires a
+successful exact-path stop and clean verification. Old default A1 ledger is
+terminal, closed and excluded; no fresh fallback is selected. 3.333 advancement/s
+and all sustained acceptance gates remain open.
+
 ### 2026-09-09 04:31Z night wrap: core advances, speed gate still open
 
 Five gate-green commits are pushed: `6476b3f` retained-chain/rejection parity,

@@ -86,6 +86,8 @@ use crate::status_cache::{
 };
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
+#[path = "cache_admission_metrics.rs"]
+mod cache_admission_metrics;
 #[path = "compiled_reuse.rs"]
 mod compiled_reuse;
 use compiled_reuse::{ActiveReuse, Discovery};
@@ -6744,7 +6746,9 @@ impl ReplayDriver {
         bank: StatusBankId,
         hash: Hash,
     ) -> Result<Option<Arc<FrozenProgramCache>>, OverlayError> {
+        use cache_admission_metrics::{AdmissionMetrics, Outcome};
         use solana_program_runtime::loaded_programs::MAX_LOADED_ENTRY_COUNT;
+        let mut admission = AdmissionMetrics::default();
         let processor = self.processor.read().unwrap();
         let cache = processor.global_program_cache.read().unwrap();
         let graph = cache
@@ -6757,7 +6761,9 @@ impl ReplayDriver {
         let mut candidates = cache.get_flattened_entries();
         candidates.sort_unstable_by_key(|(key, _, _)| *key);
         candidates.dedup_by_key(|(key, _, _)| *key);
+        admission.count(Outcome::Candidate, candidates.len());
         if candidates.is_empty() || candidates.len() > MAX_LOADED_ENTRY_COUNT {
+            admission.count(Outcome::EntryLimit, candidates.len());
             return Ok(None);
         }
         // Reuse the native tuple's slot field for a captured score, rather than
@@ -6767,7 +6773,10 @@ impl ReplayDriver {
             (candidates.capacity() * std::mem::size_of_val(&candidates[0])) as u64,
         ) {
             Ok(charge) => charge,
-            Err(OverlayError::RetentionExceeded { .. }) => return Ok(None),
+            Err(OverlayError::RetentionExceeded { .. }) => {
+                admission.count(Outcome::SelectionMetadata, candidates.len());
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         candidates.retain_mut(|(key, score, candidate)| {
@@ -6776,26 +6785,43 @@ impl ReplayDriver {
             // a newer close/unloaded/failed-verification entry must not expose
             // an older compiled version. Incompatible environments cold-load.
             let Some(entry) = cache.get_slot_versions_for_tests(key).last() else {
+                admission.count(Outcome::LatestNotLoaded, 1);
                 return false;
             };
             let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(_) =
                 &entry.program
             else {
+                admission.count(Outcome::LatestNotLoaded, 1);
                 return false;
             };
-            if entry.program.get_environment() != Some(&processor.program_runtime_environment)
-                || entry.deployment_slot > bank.slot
-                // Shared sibling/future stats are policy hints only. Propagation
-                // never updates access: genuine idle code expires after 8 slots.
-                || (bank.slot.saturating_sub(entry.latest_access_slot.load(Ordering::Relaxed))
-                    > Self::PROGRAM_CACHE_IDLE_SLOTS
-                    && entry.deployment_slot != bank.slot)
-                || (entry.deployment_slot > cache.latest_root_slot
-                    && !matches!(
-                        graph.relation(entry.deployment_slot, bank.slot),
-                        BlockRelation::Equal | BlockRelation::Ancestor
-                    ))
+            let excluded = if entry.program.get_environment()
+                != Some(&processor.program_runtime_environment)
             {
+                Some(Outcome::Environment)
+            } else if entry.deployment_slot > bank.slot {
+                Some(Outcome::FutureDeployment)
+            } else if
+            // Shared sibling/future stats are policy hints only. Propagation
+            // never updates access: genuine idle code expires after 8 slots.
+            bank
+                .slot
+                .saturating_sub(entry.latest_access_slot.load(Ordering::Relaxed))
+                > Self::PROGRAM_CACHE_IDLE_SLOTS
+                && entry.deployment_slot != bank.slot
+            {
+                Some(Outcome::Idle)
+            } else if entry.deployment_slot > cache.latest_root_slot
+                && !matches!(
+                    graph.relation(entry.deployment_slot, bank.slot),
+                    BlockRelation::Equal | BlockRelation::Ancestor
+                )
+            {
+                Some(Outcome::Ancestry)
+            } else {
+                None
+            };
+            if let Some(outcome) = excluded {
+                admission.count(outcome, 1);
                 return false;
             }
             *candidate = entry.clone();
@@ -6817,7 +6843,10 @@ impl ReplayDriver {
             metadata_bytes,
         ) {
             Ok(charge) => charge,
-            Err(OverlayError::RetentionExceeded { .. }) => return Ok(None),
+            Err(OverlayError::RetentionExceeded { .. }) => {
+                admission.count(Outcome::OutputMetadata, candidates.len());
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let mut entries = Vec::with_capacity(candidates.len());
@@ -6829,25 +6858,27 @@ impl ReplayDriver {
             else {
                 unreachable!("filtered loaded candidate")
             };
-            let inherited = parent
-                .state
-                .program_cache
-                .as_ref()
-                .and_then(|cache| {
-                    cache
-                        .entries
-                        .binary_search_by_key(&key, |(key, _)| *key)
-                        .ok()
-                        .map(|index| &cache.entries[index].1)
-                        .filter(|program| SvmArc::ptr_eq(&program.entry, &entry))
-                        .cloned()
-                })
-                .or_else(|| {
-                    active_reuse
-                        .as_ref()
-                        .and_then(|reuse| reuse.acquired(&entry))
-                });
+            let inherited = parent.state.program_cache.as_ref().and_then(|cache| {
+                cache
+                    .entries
+                    .binary_search_by_key(&key, |(key, _)| *key)
+                    .ok()
+                    .map(|index| &cache.entries[index].1)
+                    .filter(|program| SvmArc::ptr_eq(&program.entry, &entry))
+                    .cloned()
+            });
+            let source = if inherited.is_some() {
+                Outcome::Inherited
+            } else {
+                Outcome::Rediscovered
+            };
+            let inherited = inherited.or_else(|| {
+                active_reuse
+                    .as_ref()
+                    .and_then(|reuse| reuse.acquired(&entry))
+            });
             let retained = if let Some(inherited) = inherited {
+                admission.payload(source, inherited._charge.bytes());
                 inherited.clone()
             } else {
                 // SBPF mem_size includes ELF/rodata/registry and JIT allocation.
@@ -6863,9 +6894,13 @@ impl ReplayDriver {
                     .reserve_program_cache_bytes(crate::overlay::RetainedOwner::ProgramCache, bytes)
                 {
                     Ok(charge) => charge,
-                    Err(OverlayError::RetentionExceeded { .. }) => continue,
+                    Err(OverlayError::RetentionExceeded { .. }) => {
+                        admission.payload(Outcome::PayloadRefused, bytes);
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 };
+                admission.payload(Outcome::Admitted, bytes);
                 Arc::new(RetainedCompiledProgram {
                     entry: entry.clone(),
                     receipt: active_reuse
@@ -6874,6 +6909,9 @@ impl ReplayDriver {
                     _charge: charge,
                 })
             };
+            if retained.receipt.is_none() {
+                admission.count(Outcome::MissingReceipt, 1);
+            }
             if active_reuse.is_some() {
                 self.compiled_discovery
                     .as_ref()

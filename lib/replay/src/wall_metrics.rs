@@ -139,7 +139,15 @@ pub(crate) fn assert_partition(text: &str, scope: &str) {
             .sum()
     };
     let elapsed = sum("bm_replay_wall_elapsed_ns_total{");
-    assert!(elapsed > 0, "missing elapsed: {text}");
+    // A fast early return may fit in one clock tick. Presence, rather than a
+    // positive duration, distinguishes an emitted zero sample from missing data.
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("bm_replay_wall_elapsed_ns_total{")
+                && line.contains(&scope)),
+        "missing elapsed: {text}"
+    );
+    assert!(text.lines().any(|line| line.starts_with("bm_replay_wall_stage_ns_total{") && line.contains(&scope)), "missing stages: {text}");
     assert_eq!(sum("bm_replay_wall_stage_ns_total{"), elapsed, "{text}");
 }
 

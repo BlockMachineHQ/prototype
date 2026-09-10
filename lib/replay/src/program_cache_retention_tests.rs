@@ -485,12 +485,25 @@ fn program_cache_retention_repeat_workload_baseline() {
                 .map(|(_, entry)| entry.clone())
         })
     };
-    for pattern in ["alternating", "rotating", "sparse_gap10"] {
+    for pattern in ["alternating", "rotating", "sparse_gap10", "payload_refused"] {
         let mut expected_hashes = None;
         for sample in 0..=5 {
             let mut ring = VecDeque::from([anchor.clone()]);
             let mut control_ring = VecDeque::from([anchor.clone()]);
             driver.compiled_discovery.as_ref().unwrap().prune();
+            // Same real-SVM input and unchanged owner quota in both arms. Fill
+            // optional payload headroom without consuming metadata runway; this
+            // isolates never-admitted cold loads from native extraction misses.
+            let budget = driver.store.retention_budget();
+            let pressure = (pattern == "payload_refused").then(|| {
+                use crate::overlay::RetainedOwner::ProgramCache;
+                driver.reserve_program_cache_bytes(
+                    ProgramCache,
+                    ProgramCache.cache_quota(budget.limit()).unwrap()
+                        - budget.owner_bytes(ProgramCache),
+                ).unwrap()
+            });
+            let collectors = [bm_metrics::Collector::default(), bm_metrics::Collector::default()];
             let mut elapsed = [Duration::ZERO; 2];
             let mut misses = [0u64; 2];
             let mut loaded = [0u64; 2];
@@ -578,7 +591,7 @@ fn program_cache_retention_repeat_workload_baseline() {
                         .disable_compiled_discovery
                         .store(arm == 1, Ordering::Relaxed);
                     let start = Instant::now();
-                    let result = driver.with_retained_parent(source, metadata, || {
+                    let result = ::metrics::with_local_recorder(&collectors[arm], || driver.with_retained_parent(source, metadata, || {
                         let before = key.and_then(|key| driver.processor.read().unwrap()
                             .global_program_cache.read().unwrap().get_slot_versions_for_tests(&key)
                             .last().cloned());
@@ -594,7 +607,7 @@ fn program_cache_retention_repeat_workload_baseline() {
                                     .is_none_or(|reuse| reuse.acquired(entry).is_none())
                         });
                         Ok::<_, crate::feed::ReplayFeedError>((cache.stats.misses.load(Ordering::Relaxed), u64::from(new_load)))
-                    }).unwrap().unwrap();
+                    })).unwrap().unwrap();
                     elapsed[arm] += start.elapsed();
                     misses[arm] += result.outcome.0;
                     loaded[arm] += result.outcome.1;
@@ -622,7 +635,10 @@ fn program_cache_retention_repeat_workload_baseline() {
                         .lamports(),
                     1_000_000 + invoked
                 );
-                if let Some(key) = key {
+                if pattern == "payload_refused" {
+                    assert!(warm.state.program_cache.is_none());
+                    assert!(cold.state.program_cache.is_none());
+                } else if let Some(key) = key {
                     let current = compiled(&warm, key).expect("modest ELF fits retention quota");
                     let control = compiled(&cold, key).unwrap();
                     assert!(!SvmArc::ptr_eq(&current.entry, &control.entry));
@@ -648,7 +664,11 @@ fn program_cache_retention_repeat_workload_baseline() {
                 }
             }
             assert_eq!(loaded[1], invoked);
-            let expected_loads = if pattern == "rotating" { 3 } else { 1 };
+            let expected_loads = match pattern {
+                "rotating" => 3,
+                "payload_refused" => invoked,
+                _ => 1,
+            };
             assert_eq!(loaded[0], expected_loads);
             assert_eq!(
                 misses,
@@ -663,6 +683,15 @@ fn program_cache_retention_repeat_workload_baseline() {
             );
             assert_eq!(shared_payload, invoked - expected_loads);
             assert_eq!(shared_charge, invoked - expected_loads);
+            if pattern == "payload_refused" {
+                for collector in &collectors {
+                    let rendered = collector.render();
+                    assert!(rendered.contains("bm_replay_program_cache_admission_total{outcome=\"payload_refused\"} 48\n"), "{rendered}");
+                    assert!(rendered.contains("bm_replay_program_cache_admission_total{outcome=\"candidate\"} 48\n"));
+                    assert!(!rendered.contains("outcome=\"admitted\""));
+                    assert!(!rendered.contains("outcome=\"missing_receipt\""));
+                }
+            }
             if let Some(expected) = &expected_hashes {
                 assert_eq!(&hashes, expected);
             } else {
@@ -681,6 +710,7 @@ fn program_cache_retention_repeat_workload_baseline() {
             );
             // Ring eviction, outcome comparisons and final destruction are untimed.
             drop(ring);
+            drop(pressure);
         }
     }
     // Separate, untimed metadata-refusal probe after all unchanged samples.
@@ -824,10 +854,14 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
         slot,
         block_id: Hash::new_from_array([40; 32]),
     };
+    let last_metrics = std::cell::RefCell::new(String::new());
     let retain = |parent: &FrozenBank, slot| {
-        driver
-            .retain_program_cache(parent, bank(slot), Hash::new_from_array([41; 32]))
-            .unwrap()
+        let collector = bm_metrics::Collector::default();
+        let result = ::metrics::with_local_recorder(&collector, || {
+            driver.retain_program_cache(parent, bank(slot), Hash::new_from_array([41; 32])).unwrap()
+        });
+        *last_metrics.borrow_mut() = collector.render();
+        result
     };
     let all = retain(&parent, 10).unwrap();
     assert_eq!(
@@ -835,6 +869,8 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
         keys
     );
     let bytes = all.entries[0].1._charge.bytes();
+    assert!(last_metrics.borrow().contains("bm_replay_program_cache_admission_total{outcome=\"admitted\"} 3\n"));
+    assert!(last_metrics.borrow().contains(&format!("bm_replay_program_cache_admission_bytes_total{{outcome=\"admitted\"}} {}\n", 3 * bytes)));
     assert!(
         all.entries
             .iter()
@@ -856,6 +892,8 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
             .reserve_program_cache_bytes(ProgramCache, quota - payload_before - capacity * bytes)
             .unwrap();
         let selected = retain(&parent, 10).unwrap();
+        assert!(last_metrics.borrow().contains(&format!("bm_replay_program_cache_admission_total{{outcome=\"payload_refused\"}} {}\n", 3 - capacity)));
+        assert!(last_metrics.borrow().contains(&format!("bm_replay_program_cache_admission_bytes_total{{outcome=\"payload_refused\"}} {}\n", (3 - capacity) * bytes)));
         let expected = if capacity == 1 {
             vec![keys[2]]
         } else {
@@ -906,6 +944,7 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
     };
     inherited.state.program_cache = Some(old.clone());
     let child = retain(&inherited, 18).unwrap();
+    assert!(last_metrics.borrow().contains("bm_replay_program_cache_admission_total{outcome=\"inherited\"} 1\n"));
     assert_eq!(child.entries.len(), 1);
     assert!(Arc::ptr_eq(&child.entries[0].1, &wrapper));
     assert_eq!(programs[2].latest_access_slot.load(Ordering::Relaxed), 10);
@@ -914,6 +953,7 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
         retain(&inherited, 19).is_none(),
         "idle expiry, even for high score"
     );
+    assert!(last_metrics.borrow().contains("bm_replay_program_cache_admission_total{outcome=\"idle\"} 3\n"));
     drop(old);
     inherited.state.program_cache = None;
     drop(child);
@@ -954,6 +994,9 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
             .unwrap();
         let used = budget.owner_bytes(ProgramCacheMetadata);
         assert!(retain(&parent, 19).is_none());
+        let outcome = if remaining == 0 { "selection_metadata" } else { "output_metadata" };
+        let count = if remaining == 0 { 3 } else { 1 };
+        assert!(last_metrics.borrow().contains(&format!("bm_replay_program_cache_admission_total{{outcome=\"{outcome}\"}} {count}\n")));
         assert_eq!(budget.owner_bytes(ProgramCacheMetadata), used);
         assert_eq!(budget.owner_bytes(ProgramCache), payload_before);
         drop(pressure);

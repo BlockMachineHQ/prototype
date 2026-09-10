@@ -1,5 +1,26 @@
 # Replay throughput sample, targets and performance iteration 1
 
+## Explicit correction (2026-09-10, iteration 3 review)
+
+The historical text below is preserved, with these claims withdrawn:
+
+- Unequal iteration-1/2 workloads do not establish a causal rebase or throughput
+  speedup. Their rates are observations from different windows.
+- `no_work` does not identify high-water admission or root-evidence starvation.
+  The claimed root-cadence diagnosis in the interpretation is unproved.
+- Summed nested SVM elapsed divided by feed elapsed is not measured execution
+  concurrency. It includes loading and waits and cannot establish a dependency
+  critical path or rule out CPU saturation.
+- The recorded A1 dirty-store/fresh-leg sequence does not establish that a fresh
+  fallback was authorized by standing access. Failed-store replacement requires
+  a new operator decision. The old default ledger remains terminal and closed.
+- The final bullets saying no host access/no live measurements conflict with the
+  earlier host sections. They are not a valid summary of those sections. The
+  unspecified prior test failure was not diagnosed here and must not be treated
+  as a proven flake.
+
+See [iteration 3](2026-09-10-cache-admission-iteration3.md) for new evidence.
+
 ## Sample evidence (Grafana, read-only)
 
 - Window: 2026-09-10 ~15:35–15:37 UTC; five-minute rates, ten-minute progress

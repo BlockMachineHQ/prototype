@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-10 (cache admission iteration 3, local gate)
+
+- Added freeze-boundary admission cause/count/byte accounting under unchanged
+  retention policy and caps; extended the real-SVM benchmark with payload-quota
+  refusal, reproducing 48 cold loads in 48 banks despite enabled rediscovery.
+- Narrow retention/discovery tests and full local `make gate` passed (447 replay
+  tests, one ignored manual benchmark). A preceding full gate found the exact
+  zero-duration early-return assertion defect; the test helper now checks metric
+  presence and partition equality without requiring a positive clock interval.
+- **Correction to iteration-2 results below:** no_work does not prove root-evidence
+  starvation; nested worker elapsed/feed is not execution concurrency; unequal
+  workload samples do not prove a causal speedup or dependency-bound critical
+  path. Those interpretations are withdrawn. See
+  [iteration 3](docs/reports/2026-09-10-cache-admission-iteration3.md).
+
 ## 2026-09-10 (Confirmed Ctrl+C and graceful lifecycle signals, local)
 
 - Replace the undifferentiated ctrlc callback with a signal-aware worker using

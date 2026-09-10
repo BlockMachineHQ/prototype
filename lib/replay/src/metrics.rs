@@ -95,6 +95,8 @@ pub const PROGRAM_CACHE_QUOTA: &str = "bm_replay_program_cache_quota_bytes";
 /// Optional retained-payload discovery outcomes, not native private-cache misses
 /// or JIT counts. Fixed result labels: hit, miss, on_load, refused.
 pub const PROGRAM_CACHE_DISCOVERY: &str = "bm_replay_program_cache_discovery_total";
+pub const PROGRAM_CACHE_ADMISSION: &str = "bm_replay_program_cache_admission_total";
+pub const PROGRAM_CACHE_ADMISSION_BYTES: &str = "bm_replay_program_cache_admission_bytes_total";
 pub const PROGRAM_CACHE_REFUSED: &str = "bm_replay_program_cache_reservation_refused_total";
 // T0: previously-untimed feed-thread-serial residue, itemized. Together with
 // the existing take/prepare/sanitize/execute/finalize counters these should
@@ -404,6 +406,14 @@ pub fn describe() {
     describe_gauge!(
         PROGRAM_CACHE_QUOTA,
         "Optional cache lifetime subquota by owner: compiled payload 7/64, metadata 1/64 of the unchanged global retained limit; usage is in retained_bytes_owner"
+    );
+    describe_counter!(
+        PROGRAM_CACHE_ADMISSION,
+        "Freeze retention candidates (unique pubkeys with loaded versions), first exclusion or final admission outcome; missing_receipt overlaps retained outcomes; bank-boundary counts, not loads or transactions"
+    );
+    describe_counter!(
+        PROGRAM_CACHE_ADMISSION_BYTES,
+        "Freeze payload bytes admitted/refused or shared by inherited/rediscovered outcome; shared bytes repeat across banks and are not live ownership or freed bytes"
     );
     describe_counter!(
         PROGRAM_CACHE_REFUSED,
