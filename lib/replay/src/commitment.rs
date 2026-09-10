@@ -1309,7 +1309,7 @@ mod tests {
                 Hash::new_unique()
             ));
             let (store, worker) = crate::overlay::OverlayStore::spawn(
-                Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+                Arc::new(bm_store::AccountsStore::open(&dir, &[]).unwrap()),
                 0,
             );
             let budget = store.retention_budget();
