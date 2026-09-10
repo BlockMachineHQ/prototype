@@ -24,6 +24,21 @@
   or store was operated. Input policy and limitations:
   [stop inputs](docs/development/hosts.md#stop-inputs).
 
+## 2026-09-10 (replay throughput iteration 1, `v0.1-replay-perf`)
+
+- Fix hot-path redundant work found by the pinned-Agave audit: skip the stakes
+  write-lock for unrelated-owner non-member accounts (read-guard fast path,
+  no-op in every phase), recover fatal-evidence transactions lazily from the
+  borrowed original entry instead of eager per-transaction clones, and run
+  original-entry admission once (remove the duplicate pre-dataflow pass).
+- Instrument rebase substages (`bm_replay_rebase_detail_ns_total`,
+  `bm_replay_rebase_detail_total`) ahead of any descendant rebase stake
+  round-trip rewrite.
+- New fast-path regression test; full local `make gate` passed (829+ tests,
+  447 replay). Evidence and targets:
+  [throughput sample and iteration 1](docs/reports/2026-09-10-replay-throughput-sample-and-perf-iteration1.md).
+  Live validation on P1/A1 pending.
+
 ## 2026-09-10 (Phase 1 dashboard row)
 
 - Add the "Replay wall accounting" row (dashboard v19, ids 1095-1107) covering

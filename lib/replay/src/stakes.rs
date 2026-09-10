@@ -217,6 +217,20 @@ impl BranchStakesDelta {
             .chain(stakes)
             .fold(size_of::<Self>(), usize::saturating_add)
     }
+
+    /// Instrumentation counts for the rebase round trip: inherited undo-entry
+    /// keys and cumulative override keys across the four delta maps.
+    pub(crate) fn rebase_work_counts(&self) -> (u64, u64) {
+        let entries = self
+            .historical
+            .as_ref()
+            .map_or(0, |history| history.entries.lock().unwrap().len() as u64);
+        let overrides = (self.vote_accounts.len()
+            + self.stake_accounts.len()
+            + self.delegated_stakes.len()
+            + self.exception_candidates.len()) as u64;
+        (entries, overrides)
+    }
 }
 
 /// The live stake cache updated by replayed account writes.
@@ -694,6 +708,23 @@ impl ReplayStakesCache {
         new_rate_activation_epoch: Option<Epoch>,
         use_fixed_point_stake_math: bool,
     ) -> Result<(), OverlayError> {
+        // Fast path: an account owned by neither the stake nor the vote program
+        // that is not currently a member cannot touch stake/vote state, history
+        // preservation or speculative undo in ANY phase — the stable-phase
+        // preliminary returns early on exactly this condition, and in the other
+        // phases the owner-dispatch else branch is a no-op for a non-member.
+        // One shared read guard replaces two exclusive acquisitions for the
+        // overwhelming majority of successfully loaded accounts.
+        {
+            let state = self.read();
+            if !stake_program::check_id(account.owner())
+                && !solana_vote_program::check_id(account.owner())
+                && !state.stake_accounts.contains_key(pubkey)
+                && !state.vote_accounts.contains_key(pubkey)
+            {
+                return Ok(());
+            }
+        }
         {
             let mut state = self.write();
             if state.speculative_undo.is_none() && !state.historical.is_empty() {
@@ -1641,6 +1672,51 @@ mod tests {
         assert_eq!(actual.stake_history, expected_state.stake_history);
         assert_eq!(actual.unused, expected_state.unused);
         assert_eq!(cache.manifest_fingerprint, expected.manifest_fingerprint);
+    }
+
+    #[test]
+    fn unrelated_non_member_store_skips_stake_state_entirely() {
+        let (seed, accounts, voter, _, _) = one_stake_fixture(42);
+        let cache = load_cache(seed, &accounts).unwrap();
+        // An unrelated-owner, non-member account must not touch state, undo
+        // journal or captured deltas in any phase (speculative and stable),
+        // while membership or program ownership must still take the full path.
+        cache.begin_speculative();
+        let token = Pubkey::new_unique();
+        let token_account = AccountSharedData::new(1_000, 0, &Pubkey::new_unique());
+        cache
+            .try_check_and_store(&token, &token_account, None, false)
+            .unwrap();
+        let delta = cache.capture_speculative();
+        cache.end_speculative();
+        assert!(delta.vote_accounts.is_empty());
+        assert!(delta.stake_accounts.is_empty());
+        assert!(delta.delegated_stakes.is_empty());
+        assert!(delta.exception_candidates.is_empty());
+        assert!(!cache.read().exception_candidates.contains(&token));
+
+        // A member pubkey (the seeded voter) under an unrelated owner still
+        // records the owner-transition exception through the full path.
+        cache.begin_speculative();
+        let replaced = AccountSharedData::new(5_000, 0, &Pubkey::new_unique());
+        cache
+            .try_check_and_store(&voter, &replaced, None, false)
+            .unwrap();
+        let delta = cache.capture_speculative();
+        cache.end_speculative();
+        assert!(delta.exception_candidates.contains_key(&voter));
+
+        // A stake-program-owned account still updates delegation membership.
+        cache.begin_speculative();
+        let stake = Pubkey::new_unique();
+        let account = stake_account(bootstrap_delegation(voter, 84), 85);
+        cache
+            .try_check_and_store(&stake, &account, None, false)
+            .unwrap();
+        let delta = cache.capture_speculative();
+        cache.end_speculative();
+        assert!(delta.stake_accounts.contains_key(&stake));
+        assert!(delta.delegated_stakes.contains_key(&voter));
     }
 
     #[test]

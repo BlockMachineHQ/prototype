@@ -6643,20 +6643,42 @@ impl ReplayDriver {
                 "rebase parent/root identity mismatch".into(),
             ));
         }
+        let accounts_start = std::time::Instant::now();
         let accounts = bank.accounts.rebase(parent.accounts.clone())?;
+        let accounts_ns = elapsed_ns(accounts_start);
         let cache = self
             .ready_stakes_cache()
             .expect("rebase requires stake cache");
+        let stakes_start = std::time::Instant::now();
         let stakes = cache.rebase_history(
             bank.stakes.as_ref().expect("executed stake history"),
             root.stakes.as_ref().expect("root stake history"),
         );
+        let stakes_ns = elapsed_ns(stakes_start);
         let mut ancestry = parent.ancestry.clone();
         ancestry.push((metadata.slot, metadata.parent_slot));
+        let charge_start = std::time::Instant::now();
         let charge = accounts.anchor.reserve_retained_as(
             crate::overlay::RetainedOwner::BankState,
             self.retained_state_bytes(&bank.state, Some(&stakes), ancestry.len()),
         )?;
+        let charge_ns = elapsed_ns(charge_start);
+        ::metrics::counter!("bm_replay_rebase_detail_ns_total", "stage" => "accounts")
+            .increment(accounts_ns);
+        ::metrics::counter!("bm_replay_rebase_detail_ns_total", "stage" => "stakes")
+            .increment(stakes_ns);
+        ::metrics::counter!("bm_replay_rebase_detail_ns_total", "stage" => "charge")
+            .increment(charge_ns);
+        ::metrics::counter!("bm_replay_rebase_detail_total", "stage" => "descendants").increment(1);
+        let (undo_entries, override_keys) = bank
+            .stakes
+            .as_ref()
+            .map(|stakes| stakes.rebase_work_counts())
+            .unwrap_or((0, 0));
+        ::metrics::counter!("bm_replay_rebase_detail_total", "stage" => "stakes_undo_entries")
+            .increment(undo_entries);
+        ::metrics::counter!("bm_replay_rebase_detail_total", "stage" => "stakes_override_keys")
+            .increment(override_keys);
         Ok(Arc::new(RetainedExecution {
             metadata,
             bank: Arc::new(FrozenBank {

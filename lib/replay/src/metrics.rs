@@ -393,6 +393,14 @@ pub fn describe() {
         "bm_replay_native_cache_samples_total",
         "Slot execution cache samples by outcome; poisoned samples are omitted without scanning or recovering cache state"
     );
+    describe_counter!(
+        "bm_replay_rebase_detail_ns_total",
+        "Nested rebase substage wall (accounts view, stake history round trip, retained charge) per descendant; subset of the root scope's rebase stage, not additive to it"
+    );
+    describe_counter!(
+        "bm_replay_rebase_detail_total",
+        "Rebase work counters per descendant: descendants visited, inherited stake undo entries and stake/vote/exception override keys"
+    );
     describe_gauge!(
         PROGRAM_CACHE_QUOTA,
         "Optional cache lifetime subquota by owner: compiled payload 7/64, metadata 1/64 of the unchanged global retained limit; usage is in retained_bytes_owner"

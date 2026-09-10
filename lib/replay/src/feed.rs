@@ -3222,11 +3222,10 @@ fn execute_slot_dataflow(
         return Ok(());
     }
 
-    // Admission still sees each original entry, before flattening or native task
-    // creation. Keep the same per-index duplicate-message/key-validation order.
-    for txs in &entry_txs {
-        driver.check_entry_batch(txs)?;
-    }
+    // Original-entry admission (duplicate message hash per entry, then account
+    // lock validation, pinned order) already ran in `replay_slot` before DAG
+    // locksets and cost admission; it is pure over the same inputs, so it is
+    // NOT repeated here.
     let task_count = entry_txs.iter().map(Vec::len).sum::<usize>();
     let request_count = entry_txs
         .iter()
@@ -3590,20 +3589,27 @@ fn sanitize_entry(
     // Pinned confirm_slot_entries rejects any sanitation/address-loading error;
     // never remove transactions from the block or its signature-verification set.
     let num_txs = entry.transactions.len();
+    // Transactions are visited serially within this single entry
+    // (`validate_and_hash_entry_transactions` maps in order over the one
+    // cloned entry), so the index recovers a FAILING transaction from the
+    // still-borrowed original without eagerly cloning every healthy
+    // transaction for fatal evidence. The recovered bytes are identical to
+    // the consumed clone.
+    let next_tx_index = std::sync::atomic::AtomicUsize::new(0);
     let validated = entry::validate_and_hash_transactions(
         vec![entry.clone()],
         num_txs,
         pool,
         |versioned_tx, serialized_message| {
+            let tx_index = next_tx_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let transaction_signature = versioned_tx.signatures.first().copied();
-            // P0-1 fatal-evidence source: kept because
-            // `create_static_transaction` consumes the transaction below; the
-            // clone is only serialized when sanitation fails.
-            let evidence_tx = versioned_tx.clone();
             let record_failure = |error: String| {
-                let tx_bytes = wincode::serialize(&evidence_tx).unwrap_or_default();
-                let referenced_tables = match &evidence_tx.message {
-                    solana_message::VersionedMessage::V0(message) => message
+                let evidence_tx = entry.transactions.get(tx_index);
+                let tx_bytes = evidence_tx
+                    .and_then(|tx| wincode::serialize(tx).ok())
+                    .unwrap_or_default();
+                let referenced_tables = match evidence_tx.map(|tx| &tx.message) {
+                    Some(solana_message::VersionedMessage::V0(message)) => message
                         .address_table_lookups
                         .iter()
                         .map(|lookup| lookup.account_key)

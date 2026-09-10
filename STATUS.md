@@ -6,7 +6,8 @@ live in `CLAUDE.md`; landed changes and validation events live in
 `CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
 behavior is defined by Rust code and tests.
 
-**Last updated:** 2026-09-10, both hosts live on patched revisions (P1 `5a22784` replaying, A1 `43311d8` bootstrapping); base verify-fold wedge fixed and the account-image gate passed live for the first time. Live bootstrap/replay acceptance and throughput remain open. Historical host observations below are not current host clearance.
+**Last updated:** 2026-09-10, replay-throughput iteration 1 landed on `v0.1-replay-perf` (from `f1747b8`): both hosts were losing ground (P1 1.47, A1 1.88 slots/s vs 3.33 target) with ~76–79% of feed wall in candidates, ~21–24% in roots (rebase 10–13%, flush barrier ~7%) and 0% idle, while host CPU stayed 70–76% idle — serial lifecycle work, not aggregate CPU/RAM exhaustion. Operator target: **300 ms/slot (3.33 slots/s)**, then catch-up above cluster rate and the existing near-tip/48-hour gates. Iteration 1 removes the unconditional stakes write-lock per loaded account, eager per-transaction evidence clones and duplicate entry admission, and instruments rebase substages before any stake round-trip rewrite. Evidence and audit summary:
+[throughput sample and iteration 1](docs/reports/2026-09-10-replay-throughput-sample-and-perf-iteration1.md). Live bootstrap/replay acceptance and throughput remain open. Historical host observations below are not current host clearance.
 
 **Stop-input hardening (2026-09-10, local):** accidental SIGINT now requires timed
 confirmation; lifecycle signals request the existing graceful path and repeated
