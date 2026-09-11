@@ -1,5 +1,23 @@
 # bm v0.1 project tracker
 
+**Execution timeline diagnostic (2026-09-11):** fresh research rejected small
+sanitation gain and registry shortcuts with changed pressure admission. Finite
+opt-in task timeline passed full local gate (475 replay passed,4 ignored) and
+independent review. P1 capture selected:16 banks after256 successes; A1 remains
+running84ee9ba. At07:55UTC both advanced with zero mismatch/flush errors, lag
+P1 8234/A1 6057 (down from9155/7415 at07:26), unreconciled60/61. Tip not reached.
+[Research and diagnostic](docs/reports/2026-09-11-execution-timeline.md).
+
+**Autonomous catch-up loop (2026-09-11):** operator requested continued measured
+optimization until bm reaches tip and a fresh research review of all landed work.
+Both hosts now run84ee9ba after clean stops/Linux gates/resume; same cache settings.
+P1 commit wall30.3→14.3ms/request (flush worker34.4→18.6ms); Linux benchmark
+confirms same-allocation gains. P1 ten-minute advancement3.110 then2.950/s,
+A1 first window3.607/s. Mismatch/prefetch/flush errors0, unreconciled40/45 at latest
+sample. P1 lag8865, A1 lag7327; tip acceptance remains open. Next focus execution
+critical path, with the latest research instructed to weigh these measured changes.
+[Delta live evidence](docs/reports/2026-09-11-delta-overwrite.md).
+
 **Delta overwrite candidate (2026-09-11):** P1 flush diagnostics isolate commit
 at30.3ms of34.4ms worker service; cleanup3.75ms, lock/send/ack negligible.
 Flush-thread profile shows Delta::put, page faults and old-segment cleanup.

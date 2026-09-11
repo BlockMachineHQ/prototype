@@ -1001,6 +1001,7 @@ struct EpochContext {
 }
 
 pub struct ReplayDriver {
+    pub(crate) timeline: Option<crate::feed::timeline::Control>,
     identity: Arc<()>,
     compiled_discovery: Option<Arc<Discovery>>,
     // Not branch state: restoring the canonical branch must not release leases
@@ -2216,6 +2217,7 @@ impl ReplayDriver {
 
         Self {
             compiled_discovery: Discovery::new(&store.retention_budget()),
+            timeline: crate::feed::timeline::Control::from_env(&store.retention_budget()),
             store,
             identity: Arc::new(()),
             active_compiled_reuse: RwLock::new(None),
@@ -5248,12 +5250,28 @@ impl ReplayDriver {
 
     /// Production supplies singleton slices plus original raw-entry/transaction
     /// coordinates. Batch-local result indices remain local to `txs`.
+    #[cfg(test)]
     pub(crate) fn execute_entry_at(
         &self,
         env: &SlotExecEnv,
         slot: Slot,
         txs: &[ReplayTransaction],
         position: Option<TransactionPosition>,
+    ) -> Result<EntryExec, TransactionError> {
+        self.execute_entry_timeline(env, slot, txs, position, &mut ())
+    }
+
+    pub(crate) fn timeline_metadata(&self) -> Option<CompletedSlotVersion> {
+        *self.branch.completion.lock().unwrap()
+    }
+
+    pub(crate) fn execute_entry_timeline<T: crate::feed::timeline::Worker>(
+        &self,
+        env: &SlotExecEnv,
+        slot: Slot,
+        txs: &[ReplayTransaction],
+        position: Option<TransactionPosition>,
+        timeline: &mut T,
     ) -> Result<EntryExec, TransactionError> {
         let _position = tracing::debug_span!(
             "replay_transaction",
@@ -5314,6 +5332,7 @@ impl ReplayDriver {
         // malformed compute-budget instruction set yields Err, dropping the tx
         // (not processed) exactly as agave's check does.
         let check_start = Instant::now();
+        timeline.mark(crate::feed::timeline::CHECK);
         // `ec` is hoisted once per entry — check_result previously re-acquired
         // the epoch RwLock + Arc-bumped per transaction.
         let check_results: Vec<TransactionCheckResult> = txs
@@ -5346,8 +5365,10 @@ impl ReplayDriver {
                 .collect()
         };
         let check_ns = elapsed_ns(check_start);
+        timeline.mark(crate::feed::timeline::CHECK_END);
 
         let svm_start = Instant::now();
+        timeline.mark(crate::feed::timeline::SVM);
         let output = {
             let processor = self.processor.read().unwrap();
             let effective_epoch_of_deployments = self
@@ -5378,6 +5399,8 @@ impl ReplayDriver {
             )
         };
         let svm_ns = elapsed_ns(svm_start);
+        timeline.mark(crate::feed::timeline::SVM_END);
+        timeline.native(&output.execute_timings);
         record_svm_timings(
             &output,
             svm_ns,
@@ -5406,6 +5429,7 @@ impl ReplayDriver {
         // mutation here — folding into the bank hash + staging happens in
         // `commit_group`.
         let collect_start = Instant::now();
+        timeline.mark(crate::feed::timeline::COLLECT);
         let mut signature_count: u64 = 0;
         let mut transaction_fee: u64 = 0;
         let mut prioritization_fee: u64 = 0;
@@ -5601,6 +5625,7 @@ impl ReplayDriver {
             }
         }
         let collect_ns = elapsed_ns(collect_start);
+        timeline.mark(crate::feed::timeline::COLLECT_END);
 
         if let Some(error) = first_error {
             return Err(error);
@@ -7316,6 +7341,9 @@ impl ReplayDriver {
             Ok(result) => Ok(self.store.check_flush_worker().map_err(E::from).and(result)),
             Err(panic) => Err(panic),
         };
+        if let Some(control) = &self.timeline {
+            control.finish_bank(matches!(&result, Ok(Ok(Some(executed))) if executed.bank.is_some() && !executed.overcost));
+        }
         if !matches!(&result, Ok(Ok(_)))
             && let Some(capture) = rejected_capture
         {

@@ -62,7 +62,10 @@ use crate::metrics::{
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
 use crate::scheduler::{Scheduler, Task, retained_bytes, with_scheduler};
+#[path = "timeline.rs"]
+pub(crate) mod timeline;
 use solana_svm_transaction::svm_message::SVMMessage;
+use timeline::Worker as _;
 
 /// Idle retry cadence. Busy retained execution polls mandatory inputs every batch.
 const RECV_TIMEOUT: Duration = Duration::from_millis(100);
@@ -3080,6 +3083,7 @@ pub(crate) fn replay_slot(
             .clone(),
     );
     wall.enter(3);
+    let mut timeline_capture = None;
     let execution_result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
         let entries_ref: &[Entry] = &entries;
         let verify_handle = scope.spawn(move || {
@@ -3099,7 +3103,7 @@ pub(crate) fn replay_slot(
         // Keep transaction SVM weights in ledger order for the measured DAG.
         let execution = {
             let _join_tail = wall.enter_on_drop(4);
-            execute_slot_dataflow(
+            execute_slot_dataflow_capture(
                 slot,
                 driver,
                 &exec_env,
@@ -3109,6 +3113,7 @@ pub(crate) fn replay_slot(
                 &mut svm_ns_by_transaction,
                 &mut profile,
                 &mut votes,
+                &mut timeline_capture,
             )
         };
         // Includes the implicit scoped join on an execution error. Preserve the
@@ -3162,6 +3167,21 @@ pub(crate) fn replay_slot(
     let bank_vote_lockouts = driver.bank_vote_lockouts(slot);
     profile.finalize_slot_ns = elapsed_ns(finalize_start);
 
+    if let Some(control) = &driver.timeline {
+        if let Some(capture) = timeline_capture {
+            control.stage(
+                capture,
+                driver.timeline_metadata(),
+                block_hash,
+                computed_hash,
+                exec_threads.max(1),
+            );
+        }
+        if !driver.is_speculative() {
+            control.finish_bank(true);
+        }
+    }
+
     wall.outcome("ok");
     Ok(SlotOutcome {
         selection_charge,
@@ -3186,7 +3206,8 @@ fn final_entry_hash(slot: Slot, entries: &[Entry]) -> Result<Hash, ReplayFeedErr
 }
 
 /// One native transaction task handed to a handler.
-struct ExecJob {
+struct ExecJob<T = ()> {
+    timeline: T,
     /// Dense transaction index, separate from original raw-entry coordinates.
     id: usize,
     task: Task,
@@ -3212,7 +3233,8 @@ struct TransactionDone {
 }
 
 /// A handler's result and the identical native task handle.
-struct ExecDone {
+struct ExecDone<T = ()> {
+    timeline: T,
     id: usize,
     task: Task,
     outcome: Result<TransactionDone, ExecFail>,
@@ -3244,6 +3266,7 @@ thread_local! {
 /// before native buffered tasks are cleared after worker join. Thread spawning
 /// adds work; this is not a claim that the additional coordinator is free.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn execute_slot_dataflow(
     slot: Slot,
     driver: &ReplayDriver,
@@ -3254,6 +3277,33 @@ fn execute_slot_dataflow(
     svm_ns_by_transaction: &mut [u64],
     profile: &mut SlotProfile,
     votes: &mut Vec<(Pubkey, Slot, Hash)>,
+) -> Result<(), ReplayFeedError> {
+    execute_slot_dataflow_capture(
+        slot,
+        driver,
+        exec_env,
+        exec_threads,
+        entry_txs,
+        positions,
+        svm_ns_by_transaction,
+        profile,
+        votes,
+        &mut None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_slot_dataflow_capture(
+    slot: Slot,
+    driver: &ReplayDriver,
+    exec_env: &crate::driver::SlotExecEnv,
+    exec_threads: usize,
+    entry_txs: Vec<Vec<ReplayTransaction>>,
+    positions: &[(usize, usize)],
+    svm_ns_by_transaction: &mut [u64],
+    profile: &mut SlotProfile,
+    votes: &mut Vec<(Pubkey, Slot, Hash)>,
+    capture: &mut Option<timeline::Capture>,
 ) -> Result<(), ReplayFeedError> {
     if entry_txs.is_empty() {
         return Ok(());
@@ -3273,6 +3323,55 @@ fn execute_slot_dataflow(
         .store
         .reserve_retained_bytes(retained_bytes(task_count, request_count))?;
     assert_eq!(positions.len(), task_count);
+    if let Some(control) = &driver.timeline {
+        *capture = control.start(&driver.store.retention_budget(), &entry_txs, positions);
+    }
+    if let Some(capture) = capture {
+        execute_slot_dataflow_inner(
+            slot,
+            driver,
+            exec_env,
+            exec_threads,
+            entry_txs,
+            positions,
+            svm_ns_by_transaction,
+            profile,
+            votes,
+            charge,
+            capture,
+        )
+    } else {
+        execute_slot_dataflow_inner(
+            slot,
+            driver,
+            exec_env,
+            exec_threads,
+            entry_txs,
+            positions,
+            svm_ns_by_transaction,
+            profile,
+            votes,
+            charge,
+            &mut (),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_slot_dataflow_inner<C: timeline::Collector>(
+    slot: Slot,
+    driver: &ReplayDriver,
+    exec_env: &crate::driver::SlotExecEnv,
+    exec_threads: usize,
+    entry_txs: Vec<Vec<ReplayTransaction>>,
+    positions: &[(usize, usize)],
+    svm_ns_by_transaction: &mut [u64],
+    profile: &mut SlotProfile,
+    votes: &mut Vec<(Pubkey, Slot, Hash)>,
+    charge: crate::overlay::RetainedCharge,
+    timeline: &mut C,
+) -> Result<(), ReplayFeedError> {
+    let task_count = positions.len();
     #[cfg(test)]
     let completion_hook = TEST_COMPLETION_HOOK.with(|hook| hook.borrow().clone());
     let execute_start = Instant::now();
@@ -3283,8 +3382,8 @@ fn execute_slot_dataflow(
         let mut votes_by_transaction: Vec<Option<Vec<(Pubkey, Slot, Hash)>>> =
             (0..task_count).map(|_| None).collect();
 
-        let (job_tx, job_rx) = unbounded::<ExecJob>();
-        let (done_tx, done_rx) = unbounded::<ExecDone>();
+        let (job_tx, job_rx) = unbounded::<ExecJob<C::Worker>>();
+        let (done_tx, done_rx) = unbounded::<ExecDone<C::Worker>>();
 
         // Capture the independent waiter while the cache is healthy. A loader can
         // unwind with its write lock held before Agave reaches waiter.notify().
@@ -3324,7 +3423,8 @@ fn execute_slot_dataflow(
                     .spawn_scoped(scope, move || {
                         let _dispatch = tracing::dispatcher::set_default(&dispatch);
                         let _svm_timings = crate::svm_metrics::WorkerTimings::new();
-                    while let Ok(ExecJob { id, task, entry_index, transaction_index }) = job_rx.recv() {
+                    while let Ok(ExecJob { id, task, entry_index, transaction_index, mut timeline }) = job_rx.recv() {
+                        timeline.handler(handler);
                         // A handler runs on its own thread, outside the feed's
                         // outer catch_unwind, so catch SVM panics here and report
                         // them as fatal (never a silent skip). The handler both
@@ -3338,7 +3438,7 @@ fn execute_slot_dataflow(
                             Err(ExecFail::Cancelled)
                         } else {
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let result = execute_and_commit_entry(driver, exec_env, slot, std::slice::from_ref(task.transaction()), Some(crate::driver::TransactionPosition { task_id: id, entry_index, transaction_index }));
+                                let result = execute_and_commit_entry_timeline(driver, exec_env, slot, std::slice::from_ref(task.transaction()), Some(crate::driver::TransactionPosition { task_id: id, entry_index, transaction_index }), &mut timeline);
                                 if let Err(error) = &result {
                                     tracing::warn!(slot, entry_index, transaction_index, task_id = id, %error, "transaction execution/commit failed");
                                 }
@@ -3370,7 +3470,8 @@ fn execute_slot_dataflow(
                         if let Some(hook) = &completion_hook {
                             hook(id, false);
                         }
-                        if done_tx.send(ExecDone { id, task, outcome }).is_err() {
+                        timeline.mark(timeline::SEND);
+                        if done_tx.send(ExecDone { id, task, outcome, timeline }).is_err() {
                             break;
                         }
                         #[cfg(test)]
@@ -3388,16 +3489,22 @@ fn execute_slot_dataflow(
             drop(done_tx);
 
             // Initial dispatch: fill the handler slots with runnable transactions.
-            dispatch_runnable(sched, positions, &job_tx);
+            dispatch_runnable(sched, positions, &job_tx, timeline);
 
             while !sched.is_done() {
-                let ExecDone { id, task, outcome } =
-                    done_rx.recv().expect("replay handler result channel");
+                let ExecDone {
+                    id,
+                    task,
+                    outcome,
+                    timeline: mut event,
+                } = done_rx.recv().expect("replay handler result channel");
+                timeline.receive(&mut event);
                 // Everything from here to the next `recv` is feed-thread-serial work
                 // (S5): profile accumulation + finish + dispatch. The `recv` block
                 // itself is parallel handler time and is deliberately excluded.
                 let dispatch_start = Instant::now();
                 sched.finish(task);
+                timeline.deschedule(id, event);
                 let done = match outcome {
                     Ok(done) => done,
                     Err(ExecFail::Replay(error)) => {
@@ -3435,7 +3542,7 @@ fn execute_slot_dataflow(
                 svm_ns_by_transaction[id] = done.svm_ns;
 
                 // Descheduling above made committed writes visible to dependents.
-                dispatch_runnable(sched, positions, &job_tx);
+                dispatch_runnable(sched, positions, &job_tx, timeline);
                 profile.feed_dispatch_ns = profile
                     .feed_dispatch_ns
                     .saturating_add(elapsed_ns(dispatch_start));
@@ -3449,8 +3556,10 @@ fn execute_slot_dataflow(
         // Match pinned unified-scheduler-pool::abort_or_accumulate_result_with_timings:
         // retain the first OBSERVED transaction error, not Rayon's input-order batch
         // reduction. bm-only precedence: shared faults > proven invalidity > pressure.
-        for done in done_rx.try_iter() {
+        for mut done in done_rx.try_iter() {
+            timeline.receive(&mut done.timeline);
             sched.finish(done.task);
+            timeline.deschedule(done.id, done.timeline);
             if let Err(ExecFail::Replay(error)) = done.outcome {
                 match error {
                     error @ ReplayFeedError::Transaction(_) => {
@@ -3493,6 +3602,7 @@ fn execute_slot_dataflow(
 /// runs here (not on the feed) so it overlaps other handlers' execution; it is
 /// staged before the caller signals `done`, so a dependent — unblocked only by
 /// the feed's later `finish` — always observes the committed writes.
+#[cfg(test)]
 fn execute_and_commit_entry(
     driver: &ReplayDriver,
     exec_env: &crate::driver::SlotExecEnv,
@@ -3500,7 +3610,18 @@ fn execute_and_commit_entry(
     txs: &[ReplayTransaction],
     position: Option<crate::driver::TransactionPosition>,
 ) -> Result<TransactionDone, ReplayFeedError> {
-    let exec = driver.execute_entry_at(exec_env, slot, txs, position)?;
+    execute_and_commit_entry_timeline(driver, exec_env, slot, txs, position, &mut ())
+}
+
+fn execute_and_commit_entry_timeline<T: timeline::Worker>(
+    driver: &ReplayDriver,
+    exec_env: &crate::driver::SlotExecEnv,
+    slot: Slot,
+    txs: &[ReplayTransaction],
+    position: Option<crate::driver::TransactionPosition>,
+    timeline: &mut T,
+) -> Result<TransactionDone, ReplayFeedError> {
+    let exec = driver.execute_entry_timeline(exec_env, slot, txs, position, timeline)?;
     let (check_ns, svm_ns, load_ns, load_count, collect_ns) = (
         exec.check_ns,
         exec.svm_ns,
@@ -3513,7 +3634,9 @@ fn execute_and_commit_entry(
     collect_successful_votes(txs, &exec, &mut votes);
     let vote_scan_ns = elapsed_ns(vote_start);
     let commit_start = Instant::now();
+    timeline.mark(timeline::COMMIT);
     let applied = driver.commit_group(slot, vec![exec])?;
+    timeline.mark(timeline::COMMIT_END);
     Ok(TransactionDone {
         check_ns,
         svm_ns,
@@ -3548,16 +3671,18 @@ fn collect_successful_votes(
 
 /// Dispatch native transaction tasks up to the concurrency cap. The scheduler
 /// retains the same handles for descheduling, including unwind cleanup.
-fn dispatch_runnable(
+fn dispatch_runnable<C: timeline::Collector>(
     sched: &mut Scheduler,
     positions: &[(usize, usize)],
-    job_tx: &Sender<ExecJob>,
+    job_tx: &Sender<ExecJob<C::Worker>>,
+    timeline: &mut C,
 ) {
     while let Some(task) = sched.pop_runnable() {
         let id = task.task_id() as usize;
         let (entry_index, transaction_index) = positions[id];
         job_tx
             .send(ExecJob {
+                timeline: timeline.dispatch(id),
                 id,
                 task,
                 entry_index,
@@ -7716,7 +7841,7 @@ mod tests {
             ));
             accounts.push((*recipient, AccountSharedData::new(1_000_000, 0, &system)));
         }
-        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 4);
+        let (mut driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 4);
         let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let anchor = retained_anchor(&driver, &pool);
         let before = driver.shutdown_checkpoint(2);
@@ -7779,7 +7904,25 @@ mod tests {
         let mut banks = Vec::new();
         let metadata = retained_metadata(3, 2, anchor.metadata.block_id);
         let mut status_sections = Vec::new();
-        for width in [1, 2] {
+        for (width, tracing, refuse_capture) in [
+            (1, false, false),
+            (2, false, false),
+            (2, true, false),
+            (2, true, true),
+        ] {
+            if tracing {
+                driver.timeline = Some(timeline::Control::for_test(
+                    &driver.store.retention_budget(),
+                    dir.clone(),
+                ));
+            }
+            let budget = driver.store.retention_budget();
+            let original_limit = budget.limit();
+            if refuse_capture {
+                // Enough for this real SVM bank, below the diagnostic's
+                // conservative output/snapshot charge. Only evidence refuses.
+                budget.set_limit(128 << 20);
+            }
             let (send, recv) = bounded(1);
             if width == 2 {
                 let chain_completed = AtomicBool::new(false);
@@ -7808,6 +7951,7 @@ mod tests {
                 replay_slot(3, 2, entries.clone(), &driver, &pool, &pool, width, 0)
             });
             TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
+            budget.set_limit(original_limit);
             let result = result.unwrap().unwrap();
             assert_eq!(result.outcome.entry_count, 3);
             assert_eq!(result.outcome.tx_count, 18);
@@ -7819,7 +7963,25 @@ mod tests {
             assert_retained_checkpoint_unchanged(&driver, &before);
         }
         assert_eq!(banks[0].hash, banks[1].hash);
+        assert_eq!(banks[0].hash, banks[2].hash);
+        assert_eq!(banks[0].hash, banks[3].hash);
         assert_eq!(status_sections[0], status_sections[1]);
+        assert_eq!(status_sections[0], status_sections[2]);
+        assert_eq!(status_sections[0], status_sections[3]);
+        let traces: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("replay-timeline-")
+            })
+            .collect();
+        assert_eq!(traces.len(), 1);
+        // Control::write checks all stages, native dependency release and global
+        // serial order before writing. This is the held-handler real-SVM fixture.
+        let trace = std::fs::read_to_string(traces[0].path()).unwrap();
+        assert!(trace.ends_with("{\"type\":\"complete\",\"tasks\":18}\n"));
         assert_eq!(
             banks[0].bank_snapshot().unwrap().capitalization(),
             banks[1].bank_snapshot().unwrap().capitalization()
@@ -7898,6 +8060,18 @@ mod tests {
             }
             assert_retained_checkpoint_unchanged(&driver, &before);
             assert_eq!(banks[0].hash, banks[1].hash);
+            assert_eq!(
+                std::fs::read_dir(&dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|e| e
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("replay-timeline-"))
+                    .count(),
+                1,
+                "failed execution/verification must not publish timeline evidence"
+            );
         }
         drop(banks);
         drop(anchor);

@@ -1,5 +1,23 @@
 # bm — changelog
 
+## 2026-09-11 (bounded execution timelines)
+
+- Added finite opt-in, precharged per-bank task timelines and a dependency/handler
+  analyzer. Default transaction path uses zero-sized no-op payloads; captures
+  publish only after successful retained-bank completion and final arbitration.
+- Bounds:64 selections,8192 tasks/bank,256MiB output ceiling; fixed units and
+  public identities/keys, no account contents. Held-handler on/off/refused tracing
+  produces identical real-SVM outputs. Full local gate475 replay passed,4 ignored;
+  Python self-test and independent review passed. P1 diagnostic pending.
+
+## 2026-09-11 (delta overwrite Linux/live validation)
+
+- P1/A1 clean-stopped their previous runs, passed84ee9ba Linux gates and resumed
+  selected stores. P1 paired Linux benchmark improved all cases; live commit wall
+  fell30.3→14.3ms/request with zero mismatches/storage faults in sampled windows.
+- Full throughput remains workload-sensitive: P1 3.110/2.950 slots/s and A1 3.607/s.
+  Operator requested continuing until tip; no catch-up completion claim.
+
 ## 2026-09-11 (same-allocation delta overwrite)
 
 - Reuse a live delta location for same slab class/width or exact-size dedicated

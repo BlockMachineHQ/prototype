@@ -86,3 +86,38 @@ placement fallbacks, deletes/reinsert, accounting, old-format restore, clean
 checkpoint/reopen and dirty refusal. Benchmark command:
 `cargo test -p bm-store --release benchmark_same_allocation_overwrite -- --ignored --nocapture`.
 P1 Linux benchmark/canary pending.
+
+## Linux and live validation
+
+P1 clean-stopped9973d4b06:24:15UTC, verified checkpoint SHA256
+`38f0b6e1f89e7e20c458941abcaaffb4d16f39c000ea2b843310420bfc0de6ae`.
+Full Linux gate and explicit disk-backed benchmark passed84ee9ba, then same-store
+resume in `bm-p1-84ee9ba`, with seed timing1, multiplier3 and byte ranking1.
+A1 clean-stopped4e122fd06:40:52UTC, checkpoint SHA256
+`34d67d3e27f149e1291474330cb4fa27956acd43d45658eb156a741c42d208be`;
+Linux gate/resume84ee9ba in `bm-a1-84ee9ba`, multiplier3, default ranking and
+seed timing disabled. No store rotation or schema/pin/cap change.
+
+P1 benchmark five pairs all improved. Median write times old/new:
+slab424.526/356.822ms (~16% lower), dedicated647.952/24.819ms,
+mixed678.121/25.707ms. Counts/capacity/output assertions passed. Log
+`logs/benchmark-delta-84ee9ba.txt`; gate `logs/gate-84ee9ba.txt`.
+
+P1 `sample-delta-p1-after-1.json`06:29–06:39UTC:3.110/s, lag+42,
+matched+1847, unreconciled+3, mismatch/prefetch/flush0. Mean commit14.273ms,
+worker18.572ms, cleanup3.965ms over1848 reached requests, versus earlier
+30.305/34.368/3.748ms. Allocations123964 for4,837,681 cache-seeded writes,
+versus earlier2,639,483 allocations for2,639,483 seeds. Requests/workload differ;
+stage reduction and fixture wins do not establish full causal throughput gain.
+Root wall fell to~50ms/root while candidate wall increased to~270ms/advanced slot.
+
+P1 `sample-delta-p1-after-2.json`06:41–06:51UTC:2.950/s, lag+127,
+matched+1757, unreconciled36→40. A1 `sample-delta-a1-after-1.json`06:46–06:56UTC:
+3.607/s, lag-260, matched+2180, unreconciled40→45. Both zero mismatch,
+prefetch and flush errors. End retained6.783/7.080GB. A1's earlier control
+`sample-delta-a1-control-1.json`06:25–06:35 measured3.347/s, lag-104; these
+are not identical executed slot ranges.
+
+Operator explicitly requested a fresh research agent weighing all landed changes
+and measurements, then continuing the loop until tip while they are offline.
+No completed tip-hold or sustained throughput acceptance is claimed yet.
