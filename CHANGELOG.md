@@ -1,5 +1,11 @@
 # bm — changelog
 
+## 2026-09-11 (minimal dashboard guidance)
+
+- Moved section-reading guidance from full-width text panels into the first
+  panel's info tooltip in each row. Sections now open directly onto metrics.
+  Local dashboard structure, coverage and idempotence checks passed.
+
 ## 2026-09-11 (BM metrics operator dashboard)
 
 - Reworked dashboard v23 around useful advancement, catch-up, starvation evidence,

@@ -156,31 +156,16 @@
       "panels": []
     },
     {
-      "id": 2120,
-      "type": "text",
-      "title": "How to read this section",
-      "options": {
-        "mode": "markdown",
-        "content": "**Read first:** processed/executed advancement → tip distance → wall cost → fidelity. Current nominal pace is 300 ms (~3.33 slots/s), per the operator; the 200 ms (5 slots/s) line is future readiness, not active. Matching nominal pace is not catch-up: look for sustained positive gain against the observed tip and falling lag. Replay work/s counts work; slot-gauge slopes measure net advancement and may regress. Use one instance and stable pre/post windows; record revision/configuration in Grafana annotations. No data is unknown. A stopped scrape cannot establish a healthy process."
-      },
-      "gridPos": {
-        "x": 0,
-        "y": 1,
-        "w": 24,
-        "h": 4
-      }
-    },
-    {
       "type": "stat",
       "title": "Phase",
-      "description": "Coarse bootstrap stage 0–9 (real bm_phase enum): 0 idle, 1 gossip, 2 discover, 3 spool, 4 extract, 5 base-index, 6 store-open, 7 init-replay, 8 handoff, 9 replay.",
+      "description": "Coarse bootstrap stage 0–9 (real bm_phase enum): 0 idle, 1 gossip, 2 discover, 3 spool, 4 extract, 5 base-index, 6 store-open, 7 init-replay, 8 handoff, 9 replay.\n\nSection guide:\n**Read first:** processed/executed advancement → tip distance → wall cost → fidelity. Current nominal pace is 300 ms (~3.33 slots/s), per the operator; the 200 ms (5 slots/s) line is future readiness, not active. Matching nominal pace is not catch-up: look for sustained positive gain against the observed tip and falling lag. Replay work/s counts work; slot-gauge slopes measure net advancement and may regress. Use one instance and stable pre/post windows; record revision/configuration in Grafana annotations. No data is unknown. A stopped scrape cannot establish a healthy process.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
         "x": 0,
-        "y": 5,
+        "y": 1,
         "w": 6,
         "h": 4
       },
@@ -293,7 +278,7 @@
       },
       "gridPos": {
         "x": 6,
-        "y": 5,
+        "y": 1,
         "w": 6,
         "h": 4
       },
@@ -381,7 +366,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 5,
+        "y": 1,
         "w": 6,
         "h": 4
       },
@@ -464,7 +449,7 @@
       },
       "gridPos": {
         "x": 18,
-        "y": 5,
+        "y": 1,
         "w": 6,
         "h": 4
       },
@@ -678,7 +663,7 @@
       "maxDataPoints": 2000,
       "gridPos": {
         "x": 0,
-        "y": 9,
+        "y": 5,
         "w": 12,
         "h": 9
       }
@@ -763,7 +748,7 @@
       "maxDataPoints": 2000,
       "gridPos": {
         "x": 12,
-        "y": 9,
+        "y": 5,
         "w": 12,
         "h": 9
       }
@@ -846,7 +831,7 @@
       "maxDataPoints": 2000,
       "gridPos": {
         "x": 0,
-        "y": 18,
+        "y": 14,
         "w": 12,
         "h": 9
       }
@@ -929,7 +914,7 @@
       "maxDataPoints": 2000,
       "gridPos": {
         "x": 12,
-        "y": 18,
+        "y": 14,
         "w": 12,
         "h": 9
       }
@@ -1004,7 +989,7 @@
       "maxDataPoints": 2000,
       "gridPos": {
         "x": 0,
-        "y": 27,
+        "y": 23,
         "w": 12,
         "h": 9
       }
@@ -1019,7 +1004,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 27,
+        "y": 23,
         "w": 12,
         "h": 9
       },
@@ -1256,7 +1241,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 36,
+        "y": 32,
         "w": 12,
         "h": 9
       },
@@ -1430,7 +1415,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 36,
+        "y": 32,
         "w": 12,
         "h": 9
       },
@@ -1586,7 +1571,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 45,
+        "y": 41,
         "w": 12,
         "h": 9
       },
@@ -1782,31 +1767,16 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 54,
+        "y": 50,
         "w": 24,
         "h": 1
       },
       "panels": [
         {
-          "id": 2121,
-          "type": "text",
-          "title": "How to read this section",
-          "options": {
-            "mode": "markdown",
-            "content": "**Buffered ≠ ready.** Compare idle wall share, completed work, missing-parent stall, confirmation/selection evidence and queue growth. Idle is not a classified starvation reason. There is no complete ready-work gauge or mutually exclusive starvation-reason timer. A root or candidate wall stage includes waits; busy wall does not imply CPU saturation."
-          },
-          "gridPos": {
-            "x": 0,
-            "y": 55,
-            "w": 24,
-            "h": 4
-          }
-        },
-        {
           "id": 2004,
           "type": "timeseries",
           "title": "Feed time allocation — idle vs work and waits",
-          "description": "Exclusive feed-stage elapsed / independently measured feed elapsed, over the same window. Idle includes waiting; no starvation cause is implied. Non-idle stages can wait too. Sequential publication can cause transient accounting gaps.",
+          "description": "Exclusive feed-stage elapsed / independently measured feed elapsed, over the same window. Idle includes waiting; no starvation cause is implied. Non-idle stages can wait too. Sequential publication can cause transient accounting gaps.\n\nSection guide:\n**Buffered ≠ ready.** Compare idle wall share, completed work, missing-parent stall, confirmation/selection evidence and queue growth. Idle is not a classified starvation reason. There is no complete ready-work gauge or mutually exclusive starvation-reason timer. A root or candidate wall stage includes waits; busy wall does not imply CPU saturation.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -1866,7 +1836,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 59,
+            "y": 51,
             "w": 12,
             "h": 9
           }
@@ -1929,7 +1899,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 59,
+            "y": 51,
             "w": 12,
             "h": 9
           }
@@ -2004,7 +1974,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 68,
+            "y": 60,
             "w": 12,
             "h": 9
           }
@@ -2147,7 +2117,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 68,
+            "y": 60,
             "w": 12,
             "h": 9
           }
@@ -2162,7 +2132,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 77,
+            "y": 69,
             "w": 12,
             "h": 4
           },
@@ -2229,7 +2199,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 77,
+            "y": 69,
             "w": 12,
             "h": 9
           },
@@ -2353,7 +2323,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 86,
+            "y": 78,
             "w": 12,
             "h": 9
           },
@@ -2515,7 +2485,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 86,
+            "y": 78,
             "w": 12,
             "h": 9
           },
@@ -2657,7 +2627,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 95,
+            "y": 87,
             "w": 12,
             "h": 9
           },
@@ -2769,7 +2739,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 95,
+            "y": 87,
             "w": 12,
             "h": 9
           },
@@ -2881,7 +2851,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 104,
+            "y": 96,
             "w": 12,
             "h": 9
           },
@@ -3022,7 +2992,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 104,
+            "y": 96,
             "w": 12,
             "h": 9
           },
@@ -3133,7 +3103,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 113,
+            "y": 105,
             "w": 12,
             "h": 9
           },
@@ -3253,31 +3223,16 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 122,
+        "y": 114,
         "w": 24,
         "h": 1
       },
       "panels": [
         {
-          "id": 2122,
-          "type": "text",
-          "title": "How to read this section",
-          "options": {
-            "mode": "markdown",
-            "content": "**Only stack within one exclusive scope.** Feed contains candidate/root work; candidate contains parent work; parent contains slot replay. These are nested, not additive. Verification can overlap execution; its exposed join tail is the blocking remainder. Per-slot figures are amortized costs, not latency percentiles. Worker elapsed includes waits and is not CPU time."
-          },
-          "gridPos": {
-            "x": 0,
-            "y": 123,
-            "w": 24,
-            "h": 4
-          }
-        },
-        {
           "id": 2006,
           "type": "timeseries",
           "title": "feed exclusive stage cost per replayed work (ms/slot)",
-          "description": "Stage elapsed divided by successful replay-work counter. Includes failed/deferred lifecycle work in the numerator; amortized cost, not per-attempt latency. Nested scopes must not be added. Empty when denominator is zero.",
+          "description": "Stage elapsed divided by successful replay-work counter. Includes failed/deferred lifecycle work in the numerator; amortized cost, not per-attempt latency. Nested scopes must not be added. Empty when denominator is zero.\n\nSection guide:\n**Only stack within one exclusive scope.** Feed contains candidate/root work; candidate contains parent work; parent contains slot replay. These are nested, not additive. Verification can overlap execution; its exposed join tail is the blocking remainder. Per-slot figures are amortized costs, not latency percentiles. Worker elapsed includes waits and is not CPU time.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -3331,7 +3286,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 127,
+            "y": 115,
             "w": 12,
             "h": 9
           }
@@ -3394,7 +3349,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 127,
+            "y": 115,
             "w": 12,
             "h": 9
           }
@@ -3457,7 +3412,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 136,
+            "y": 124,
             "w": 12,
             "h": 9
           }
@@ -3472,7 +3427,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 136,
+            "y": 124,
             "w": 12,
             "h": 9
           },
@@ -3605,7 +3560,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 145,
+            "y": 133,
             "w": 12,
             "h": 9
           },
@@ -3818,7 +3773,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 145,
+            "y": 133,
             "w": 12,
             "h": 9
           },
@@ -4084,7 +4039,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 154,
+            "y": 142,
             "w": 12,
             "h": 9
           },
@@ -4155,7 +4110,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 154,
+            "y": 142,
             "w": 12,
             "h": 9
           },
@@ -4290,7 +4245,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 163,
+            "y": 151,
             "w": 12,
             "h": 9
           },
@@ -4470,7 +4425,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 163,
+            "y": 151,
             "w": 12,
             "h": 9
           },
@@ -4605,7 +4560,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 172,
+            "y": 160,
             "w": 12,
             "h": 9
           },
@@ -4700,7 +4655,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 172,
+            "y": 160,
             "w": 12,
             "h": 9
           },
@@ -4771,7 +4726,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 181,
+            "y": 169,
             "w": 12,
             "h": 9
           },
@@ -4876,7 +4831,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 181,
+            "y": 169,
             "w": 12,
             "h": 9
           },
@@ -4956,31 +4911,16 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 190,
+        "y": 178,
         "w": 24,
         "h": 1
       },
       "panels": [
         {
-          "id": 2123,
-          "type": "text",
-          "title": "How to read this section",
-          "options": {
-            "mode": "markdown",
-            "content": "**Success is less execute wall cost and more forward progress.** Realized concurrency is elapsed overlap, not CPU utilization. The DAG ceiling covers SVM lock dependencies only. Native extraction events, discovery notifications, ranking history and retained ownership are different populations. Compare churn per replayed work, not raw event rates alone. The account/base read cache lives in row 06."
-          },
-          "gridPos": {
-            "x": 0,
-            "y": 191,
-            "w": 24,
-            "h": 4
-          }
-        },
-        {
           "id": 2009,
           "type": "timeseries",
           "title": "Native cache churn per replayed work",
-          "description": "Native scalar event deltas divided by replay-work count. Extraction hits/misses are not transactions, unique programs, or actual JIT counts. Interval includes execution and verification join; retention propagation is outside it.",
+          "description": "Native scalar event deltas divided by replay-work count. Extraction hits/misses are not transactions, unique programs, or actual JIT counts. Interval includes execution and verification join; retention propagation is outside it.\n\nSection guide:\n**Success is less execute wall cost and more forward progress.** Realized concurrency is elapsed overlap, not CPU utilization. The DAG ceiling covers SVM lock dependencies only. Native extraction events, discovery notifications, ranking history and retained ownership are different populations. Compare churn per replayed work, not raw event rates alone. The account/base read cache lives in row 06.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -5034,7 +4974,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 195,
+            "y": 179,
             "w": 12,
             "h": 9
           }
@@ -5097,7 +5037,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 195,
+            "y": 179,
             "w": 12,
             "h": 9
           }
@@ -5170,7 +5110,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 204,
+            "y": 188,
             "w": 12,
             "h": 9
           }
@@ -5273,7 +5213,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 204,
+            "y": 188,
             "w": 12,
             "h": 9
           }
@@ -5336,7 +5276,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 213,
+            "y": 197,
             "w": 12,
             "h": 9
           }
@@ -5439,7 +5379,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 213,
+            "y": 197,
             "w": 12,
             "h": 9
           }
@@ -5454,7 +5394,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 222,
+            "y": 206,
             "w": 12,
             "h": 9
           },
@@ -5568,7 +5508,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 222,
+            "y": 206,
             "w": 12,
             "h": 9
           },
@@ -5649,7 +5589,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 231,
+            "y": 215,
             "w": 12,
             "h": 9
           },
@@ -5720,7 +5660,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 231,
+            "y": 215,
             "w": 12,
             "h": 4
           },
@@ -5784,7 +5724,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 240,
+            "y": 224,
             "w": 12,
             "h": 4
           },
@@ -5851,31 +5791,16 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 244,
+        "y": 228,
         "w": 24,
         "h": 1
       },
       "panels": [
         {
-          "id": 2124,
-          "type": "text",
-          "title": "How to read this section",
-          "options": {
-            "mode": "markdown",
-            "content": "**Read as a funnel:** missing target → request → response → hand-off → completion → replay progress. Rates are not a joined request cohort; a response/request ratio can exceed 100%. Repair completions are not proof that the blocked parent was repaired. Correlate target range and parent stall; the current metrics do not directly attribute an unblock to an individual repair."
-          },
-          "gridPos": {
-            "x": 0,
-            "y": 245,
-            "w": 24,
-            "h": 4
-          }
-        },
-        {
           "id": 2014,
           "type": "timeseries",
           "title": "Gap-closing output vs replay work (/s)",
-          "description": "Completions and replay work are distinct populations, not a conversion ratio. Repair completion does not identify which dependency was unblocked. Correlate target range, parent stall and processed advancement.",
+          "description": "Completions and replay work are distinct populations, not a conversion ratio. Repair completion does not identify which dependency was unblocked. Correlate target range, parent stall and processed advancement.\n\nSection guide:\n**Read as a funnel:** missing target → request → response → hand-off → completion → replay progress. Rates are not a joined request cohort; a response/request ratio can exceed 100%. Repair completions are not proof that the blocked parent was repaired. Correlate target range and parent stall; the current metrics do not directly attribute an unblock to an individual repair.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -5949,7 +5874,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 249,
+            "y": 229,
             "w": 12,
             "h": 9
           }
@@ -6012,7 +5937,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 249,
+            "y": 229,
             "w": 12,
             "h": 9
           }
@@ -6085,7 +6010,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 258,
+            "y": 238,
             "w": 12,
             "h": 9
           }
@@ -6100,7 +6025,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 258,
+            "y": 238,
             "w": 12,
             "h": 9
           },
@@ -6270,7 +6195,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 267,
+            "y": 247,
             "w": 12,
             "h": 9
           },
@@ -6371,7 +6296,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 267,
+            "y": 247,
             "w": 12,
             "h": 9
           },
@@ -6485,7 +6410,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 276,
+            "y": 256,
             "w": 12,
             "h": 9
           },
@@ -6630,7 +6555,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 276,
+            "y": 256,
             "w": 12,
             "h": 9
           },
@@ -6771,7 +6696,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 285,
+            "y": 265,
             "w": 12,
             "h": 9
           },
@@ -6892,7 +6817,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 285,
+            "y": 265,
             "w": 12,
             "h": 9
           },
@@ -6999,31 +6924,16 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 294,
+        "y": 274,
         "w": 24,
         "h": 1
       },
       "panels": [
         {
-          "id": 2125,
-          "type": "text",
-          "title": "How to read this section",
-          "options": {
-            "mode": "markdown",
-            "content": "**Read cost, write impact, space efficiency.** Check callback/load time, root/flush wait, backlog, reuse and fragmentation together. Flush-worker time overlaps coordinator waiting; do not add them. Account callback load includes scratch and retained-parent reads, not just disk. Delta capacity is not total disk usage. Retained-accounting bytes are not process RSS. No measured I/O amplification or CPU-per-slot claim is available from these application metrics."
-          },
-          "gridPos": {
-            "x": 0,
-            "y": 295,
-            "w": 24,
-            "h": 4
-          }
-        },
-        {
           "id": 2015,
           "type": "timeseries",
           "title": "Storage-related elapsed per replayed transaction",
-          "description": "Account callback load includes scratch/retained-parent and base reads. Flush worker overlaps root waiting; these costs must not be added. Different numerator populations; normalize only for comparable stable workloads.",
+          "description": "Account callback load includes scratch/retained-parent and base reads. Flush worker overlaps root waiting; these costs must not be added. Different numerator populations; normalize only for comparable stable workloads.\n\nSection guide:\n**Read cost, write impact, space efficiency.** Check callback/load time, root/flush wait, backlog, reuse and fragmentation together. Flush-worker time overlaps coordinator waiting; do not add them. Account callback load includes scratch and retained-parent reads, not just disk. Delta capacity is not total disk usage. Retained-accounting bytes are not process RSS. No measured I/O amplification or CPU-per-slot claim is available from these application metrics.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -7097,7 +7007,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 299,
+            "y": 275,
             "w": 12,
             "h": 9
           }
@@ -7190,7 +7100,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 299,
+            "y": 275,
             "w": 12,
             "h": 9
           }
@@ -7273,7 +7183,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 308,
+            "y": 284,
             "w": 12,
             "h": 9
           }
@@ -7336,7 +7246,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 308,
+            "y": 284,
             "w": 12,
             "h": 9
           }
@@ -7399,7 +7309,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 317,
+            "y": 293,
             "w": 12,
             "h": 9
           }
@@ -7482,7 +7392,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 317,
+            "y": 293,
             "w": 12,
             "h": 9
           }
@@ -7497,7 +7407,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 326,
+            "y": 302,
             "w": 12,
             "h": 9
           },
@@ -7641,7 +7551,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 326,
+            "y": 302,
             "w": 12,
             "h": 9
           },
@@ -7730,7 +7640,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 335,
+            "y": 311,
             "w": 12,
             "h": 9
           },
@@ -7862,7 +7772,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 335,
+            "y": 311,
             "w": 12,
             "h": 9
           },
@@ -7970,7 +7880,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 344,
+            "y": 320,
             "w": 12,
             "h": 9
           },
@@ -8080,7 +7990,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 344,
+            "y": 320,
             "w": 12,
             "h": 9
           },
@@ -8160,7 +8070,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 353,
+            "y": 329,
             "w": 12,
             "h": 4
           },
@@ -8231,7 +8141,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 353,
+            "y": 329,
             "w": 12,
             "h": 9
           },
@@ -8322,7 +8232,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 362,
+            "y": 338,
             "w": 12,
             "h": 9
           },
@@ -8403,7 +8313,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 362,
+            "y": 338,
             "w": 12,
             "h": 4
           },
@@ -8486,7 +8396,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 371,
+            "y": 347,
             "w": 12,
             "h": 9
           },
@@ -8580,7 +8490,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 371,
+            "y": 347,
             "w": 12,
             "h": 9
           },
@@ -8705,7 +8615,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 380,
+            "y": 356,
             "w": 12,
             "h": 9
           },
@@ -8849,31 +8759,16 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 389,
+        "y": 365,
         "w": 24,
         "h": 1
       },
       "panels": [
         {
-          "id": 2126,
-          "type": "text",
-          "title": "How to read this section",
-          "options": {
-            "mode": "markdown",
-            "content": "**Speed requires verification coverage.** Mismatch/fatal must stay zero while progress continues. Pending and age-outs distinguish delayed evidence from lost coverage. Latest exact match is not contiguous verified history. bm-local 52% duplicate confirmation is not Solana confirmed commitment. Root advancement and committed writes do not by themselves certify a clean restart checkpoint."
-          },
-          "gridPos": {
-            "x": 0,
-            "y": 390,
-            "w": 24,
-            "h": 4
-          }
-        },
-        {
           "id": 2018,
           "type": "timeseries",
           "title": "Retention and confirmation admission pressure (/s)",
-          "description": "Rejected/dropped events grouped by reason where exported. Nonzero pressure can limit evidence and replay eligibility; it is not a mutually exclusive classification of stalled wall time.",
+          "description": "Rejected/dropped events grouped by reason where exported. Nonzero pressure can limit evidence and replay eligibility; it is not a mutually exclusive classification of stalled wall time.\n\nSection guide:\n**Speed requires verification coverage.** Mismatch/fatal must stay zero while progress continues. Pending and age-outs distinguish delayed evidence from lost coverage. Latest exact match is not contiguous verified history. bm-local 52% duplicate confirmation is not Solana confirmed commitment. Root advancement and committed writes do not by themselves certify a clean restart checkpoint.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -8957,7 +8852,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 394,
+            "y": 366,
             "w": 12,
             "h": 9
           }
@@ -9057,7 +8952,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 394,
+            "y": 366,
             "w": 12,
             "h": 9
           }
@@ -9150,7 +9045,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 403,
+            "y": 375,
             "w": 12,
             "h": 9
           }
@@ -9223,7 +9118,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 403,
+            "y": 375,
             "w": 12,
             "h": 9
           }
@@ -9306,7 +9201,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 412,
+            "y": 384,
             "w": 12,
             "h": 9
           }
@@ -9379,7 +9274,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 412,
+            "y": 384,
             "w": 12,
             "h": 9
           }
@@ -9492,7 +9387,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 421,
+            "y": 393,
             "w": 12,
             "h": 9
           }
@@ -9605,7 +9500,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 421,
+            "y": 393,
             "w": 12,
             "h": 9
           }
@@ -9698,7 +9593,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 430,
+            "y": 402,
             "w": 12,
             "h": 9
           }
@@ -9771,7 +9666,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 430,
+            "y": 402,
             "w": 12,
             "h": 9
           }
@@ -9786,7 +9681,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 439,
+            "y": 411,
             "w": 12,
             "h": 9
           },
@@ -9857,7 +9752,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 439,
+            "y": 411,
             "w": 12,
             "h": 9
           },
@@ -9948,7 +9843,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 448,
+            "y": 420,
             "w": 12,
             "h": 9
           },
@@ -10039,7 +9934,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 448,
+            "y": 420,
             "w": 12,
             "h": 9
           },
@@ -10226,7 +10121,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 457,
+            "y": 429,
             "w": 12,
             "h": 4
           },
@@ -10314,7 +10209,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 457,
+            "y": 429,
             "w": 12,
             "h": 9
           },
@@ -10426,7 +10321,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 466,
+            "y": 438,
             "w": 12,
             "h": 9
           },
@@ -10613,7 +10508,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 466,
+            "y": 438,
             "w": 12,
             "h": 9
           },
@@ -10753,7 +10648,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 475,
+            "y": 447,
             "w": 12,
             "h": 9
           },
@@ -10868,7 +10763,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 475,
+            "y": 447,
             "w": 12,
             "h": 4
           },
@@ -10945,7 +10840,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 484,
+            "y": 456,
             "w": 12,
             "h": 9
           },
@@ -11099,7 +10994,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 484,
+            "y": 456,
             "w": 12,
             "h": 9
           },
@@ -11290,7 +11185,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 493,
+            "y": 465,
             "w": 12,
             "h": 9
           },
@@ -11478,7 +11373,7 @@
           "type": "timeseries",
           "gridPos": {
             "x": 12,
-            "y": 493,
+            "y": 465,
             "w": 12,
             "h": 9
           },
@@ -11533,7 +11428,7 @@
           "type": "timeseries",
           "gridPos": {
             "x": 0,
-            "y": 502,
+            "y": 474,
             "w": 12,
             "h": 9
           },
@@ -11587,7 +11482,7 @@
           "type": "timeseries",
           "gridPos": {
             "x": 12,
-            "y": 502,
+            "y": 474,
             "w": 12,
             "h": 9
           },
@@ -11638,7 +11533,8 @@
             }
           },
           "interval": "5s",
-          "maxDataPoints": 2000
+          "maxDataPoints": 2000,
+          "description": ""
         }
       ]
     },
@@ -11649,31 +11545,16 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 511,
+        "y": 483,
         "w": 24,
         "h": 1
       },
       "panels": [
         {
-          "id": 2127,
-          "type": "text",
-          "title": "How to read this section",
-          "options": {
-            "mode": "markdown",
-            "content": "Bootstrap and ingress explain startup/warm-up and upstream supply. A skipped network acquisition has no download progress series. Exclude bootstrap/restart windows from revision comparisons. Completion counts, shreds, entries and transactions have different units and populations."
-          },
-          "gridPos": {
-            "x": 0,
-            "y": 512,
-            "w": 24,
-            "h": 4
-          }
-        },
-        {
           "id": 2037,
           "type": "timeseries",
           "title": "Sibling-version input and completion work (/s)",
-          "description": "Sibling-version events are additional work, not an additive primary replay throughput. Drops have no reason breakdown. Compare with identity dispositions and retained memory.",
+          "description": "Sibling-version events are additional work, not an additive primary replay throughput. Drops have no reason breakdown. Compare with identity dispositions and retained memory.\n\nSection guide:\nBootstrap and ingress explain startup/warm-up and upstream supply. A skipped network acquisition has no download progress series. Exclude bootstrap/restart windows from revision comparisons. Completion counts, shreds, entries and transactions have different units and populations.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -11777,7 +11658,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 516,
+            "y": 484,
             "w": 12,
             "h": 9
           }
@@ -11840,7 +11721,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 516,
+            "y": 484,
             "w": 12,
             "h": 9
           }
@@ -11855,7 +11736,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 525,
+            "y": 493,
             "w": 12,
             "h": 4
           },
@@ -11926,7 +11807,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 525,
+            "y": 493,
             "w": 12,
             "h": 4
           },
@@ -11998,7 +11879,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 529,
+            "y": 497,
             "w": 12,
             "h": 4
           },
@@ -12069,7 +11950,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 529,
+            "y": 497,
             "w": 12,
             "h": 4
           },
@@ -12132,7 +12013,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 533,
+            "y": 501,
             "w": 12,
             "h": 9
           },
@@ -12381,7 +12262,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 533,
+            "y": 501,
             "w": 12,
             "h": 9
           },
@@ -12462,7 +12343,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 542,
+            "y": 510,
             "w": 12,
             "h": 4
           },
@@ -12586,7 +12467,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 542,
+            "y": 510,
             "w": 12,
             "h": 9
           },
@@ -12694,7 +12575,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 551,
+            "y": 519,
             "w": 12,
             "h": 9
           },
@@ -12816,7 +12697,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 551,
+            "y": 519,
             "w": 12,
             "h": 9
           },
@@ -12940,7 +12821,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 560,
+            "y": 528,
             "w": 12,
             "h": 4
           },
@@ -13003,7 +12884,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 560,
+            "y": 528,
             "w": 12,
             "h": 4
           },
@@ -13066,7 +12947,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 564,
+            "y": 532,
             "w": 12,
             "h": 4
           },
@@ -13129,7 +13010,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 564,
+            "y": 532,
             "w": 12,
             "h": 4
           },
@@ -13192,7 +13073,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 568,
+            "y": 536,
             "w": 12,
             "h": 4
           },
@@ -13255,7 +13136,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 568,
+            "y": 536,
             "w": 12,
             "h": 9
           },
@@ -13443,7 +13324,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 577,
+            "y": 545,
             "w": 12,
             "h": 9
           },
@@ -13540,7 +13421,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 577,
+            "y": 545,
             "w": 12,
             "h": 9
           },
@@ -13707,7 +13588,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 586,
+            "y": 554,
             "w": 12,
             "h": 9
           },
@@ -13794,7 +13675,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 586,
+            "y": 554,
             "w": 12,
             "h": 9
           },
@@ -13904,31 +13785,16 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 595,
+        "y": 563,
         "w": 24,
         "h": 1
       },
       "panels": [
         {
-          "id": 2128,
-          "type": "text",
-          "title": "How to read this section",
-          "options": {
-            "mode": "markdown",
-            "content": "Select **Raw metric** at the top to inspect any exported bm metric, preserving all labels. The raw-value table shows cumulative values for counters; the counter-rate panel includes only the *_total naming convention and is not for gauges. Empty results may mean optional/unemitted instrumentation or a stale process. These are diagnostic values, not a combined health score."
-          },
-          "gridPos": {
-            "x": 0,
-            "y": 596,
-            "w": 24,
-            "h": 4
-          }
-        },
-        {
           "id": 2019,
           "type": "table",
           "title": "Raw metric — latest samples with all labels",
-          "description": "All selected metric series, without aggregation. Counters are cumulative here. No data is not zero.",
+          "description": "All selected metric series, without aggregation. Counters are cumulative here. No data is not zero.\n\nSection guide:\nSelect **Raw metric** at the top to inspect any exported bm metric, preserving all labels. The raw-value table shows cumulative values for counters; the counter-rate panel includes only the *_total naming convention and is not for gauges. Empty results may mean optional/unemitted instrumentation or a stale process. These are diagnostic values, not a combined health score.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -13965,7 +13831,7 @@
           "interval": "5s",
           "gridPos": {
             "x": 0,
-            "y": 600,
+            "y": 564,
             "w": 12,
             "h": 9
           }
@@ -14028,7 +13894,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 600,
+            "y": 564,
             "w": 12,
             "h": 9
           }

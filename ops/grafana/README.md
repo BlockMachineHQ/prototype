@@ -7,6 +7,10 @@ publish it to Grafana Cloud.
 
 ## Reading order
 
+Sections open directly onto metrics. Section guidance is tucked into the **info
+tooltip on the first panel** of each row; individual panel tooltips retain their
+metric explanations.
+
 | Row | Question | Focus |
 |---|---|---|
 | 01 | Is bm delivering useful replay? | Signed processed/executed advancement, network pace, net gain, tip distance, change versus the previous equal window, wall cost and fidelity. |

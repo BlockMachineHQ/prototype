@@ -61,11 +61,6 @@ def panel(pid, title, description, queries, unit="short", kind="timeseries"):
     }
 
 
-def text(pid, title, content):
-    return {"id": pid, "type": "text", "title": title,
-            "options": {"mode": "markdown", "content": content}}
-
-
 ROWS = [
     "01 · Is bm delivering useful replay?",
     "02 · Is replay starved, blocked, or busy?",
@@ -477,6 +472,7 @@ def compose(original):
     for p, origin in flatten(d["panels"]):
         if 2000 <= p["id"] < 2200 or p["title"] in retired:
             continue
+        p["description"] = p.get("description", "").split("\n\nSection guide:\n", 1)[0]
         for target in p.get("targets", []):
             if "expr" in target:
                 target["expr"] = target["expr"].replace("$__rate_interval", "$window")
@@ -515,10 +511,10 @@ def compose(original):
         row = {"id": 2100 + i, "type": "row", "title": title,
                "collapsed": collapsed, "gridPos": {"x": 0, "y": y, "w": 24, "h": 1}, "panels": []}
         y += 1
-        guide = text(2120 + i, "How to read this section", GUIDES[i])
-        guide["gridPos"] = {"x": 0, "y": y, "w": 24, "h": 4}
-        children = [guide]
-        y += 4
+        children = []
+        if groups[i]:
+            first = groups[i][0]
+            first["description"] = first.get("description", "") + "\n\nSection guide:\n" + GUIDES[i]
         x, line_height = 0, 0
         for p in groups[i]:
             if p.get("targets"):
