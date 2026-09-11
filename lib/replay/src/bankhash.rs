@@ -1,4 +1,4 @@
-//! Bank-hash assembly and account hashing based on pinned Agave `f03c7c3`.
+//! Bank-hash assembly and account hashing based on Agave pinned in Cargo.toml.
 //!
 //! At this pin the account-state contribution is the **accounts lattice hash** (the
 //! older Merkle accounts-delta-hash is gone). The lattice hash is homomorphic,

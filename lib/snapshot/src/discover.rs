@@ -370,17 +370,55 @@ pub(super) fn serving_server(
     let thread_hits = hits.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 2048];
-        while !stop_flag.load(Ordering::Relaxed) {
+        'accept: while !stop_flag.load(Ordering::Relaxed) {
             let Ok((mut conn, _)) = listener.accept() else {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             };
-            let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
-            let n = conn.read(&mut buf).unwrap_or(0);
-            let head = String::from_utf8_lossy(&buf[..n]);
-            let mut parts = head.split(' ');
-            let method = parts.next().unwrap_or_default().to_string();
-            let path = parts.next().unwrap_or_default().to_string();
+            // TCP reads need not contain a complete request, even on loopback.
+            // Bound both total header bytes and elapsed time; bad clients only
+            // lose their connection, never the fixture's accept loop.
+            // Accepted sockets can inherit the listener's nonblocking mode.
+            if conn.set_nonblocking(false).is_err() {
+                continue;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut n = 0;
+            let header_end = loop {
+                if let Some(end) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                    break end;
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if n == buf.len()
+                    || remaining.is_zero()
+                    || conn.set_read_timeout(Some(remaining)).is_err()
+                {
+                    continue 'accept;
+                }
+                match conn.read(&mut buf[n..]) {
+                    Ok(0) => continue 'accept,
+                    Ok(read) => n += read,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => continue 'accept,
+                }
+            };
+            let Ok(head) = std::str::from_utf8(&buf[..header_end]) else {
+                continue;
+            };
+            let mut parts = head.split("\r\n").next().unwrap_or_default().split(' ');
+            let (Some(method), Some(path), Some(version)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if !matches!(method, "HEAD" | "GET")
+                || !path.starts_with('/')
+                || path.bytes().any(|b| b.is_ascii_control())
+                || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+                || parts.next().is_some()
+            {
+                continue;
+            }
 
             let redirect_target = |probe: &str| {
                 files
@@ -435,6 +473,83 @@ mod tests {
     use std::io::{Read, Write};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn serving_server_waits_for_fragmented_requests() {
+        let name = "snapshot-2-fixture.tar.zst";
+        let (addr, hits, stop) =
+            serving_server(vec![(name.into(), b"body".to_vec())], Duration::ZERO);
+        for (method, path, status) in [
+            ("GET", name, "200 OK"),
+            ("HEAD", name, "200 OK"),
+            ("HEAD", "snapshot.tar.bz2", "302 Found"),
+        ] {
+            let mut conn = std::net::TcpStream::connect(addr).unwrap();
+            conn.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            conn.write_all(format!("{method} /snap").as_bytes())
+                .unwrap();
+            // Hold the partial path until a read times out: routing now would
+            // emit a spurious 404 instead of waiting for the remaining bytes.
+            let error = conn.read(&mut [0u8; 1]).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ));
+            conn.write_all(format!("{} HTTP/1.1\r\nHost: localhost\r\n", &path[4..]).as_bytes())
+                .unwrap();
+            // A complete request line alone still must not route before the
+            // terminating empty header line arrives.
+            let error = conn.read(&mut [0u8; 1]).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ));
+            conn.write_all(b"\r\n").unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+                "{response}"
+            );
+            if method == "GET" {
+                assert!(response.ends_with("\r\n\r\nbody"));
+            } else {
+                assert!(response.ends_with("\r\n\r\n"));
+            }
+        }
+        assert_eq!(hits[name].load(Ordering::Relaxed), 1);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn serving_server_rejects_bad_requests_and_keeps_serving() {
+        let (addr, _, stop) = serving_server(
+            vec![("snapshot-2-fixture.tar.zst".into(), b"body".to_vec())],
+            Duration::ZERO,
+        );
+        for (request, eof) in [
+            (vec![b'x'; 2048], false),          // Exhausted header budget, without EOF.
+            (b"GET /snapshot".to_vec(), true),  // EOF before complete headers.
+            (b"GET\r\n\r\n".to_vec(), true),    // Malformed request line.
+            (b"GET /snapshot".to_vec(), false), // Stalled request times out.
+        ] {
+            let mut conn = std::net::TcpStream::connect(addr).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            conn.write_all(&request).unwrap();
+            if eof {
+                conn.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            assert_eq!(conn.read(&mut [0u8; 1]).unwrap(), 0);
+            let response = ureq::head(&format!("http://{addr}/snapshot-2-fixture.tar.zst"))
+                .timeout(Duration::from_secs(3))
+                .call()
+                .unwrap();
+            assert_eq!(response.status(), 200);
+        }
+        stop.store(true, Ordering::Relaxed);
+    }
 
     /// Minimal loopback HTTP responder mimicking an agave RPC snapshot
     /// endpoint: HEAD on a probe path redirects (302) to the served archive

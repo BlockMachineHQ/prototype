@@ -134,7 +134,7 @@ impl Discovery {
         // not describe that lineage. Suppress history for this Discovery's whole
         // lifetime: both source and destination can survive in ancestor banks,
         // so even rebuilding history later would recount their overlapping uses.
-        // f03c7c3's other merge sites (deploy and upcoming-env preparation) make
+        // Pinned Agave's other merge sites (deploy and upcoming-env preparation) make
         // fresh entries WITHOUT verified loader receipts and cannot enter here.
         if native_reloads {
             self.suppress_history();
@@ -296,7 +296,7 @@ impl Discovery {
     }
 }
 
-// Exact integer formula in pinned f03c7c3 program_cache_entry::retention_score
+// Exact integer formula in pinned Agave's program_cache_entry::retention_score
 // (private upstream). Only the frequency input differs. Differential edge tests
 // bind this small policy projection to the public native entry method.
 fn history_score(last_access: u64, recovery_cost: u64, uses: u64) -> u64 {

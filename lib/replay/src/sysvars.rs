@@ -71,7 +71,7 @@ pub struct SlotSysvars {
     epoch_schedule: EpochSchedule,
     /// Historical slot-parameter archive: the timestamp estimate's PoH offset
     /// is integrated piecewise across slot-time regimes (agave
-    /// `Bank::get_timestamp_estimate`, runtime/src/bank.rs at f03c7c3). Rebuilt at each
+    /// `Bank::get_timestamp_estimate`, runtime/src/bank.rs at the Cargo.toml pin). Rebuilt at each
     /// epoch-boundary swap.
     slot_params: Arc<SlotParamsArchive>,
     clock: Clock,

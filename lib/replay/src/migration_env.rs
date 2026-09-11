@@ -1,7 +1,7 @@
 // Production boundary integration, included in driver::tests to inspect private
 // environment identity without exporting a production test API. Native reference:
 // runtime/src/bank/builtins/core_bpf_migration/mod.rs::tests::migration_env_bank_boundary.
-// Current reference is that symbol at Cargo pin f03c7c3. Historical vector provenance:
+// Current reference is that symbol at the Cargo.toml pin. Historical vector provenance:
 // 2299355959d9804610ba5c41dd0368660acee4bf + that test:
 // noop_aligned.so SHA256 1d42da5223112c262c1783d3f7cf10cb1eb4d734d452af1fa2188a5bb1b66802,
 // 2024 bytes, child epoch 1 / slot 32, Rent::default(), successful migration

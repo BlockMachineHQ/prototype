@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-11 (storage-independent selection and worker reuse)
+
+- Reused the feed-lifetime execution Rayon pool for transaction handlers with
+  scoped completion/drain, positive capacity-checked width, and session-local
+  tracing/timings. Added persistent-worker and same-pool real-SBF rollback/reuse
+  regressions at widths one/two.
+- Replaced BM's runnable-selection loop with Agave's shared native operation,
+  also used by its pool. All75 Agave sources move coherently to39fe69b with
+  source-manifest coverage and no package-version or storage-ownership change.
+- Fixed bounded HTTP request framing/blocking accepted sockets in the snapshot
+  test server after reproducing intermittent gate failures; added fragmentation
+  and invalid-request regressions. Full local gate passed (replay465 passed,
+  3 ignored); native55 logic/28 pool tests passed serially. Live performance
+  remains unmeasured. [Evidence and limitations](docs/reports/2026-09-11-storage-independent-replay-workers.md).
+
 ## 2026-09-11 (incremental native scheduler admission)
 
 - Replaced eager whole-slot native buffering with ledger-ordered incremental

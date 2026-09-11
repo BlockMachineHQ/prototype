@@ -1,6 +1,6 @@
 //! Pinned Agave stake-weighted timestamp estimate for the Clock sysvar.
 //! Source: `calculate_stake_weighted_timestamp` in runtime/src/stake_weighted_timestamp.rs
-//! at Cargo pin f03c7c3. The retained tests exercise the imported implementation.
+//! at the Cargo.toml pin. The retained tests exercise the imported implementation.
 
 pub use solana_runtime::stake_weighted_timestamp::{
     MAX_ALLOWABLE_DRIFT_PERCENTAGE_FAST, MAX_ALLOWABLE_DRIFT_PERCENTAGE_SLOW_V2, MaxAllowableDrift,

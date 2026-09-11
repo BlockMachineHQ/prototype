@@ -1,6 +1,6 @@
 //! Shared Agave Core-BPF checks and synthesis. Driver owns deployment, cache,
 //! capitalization and writes; its AccountReader adapter treats store I/O as fatal.
-//! Source at Cargo pin f03c7c3: runtime/src/bank/builtins/core_bpf_migration,
+//! Source at the Cargo.toml pin: runtime/src/bank/builtins/core_bpf_migration,
 //! exported as `solana_runtime::core_bpf_migration`.
 
 use solana_account::AccountSharedData;

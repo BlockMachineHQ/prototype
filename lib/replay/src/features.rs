@@ -1,6 +1,6 @@
 //! Reconstruct the real `FeatureSet` active at the replay slot from the
 //! snapshot store's feature-gate accounts, mirroring agave
-//! `Bank::compute_active_feature_set` (runtime/src/bank.rs at Cargo pin f03c7c3).
+//! `Bank::compute_active_feature_set` (runtime/src/bank.rs at the Cargo.toml pin).
 //!
 //! This replaces `SVMFeatureSet::all_enabled()`: `all_enabled` activates
 //! features that are NOT yet live on the cluster at the replay slot, which

@@ -700,8 +700,8 @@ fn run(
         .thread_name(|i| format!("bmReplayVerify{i:02}"))
         .build()
         .expect("build replay verification thread pool");
-    // Shared execution width: the dataflow scheduler uses this many scoped
-    // handlers, and finalize_slot uses the Rayon pool for its lattice fold.
+    // Shared execution workers: dataflow handlers borrow this persistent pool
+    // per slot, then finalize_slot uses it for the lattice fold after they join.
     // Auto-size to the box minus a small reserve for ingest/repair/verification.
     let exec_thread_count = if exec_threads == 0 {
         std::thread::available_parallelism()
@@ -3051,6 +3051,7 @@ pub(crate) fn replay_slot(
                 slot,
                 driver,
                 &exec_env,
+                exec_pool,
                 exec_threads,
                 entry_txs,
                 &positions,
@@ -3182,10 +3183,37 @@ type CompletionHook = Arc<dyn Fn(usize, bool) + Send + Sync>;
 thread_local! {
     // Per-coordinator scheduling seam; never changes a handler's actual result.
     static TEST_COMPLETION_HOOK: std::cell::RefCell<Option<CompletionHook>> = const { std::cell::RefCell::new(None) };
+    static TEST_HANDLER_LIFETIME_HOOK: std::cell::RefCell<Option<HandlerLifetimeHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+type HandlerLifetimeHook = Arc<dyn Fn(bool) + Send + Sync>;
+
+#[cfg(test)]
+struct HandlerLifetimeGuard(Option<HandlerLifetimeHook>);
+
+#[cfg(test)]
+impl HandlerLifetimeGuard {
+    fn new(hook: Option<HandlerLifetimeHook>) -> Self {
+        let guard = Self(hook);
+        if let Some(hook) = &guard.0 {
+            hook(true);
+        }
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for HandlerLifetimeGuard {
+    fn drop(&mut self) {
+        if let Some(hook) = &self.0 {
+            hook(false);
+        }
+    }
 }
 
 /// Execute admitted transactions with the native FIFO on one fresh scoped
-/// coordinator thread per slot, in addition to the scoped handler threads.
+/// coordinator thread per slot, with scoped handlers on the persistent Rayon pool.
 /// Handlers borrow the native task transaction and finish every commit effect
 /// before returning the same Task. Only then does the coordinator deschedule it.
 /// On failure dispatch stops, queued work cancels, and all dispatched tasks drain
@@ -3196,6 +3224,7 @@ fn execute_slot_dataflow(
     slot: Slot,
     driver: &ReplayDriver,
     exec_env: &crate::driver::SlotExecEnv,
+    exec_pool: &ThreadPool,
     exec_threads: usize,
     entry_txs: Vec<Vec<ReplayTransaction>>,
     positions: &[(usize, usize)],
@@ -3203,6 +3232,11 @@ fn execute_slot_dataflow(
     profile: &mut SlotProfile,
     votes: &mut Vec<(Pubkey, Slot, Hash)>,
 ) -> Result<(), ReplayFeedError> {
+    assert!(exec_threads > 0, "replay execution width must be positive");
+    assert!(
+        exec_threads <= exec_pool.current_num_threads(),
+        "replay execution width exceeds supplied pool capacity"
+    );
     if entry_txs.is_empty() {
         return Ok(());
     }
@@ -3223,6 +3257,8 @@ fn execute_slot_dataflow(
     assert_eq!(positions.len(), task_count);
     #[cfg(test)]
     let completion_hook = TEST_COMPLETION_HOOK.with(|hook| hook.borrow().clone());
+    #[cfg(test)]
+    let lifetime_hook = TEST_HANDLER_LIFETIME_HOOK.with(|hook| hook.borrow().clone());
     let execute_start = Instant::now();
     let result = with_scheduler(exec_threads, charge, |sched| {
         for tx in entry_txs.into_iter().flatten() {
@@ -3252,12 +3288,15 @@ fn execute_slot_dataflow(
             }
         }
 
-        let mut result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
+        // The native coordinator stays on its dedicated thread. `scope`/`install`
+        // would move this blocking receive loop onto a worker needed by handlers
+        // (and deadlock at width one). Only handler closures enter the pool.
+        let mut result = exec_pool.in_place_scope(|scope| -> Result<(), ReplayFeedError> {
             // Owned here, so any return/spawn/receive unwind disconnects idle workers
             // BEFORE the scope joins them.
             let job_tx = job_tx;
             let _cancel_on_exit = CancelOnExit(&cancelled);
-            for handler in 0..exec_threads.max(1) {
+            for _ in 0..exec_threads {
                 let job_rx = job_rx.clone();
                 let done_tx = done_tx.clone();
                 let program_cache = &program_cache;
@@ -3267,9 +3306,11 @@ fn execute_slot_dataflow(
                 let dispatch = tracing::dispatcher::get_default(Clone::clone);
                 #[cfg(test)]
                 let completion_hook = completion_hook.clone();
-                std::thread::Builder::new()
-                .name(format!("bmReplayFlow{handler:02}"))
-                    .spawn_scoped(scope, move || {
+                #[cfg(test)]
+                let lifetime_hook = lifetime_hook.clone();
+                scope.spawn(move |_| {
+                        #[cfg(test)]
+                        let _lifetime = HandlerLifetimeGuard::new(lifetime_hook);
                         let _dispatch = tracing::dispatcher::set_default(&dispatch);
                         let _svm_timings = crate::svm_metrics::WorkerTimings::new();
                     while let Ok(ExecJob { id, task, entry_index, transaction_index }) = job_rx.recv() {
@@ -3326,8 +3367,7 @@ fn execute_slot_dataflow(
                             hook(id, true);
                         }
                     }
-                })
-                .expect("spawn replay handler thread");
+                });
             }
             // Drop the feed's spare clones so workers observe disconnect once the
             // dispatch `job_tx` is dropped at slot end (and `done_rx` below is the
@@ -7857,6 +7897,10 @@ mod tests {
     fn native_dataflow_reverse_completions_preserve_ledger_vote_order() {
         let (driver, worker, dir, _payer, signer, voters) = voter_fixture();
         let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let exec_pool = ThreadPoolBuilder::new()
+            .num_threads(voters.len())
+            .build()
+            .unwrap();
         let anchor = retained_anchor(&driver, &pool);
         let hash = driver.last_blockhash().unwrap();
         let txs = voters
@@ -7905,7 +7949,7 @@ mod tests {
                     vec![entry, tick],
                     &driver,
                     &pool,
-                    &pool,
+                    &exec_pool,
                     voters.len(),
                     0,
                 )
@@ -7929,6 +7973,221 @@ mod tests {
         drop(driver);
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Returns true in the child; the parent bounds and reaps all worker threads.
+    fn in_bounded_execution_child(test: &str, child_env: &str) -> bool {
+        if std::env::var_os(child_env).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(child_env, "1")
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "{test} child failed: {status}");
+                    return false;
+                }
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("{test} failed to quiesce within 20 seconds");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn persistent_execution_workers_reuse_and_quiesce_after_rejection() {
+        if !in_bounded_execution_child(
+            "feed::tests::persistent_execution_workers_reuse_and_quiesce_after_rejection",
+            "BM_TEST_PERSISTENT_EXECUTION_CHILD",
+        ) {
+            return;
+        }
+
+        for width in [1, 2] {
+            let payer = Keypair::new();
+            let absent = Keypair::new();
+            let sink = Pubkey::new_unique();
+            let system = solana_sdk_ids::system_program::id();
+            let accounts = vec![
+                (
+                    payer.pubkey(),
+                    AccountSharedData::new(50_000_000, 0, &system),
+                ),
+                (sink, AccountSharedData::new(1_000_000, 0, &system)),
+                (
+                    system,
+                    solana_account::Account {
+                        lamports: 1,
+                        data: b"system".to_vec(),
+                        owner: solana_sdk_ids::native_loader::id(),
+                        executable: true,
+                        rent_epoch: 0,
+                    }
+                    .into(),
+                ),
+            ];
+            let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+            let verify_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let anchor = retained_anchor(&driver, &verify_pool);
+            let before = driver.shutdown_checkpoint(2);
+            let (started_tx, started_rx) = unbounded();
+            let (exited_tx, exited_rx) = unbounded();
+            let exec_pool = ThreadPoolBuilder::new()
+                .num_threads(width)
+                .start_handler(move |_| started_tx.send(std::thread::current().id()).unwrap())
+                .exit_handler(move |_| {
+                    // A failed assertion may have already dropped the receiver.
+                    let _ = exited_tx.send(std::thread::current().id());
+                })
+                .build()
+                .unwrap();
+            let workers: std::collections::HashSet<_> = (0..width)
+                .map(|_| started_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+                .collect();
+            assert_eq!(workers.len(), width);
+            let active = Arc::new(AtomicU64::new(0));
+            let seen = Arc::new(Mutex::new(std::collections::HashSet::new()));
+            let all_started = Arc::new(std::sync::Barrier::new(width));
+            TEST_HANDLER_LIFETIME_HOOK.with(|hook| {
+                let active = active.clone();
+                let seen = seen.clone();
+                *hook.borrow_mut() = Some(Arc::new(move |starting| {
+                    if starting {
+                        assert!(rayon::current_thread_index().is_some());
+                        active.fetch_add(1, Ordering::SeqCst);
+                        assert!(seen.lock().unwrap().insert(std::thread::current().id()));
+                        // Every handler must occupy a distinct persistent worker,
+                        // even when transactions themselves form a serial chain.
+                        all_started.wait();
+                    } else {
+                        assert!(active.fetch_sub(1, Ordering::SeqCst) > 0);
+                    }
+                }));
+            });
+            let hash = driver.last_blockhash().unwrap();
+            let transfer = |signer: &Keypair, amount| {
+                Transaction::new_signed_with_payer(
+                    &[solana_system_interface::instruction::transfer(
+                        &signer.pubkey(),
+                        &sink,
+                        amount,
+                    )],
+                    Some(&signer.pubkey()),
+                    &[signer],
+                    hash,
+                )
+            };
+            let mut successful = Vec::new();
+            let metadata = retained_metadata(3, 2, anchor.metadata.block_id);
+            for reject in [false, true, false] {
+                let txs = if reject {
+                    // Shared sink orders the real outer failure after a commit;
+                    // eight successors must be abandoned before restoration.
+                    let mut txs = vec![transfer(&payer, 1), transfer(&absent, 2)];
+                    txs.extend((3..11).map(|amount| transfer(&payer, amount)));
+                    txs
+                } else {
+                    vec![transfer(&payer, 20)]
+                };
+                let entry = Entry::new(&hash, 1, txs);
+                let tick = Entry::new(&entry.hash, 1, vec![]);
+                let result = driver.with_retained_parent(
+                    &anchor,
+                    if reject {
+                        retained_metadata(3, 2, anchor.metadata.block_id)
+                    } else {
+                        metadata
+                    },
+                    || {
+                        replay_slot(
+                            3,
+                            2,
+                            vec![entry, tick],
+                            &driver,
+                            &verify_pool,
+                            &exec_pool,
+                            width,
+                            0,
+                        )
+                    },
+                );
+                assert_eq!(
+                    active.load(Ordering::SeqCst),
+                    0,
+                    "handler outlived slot return"
+                );
+                assert_eq!(*seen.lock().unwrap(), workers);
+                seen.lock().unwrap().clear();
+                assert!(started_rx.try_recv().is_err(), "unexpected new worker");
+                assert!(exited_rx.try_recv().is_err(), "worker exited between slots");
+                assert_retained_checkpoint_unchanged(&driver, &before);
+                assert!(driver.active_scratch().is_none());
+                if reject {
+                    assert!(matches!(
+                        result,
+                        Err(ReplayFeedError::Transaction(
+                            solana_transaction_error::TransactionError::AccountNotFound
+                        ))
+                    ));
+                } else {
+                    let bank = result.unwrap().unwrap().bank.unwrap();
+                    assert_eq!(
+                        bank.accounts
+                            .get(&sink)
+                            .unwrap()
+                            .unwrap()
+                            .account
+                            .lamports(),
+                        1_000_020
+                    );
+                    successful.push(bank);
+                }
+            }
+            assert_eq!(successful[0].hash, successful[1].hash);
+            assert_eq!(
+                driver.status_checkpoint_sections(&successful[0]).unwrap(),
+                driver.status_checkpoint_sections(&successful[1]).unwrap()
+            );
+            TEST_HANDLER_LIFETIME_HOOK.with(|hook| *hook.borrow_mut() = None);
+
+            // Refuse invalid widths rather than silently shrinking concurrency,
+            // even for empty input, before constructing any native tasks.
+            for invalid in [0, width + 1] {
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        execute_slot_dataflow(
+                            3,
+                            &driver,
+                            &driver.slot_exec_env(),
+                            &exec_pool,
+                            invalid,
+                            vec![],
+                            &[],
+                            &mut [],
+                            &mut SlotProfile::default(),
+                            &mut Vec::new(),
+                        )
+                    }))
+                    .is_err()
+                );
+            }
+            drop(exec_pool);
+            let exited: std::collections::HashSet<_> = (0..width)
+                .map(|_| exited_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+                .collect();
+            assert_eq!(exited, workers);
+            drop(successful);
+            drop(anchor);
+            drop(driver);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -8761,6 +9020,7 @@ mod tests {
             let metadata = retained_metadata(4, 3, parent.metadata.block_id);
             let mut previous = None;
             for width in [1, 2] {
+                let exec_pool = ThreadPoolBuilder::new().num_threads(width).build().unwrap();
                 let tx = Transaction::new_signed_with_payer(
                     &[
                         solana_system_interface::instruction::advance_nonce_account(
@@ -8789,7 +9049,7 @@ mod tests {
                 let tick = Entry::new(&entry.hash, 1, vec![]);
                 let payload = vec![entry, tick];
                 let result = driver.with_retained_parent(parent, metadata, || {
-                    replay_slot(4, 3, payload, &driver, &pool, &pool, width, 0)
+                    replay_slot(4, 3, payload, &driver, &pool, &exec_pool, width, 0)
                 });
                 if !processed {
                     assert!(matches!(
@@ -9097,6 +9357,12 @@ mod tests {
 
     #[test]
     fn same_entry_program_and_stake_commits_roll_back_on_outer_failure() {
+        if !in_bounded_execution_child(
+            "feed::tests::same_entry_program_and_stake_commits_roll_back_on_outer_failure",
+            "BM_TEST_SBF_EXECUTION_CHILD",
+        ) {
+            return;
+        }
         retained_svm_program_fixture(true);
     }
 
@@ -9283,6 +9549,45 @@ mod tests {
                 Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash);
             for width in [1, 2] {
                 let absent = Keypair::new();
+                let exec_pool = ThreadPoolBuilder::new().num_threads(width).build().unwrap();
+                let active = Arc::new(AtomicU64::new(0));
+                TEST_HANDLER_LIFETIME_HOOK.with(|hook| {
+                    let active = active.clone();
+                    *hook.borrow_mut() = Some(Arc::new(move |starting| {
+                        if starting {
+                            active.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            assert!(active.fetch_sub(1, Ordering::SeqCst) > 0);
+                        }
+                    }));
+                });
+                // Real SBF success -> rejected mutations -> identical SBF success
+                // on ONE pool. Width one guarantees the same TLS VM scratch is
+                // reused; the other width retains the parallel rollback coverage.
+                let sibling_metadata = retained_metadata(4, 3, parent.metadata.block_id);
+                let entry = Entry::new(&hash, 1, vec![invoke(hash)]);
+                let tick = Entry::new(&entry.hash, 2, vec![]);
+                let clean = driver
+                    .with_retained_parent(&parent, sibling_metadata, || {
+                        replay_slot(
+                            4,
+                            3,
+                            vec![entry, tick],
+                            &driver,
+                            &pool,
+                            &exec_pool,
+                            width,
+                            0,
+                        )
+                    })
+                    .unwrap()
+                    .unwrap()
+                    .bank
+                    .unwrap();
+                assert_eq!(active.load(Ordering::SeqCst), 0);
+                assert!(driver.active_scratch().is_none());
+                assert_retained_checkpoint_unchanged(&driver, &before);
+                let clean_status = driver.status_checkpoint_sections(&clean).unwrap();
                 let txs = vec![
                     Transaction::new_signed_with_payer(
                         &[instruction::upgrade(
@@ -9373,9 +9678,22 @@ mod tests {
                 let result = driver.with_retained_parent(
                     &parent,
                     retained_metadata(4, 3, parent.metadata.block_id),
-                    || replay_slot(4, 3, vec![entry, tick], &driver, &pool, &pool, width, 0),
+                    || {
+                        replay_slot(
+                            4,
+                            3,
+                            vec![entry, tick],
+                            &driver,
+                            &pool,
+                            &exec_pool,
+                            width,
+                            0,
+                        )
+                    },
                 );
                 TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
+                assert_eq!(active.load(Ordering::SeqCst), 0);
+                assert!(driver.active_scratch().is_none());
                 assert!(matches!(
                     result,
                     Err(ReplayFeedError::Transaction(
@@ -9418,15 +9736,50 @@ mod tests {
                 let entry = Entry::new(&hash, 1, vec![invoke(hash)]);
                 let tick = Entry::new(&entry.hash, 2, vec![]);
                 let sibling = driver
-                    .with_retained_parent(
-                        &parent,
-                        retained_metadata(4, 3, parent.metadata.block_id),
-                        || replay_slot(4, 3, vec![entry, tick], &driver, &pool, &pool, width, 0),
-                    )
+                    .with_retained_parent(&parent, sibling_metadata, || {
+                        replay_slot(
+                            4,
+                            3,
+                            vec![entry, tick],
+                            &driver,
+                            &pool,
+                            &exec_pool,
+                            width,
+                            0,
+                        )
+                    })
                     .unwrap()
                     .unwrap()
                     .bank
                     .unwrap();
+                TEST_HANDLER_LIFETIME_HOOK.with(|hook| *hook.borrow_mut() = None);
+                assert_eq!(active.load(Ordering::SeqCst), 0);
+                assert!(driver.active_scratch().is_none());
+                assert_eq!(clean.hash, sibling.hash);
+                assert_eq!(
+                    clean.bank_snapshot().unwrap().capitalization(),
+                    sibling.bank_snapshot().unwrap().capitalization()
+                );
+                assert_eq!(
+                    driver.status_checkpoint_sections(&sibling).unwrap(),
+                    clean_status
+                );
+                let keys: std::collections::BTreeSet<_> = accounts
+                    .iter()
+                    .map(|(key, _)| *key)
+                    .chain(clean.accounts.root_delta().keys().copied())
+                    .chain(sibling.accounts.root_delta().keys().copied())
+                    .collect();
+                for key in keys {
+                    assert_eq!(
+                        clean.accounts.get(&key).unwrap().map(|value| value.account),
+                        sibling
+                            .accounts
+                            .get(&key)
+                            .unwrap()
+                            .map(|value| value.account)
+                    );
+                }
                 assert_eq!(
                     sibling
                         .accounts
@@ -9716,6 +10069,7 @@ mod tests {
         }
         entries.push(Entry::new(&hash, 1, vec![]));
         let readers = Arc::new(std::sync::Barrier::new(2));
+        let exec_pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let entered = Arc::new(AtomicU64::new(0));
         let strict_failure = Arc::new(AtomicBool::new(false));
         let first_has_task = Arc::new(AtomicBool::new(false));
@@ -9805,7 +10159,7 @@ mod tests {
                     }
                 }
             }));
-            let result = replay_slot(3, 2, entries, &driver, &pool, &pool, 2, 0);
+            let result = replay_slot(3, 2, entries, &driver, &pool, &exec_pool, 2, 0);
             assert_eq!(private_cache.is_poisoned(), !during_extract);
             if during_extract {
                 assert!(private_cache.read().unwrap().fork_graph.is_none());
@@ -9852,6 +10206,7 @@ mod tests {
     #[test]
     fn retained_handler_rejection_outranks_pressure_and_keeps_observed_error_order() {
         use solana_transaction_error::TransactionError;
+        let exec_pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         for pressure in [false, true] {
             for first in [0, 1] {
                 let payer = Keypair::new();
@@ -9944,6 +10299,7 @@ mod tests {
                             3,
                             &driver,
                             &driver.slot_exec_env(),
+                            &exec_pool,
                             2,
                             batches,
                             &locks,
@@ -9977,6 +10333,7 @@ mod tests {
 
     #[test]
     fn retained_handler_capacity_refusal_does_not_cancel_program_cache() {
+        let exec_pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let payer = Keypair::new_from_array([107; 32]);
         let system = solana_sdk_ids::system_program::id();
         let accounts = vec![
@@ -10045,6 +10402,7 @@ mod tests {
                     3,
                     &driver,
                     &driver.slot_exec_env(),
+                    &exec_pool,
                     2,
                     vec![txs],
                     &[(0, 0)],

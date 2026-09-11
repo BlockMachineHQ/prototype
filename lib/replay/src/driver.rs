@@ -3731,7 +3731,7 @@ impl ReplayDriver {
         // `Bank::apply_new_builtin_program_feature_transitions`, runtime/src/bank.rs):
         // per builtin, first the enable, then a configured core-BPF migration;
         // then the stateless-builtin migrations; precompiles are assert-empty
-        // at Cargo pin f03c7c3 (guard-tested in `features`).
+        // at the Cargo.toml pin (guard-tested in `features`).
         //
         // Enables: install each processor entry alongside its hash-bearing
         // ACCOUNT half, before that builtin's migration, as in native
@@ -3902,7 +3902,7 @@ impl ReplayDriver {
     }
 
     /// Verbatim `Bank::migrate_builtin_to_core_bpf`
-    /// (runtime/src/bank/builtins/core_bpf_migration/mod.rs at f03c7c3).
+    /// (runtime/src/bank/builtins/core_bpf_migration/mod.rs at the Cargo.toml pin).
     /// Native accounts-data-size delta tracking in that method is off-chain accounting bm does not
     /// keep (non-hash). A store fault while STAGING the migration writes is a
     /// process fault (panic → the feed's catch_unwind goes fatal), never a
@@ -3992,7 +3992,7 @@ impl ReplayDriver {
     }
 
     /// Verbatim `Bank::upgrade_core_bpf_program`
-    /// (runtime/src/bank/builtins/core_bpf_migration/mod.rs at f03c7c3).
+    /// (runtime/src/bank/builtins/core_bpf_migration/mod.rs at the Cargo.toml pin).
     fn upgrade_core_bpf_program(
         &self,
         slot: Slot,
@@ -4042,7 +4042,7 @@ impl ReplayDriver {
     }
 
     /// Verbatim `Bank::upgrade_loader_v2_program_with_loader_v3_program`
-    /// (runtime/src/bank/builtins/core_bpf_migration/mod.rs at f03c7c3).
+    /// (runtime/src/bank/builtins/core_bpf_migration/mod.rs at the Cargo.toml pin).
     fn upgrade_loader_v2_program_with_loader_v3_program(
         &self,
         slot: Slot,
@@ -7606,7 +7606,7 @@ impl ReplayDriver {
     /// hashing. Native `Bank::enqueue_on_chain_accounts_lt_hash_updates` and
     /// `Bank::enqueue_off_chain_accounts_lt_hash_updates` submit async work;
     /// `Bank::finish_accounts_lt_hash_updates` joins it at freeze
-    /// (runtime/src/bank/accounts_lt_hash.rs at f03c7c3). bm walks the slot's net
+    /// (runtime/src/bank/accounts_lt_hash.rs at the Cargo.toml pin). bm walks the slot's net
     /// write-set (one entry per modified pubkey); for each: if the account was
     /// alive before the slot and is byte-equal now (`accounts_equal`), it didn't
     /// actually change, so skip it; otherwise mix the previous state out and the
@@ -8012,7 +8012,7 @@ fn register_builtins(
 ) {
     // agave additionally skips a builtin whose program account was core-BPF
     // migrated (`Bank::add_active_builtin_programs` in runtime/src/bank.rs).
-    // The Cargo-pin f03c7c3 production
+    // The Cargo.toml-pinned Agave production
     // BUILTINS list carries zero `core_bpf_migration_config` entries (the
     // stake/config/ALT migrations already shipped and were removed from the
     // list; builtins/src/lib.rs, without dev-context-only-utils), so the skip

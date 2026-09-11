@@ -1,5 +1,16 @@
 # bm v0.1 project tracker
 
+**Storage-independent replay slice (2026-09-11, local):** operator requires BM's
+low-memory account store; AccountsDb/native Bank account ownership is excluded.
+Task branch `bm-storage-independent-replay` reuses the existing execution pool
+and imports shared native lazy/unblocked-first selection from published Agave
+`39fe69b77c82bd80b86a34ca5ad49ba2eaeedf72`. Full local gate passed (replay465
+passed,3 ignored); native logic55/pool28 passed serially. Same-pool real-SBF
+success/rejection/success preserves tested outputs and restoration. Native
+parallel cleaner-test race remains documented; snapshot test-server framing
+was fixed after gate failures. Throughput/RSS benefit and sustained acceptance
+remain unmeasured. [Implementation and validation](docs/reports/2026-09-11-storage-independent-replay-workers.md).
+
 **Catch-up scheduler candidate (2026-09-11):** paired01:14:35–01:19:35 UTC
 sample still below target: P1 b319bbd opt-in byte ranking2.149/s, A1 aa378be
 2.093/s, lag+305/+319. Mismatch/prefetch/flush errors0; unreconciled+1/+3.

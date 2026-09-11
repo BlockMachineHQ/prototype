@@ -257,7 +257,7 @@ pub fn check_vote_stake_thresholds(
 }
 
 /// Test-only boundary fixture for the inline switch-proof comparisons in
-/// `core/src/consensus.rs` at Agave f03c7c3521c2fea0ca44507739ad7b1bf0afd374
+/// `core/src/consensus.rs` at the Agave revision pinned in Cargo.toml
 /// (lines 1212 and 1265). Production keeps those comparisons inline.
 #[cfg(test)]
 fn switch_threshold_exceeded(locked_out_stake: Stake, total_stake: Stake) -> bool {

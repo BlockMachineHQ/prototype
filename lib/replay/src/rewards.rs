@@ -31,7 +31,7 @@ use solana_runtime::inflation_rewards::{
     redeem_rewards_for_tower,
 };
 
-/// Adaptation of pinned Agave `f03c7c3` partitioned_epoch_rewards::RewardCommission
+/// Adaptation of pinned Agave's partitioned_epoch_rewards::RewardCommission
 /// and calculation::accumulate_lamports. This plan is boundary-local, not checkpoint
 /// data. Native `commission_bps` is omitted: it feeds reward-history metadata,
 /// which bm does not serve (analogous to the retained field on `StakeRewardItem`).

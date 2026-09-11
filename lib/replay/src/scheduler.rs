@@ -65,7 +65,6 @@ pub(crate) fn with_scheduler<R: Send>(
                     dispatched: Vec::new(),
                     pending: VecDeque::new(),
                     running: 0,
-                    width: width.max(1),
                 };
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut scheduler)));
@@ -85,7 +84,6 @@ pub(crate) struct Scheduler {
     dispatched: Vec<Option<Task>>,
     pending: VecDeque<ReplayTransaction>,
     running: usize,
-    width: usize,
 }
 
 impl Scheduler {
@@ -95,16 +93,20 @@ impl Scheduler {
         self.pending.push_back(transaction);
     }
 
-    fn create_next(&mut self) -> Option<Task> {
-        let transaction = self.pending.pop_front()?;
-        let id = self.dispatched.len();
+    fn create_next(
+        pending: &mut VecDeque<ReplayTransaction>,
+        queues: &mut HashMap<Pubkey, UsageQueue>,
+        dispatched: &mut Vec<Option<Task>>,
+    ) -> Option<Task> {
+        let transaction = pending.pop_front()?;
+        let id = dispatched.len();
         let task = SchedulingStateMachine::create_task(transaction, id as u128, &mut |key| {
-            self.queues
+            queues
                 .entry(key)
                 .or_insert_with(|| UsageQueue::new_fifo(0))
                 .clone()
         });
-        self.dispatched.push(None);
+        dispatched.push(None);
         Some(task)
     }
 
@@ -117,26 +119,15 @@ impl Scheduler {
     }
 
     pub(crate) fn pop_runnable(&mut self) -> Option<Task> {
-        // Do not fill the native ready FIFO with the independent ledger tail:
-        // newly unblocked chains should get the next available handler. Inputs
-        // still enter native account queues strictly in ledger order, so later
-        // readers cannot overtake a queued writer. Scan past blocked inputs only
-        // while there is spare running capacity; this is not an active-task cap.
-        if self.running == self.width {
-            return None;
-        }
-        let task = loop {
-            if let Some(task) = self.state.schedule_next_unblocked_task() {
-                break task;
-            }
-            if self.pending.is_empty() {
-                return None;
-            }
-            let task = self.create_next().expect("pending input");
-            if let Some(task) = self.state.schedule_or_buffer_task(task, false) {
-                break task;
-            }
-        };
+        // Native selection owns capacity checks and unblocked-first admission.
+        // BM supplies ledger-ordered inputs and budgeted per-slot usage queues;
+        // no input is consumed while the configured running width is saturated.
+        let pending = &mut self.pending;
+        let queues = &mut self.queues;
+        let dispatched = &mut self.dispatched;
+        let task = self
+            .state
+            .schedule_next_task(|| Self::create_next(pending, queues, dispatched))?;
         assert!(
             self.dispatched[task.task_id() as usize]
                 .replace(task.clone())
@@ -347,7 +338,11 @@ mod tests {
                 assert!(!sched.is_done(), "unadmitted inputs are unfinished");
                 assert!(sched.state.has_no_active_task());
                 if eager {
-                    while let Some(task) = sched.create_next() {
+                    while let Some(task) = Scheduler::create_next(
+                        &mut sched.pending,
+                        &mut sched.queues,
+                        &mut sched.dispatched,
+                    ) {
                         sched.state.buffer_task(task);
                     }
                 }
@@ -413,7 +408,12 @@ mod tests {
                 let first = sched.pop_runnable().unwrap();
                 // Capture a weak handle to a native blocked task, not merely a
                 // dispatched one, to prove cleanup breaks native ownership cycles.
-                let blocked = sched.create_next().unwrap();
+                let blocked = Scheduler::create_next(
+                    &mut sched.pending,
+                    &mut sched.queues,
+                    &mut sched.dispatched,
+                )
+                .unwrap();
                 send.send(Arc::downgrade(&blocked)).unwrap();
                 assert!(
                     sched

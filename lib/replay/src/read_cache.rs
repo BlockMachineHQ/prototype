@@ -1,6 +1,6 @@
 //! Base-store read cache — bm's analog of agave's `ReadOnlyAccountsCache`
 //! (`accounts-db/src/read_only_accounts_cache.rs`, Agave pin
-//! `f03c7c3521c2fea0ca44507739ad7b1bf0afd374`).
+//! selected by Cargo.toml).
 //!
 //! agave caches account reads so a hot account (read by many transactions across
 //! many entries) avoids repeated deserialization while cached; a hit is an

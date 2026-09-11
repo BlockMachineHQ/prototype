@@ -44,7 +44,7 @@ pub fn slot_range_duration_in_years(
 }
 
 /// Build the archive for a snapshot-restored replay start, mirroring agave
-/// `Bank::snapshot_restore_slot_params_baseline` (runtime/src/bank.rs at pin f03c7c3).
+/// `Bank::snapshot_restore_slot_params_baseline` (runtime/src/bank.rs at the Cargo.toml pin).
 ///
 /// Before any slot-time reduction is effective, the baseline matches the
 /// restored bank fields (bm: the manifest timing seed), because historical
@@ -77,7 +77,7 @@ pub fn archive_for_snapshot(
 
 /// Verify snapshot-restored timing fields are consistent with the effective
 /// slot params, mirroring agave `Bank::assert_bank_matches_slot_params`
-/// (runtime/src/bank.rs at pin f03c7c3). bm checks the three timing fields the
+/// (runtime/src/bank.rs at the Cargo.toml pin). bm checks the three timing fields the
 /// manifest carries; agave's rent-collector and entry-bytes-budget fields have
 /// no bm counterpart in this snapshot check.
 pub fn check_matches_slot_params(

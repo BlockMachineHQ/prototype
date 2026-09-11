@@ -19,6 +19,11 @@ silently skipping a missing/mismatched checkout. The source root is obtained
 from locked offline Cargo metadata filtered to the rustc host platform; both
 the resolved source identity and checkout HEAD must match the manifest.
 
+The manifest also identifies the shared `schedule_next_task` primitive, its
+native unified-scheduler-pool caller, and external consumer contract tests.
+Their blob identities are checked from the selected Cargo source; the native
+pool is a provenance reference, not an added bm dependency.
+
 ## Included Source
 
 All paths in this table are relative to the manifest's Agave revision.
