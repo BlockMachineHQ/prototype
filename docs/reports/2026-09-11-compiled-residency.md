@@ -84,3 +84,32 @@ path and evidence reread before removal. Snapshot directories were absent. Logs,
 timelines, profiles and metric histories remain. Post-removal free bytes:
 P1 974747664384; A1 1960208384000. P1 candidate Linux gate/fresh launch and A1
 84ee9ba fresh reference are selected; launch identities/results will follow.
+
+## Fresh Linux canary
+
+P1 passed full Linux gate and the explicit differential on b844ca7. Actual x86
+JIT/cold counts: control133, treatment39, cold232; end-to-end1.599/1.037/2.627s.
+The historical-incumbent cold probe and6207 native Bank outcomes passed. The
+ARM38 versus x8639 treatment count is recorded rather than equated across hosts.
+Logs: `gate-b844ca7.txt`, `residency-b844ca7.txt`.
+
+Fresh processes: P1 PID3124741 in `bm-p1-fresh-residency`, run log
+`bm-20260911T170114Z.log`; A1 PID3965989 in `bm-a1-fresh-1649`, log
+`bm-20260911T165556Z.log`. Both use `--fresh-snapshot`, multiplier3 and normal
+paths. P1 retains byte ranking1, absence caching1 and seed timing1; A1 defaults.
+P1 admitted snapshot slot446210234; A1 slot446209634. They are not identical
+bootstrap inputs or a one-factor comparison.
+
+Artifacts `sample-fresh-residency-p1-1.json`17:24–17:34UTC and
+`sample-fresh-reference-a1-1.json`17:21–17:31UTC measured1.899/2.747 advancement/s,
+lag+753/+217. P1 cache admissions10089 versus A1 1106, but cold loads21639/24475
+over different bank counts/ranges; this is not a causal speedup. P1 account lookup
+389 worker-ms/advanced slot, slot execute387ms and full candidate465ms; A1 lookup
+185 worker-ms, execute260ms and candidate320ms. CPU3.16/3.63 logical cores,
+major faults899/609 per second. P1 memory/I/O PSI remained elevated after bootstrap.
+
+17:49–17:54 paired second windows measured P1 2.732/s (lag+150), A1 2.509/s
+(lag+197), with zero mismatch/unreconciled/prefetch/flush counters at endpoints.
+P1 computed3878 = matched3873 + pending5; A1 6454 =6445+9.
+No residency tip or throughput acceptance yet. A1 rollout remains held while the
+canary's actual CPU-versus-waiting path is measured.

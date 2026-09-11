@@ -1222,6 +1222,7 @@ dependencies = [
  "bm-shred",
  "bm-store",
  "crossbeam-channel",
+ "libc",
  "metrics",
  "rand 0.9.5",
  "rayon",

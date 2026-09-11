@@ -1,5 +1,15 @@
 # bm v0.1 project tracker
 
+**Fresh-run review / CPU diagnostic (2026-09-11):** P1 b844ca7 passed Linux gate
+and x86 residency differential (133→39 actual JITs), then cold-bootstrapped; A1
+84ee9ba is the fresh reference. Both passed image/self-check and entered replay.
+First P1 ten-minute sample1.899/s, later five-minute2.732/s; A1 corresponding
+windows2.747/2.509/s. Zero mismatches/storage faults; no causal residency speedup
+claimed. P1 used3.16 cores with high lookup/paging elapsed. Independent keep/remove
+review favors proven fixes and controlled diagnostic subtraction. Finite timeline
+CPU/rusage extension passed local gate489/7 and source review; P1 Linux validation
+selected to distinguish CPU service from waiting. [Review](docs/reports/2026-09-11-keep-remove-idle-cpu-review.md).
+
 **Fresh residency canary selected (2026-09-11, 16:49 UTC):** operator requested
 cold restarts and an unattended keep/remove review focused on idle CPU. Both
 lagged runs clean-stopped and their selected ledgers were retired after identity

@@ -94,6 +94,9 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 wincode = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
 # Local Collector for asserting fatal-path metric emission (Backlog #5) via

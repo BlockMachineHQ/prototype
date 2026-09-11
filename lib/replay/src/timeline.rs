@@ -25,6 +25,84 @@ const MAX_REQUESTS: usize = MAX_TASKS * 256;
 const OUTPUT_CAP: u64 = 256 << 20;
 const FIXED_BYTES: u64 = 128 << 10;
 
+// Absolute per-thread CPU nanoseconds, never a coordinator clock. A failed
+// clock read is absent evidence, not a zero-duration sample.
+#[cfg(target_os = "linux")]
+fn thread_cpu_ns() -> Option<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one initialized, live timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
+        return None;
+    }
+    cpu_ns(ts.tv_sec as i128, ts.tv_nsec as i128)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cpu_ns(seconds: i128, nanos: i128) -> Option<u64> {
+    if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+        return None;
+    }
+    u64::try_from(seconds.checked_mul(1_000_000_000)?.checked_add(nanos)?).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_cpu_ns() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn thread_rusage() -> Option<[u64; 4]> {
+    // SAFETY: libc 0.2.189's Linux rusage is a C POD of timeval/c_long
+    // fields and padding, all valid zeroed. Use its ABI, not a local layout.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: the pointer is aligned, writable and live for the call.
+    if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) } != 0 {
+        return None;
+    }
+    rusage_counts([
+        usage.ru_minflt as i128,
+        usage.ru_majflt as i128,
+        usage.ru_nvcsw as i128,
+        usage.ru_nivcsw as i128,
+    ])
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_rusage() -> Option<[u64; 4]> {
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rusage_counts(raw: [i128; 4]) -> Option<[u64; 4]> {
+    let mut counts = [0; 4];
+    for (count, value) in counts.iter_mut().zip(raw) {
+        *count = u64::try_from(value).ok()?;
+    }
+    Some(counts)
+}
+
+fn rusage_delta(boundaries: [Option<[u64; 4]>; 2], same_domain: bool) -> Option<[u64; 4]> {
+    if !same_domain {
+        return None;
+    }
+    let (start, end) = (boundaries[0]?, boundaries[1]?);
+    let mut delta = [0; 4];
+    for i in 0..4 {
+        delta[i] = end[i].checked_sub(start[i])?;
+    }
+    Some(delta)
+}
+
+fn write_counts(out: &mut impl Write, counts: Option<[u64; 4]>) -> io::Result<()> {
+    match counts {
+        Some(counts) => write!(out, "{counts:?}"),
+        None => write!(out, "null"),
+    }
+}
+
 pub(crate) const HANDLER: usize = 1;
 pub(crate) const CHECK: usize = 2;
 pub(crate) const CHECK_END: usize = 3;
@@ -299,7 +377,12 @@ fn capture_bytes(tasks: usize, requests: usize) -> Option<u64> {
     // Independent allowance for copied requests, Vec allocation slack, ordered
     // results, boxed worker records and larger crossbeam channel blocks. Output
     // is streamed, but conservatively reserve the entire disk byte ceiling too.
-    Some(OUTPUT_CAP + FIXED_BYTES + tasks as u64 * 4096 + requests as u64 * 128)
+    Some(
+        OUTPUT_CAP
+            + FIXED_BYTES
+            + tasks as u64 * (4096 + size_of::<Event>() as u64)
+            + requests as u64 * 128,
+    )
 }
 
 pub(crate) trait Worker: Send {
@@ -313,6 +396,12 @@ pub(crate) struct Event {
     origin: Instant,
     handler: usize,
     stamps: [u64; 13],
+    cpu: [Option<u64>; 10],
+    cpu_probe_wall_ns: [u64; 10],
+    cpu_domain: Option<std::thread::ThreadId>,
+    cpu_domain_valid: bool,
+    rusage: [Option<[u64; 4]>; 2],
+    rusage_probe_wall_ns: [u64; 2],
     native_us: [u64; 8],
     dispatch_seq: u64,
     receive_seq: u64,
@@ -321,6 +410,28 @@ pub(crate) struct Event {
 impl Worker for Box<Event> {
     fn mark(&mut self, stage: usize) {
         self.stamps[stage] = self.origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        if (HANDLER..=SEND).contains(&stage) {
+            let domain = std::thread::current().id();
+            if let Some(prior) = self.cpu_domain {
+                self.cpu_domain_valid &= prior == domain;
+            } else {
+                self.cpu_domain = Some(domain);
+            }
+            let start = Instant::now();
+            self.cpu[stage - HANDLER] = thread_cpu_ns();
+            self.cpu_probe_wall_ns[stage - HANDLER] =
+                start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            // Exactly two reads on the existing successful-task hook path.
+            // Both share the CPU domain guard. The boundary interval includes
+            // intervening diagnostic probes; it is not causal off-CPU time.
+            if stage == HANDLER || stage == SEND {
+                let boundary = usize::from(stage == SEND);
+                let start = Instant::now();
+                self.rusage[boundary] = thread_rusage();
+                self.rusage_probe_wall_ns[boundary] =
+                    start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
+        }
     }
     fn handler(&mut self, id: usize) {
         self.handler = id;
@@ -372,6 +483,12 @@ impl Collector for Capture {
             origin: self.origin,
             handler: 0,
             stamps: [0; 13],
+            cpu: [None; 10],
+            cpu_probe_wall_ns: [0; 10],
+            cpu_domain: None,
+            cpu_domain_valid: true,
+            rusage: [None; 2],
+            rusage_probe_wall_ns: [0; 2],
             native_us: [0; 8],
             dispatch_seq: self.serial,
             receive_seq: 0,
@@ -454,9 +571,27 @@ impl Capture {
         bank: Hash,
         handlers: usize,
     ) -> io::Result<()> {
+        write!(
+            out,
+            "{{\"rusage\":{{\"source\":\"{}\",\"unit\":\"count\",\"fields\":[\"minflt\",\"majflt\",\"nvcsw\",\"nivcsw\"],\"stages\":[1,10],\"domain\":\"cpu_domain\",\"probe_unit\":\"wall_ns\",\"boundary\":\"after_cpu_probe\"}},",
+            if cfg!(target_os = "linux") {
+                "getrusage(RUSAGE_THREAD)"
+            } else {
+                "unsupported"
+            }
+        )?;
+        write!(
+            out,
+            "\"cpu_unit\":\"ns_thread_absolute\",\"cpu_clock\":\"{}\",\"cpu_stages\":[1,2,3,4,5,6,7,8,9,10],\"cpu_domain_kind\":\"rust_thread_id_capture_local\",\"cpu_probe_unit\":\"wall_ns\",",
+            if cfg!(target_os = "linux") {
+                "CLOCK_THREAD_CPUTIME_ID"
+            } else {
+                "unsupported"
+            }
+        )?;
         writeln!(
             out,
-            "{{\"type\":\"header\",\"schema\":1,\"slot\":{},\"parent_slot\":{},\"block_id\":\"{}\",\"parent_block_id\":\"{}\",\"version_tag\":\"{}\",\"block_hash\":\"{}\",\"bank_hash\":\"{}\",\"handlers\":{},\"tasks\":{},\"time_unit\":\"ns_since_capture\",\"native_unit\":\"us\",\"stages\":[\"dispatch\",\"handler\",\"check\",\"check_end\",\"svm\",\"svm_end\",\"collect\",\"collect_end\",\"commit\",\"commit_end\",\"done_send_begin\",\"done_receive\",\"native_deschedule_end\"],\"native_fields\":[\"program_cache\",\"load\",\"execute\",\"vm_create\",\"vm_execute_inner\",\"load_elf\",\"verify_code\",\"jit_compile\"]}}",
+            "\"type\":\"header\",\"schema\":2,\"slot\":{},\"parent_slot\":{},\"block_id\":\"{}\",\"parent_block_id\":\"{}\",\"version_tag\":\"{}\",\"block_hash\":\"{}\",\"bank_hash\":\"{}\",\"handlers\":{},\"tasks\":{},\"time_unit\":\"ns_since_capture\",\"native_unit\":\"us\",\"stages\":[\"dispatch\",\"handler\",\"check\",\"check_end\",\"svm\",\"svm_end\",\"collect\",\"collect_end\",\"commit\",\"commit_end\",\"done_send_begin\",\"done_receive\",\"native_deschedule_end\"],\"native_fields\":[\"program_cache\",\"load\",\"execute\",\"vm_create\",\"vm_execute_inner\",\"load_elf\",\"verify_code\",\"jit_compile\"]}}",
             m.slot,
             m.parent_slot,
             m.block_id,
@@ -483,7 +618,31 @@ impl Capture {
                 }
                 write!(out, "[\"{key}\",{writable}]")?;
             }
-            writeln!(out, "]}}")?;
+            write!(
+                out,
+                "],\"cpu_domain\":\"{:?}\",\"cpu_domain_valid\":{},\"cpu_probe_wall_ns\":{:?},\"cpu_stamps\":[",
+                e.cpu_domain, e.cpu_domain_valid, e.cpu_probe_wall_ns
+            )?;
+            for (i, stamp) in e.cpu.iter().enumerate() {
+                if i != 0 {
+                    write!(out, ",")?;
+                }
+                match stamp {
+                    Some(n) => write!(out, "{n}")?,
+                    None => write!(out, "null")?,
+                }
+            }
+            write!(out, "],\"rusage_boundaries\":[")?;
+            write_counts(out, e.rusage[0])?;
+            write!(out, ",")?;
+            write_counts(out, e.rusage[1])?;
+            write!(out, "],\"rusage_delta\":")?;
+            write_counts(out, rusage_delta(e.rusage, e.cpu_domain_valid))?;
+            writeln!(
+                out,
+                ",\"rusage_probe_wall_ns\":{:?}}}",
+                e.rusage_probe_wall_ns
+            )?;
         }
         writeln!(
             out,
@@ -531,6 +690,96 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_units_and_invalid_clock_values() {
+        assert_eq!(cpu_ns(2, 123), Some(2_000_000_123));
+        assert_eq!(cpu_ns(0, 0), Some(0));
+        for (s, ns) in [(-1, 0), (0, -1), (0, 1_000_000_000), (i128::MAX, 0)] {
+            assert_eq!(cpu_ns(s, ns), None);
+        }
+    }
+
+    #[test]
+    fn rusage_counts_deltas_and_unavailable_are_not_durations_or_zero() {
+        assert_eq!(rusage_counts([1, 2, 3, 4]), Some([1, 2, 3, 4]));
+        assert_eq!(rusage_counts([0; 4]), Some([0; 4]));
+        assert_eq!(rusage_counts([0, -1, 0, 0]), None);
+        assert_eq!(rusage_counts([i128::MAX, 0, 0, 0]), None);
+        let start = Some([10, 20, 30, 40]);
+        let end = Some([11, 22, 33, 44]);
+        assert_eq!(rusage_delta([start, end], true), Some([1, 2, 3, 4]));
+        assert_eq!(rusage_delta([start, start], true), Some([0; 4]));
+        assert_eq!(rusage_delta([end, start], true), None);
+        assert_eq!(rusage_delta([start, end], false), None);
+        assert_eq!(rusage_delta([None, end], true), None);
+        assert_eq!(rusage_delta([start, None], true), None);
+        let mut out = Vec::new();
+        write_counts(&mut out, None).unwrap();
+        write_counts(&mut out, Some([0; 4])).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "null[0, 0, 0, 0]");
+    }
+
+    #[test]
+    fn cpu_is_worker_owned_and_domain_changes_are_detected() {
+        let budget = Arc::new(RetainedBudget::default());
+        let control = Control::for_test(&budget, PathBuf::new());
+        let mut capture = control.start(&budget, &[], &[]).unwrap();
+        let mut event = capture.dispatch(0);
+        assert!(event.cpu_domain.is_none());
+        assert_eq!(event.cpu_probe_wall_ns, [0; 10]);
+        assert_eq!(event.rusage, [None; 2]);
+        assert_eq!(event.rusage_probe_wall_ns, [0; 2]);
+        event.handler(0);
+        let boundary = event.rusage;
+        let boundary_probes = event.rusage_probe_wall_ns;
+        for stage in CHECK..SEND {
+            event.mark(stage);
+        }
+        assert_eq!(event.rusage, boundary);
+        assert_eq!(event.rusage_probe_wall_ns, boundary_probes);
+        event.mark(SEND);
+        let cpu = event.cpu;
+        let probes = event.cpu_probe_wall_ns;
+        let usage = event.rusage;
+        let usage_probes = event.rusage_probe_wall_ns;
+        capture.receive(&mut event);
+        event.mark(DESCHEDULE);
+        assert_eq!(event.cpu, cpu);
+        assert_eq!(event.cpu_probe_wall_ns, probes);
+        assert_eq!(event.rusage, usage);
+        assert_eq!(event.rusage_probe_wall_ns, usage_probes);
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(cpu, [None; 10]);
+            assert_eq!(usage, [None; 2]);
+            assert_eq!(rusage_delta(usage, true), None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(cpu.iter().all(Option::is_some));
+            assert!(cpu.windows(2).all(|w| w[0] <= w[1]));
+            assert!(usage.iter().all(Option::is_some));
+            assert!(rusage_delta(usage, true).is_some());
+        }
+        let event = std::thread::spawn(move || {
+            event.mark(SEND);
+            event
+        })
+        .join()
+        .unwrap();
+        assert!(!event.cpu_domain_valid);
+        assert_eq!(rusage_delta(event.rusage, event.cpu_domain_valid), None);
+        // The production-off implementation is still a zero-sized no-op, with
+        // no Event/clock/ThreadId or clone path reachable through these methods.
+        let mut off = ();
+        off.handler(0);
+        off.mark(SEND);
+        assert_eq!(size_of_val(&off), 0);
+        assert!(
+            capture_bytes(1, 0).unwrap() >= OUTPUT_CAP + FIXED_BYTES + size_of::<Event>() as u64
+        );
+    }
 
     #[test]
     fn config_caps_are_strict_and_finite() {
@@ -631,8 +880,34 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("\"time_unit\":\"ns_since_capture\""));
         assert!(text.contains("\"native_unit\":\"us\""));
+        assert!(text.contains("\"unit\":\"count\""));
+        #[cfg(not(target_os = "linux"))]
+        assert!(text.contains("\"rusage\":{\"source\":\"unsupported\""));
         assert!(text.ends_with("{\"type\":\"complete\",\"tasks\":0}\n"));
+        let mut event = capture.dispatch(0);
+        event.handler(0);
+        for stage in CHECK..=SEND {
+            event.mark(stage);
+        }
+        capture.receive(&mut event);
         capture.events.push(None);
+        capture.positions.push((0, 0));
+        capture.requests.push(vec![]);
+        capture.deschedule(0, event);
+        let mut out = Vec::new();
+        capture
+            .write_to(&mut out, metadata, Hash::default(), Hash::default(), 2)
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.ends_with("{\"type\":\"complete\",\"tasks\":1}\n"));
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(text.contains("\"rusage_boundaries\":[null,null],\"rusage_delta\":null"));
+            assert!(
+                text.contains("\"cpu_stamps\":[null,null,null,null,null,null,null,null,null,null]")
+            );
+        }
+        capture.events[0] = None;
         let mut out = Vec::new();
         assert!(
             capture

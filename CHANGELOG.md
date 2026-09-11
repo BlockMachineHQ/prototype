@@ -1,5 +1,15 @@
 # bm — changelog
 
+## 2026-09-11 (finite CPU-aware execution evidence)
+
+- Added Linux thread-CPU stamps and per-task thread rusage boundaries to finite
+  timelines; unsupported/failed reads remain unavailable. Analyzer preserves
+  schema1/2 compatibility and separates CPU-weighted paths, wall residuals and
+  faults/context-switch counts. Disabled hooks remain no-ops.
+- Added only a Linux direct dependency edge to existing libc0.2.189; package
+  versions/Agave pin unchanged. Full local gate489 replay passed,7 ignored,
+  analyzer self-tests and independent source review passed. Linux launch pending.
+
 ## 2026-09-11 (bounded compiled residency ownership)
 
 - Replaced production frozen strong payload pins with weak seeds and a bounded

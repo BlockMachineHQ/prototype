@@ -208,6 +208,7 @@ solana-nohash-hasher = "=0.2.1"
 # `solana_ledger::sigverify_shreds::LruCache`. Both already in tree.
 rayon = "=1.12.0"
 lazy-lru = "=0.1.4"
+libc = "=0.2.189"
 rand = "=0.9.5"
 # mmap for the account store + extract: the base append-vecs + sorted .idx
 # shard files (read path bisects the mmap in place) and the delta's slab
