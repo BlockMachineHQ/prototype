@@ -1,5 +1,16 @@
 # bm v0.1 project tracker
 
+**D1 operator-selected monitoring (2026-09-11, 04:20 UTC):** clean `05e83e9`
+on `bm-storage-independent-replay`, PID15806 in tmux `0:1.1`, completed snapshot
+verification at446060409 and entered replay. First five-minute replay sample
+(04:14:44–04:19:44 UTC) measured1.547 processed slots/s, lag2900→3385, below
+3.333/s. Mismatch/prefetch/flush errors0; pending computed attestations0→2,
+aged-out unreconciled0. RSS20.709→22.409GiB; CPU2.748 logical CPUs. Process was
+still advancing at04:20:15. This explicit D1 observation does not change standing
+host policy or historical-store clearance. Early-run, different-host/revision
+evidence establishes no causal speedup; sustained acceptance remains open.
+[Run identity, bootstrap, sample and handoff](docs/reports/2026-09-11-d1-storage-independent-replay-monitor.md).
+
 **Storage-independent replay slice (2026-09-11, local):** operator requires BM's
 low-memory account store; AccountsDb/native Bank account ownership is excluded.
 Task branch `bm-storage-independent-replay` reuses the existing execution pool

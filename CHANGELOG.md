@@ -1,5 +1,14 @@
 # bm — changelog
 
+## 2026-09-11 (D1 first storage-independent replay observation)
+
+- Operator-selected read-only D1 monitoring verified clean05e83e9 and observed
+  successful snapshot verification/replay startup. Separate five-minute sample
+  measured1.547 processed slots/s, increasing lag, zero mismatch/prefetch/flush
+  errors and two pending computed attestations. Recorded resource deltas and
+  historical-comparison limits; sustained acceptance remains open.
+  [Evidence](docs/reports/2026-09-11-d1-storage-independent-replay-monitor.md).
+
 ## 2026-09-11 (storage-independent selection and worker reuse)
 
 - Reused the feed-lifetime execution Rayon pool for transaction handlers with
