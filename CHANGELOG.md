@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-11 (shared-read parallel stake rebasing)
+
+- Added bounded, precharged parallel preparation on the existing execution pool,
+  sharing immutable views under the original guards. Parent-first publication,
+  lifetime accounting, required-error ordering and serial fallback are retained.
+- Review found and fixed optional eligibility panics overtaking structural errors;
+  seven-case regression preserves poison and original errors. Telemetry explicitly
+  distinguishes worker elapsed sums/attempt counts from enclosing wall time.
+- Full local gate passed (469 replay passed,4 ignored), independent review GO.
+  Live validation pending. [Evidence](docs/reports/2026-09-11-shared-read-rebase.md).
+
 ## 2026-09-11 (cold bootstrap and replay monitoring)
 
 - Observed both fresh bc2f8ef runs pass account-image verification and bank-hash

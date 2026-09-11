@@ -422,6 +422,7 @@ impl FrozenBanks {
         driver: &crate::driver::ReplayDriver,
         root: &Arc<crate::driver::FrozenBank>,
         forks: &mut crate::observer::ObserverForks,
+        exec_pool: Option<&rayon::ThreadPool>,
     ) -> Result<(), crate::observer_root::RootWriteError> {
         use crate::observer_root::RootWriteError;
         let keys: Vec<_> = self
@@ -432,26 +433,56 @@ impl FrozenBanks {
             .collect();
         // Slots strictly increase along authenticated parents, including skips
         // and same-slot siblings. Each parent has already acquired its new view.
-        for key in keys {
-            let record = &self.banks[&key];
-            let parent = self
-                .banks
-                .get(&record.parent)
-                .and_then(|bank| bank.state.clone())
-                .ok_or_else(|| RootWriteError::Invalid("rebase parent missing".into()))?;
-            let state = record
-                .state
-                .as_ref()
-                .ok_or_else(|| RootWriteError::Invalid("rebase bank state missing".into()))?;
-            let execution = driver.rebase_observer_execution(state, &parent, root)?;
-            let snapshot = execution.bank_snapshot()?;
-            let record = self.banks.get_mut(&key).unwrap();
-            record.state = Some(execution.frozen_bank());
-            record.snapshot = Some(snapshot);
-            record.execution = Some(execution);
-            // Release this old internal bank before reserving the next one.
-            // External snapshots/handles keep their own immutable ownership.
-            forks.refresh_rebased_execution(key, record.execution.as_ref());
+        let width = exec_pool.map_or(1, rayon::ThreadPool::current_num_threads);
+        for chunk in keys.chunks(width) {
+            let mut prepared = exec_pool.and_then(|pool| {
+                driver.prepare_rebase_stakes(
+                    chunk.iter().map(|key| self.banks[key].state.as_deref()),
+                    root,
+                    pool,
+                )
+            });
+            for &key in chunk {
+                let record = &self.banks[&key];
+                let parent = self
+                    .banks
+                    .get(&record.parent)
+                    .and_then(|bank| bank.state.clone())
+                    .ok_or_else(|| RootWriteError::Invalid("rebase parent missing".into()))?;
+                let state = record
+                    .state
+                    .as_ref()
+                    .ok_or_else(|| RootWriteError::Invalid("rebase bank state missing".into()))?;
+                let next = prepared.as_mut().and_then(|batch| batch.deltas.next());
+                let result = (|| -> Result<_, RootWriteError> {
+                    let execution =
+                        driver.rebase_observer_execution_prepared(state, &parent, root, next)?;
+                    let snapshot = execution.bank_snapshot()?;
+                    Ok((execution, snapshot))
+                })();
+                let (execution, snapshot) = match result {
+                    Err(RootWriteError::Storage(OverlayError::RetentionExceeded { .. }))
+                        if prepared.is_some() =>
+                    {
+                        // Optional scratch must never change which REQUIRED bank
+                        // first fails. Release every pending output and its charge,
+                        // then retry this bank in the original serial order. Prior
+                        // publications remain intact, including partial failure.
+                        drop(prepared.take());
+                        let execution = driver.rebase_observer_execution(state, &parent, root)?;
+                        let snapshot = execution.bank_snapshot()?;
+                        (execution, snapshot)
+                    }
+                    other => other?,
+                };
+                let record = self.banks.get_mut(&key).unwrap();
+                record.state = Some(execution.frozen_bank());
+                record.snapshot = Some(snapshot);
+                record.execution = Some(execution);
+                // Release this old internal bank before reserving the next one.
+                // External snapshots/handles keep their own immutable ownership.
+                forks.refresh_rebased_execution(key, record.execution.as_ref());
+            }
         }
         Ok(())
     }

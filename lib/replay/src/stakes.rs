@@ -182,6 +182,13 @@ pub(crate) struct BranchStakesDelta {
     exception_candidates: HashMap<Pubkey, Option<()>>,
 }
 
+/// Optional work owns its reservation through ordered publication (including
+/// snapshot allocation). Drop outputs before releasing their scratch charge.
+pub(crate) struct RebasedStakesBatch {
+    pub(crate) deltas: std::vec::IntoIter<(BranchStakesDelta, u64)>,
+    _charge: RetainedCharge,
+}
+
 impl BranchStakesDelta {
     /// Conservative budget charge, counting shared account allocations in full.
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -425,6 +432,170 @@ impl ReplayStakesCache {
             .as_ref()
             .map(|history| history.entries.lock().unwrap());
         let entries = entries.as_deref();
+        Self::rebase_history_view(bank, root, &state, entries)
+    }
+
+    /// Reserve before allocating input/output vectors, hash tables or worker
+    /// visited sets. All histories in a batch must share one exact baseline;
+    /// mixed/foreign/poisoned histories simply use the original serial path.
+    /// Guards remain on the calling thread and workers borrow immutable views.
+    pub(crate) fn try_rebase_histories<'a>(
+        &self,
+        banks: impl Iterator<Item = Option<&'a BranchStakesDelta>> + Clone,
+        root: &BranchStakesDelta,
+        pool: &rayon::ThreadPool,
+        budget: &Arc<crate::overlay::RetainedBudget>,
+    ) -> Option<RebasedStakesBatch> {
+        self.try_rebase_histories_with(banks, root, pool, budget, Self::rebase_history_view)
+    }
+
+    fn try_rebase_histories_with<'a>(
+        &self,
+        banks: impl Iterator<Item = Option<&'a BranchStakesDelta>> + Clone,
+        root: &BranchStakesDelta,
+        pool: &rayon::ThreadPool,
+        budget: &Arc<crate::overlay::RetainedBudget>,
+        transform: impl Fn(
+            &BranchStakesDelta,
+            &BranchStakesDelta,
+            &ReplayStakes,
+            Option<&HashMap<Pubkey, HistoricalEntry>>,
+        ) -> BranchStakesDelta
+        + Sync,
+    ) -> Option<RebasedStakesBatch> {
+        let count = banks.clone().count();
+        if count < 2 || count > pool.current_num_threads() {
+            return None;
+        }
+        let first = banks.clone().next()??;
+        let history = first.historical.as_ref()?;
+        let root_history = root.historical.as_ref()?;
+        if !self.owns_history(first)
+            || !self.owns_history(root)
+            || Arc::ptr_eq(history, root_history)
+            || !root.vote_accounts.is_empty()
+            || !root.stake_accounts.is_empty()
+            || !root.delegated_stakes.is_empty()
+            || !root.exception_candidates.is_empty()
+            || !banks.clone().all(|bank| {
+                bank.and_then(|bank| bank.historical.as_ref())
+                    .is_some_and(|other| Arc::ptr_eq(history, other))
+            })
+        {
+            return None;
+        }
+        if !root_history.entries.lock().ok()?.is_empty() {
+            return None;
+        }
+        let state = self.state.read().ok()?;
+        if state.speculative_undo.is_some() {
+            return None;
+        }
+        let entries = history.entries.lock().ok()?;
+        let bytes = banks.clone().try_fold(4096usize, |total, bank| {
+            total.checked_add(Self::rebase_workspace_bytes(bank?, &entries)?)
+        })?;
+        let limit = budget.limit();
+        let charge = budget
+            .reserve_below_as(
+                crate::overlay::RetainedOwner::BankState,
+                u64::try_from(bytes).ok()?,
+                limit - (limit >> 4),
+            )
+            .ok()?;
+        // A speculative worker panic must not poison a history before its bank
+        // reaches serial validation/publication. Catch while BOTH guards still
+        // live, join all workers, then discard and repeat on the serial path.
+        // A real serial panic retains the original mutex poisoning behavior.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let inputs: Vec<_> = banks.map(Option::unwrap).collect();
+            let state = &*state;
+            let entries = &*entries;
+            pool.install(|| {
+                inputs
+                    .par_iter()
+                    .map(|bank| {
+                        let start = std::time::Instant::now();
+                        let delta = transform(bank, root, state, Some(entries));
+                        let ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        (delta, ns)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        }))
+        .ok()?;
+        Some(RebasedStakesBatch {
+            deltas: result.into_iter(),
+            _charge: charge,
+        })
+    }
+
+    fn rebase_workspace_bytes(
+        bank: &BranchStakesDelta,
+        entries: &HashMap<Pubkey, HistoricalEntry>,
+    ) -> Option<usize> {
+        let keys = [
+            entries.len(),
+            bank.vote_accounts.len(),
+            bank.stake_accounts.len(),
+            bank.delegated_stakes.len(),
+            bank.exception_candidates.len(),
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)?;
+        // Each map can contain at most `keys` entries. Four times the next
+        // power of two covers growth capacity, the retained_bytes doubling,
+        // control bytes and old+new tables during reallocation. Include the
+        // visited set and per-bank vector slots/headers in the same bound.
+        let slots = keys.max(1).checked_next_power_of_two()?.checked_mul(4)?;
+        let per_key = size_of::<(Pubkey, Option<(u64, VoteAccount)>)>()
+            + size_of::<(Pubkey, Option<CachedStakeAccount>)>()
+            + size_of::<(Pubkey, Option<u64>)>()
+            + size_of::<(Pubkey, Option<()>)>()
+            + size_of::<Pubkey>()
+            + 5 * 32;
+        let mut bytes = slots
+            .checked_mul(per_key)?
+            .checked_add(4096 + size_of::<BranchStakesDelta>())?;
+        // StakeHistory clones its Vec (it is not Arc-backed). Account for its
+        // full allocation independently of the map/payload allowance.
+        bytes = bytes.checked_add(
+            bank.stake_history
+                .len()
+                .checked_mul(size_of::<(
+                    Epoch,
+                    solana_stake_interface::stake_history::StakeHistoryEntry,
+                )>())?
+                .checked_add(64)?,
+        )?;
+        // Outputs only clone overrides or inherited preimages; live fallbacks
+        // compare equal and are not emitted. Conservatively count shared raw
+        // payloads in full, just as retained_bytes does at publication.
+        for vote in entries
+            .values()
+            .filter_map(|entry| entry.vote.as_ref())
+            .chain(bank.vote_accounts.values().filter_map(Option::as_ref))
+        {
+            bytes = bytes.checked_add(1024usize.checked_add(vote.1.account().capacity())?)?;
+        }
+        for stake in entries
+            .values()
+            .filter_map(|entry| entry.stake.as_ref())
+            .chain(bank.stake_accounts.values().filter_map(Option::as_ref))
+        {
+            bytes = bytes.checked_add(64usize.checked_add(stake.account.capacity())?)?;
+        }
+        Some(bytes)
+    }
+
+    // The caller owns the live read guard and historical mutex guard. Workers
+    // borrow only immutable views, so shared lineages do not serialize on a lock.
+    fn rebase_history_view(
+        bank: &BranchStakesDelta,
+        root: &BranchStakesDelta,
+        state: &ReplayStakes,
+        entries: Option<&HashMap<Pubkey, HistoricalEntry>>,
+    ) -> BranchStakesDelta {
         // The bank's absolute value for a key its lineage touches: its own
         // override first, then its inherited undo-entry before-image, else the
         // live (root) value it never changed. Emission mirrors
@@ -1825,6 +1996,266 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual release-mode multi-bank rebase benchmark"]
+    fn shared_read_rebase_benchmark() {
+        for (vote_heavy, writes_per_bank) in [(false, 40), (true, 600), (false, 1200)] {
+            let (mut seed, mut accounts, voter, _, _) = one_stake_fixture(42);
+            seed.epoch = 512;
+            for epoch in 0..512 {
+                seed.stake_history.add(
+                    epoch,
+                    solana_stake_interface::stake_history::StakeHistoryEntry::with_effective(
+                        1_000_000,
+                    ),
+                );
+            }
+            let voters: Vec<_> = (0..1300)
+                .map(|_| {
+                    let key = Pubkey::new_unique();
+                    let account = vote_account(key, 1_000_000);
+                    seed.vote_accounts.insert(key, (0, account.clone()));
+                    accounts.insert(key, account);
+                    key
+                })
+                .collect();
+            let cache = load_cache(seed, &accounts).unwrap();
+            let dir =
+                std::env::temp_dir().join(format!("bm-rebase-bench-{}", Pubkey::new_unique()));
+            let (overlay, worker) = crate::overlay::OverlayStore::spawn(
+                Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+                0,
+            );
+            let scratch = overlay
+                // Fixture ownership and the retained serial reference/results;
+                // production batch scratch is separately reserved below.
+                .reserve_retained_as(crate::overlay::RetainedOwner::BankState, 3 << 30)
+                .unwrap();
+            let mut banks = vec![cache.pin_history(overlay.pin_current().unwrap()).unwrap()];
+            for bank_index in 0..32 {
+                cache.begin_speculative_from(banks.last().unwrap());
+                for index in 0..writes_per_bank {
+                    let (key, account) = if vote_heavy {
+                        let key = voters[(bank_index * 17 + index) % voters.len()];
+                        let mut account = accounts[&key].clone();
+                        let mut versioned: VoteStateVersions =
+                            bincode::deserialize(account.data()).unwrap();
+                        let VoteStateVersions::V3(state) = &mut versioned else {
+                            unreachable!()
+                        };
+                        state.root_slot = Some(1000 + bank_index as u64);
+                        state.last_timestamp.slot = 1032 + bank_index as u64;
+                        state.last_timestamp.timestamp = 1_700_000_000 + bank_index as i64;
+                        let mut data = vec![0; account.data().len()];
+                        VoteStateV3::serialize(&versioned, &mut data).unwrap();
+                        account.set_data_from_slice(&data);
+                        (key, account)
+                    } else {
+                        (
+                            Pubkey::new_unique(),
+                            stake_account(bootstrap_delegation(voter, 84), 85),
+                        )
+                    };
+                    cache.check_and_store(&key, &account, None, false);
+                }
+                banks.push(cache.capture_speculative());
+                cache.end_speculative();
+            }
+            cache.adopt_root(&banks[1]).unwrap();
+            let root = cache.pin_history(overlay.pin_current().unwrap()).unwrap();
+            let inputs = &banks[2..];
+            let expected: Vec<_> = inputs
+                .iter()
+                .map(|bank| cache.rebase_history(bank, &root))
+                .collect();
+            let counts = inputs
+                .iter()
+                .map(BranchStakesDelta::rebase_work_counts)
+                .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            for width in [2, 4, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(width)
+                    .build()
+                    .unwrap();
+                let mut samples = [Vec::new(), Vec::new()];
+                let mut peak_scratch = 0;
+                for round in 0..14 {
+                    for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        let start = std::time::Instant::now();
+                        let result: Vec<_> = if mode == 1 {
+                            let mut result = Vec::with_capacity(inputs.len());
+                            for chunk in inputs.chunks(width) {
+                                if chunk.len() == 1 {
+                                    result.push(cache.rebase_history(&chunk[0], &root));
+                                } else {
+                                    let batch = cache
+                                        .try_rebase_histories(
+                                            chunk.iter().map(Some),
+                                            &root,
+                                            &pool,
+                                            &overlay.retention_budget(),
+                                        )
+                                        .expect("benchmark batch must be admitted");
+                                    peak_scratch = peak_scratch.max(batch._charge.bytes());
+                                    result.extend(batch.deltas.map(|(delta, _)| delta));
+                                }
+                            }
+                            result
+                        } else {
+                            inputs
+                                .iter()
+                                .map(|bank| cache.rebase_history(bank, &root))
+                                .collect()
+                        };
+                        let elapsed = start.elapsed();
+                        assert_eq!(result, expected);
+                        if round >= 2 {
+                            samples[mode].push(elapsed);
+                        }
+                    }
+                }
+                for sample in &mut samples {
+                    sample.sort_unstable();
+                }
+                eprintln!(
+                    "shared-read vote_heavy={vote_heavy}, writes={writes_per_bank}, banks=31, counts={counts:?}, width={width}, scratch={peak_scratch}: serial={:?}, parallel={:?}, speedup={:.3}",
+                    samples[0],
+                    samples[1],
+                    samples[0][6].as_secs_f64() / samples[1][6].as_secs_f64()
+                );
+            }
+            drop((expected, banks, root, scratch, cache, overlay));
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_read_rebase_siblings_budget_and_panic() {
+        let (seed, accounts, voter, stake, _) = one_stake_fixture(42);
+        let cache = load_cache(seed, &accounts).unwrap();
+        let dir = std::env::temp_dir().join(format!("bm-rebase-siblings-{}", Pubkey::new_unique()));
+        let (overlay, worker) = crate::overlay::OverlayStore::spawn(
+            Arc::new(bm_store::AccountsStore::open(&dir).unwrap()),
+            0,
+        );
+        let base = cache.pin_history(overlay.pin_current().unwrap()).unwrap();
+        cache.begin_speculative_from(&base);
+        cache.check_and_store(
+            &stake,
+            &stake_account(bootstrap_delegation(voter, 84), 85),
+            None,
+            false,
+        );
+        // Owner-directed stale cache membership must survive the rebase.
+        cache.check_and_store(
+            &stake,
+            &AccountSharedData::new(85, 0, &Pubkey::new_unique()),
+            None,
+            false,
+        );
+        let left = cache.capture_speculative();
+        cache.end_speculative();
+        cache.begin_speculative_from(&base);
+        cache.check_and_store(&stake, &AccountSharedData::default(), None, false);
+        cache.check_and_store(&voter, &AccountSharedData::default(), None, false);
+        let right = cache.capture_speculative();
+        cache.end_speculative();
+        cache.adopt_root(&left).unwrap();
+        let root = cache.pin_history(overlay.pin_current().unwrap()).unwrap();
+        let history = base.historical.as_ref().unwrap();
+        assert!(!history.entries.lock().unwrap().is_empty());
+        let inputs = [&base, &left, &right];
+        let expected: Vec<_> = inputs
+            .iter()
+            .map(|bank| cache.rebase_history(bank, &root))
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let budget = overlay.retention_budget();
+        let used = budget.used();
+        let limit = budget.limit();
+        let mut batch = cache
+            .try_rebase_histories(inputs.iter().copied().map(Some), &root, &pool, &budget)
+            .unwrap();
+        let charged = budget.used() - used;
+        assert!(
+            charged
+                > expected
+                    .iter()
+                    .map(|delta| delta.retained_bytes() as u64)
+                    .sum()
+        );
+        assert_eq!(
+            batch
+                .deltas
+                .by_ref()
+                .map(|(delta, _)| delta)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        // Reservation survives consumption until ordered publication finishes.
+        assert_eq!(budget.used(), used + charged);
+        drop(batch);
+        assert_eq!(budget.used(), used);
+        overlay.set_retained_limit(used);
+        assert!(
+            cache
+                .try_rebase_histories(inputs.iter().copied().map(Some), &root, &pool, &budget)
+                .is_none()
+        );
+        assert_eq!(budget.used(), used);
+        overlay.set_retained_limit(limit);
+        let result = cache.try_rebase_histories_with(
+            inputs.iter().copied().map(Some),
+            &root,
+            &pool,
+            &budget,
+            |bank, root, state, entries| {
+                if std::ptr::eq(bank, &right) {
+                    panic!("injected pure worker failure");
+                }
+                ReplayStakesCache::rebase_history_view(bank, root, state, entries)
+            },
+        );
+        assert!(result.is_none());
+        assert_eq!(budget.used(), used);
+        assert!(!history.entries.is_poisoned());
+        assert!(!cache.state.is_poisoned());
+        assert_eq!(
+            inputs
+                .iter()
+                .map(|bank| cache.rebase_history(bank, &root))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        // A preexisting poisoned history still fails on the original serial
+        // path; optional preparation neither consumes nor clears the poison.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = history.entries.lock().unwrap();
+            panic!("serial history failure");
+        }));
+        assert!(poisoned.is_err());
+        assert!(
+            cache
+                .try_rebase_histories(inputs.iter().copied().map(Some), &root, &pool, &budget)
+                .is_none()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || cache.rebase_history(&right, &root)
+            ))
+            .is_err()
+        );
+        assert!(history.entries.is_poisoned());
+        assert_eq!(budget.used(), used);
+        drop((expected, base, left, right, root, cache, overlay));
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn root_rebase_preserves_growing_cumulative_stake_deltas() {
         for bank_count in [32usize, 128] {
             let (seed, accounts, voter, _, _) = one_stake_fixture(42);
@@ -1933,6 +2364,27 @@ mod tests {
         let adopted = cache.pin_history(overlay.pin_current().unwrap()).unwrap();
         let rebased_old = cache.rebase_history(&old, &adopted);
         let rebased_selected = cache.rebase_history(&selected, &adopted);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let mut parallel = cache
+            .try_rebase_histories(
+                [Some(&old), Some(&selected)].into_iter(),
+                &adopted,
+                &pool,
+                &overlay.retention_budget(),
+            )
+            .unwrap();
+        assert_eq!(
+            parallel
+                .deltas
+                .by_ref()
+                .map(|(delta, _)| delta)
+                .collect::<Vec<_>>(),
+            vec![rebased_old.clone(), rebased_selected.clone()]
+        );
+        drop(parallel);
         assert_cache_matches(&cache, &expected);
         assert!(Arc::ptr_eq(
             rebased_old.historical.as_ref().unwrap(),

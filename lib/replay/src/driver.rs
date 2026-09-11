@@ -6650,6 +6650,55 @@ impl ReplayDriver {
         parent: &FrozenBank,
         root: &FrozenBank,
     ) -> Result<Arc<RetainedExecution>, crate::observer_root::RootWriteError> {
+        self.rebase_observer_execution_prepared(bank, parent, root, None)
+    }
+
+    pub(crate) fn prepare_rebase_stakes<'a>(
+        &self,
+        banks: impl Iterator<Item = Option<&'a FrozenBank>> + Clone,
+        root: &FrozenBank,
+        pool: &rayon::ThreadPool,
+    ) -> Option<crate::stakes::RebasedStakesBatch> {
+        // Eligibility is optional: do not use asserting/recovering accessors
+        // here. Poisoned or unavailable state must defer to ordered validation,
+        // which may first report a structural error in an earlier bank.
+        if self.is_speculative()
+            || self.active_scratch.lock().ok()?.is_some()
+            || self.applied_root() != root.id.slot
+            || !self.stakes_cache_ready.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let current = self.branch.execution.lock().ok()?.as_ref()?.0;
+        let head = {
+            let bankhash = self.branch.bankhash.lock().ok()?;
+            bankhash
+                .bank_hashes
+                .iter()
+                .max_by_key(|(slot, _)| **slot)
+                .map(|(slot, hash)| (*slot, *hash))?
+        };
+        if current != root.id || head != (root.id.slot, root.hash) {
+            return None;
+        }
+        // Account-anchor currency uses an asserting overlay accessor. It is
+        // checked in the required serial path, before consuming these deltas;
+        // pure preparation neither reads nor publishes account views.
+        self.stakes_cache.as_deref()?.try_rebase_histories(
+            banks.map(|bank| bank?.stakes.as_ref()),
+            root.stakes.as_ref()?,
+            pool,
+            &self.store.retention_budget(),
+        )
+    }
+
+    pub(crate) fn rebase_observer_execution_prepared(
+        &self,
+        bank: &FrozenBank,
+        parent: &FrozenBank,
+        root: &FrozenBank,
+        prepared: Option<(BranchStakesDelta, u64)>,
+    ) -> Result<Arc<RetainedExecution>, crate::observer_root::RootWriteError> {
         use crate::observer_root::RootWriteError;
         for bank in [bank, parent, root] {
             self.validate_observer_bank(bank, true)
@@ -6683,11 +6732,13 @@ impl ReplayDriver {
             .ready_stakes_cache()
             .expect("rebase requires stake cache");
         let stakes_start = std::time::Instant::now();
-        let stakes = cache.rebase_history(
-            bank.stakes.as_ref().expect("executed stake history"),
-            root.stakes.as_ref().expect("root stake history"),
-        );
-        let stakes_ns = elapsed_ns(stakes_start);
+        let (stakes, stakes_ns) = prepared.unwrap_or_else(|| {
+            let stakes = cache.rebase_history(
+                bank.stakes.as_ref().expect("executed stake history"),
+                root.stakes.as_ref().expect("root stake history"),
+            );
+            (stakes, elapsed_ns(stakes_start))
+        });
         let mut ancestry = parent.ancestry.clone();
         ancestry.push((metadata.slot, metadata.parent_slot));
         let charge_start = std::time::Instant::now();
@@ -10262,6 +10313,104 @@ mod tests {
         )
         .unwrap();
         account
+    }
+
+    #[test]
+    fn optional_rebase_unavailable_state_preserves_structural_failure_order() {
+        fn poison<T>(mutex: &Mutex<T>) {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = mutex.lock().unwrap();
+                    panic!("injected preparation-state poison");
+                }))
+                .is_err()
+            );
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        for failure in [
+            "scratch poison",
+            "execution poison",
+            "hash poison",
+            "missing execution",
+            "empty chain",
+            "unready stakes",
+            "missing stakes",
+        ] {
+            let (mut driver, cache, worker, dir) = bare_stake_cache_test_driver();
+            let root = driver.pin_current_bank().unwrap();
+            let mut frozen = crate::frozen_banks::FrozenBanks::default();
+            // Two candidate states enable optional batching, but the FIRST
+            // required check must report their absent parent before touching
+            // any of the driver's unavailable preparation state.
+            for slot in [root.id.slot + 1, root.id.slot + 2] {
+                let key = (slot, Hash::new_unique());
+                frozen
+                    .record(key, (root.id.slot, root.hash), false, &driver.store)
+                    .unwrap();
+                frozen.banks.get_mut(&key).unwrap().state = Some(root.clone());
+            }
+            match failure {
+                "scratch poison" => poison(&driver.active_scratch),
+                "execution poison" => poison(&driver.branch.execution),
+                "hash poison" => poison(&driver.branch.bankhash),
+                "missing execution" => *driver.branch.execution.lock().unwrap() = None,
+                "empty chain" => driver.branch.bankhash.lock().unwrap().bank_hashes.clear(),
+                "unready stakes" => driver.stakes_cache_ready.store(false, Ordering::Release),
+                "missing stakes" => driver.stakes_cache = None,
+                _ => unreachable!(),
+            }
+            let poison_before = (
+                driver.active_scratch.is_poisoned(),
+                driver.branch.execution.is_poisoned(),
+                driver.branch.bankhash.is_poisoned(),
+            );
+            let used = driver.store.retained_bytes();
+            for exec_pool in [None, Some(&pool)] {
+                let result = frozen.rebase_descendants(
+                    &driver,
+                    &root,
+                    &mut crate::observer::ObserverForks::new(),
+                    exec_pool,
+                );
+                assert!(
+                    matches!(result,
+                    Err(crate::observer_root::RootWriteError::Invalid(ref message))
+                    if message == "rebase parent missing"),
+                    "{failure}: {result:?}"
+                );
+                assert!(
+                    frozen
+                        .banks
+                        .values()
+                        .all(|bank| Arc::ptr_eq(bank.state.as_ref().unwrap(), &root))
+                );
+                assert_eq!(driver.store.retained_bytes(), used);
+                assert_eq!(
+                    (
+                        driver.active_scratch.is_poisoned(),
+                        driver.branch.execution.is_poisoned(),
+                        driver.branch.bankhash.is_poisoned()
+                    ),
+                    poison_before
+                );
+            }
+            assert!(
+                driver
+                    .prepare_rebase_stakes(
+                        [Some(root.as_ref()), Some(root.as_ref())].into_iter(),
+                        &root,
+                        &pool,
+                    )
+                    .is_none(),
+                "{failure}"
+            );
+            drop((frozen, root, driver, cache));
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

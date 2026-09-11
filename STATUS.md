@@ -1,5 +1,15 @@
 # bm v0.1 project tracker
 
+**Shared-read rebase candidate (2026-09-11):** independent review and full local
+gate passed (469 replay passed,4 ignored). Optional preparation now declines
+poisoned/unavailable state without overtaking required serial errors. Shared
+historical guards permit immutable parallel stake transformations on the existing
+execution pool; scratch is reserved before allocation and publication remains
+ordered, with capacity fallback. P1 canary selected; live benefit pending.
+Fresh04:43–04:48UTC baseline: P1 3.024/s, A1 3.113/s, lag+45/+17, zero mismatch,
+unreconciled age-out, prefetch and flush errors. Cache settings remain fixed.
+[Rebase evidence](docs/reports/2026-09-11-shared-read-rebase.md).
+
 **Cold-run monitoring (2026-09-11, through 04:28 UTC):** both fresh bc2f8ef
 runs passed snapshot image verification and bank-hash self-check, then entered
 replay. Two roughly ten-minute samples measured P1 2.444→2.570 slots/s and

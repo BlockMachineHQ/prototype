@@ -440,11 +440,11 @@ pub fn describe() {
     );
     describe_counter!(
         "bm_replay_rebase_detail_ns_total",
-        "Nested rebase substage wall (accounts view, stake history round trip, retained charge) per descendant; subset of the root scope's rebase stage, not additive to it"
+        "Sum of elapsed nanoseconds for rebase execution attempts reaching detail emission (accounts view, pure stake history rebase, retained charge); parallel stake worker intervals overlap, so these are not wall-time partitions or additive to root rebase wall; retries after snapshot reservation failure may emit again"
     );
     describe_counter!(
         "bm_replay_rebase_detail_total",
-        "Rebase work counters per descendant: descendants visited, inherited stake undo entries and stake/vote/exception override keys"
+        "Rebase work per execution attempt reaching detail emission: descendant attempts, inherited stake undo entries and stake/vote/exception override keys; not unique published descendants, since retries including those after snapshot reservation failure may count again"
     );
     describe_gauge!(
         PROGRAM_CACHE_QUOTA,
