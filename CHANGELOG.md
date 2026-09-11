@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-11 (BM metrics operator dashboard)
+
+- Reworked dashboard v23 around useful advancement, catch-up, starvation evidence,
+  exclusive replay timing, program reuse, repair, database cost and fidelity.
+  Preserved UID `bm-substrate`; added a source-linked metric coverage index and
+  an idempotent layout/query checker. Title is **BM metrics**.
+- Incorporated operator-confirmed 5s Alloy cadence and operator-reported current
+  300ms / future 200ms nominal pace. Performance windows are independent of the
+  time picker; catch-up is judged against observed tip movement and lag decline.
+- Local Grafana/Prometheus synthetic checks passed: all 421 queries executed,
+  expected advancement/net-gain transition reproduced, and 18,049 shared samples
+  were identical across zoom and query-step changes. Cloud publication and live
+  datasource/label verification remain pending. [Operator guide](ops/grafana/README.md);
+  [validation evidence](docs/reports/2026-09-11-dashboard-operator-validation.md).
+
 ## 2026-09-11 (post-root repair selection refresh)
 
 - Refresh authoritative repair selection immediately after actual window-root

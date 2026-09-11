@@ -1,5 +1,17 @@
 # bm v0.1 project tracker
 
+**Operator dashboard and pace interpretation (2026-09-11):** operator reports
+300 ms mainnet slots active and 200 ms scheduled for future gate activation.
+The historical >=3.333/s target is now approximately nominal pace, not sufficient
+catch-up headroom. Catch-up requires sustained positive advancement gain against
+the observed tip and shrinking lag, alongside existing fidelity/coverage gates.
+Future 5/s is a readiness reference, not a current activation claim. Dashboard
+v23 source separates those references and provides question-led replay, repair,
+storage and trust views. Local synthetic validation passed; Cloud publication and
+live datasource/label validation remain pending. Ready-work/starvation attribution,
+repair-to-unblock joins and automatic build/restart identity remain evidence gaps.
+See [operator guide](ops/grafana/README.md).
+
 **Post-root repair outage fixed locally (2026-09-11):** root pruning left repair
 selection on the previous root across candidate execution, suppressing requests
 and responses. Both maintenance sites now rebuild authoritative selection after
