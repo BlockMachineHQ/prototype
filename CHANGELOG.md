@@ -1,5 +1,13 @@
 # bm — changelog
 
+## 2026-09-11 (catch-up history diagnostic)
+
+- Added bounded history-ranking outcomes and once-per-Discovery suppression
+  counter, with exact emitted-series and concurrent suppression regression.
+  Focused tests and full local `make gate` passed (462 replay passed,2 ignored).
+- Captured current P1/A1 CPU profiles and resource samples; sustained throughput
+  remains below target. [Evidence](docs/reports/2026-09-11-catchup-continuation.md).
+
 ## 2026-09-11 (lib honesty audit Tier3, local)
 
 - Conflicting slot-parent hints remain ambiguous until pruning; private retained

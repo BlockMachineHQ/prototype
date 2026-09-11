@@ -1,5 +1,13 @@
 # bm v0.1 project tracker
 
+**Catch-up continuation (2026-09-11 UTC):** live inspection found both hosts on
+clean `aa378be`, default paths, P1 PID1071136/A1 PID1257538. Short independent
+samples measured P1 2.115/s (120s), A1 2.246/s (60s), increasing lag. Fresh CPU
+profiles confirm JIT/verifier work; root work consumes ~21% of feed wall.
+Bounded ranking-history effectiveness diagnostics passed full local `make gate`
+(462 replay passed,2 ignored). Deployment and >=3.333/s acceptance remain open.
+[Continuation evidence](docs/reports/2026-09-11-catchup-continuation.md).
+
 **lib honesty audit Tier3 (2026-09-11, local):** deferred audit decisions resolved;
 full `make gate` passed (replay461 passed,2 manual tests ignored). Conflicting
 slot-parent hints now remain ambiguous; exact private ancestry is preserved.

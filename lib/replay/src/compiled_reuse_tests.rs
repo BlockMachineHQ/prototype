@@ -74,6 +74,91 @@ fn set_usage(entry: &ProgramCacheEntry, uses: u64, slot: u64) {
 }
 
 #[test]
+fn history_metrics_distinguish_use_fallbacks_and_once_only_suppression() {
+    let collector = bm_metrics::Collector::default();
+    let global = Arc::new(RetainedBudget::default());
+    let discovery = Discovery::new(&global).unwrap();
+    let active = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+    let env = super::super::build_runtime(&Default::default()).0;
+    let key = Pubkey::new_unique();
+    let source = Source(BTreeMap::from([(key, (account(), 7))]));
+    let entries: Vec<_> = (0..=MAX_HISTORY_STATS)
+        .map(|_| load(&source, &key, &env, &active))
+        .collect();
+    ::metrics::with_local_recorder(&collector, || {
+        for entry in &entries {
+            set_usage(entry, 1, 20);
+        }
+        for entry in &entries[..MAX_HISTORY_STATS] {
+            assert!(observe_history(&active, entry).is_some());
+        }
+        assert_eq!(observe_history(&active, &entries[MAX_HISTORY_STATS]), None);
+        assert_eq!(observe_history(&active, &entries[0]), Some(21));
+        set_usage(&entries[0], 0, 20);
+        assert_eq!(observe_history(&active, &entries[0]), None);
+        let pressure = global
+            .reserve(global.limit() - (global.limit() >> 4) - global.used())
+            .unwrap();
+        assert_eq!(observe_history(&active, &entries[0]), None);
+        drop(pressure);
+        assert_eq!(
+            discovery.ranking_score(
+                &active.receipt(&entries[0]).unwrap(),
+                &entries[1],
+                &env,
+                false,
+                &global,
+            ),
+            None
+        );
+        assert_eq!(
+            discovery.ranking_score(
+                &active.receipt(&entries[0]).unwrap(),
+                &entries[0],
+                &env,
+                true,
+                &global,
+            ),
+            None
+        );
+        discovery.suppress_history();
+        discovery.prune();
+        assert_eq!(observe_history(&active, &entries[0]), None);
+    });
+    // Independent callers, including boundaries with no ranking candidates,
+    // still produce only one suppression event for this Discovery.
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                ::metrics::with_local_recorder(&collector, || discovery.suppress_history());
+            });
+        }
+    });
+    let text = collector.render();
+    let observed: std::collections::BTreeSet<_> = text
+        .lines()
+        .filter(|line| line.starts_with("bm_replay_program_cache_history"))
+        .map(str::to_owned)
+        .collect();
+    let mut expected: std::collections::BTreeSet<_> = [
+        ("used", 9),
+        ("suppressed", 2),
+        ("invalid_entry", 1),
+        ("budget_refused", 1),
+        ("cursor_limit", 1),
+        ("counter_regression", 1),
+    ]
+    .map(|(label, total)| {
+        format!("bm_replay_program_cache_history_total{{result=\"{label}\"}} {total}")
+    })
+    .into_iter()
+    .collect();
+    expected.insert("bm_replay_program_cache_history_suppressed_total 1".to_owned());
+    assert_eq!(observed, expected, "{text}");
+    assert!(discovery.history.lock().unwrap().is_empty());
+}
+
+#[test]
 fn history_score_matches_pinned_native_integer_edges() {
     for access in [0, 1, 100, u64::MAX - 1, u64::MAX] {
         for cost in [0, 1, 2, 999, 1000, 1 << 32, u64::MAX] {

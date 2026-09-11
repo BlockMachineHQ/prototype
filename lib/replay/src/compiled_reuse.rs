@@ -138,9 +138,11 @@ impl Discovery {
         // fresh entries WITHOUT verified loader receipts and cannot enter here.
         if native_reloads {
             self.suppress_history();
+            history_event("suppressed");
             return None;
         }
         if self.history_suppressed.load(Ordering::Acquire) {
+            history_event("suppressed");
             return None;
         }
         if !receipt
@@ -152,6 +154,7 @@ impl Discovery {
             )
             || entry.program.get_environment() != Some(environment)
         {
+            history_event("invalid_entry");
             return None;
         }
         let key = (
@@ -162,6 +165,7 @@ impl Discovery {
         // Suppression may have begun after the fast-path check. No observation
         // queued behind suppression may recreate a record or reserve metadata.
         if self.history_suppressed.load(Ordering::Acquire) {
+            history_event("suppressed");
             return None;
         }
         if !history.contains_key(&key) {
@@ -175,7 +179,10 @@ impl Discovery {
                     .expect("full history");
                 history.remove(&oldest);
             }
-            let charge = self.reserve_bytes(global, HISTORY_BYTES)?;
+            let Some(charge) = self.reserve_bytes(global, HISTORY_BYTES) else {
+                history_event("budget_refused");
+                return None;
+            };
             history.insert(
                 key,
                 HistoryRecord {
@@ -203,6 +210,7 @@ impl Discovery {
                 // Forget the sum too: a later observation of this untracked
                 // allocation must not add copied native history into an old sum.
                 history.remove(&key);
+                history_event("cursor_limit");
                 return None;
             }
             record.cursors.push(HistoryCursor {
@@ -220,11 +228,13 @@ impl Discovery {
             .max(entry.latest_access_slot.load(Relaxed));
         if delta.is_none() {
             history.remove(&key);
+            history_event("counter_regression");
             return None;
         }
         record.uses = record.uses.saturating_add(delta.unwrap());
         // Partial optional coverage cannot lower the native frequency. Current
         // recovery cost and access remain native; no cross-bank timing EMA merge.
+        history_event("used");
         Some(history_score(
             entry.latest_access_slot.load(Relaxed),
             entry.stats.compilation_time_ema.load(Relaxed),
@@ -236,7 +246,9 @@ impl Discovery {
     /// to refuse new readers, then wait for any in-flight update and refund all
     /// history under its mutex. The flag is never reset by pruning or teardown.
     pub(super) fn suppress_history(&self) {
-        self.history_suppressed.store(true, Ordering::Release);
+        if !self.history_suppressed.swap(true, Ordering::AcqRel) {
+            metrics::counter!(crate::metrics::PROGRAM_CACHE_HISTORY_SUPPRESSED).increment(1);
+        }
         self.history.lock().unwrap().clear();
     }
 
@@ -442,6 +454,10 @@ impl ProgramLoadCache for ActiveReuse {
 
 fn event(result: &'static str) {
     metrics::counter!(crate::metrics::PROGRAM_CACHE_DISCOVERY, "result" => result).increment(1);
+}
+
+fn history_event(result: &'static str) {
+    metrics::counter!(crate::metrics::PROGRAM_CACHE_HISTORY, "result" => result).increment(1);
 }
 
 #[cfg(test)]

@@ -101,6 +101,13 @@ pub const PROGRAM_CACHE_QUOTA: &str = "bm_replay_program_cache_quota_bytes";
 /// Optional retained-payload discovery outcomes, not native private-cache misses
 /// or JIT counts. Fixed result labels: hit, miss, on_load, refused.
 pub const PROGRAM_CACHE_DISCOVERY: &str = "bm_replay_program_cache_discovery_total";
+/// One outcome per ranking_score call, not all freeze candidates. Fixed result
+/// labels: used, suppressed, invalid_entry, budget_refused, cursor_limit,
+/// counter_regression. Used may equal the native score; it is not a cache hit.
+pub const PROGRAM_CACHE_HISTORY: &str = "bm_replay_program_cache_history_total";
+/// Unlabeled first permanent suppression transition per Discovery lifetime.
+pub const PROGRAM_CACHE_HISTORY_SUPPRESSED: &str =
+    "bm_replay_program_cache_history_suppressed_total";
 pub const PROGRAM_CACHE_ADMISSION: &str = "bm_replay_program_cache_admission_total";
 pub const PROGRAM_CACHE_ADMISSION_BYTES: &str = "bm_replay_program_cache_admission_bytes_total";
 pub const PROGRAM_CACHE_REFUSED: &str = "bm_replay_program_cache_reservation_refused_total";
@@ -446,6 +453,14 @@ pub fn describe() {
     describe_counter!(
         PROGRAM_CACHE_DISCOVERY,
         "Optional retained compiled-payload discovery events by result (hit, miss, on_load, refused); refused can overlap miss or on_load; not native private-cache misses, JIT compilations or transaction counts"
+    );
+    describe_counter!(
+        PROGRAM_CACHE_HISTORY,
+        "Optional ranking history calls by result: used supplies a score (possibly equal to native); suppressed, invalid_entry, budget_refused, cursor_limit and counter_regression fall back to native ranking; excludes candidates without a discovery or receipt and earlier exclusions; not cache hits, admissions or speedup"
+    );
+    describe_counter!(
+        PROGRAM_CACHE_HISTORY_SUPPRESSED,
+        "First permanent ranking-history suppression on native counter reload/merge ambiguity per Discovery lifetime, including boundaries with no ranking calls; repeated suppression and pruning do not increment; restart creates a new lifetime"
     );
     describe_counter!(
         PROGRAM_CACHE_ADMISSION,
