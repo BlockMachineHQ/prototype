@@ -126,9 +126,8 @@ impl RetainedOwner {
         }
     }
 
-    /// Cache ownership may consume at most 1/8 of the global budget across ALL
-    /// frozen banks, root pins and active maps. Keep metadata separate so a full
-    /// compiled quota cannot prevent a child from inheriting its hot seed.
+    /// Default cache quotas. Runtime consumers use `RetainedBudget::cache_quota`
+    /// to include that budget's opt-in payload multiplier.
     pub(crate) fn cache_quota(self, global_limit: u64) -> Option<u64> {
         match self {
             Self::ProgramCache => Some((global_limit / 64) * 7),
@@ -143,19 +142,56 @@ pub(crate) struct RetainedBudget {
     used: AtomicU64,
     limit: AtomicU64,
     owners: [AtomicU64; RetainedOwner::COUNT],
+    program_cache_multiplier: u64,
 }
 
 impl Default for RetainedBudget {
     fn default() -> Self {
-        Self {
-            used: AtomicU64::new(0),
-            limit: AtomicU64::new(max_retained_bytes()),
-            owners: std::array::from_fn(|_| AtomicU64::new(0)),
-        }
+        // Tests configure individual budgets, never process-global environment.
+        #[cfg(test)]
+        let multiplier = 1;
+        #[cfg(not(test))]
+        let multiplier = match std::env::var("BM_PROGRAM_CACHE_MULTIPLIER") {
+            Ok(value) => parse_program_cache_multiplier(Some(&value)),
+            Err(std::env::VarError::NotPresent) => parse_program_cache_multiplier(None),
+            Err(error) => panic!("BM_PROGRAM_CACHE_MULTIPLIER: {error}"),
+        };
+        Self::with_program_cache_multiplier(max_retained_bytes(), multiplier)
+    }
+}
+
+fn parse_program_cache_multiplier(value: Option<&str>) -> u64 {
+    match value {
+        None | Some("1") => 1,
+        Some("2") => 2,
+        Some("3") => 3,
+        Some(value) => panic!("BM_PROGRAM_CACHE_MULTIPLIER must be 1, 2, or 3; got {value:?}"),
     }
 }
 
 impl RetainedBudget {
+    fn with_program_cache_multiplier(limit: u64, multiplier: u64) -> Self {
+        assert!((1..=3).contains(&multiplier));
+        Self {
+            used: AtomicU64::new(0),
+            limit: AtomicU64::new(limit),
+            owners: std::array::from_fn(|_| AtomicU64::new(0)),
+            program_cache_multiplier: multiplier,
+        }
+    }
+
+    /// Lifetime quota across all ancestors/private leases, inside the same
+    /// global ceiling. Metadata and publication headroom do not scale.
+    pub(crate) fn cache_quota(&self, owner: RetainedOwner) -> Option<u64> {
+        owner.cache_quota(self.limit()).map(|quota| {
+            if owner == RetainedOwner::ProgramCache {
+                quota * self.program_cache_multiplier
+            } else {
+                quota
+            }
+        })
+    }
+
     pub(crate) fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
     }
@@ -208,7 +244,7 @@ impl RetainedBudget {
         ceiling: u64,
     ) -> Result<RetainedCharge> {
         let limit = ceiling.min(self.limit());
-        let quota = owner.cache_quota(self.limit());
+        let quota = self.cache_quota(owner);
         if let Some(quota) = quota {
             self.owners[owner as usize]
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
@@ -1642,6 +1678,125 @@ mod tests {
     }
 
     #[test]
+    fn program_cache_multiplier_is_strict_and_bounded() {
+        assert_eq!(parse_program_cache_multiplier(None), 1);
+        for (value, multiplier) in [("1", 1), ("2", 2), ("3", 3)] {
+            assert_eq!(parse_program_cache_multiplier(Some(value)), multiplier);
+            let budget = RetainedBudget::with_program_cache_multiplier(8 << 30, multiplier);
+            assert_eq!(budget.limit(), 8 << 30);
+            assert_eq!(
+                budget.cache_quota(RetainedOwner::ProgramCache),
+                Some((896 << 20) * multiplier)
+            );
+            assert_eq!(
+                budget.cache_quota(RetainedOwner::ProgramCacheMetadata),
+                Some(128 << 20)
+            );
+            // Division-first arithmetic stays bounded even at u64::MAX and
+            // rounds tiny budgets down rather than inventing minimum capacity.
+            for limit in [0, 63, 64, 65, u64::MAX] {
+                let budget = RetainedBudget::with_program_cache_multiplier(limit, multiplier);
+                let payload = budget.cache_quota(RetainedOwner::ProgramCache).unwrap();
+                let metadata = budget
+                    .cache_quota(RetainedOwner::ProgramCacheMetadata)
+                    .unwrap();
+                assert_eq!(payload, (limit / 64) * 7 * multiplier);
+                assert_eq!(metadata, limit / 64);
+                assert!(payload + metadata <= limit - (limit >> 4));
+            }
+        }
+        for invalid in [
+            "",
+            "0",
+            "4",
+            "-1",
+            "+2",
+            "02",
+            "2.0",
+            " 2",
+            "3\n",
+            "18446744073709551616",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| parse_program_cache_multiplier(Some(invalid))).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn program_cache_multiplier_three_preserves_ancestor_charges_and_publication_runway() {
+        use RetainedOwner::{ProgramCache, ProgramCacheMetadata};
+        let budget = Arc::new(RetainedBudget::with_program_cache_multiplier(64 * 1024, 3));
+        let ceiling = budget.limit() - (budget.limit() >> 4);
+        let quota = budget.cache_quota(ProgramCache).unwrap();
+        assert_eq!(quota, 21 * 1024);
+        let ancestor = budget
+            .reserve_below_as(ProgramCache, quota, ceiling)
+            .unwrap();
+        let private_lease = ancestor.clone();
+        drop(ancestor); // Deselection cannot revoke the private/ancestor lease.
+        assert_eq!(budget.owner_bytes(ProgramCache), quota);
+        assert!(budget.reserve_below_as(ProgramCache, 1, ceiling).is_err());
+        let metadata = budget
+            .reserve_below_as(ProgramCacheMetadata, 1024, ceiling)
+            .unwrap();
+        assert!(
+            budget
+                .reserve_below_as(ProgramCacheMetadata, 1, ceiling)
+                .is_err()
+        );
+        drop(private_lease);
+        assert_eq!(budget.owner_bytes(ProgramCache), 0);
+
+        // Global pressure binds below the larger payload quota. Concurrent
+        // admissions must leave the exact existing 1/16 publication runway.
+        let required = budget.reserve(49 * 1024).unwrap();
+        let start = Arc::new(std::sync::Barrier::new(33));
+        let workers: Vec<_> = (0..32)
+            .map(|_| {
+                let budget = budget.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    budget.reserve_below_as(ProgramCache, 1024, ceiling)
+                })
+            })
+            .collect();
+        start.wait();
+        let charges: Vec<_> = workers
+            .into_iter()
+            .filter_map(|worker| worker.join().unwrap().ok())
+            .collect();
+        assert_eq!(charges.len(), 10);
+        assert_eq!(budget.used(), ceiling);
+        assert_eq!(budget.owner_bytes(ProgramCache), 10 * 1024);
+        // Failed global admissions refunded their provisional owner claims.
+        let publication = budget.reserve(budget.limit() - ceiling).unwrap();
+        assert_eq!(budget.used(), budget.limit());
+        assert!(budget.reserve(1).is_err());
+        assert!(
+            budget
+                .reserve_below_as(ProgramCache, u64::MAX, ceiling)
+                .is_err()
+        );
+        let pinned = charges[0].clone();
+        drop(charges);
+        assert_eq!(budget.owner_bytes(ProgramCache), 1024);
+        drop((pinned, publication, required, metadata));
+        assert_eq!(budget.used(), 0);
+        assert!(
+            RetainedOwner::ALL
+                .iter()
+                .all(|&owner| budget.owner_bytes(owner) == 0)
+        );
+        let reused = budget
+            .reserve_below_as(ProgramCache, quota, ceiling)
+            .unwrap();
+        drop(reused);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
     fn cache_lifetime_subquotas_are_atomic_separate_and_refunded() {
         assert_eq!(
             RetainedOwner::ProgramCache.cache_quota(8 << 30),
@@ -1707,6 +1862,7 @@ mod tests {
             used: AtomicU64::new(0),
             limit: AtomicU64::new(100),
             owners: std::array::from_fn(|_| AtomicU64::new(0)),
+            program_cache_multiplier: 1,
         });
         let start = Arc::new(std::sync::Barrier::new(9));
         let workers: Vec<_> = (0..8)
@@ -2154,6 +2310,7 @@ mod tests {
                 used: AtomicU64::new(0),
                 limit: AtomicU64::new(4096),
                 owners: std::array::from_fn(|_| AtomicU64::new(0)),
+                program_cache_multiplier: 1,
             });
             inner.read_cache = (cache_bytes != 0).then(|| ReadCache::new(cache_bytes));
             let pin = overlay.pin_current().unwrap();
@@ -2331,6 +2488,7 @@ mod tests {
             used: AtomicU64::new(0),
             limit: AtomicU64::new(per_slot * 512),
             owners: std::array::from_fn(|_| AtomicU64::new(0)),
+            program_cache_multiplier: 1,
         });
         let key = Pubkey::new_unique();
         for slot in 1..=512 {

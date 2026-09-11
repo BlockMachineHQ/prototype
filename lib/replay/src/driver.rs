@@ -6758,7 +6758,7 @@ impl ReplayDriver {
         let budget = self.store.retention_budget();
         let limit = budget.limit();
         ::metrics::gauge!(crate::metrics::PROGRAM_CACHE_QUOTA, "owner" => owner.key())
-            .set(owner.cache_quota(limit).expect("cache owner") as f64);
+            .set(budget.cache_quota(owner).expect("cache owner") as f64);
         // The owner subquota applies across retained lifetimes, in addition to
         // preserving the feed's global 1/16 required-publication headroom.
         let result = budget.reserve_below_as(owner, bytes, limit - (limit >> 4));
@@ -6953,8 +6953,10 @@ impl ReplayDriver {
         // otherwise lower-ranked inherited owners propagate forever and prevent
         // replacement. Deselection refunds NOTHING; ancestor/private leases
         // retain their charges until their actual last owner drops.
-        let mut desired_bytes = crate::overlay::RetainedOwner::ProgramCache
-            .cache_quota(self.store.retention_budget().limit())
+        let mut desired_bytes = self
+            .store
+            .retention_budget()
+            .cache_quota(crate::overlay::RetainedOwner::ProgramCache)
             .expect("payload quota");
         for (key, _, entry) in candidates {
             let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(

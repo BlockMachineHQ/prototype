@@ -1,5 +1,13 @@
 # bm — changelog
 
+## 2026-09-11 (authorized bounded cache allocation tiers)
+
+- Added strict opt-in payload multipliers1/2/3 within the same total retained
+  ceiling. Default, metadata quota, atomic lifetime charging and publication
+  reserve unchanged. Admission, desired-set and quota metrics agree per budget.
+- Tier3 concurrent-pressure/last-owner/refund tests and full local gate passed
+  (466 replay passed,3 ignored). Live result pending.
+
 ## 2026-09-11 (incremental native scheduler admission)
 
 - Replaced eager whole-slot native buffering with ledger-ordered incremental

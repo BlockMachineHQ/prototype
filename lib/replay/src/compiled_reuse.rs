@@ -90,7 +90,7 @@ impl Discovery {
             .reserve_below_as(
                 RetainedOwner::Other,
                 bytes,
-                RetainedOwner::ProgramCacheMetadata.cache_quota(limit)? / 32,
+                global.cache_quota(RetainedOwner::ProgramCacheMetadata)? / 32,
             )
             .ok()?;
         let global = global

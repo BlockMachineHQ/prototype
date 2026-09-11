@@ -1,5 +1,15 @@
 # bm v0.1 project tracker
 
+**Cache allocation experiment authorized (2026-09-11):** operator selected
+reallocation within the existing8GiB retained ceiling: compiled payload tier2
+1.75GiB or tier3 2.625GiB, default896MiB unchanged. New strict opt-in
+`BM_PROGRAM_CACHE_MULTIPLIER=1|2|3` uses budget-specific quotas for admission,
+selection and telemetry; metadata/publication reserve unchanged. Full local
+gate passed (466 replay passed,3 ignored). Live deployment pending.
+Both hosts gated/resumed1659429 cleanly;01:43–01:53UTC measured P1 2.089/s,
+A1 2.018/s, still failing3.333/s. Roots advance, mismatches0; unreconciled+1/+2.
+See [continuation](docs/reports/2026-09-11-catchup-continuation.md).
+
 **Catch-up scheduler candidate (2026-09-11):** paired01:14:35–01:19:35 UTC
 sample still below target: P1 b319bbd opt-in byte ranking2.149/s, A1 aa378be
 2.093/s, lag+305/+319. Mismatch/prefetch/flush errors0; unreconciled+1/+3.
