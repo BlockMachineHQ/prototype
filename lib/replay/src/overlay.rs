@@ -856,7 +856,83 @@ fn account_traced_in(
         || runtime.is_some_and(|runtime| runtime.read().unwrap().contains(pubkey))
 }
 
+#[cfg(test)]
+pub(crate) fn on_next_prefetch_read(hook: Box<dyn FnOnce()>) {
+    tests::BEFORE_PREFETCH_READ.with(|next| *next.borrow_mut() = Some(hook));
+}
+
 impl OverlayStore {
+    #[cfg(test)]
+    pub(crate) fn evict_read_ahead_test_key(&self, key: &Pubkey) {
+        if let Some(cache) = &self.inner.read_cache {
+            cache.remove(key);
+        }
+    }
+    /// Current durable W2 hint only. Never consults or changes a bank's pinned
+    /// preimages, scratch, nonce, fee payer, status, or initial-state tracking.
+    /// Returns (counter index, copied payload bytes): read, in-memory hit,
+    /// oversized record, admission refusal, or optional read error respectively.
+    pub(crate) fn prefetch_durable(&self, key: &Pubkey, cap: usize) -> (usize, usize) {
+        let Some(cache) = &self.inner.read_cache else {
+            return (3, 0);
+        };
+        let Ok(hot) = self.inner.writes.read() else {
+            return (3, 0);
+        };
+        if self.inner.flush_failed.load(Ordering::Acquire) {
+            return (3, 0);
+        }
+        if hot.entries.contains_key(key) {
+            return (1, 0);
+        }
+        let fill = match cache.reserve_fill(*key, cap) {
+            Ok(Some(fill)) => fill,
+            Ok(None) => return (1, 0),
+            Err(()) => return (3, 0),
+        };
+        // Store locks deliberately retain their existing poison semantics. An
+        // optional read must not surface that panic before required execution;
+        // catch inside the hot/shard guards so neither is newly poisoned.
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            tests::BEFORE_PREFETCH_READ.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+            self.inner.base.get_bounded(key, cap)
+        }));
+        match read {
+            Ok(Ok(bm_store::BoundedAccountRead::Value(value))) => {
+                if value.is_none() {
+                    cache.record_durable_not_found();
+                }
+                let bytes = value.as_ref().map_or(0, |view| view.data.len());
+                let value = value.map(account_from_view).map(|a| (a.account, a.slot));
+                fill.publish(value);
+                (0, bytes)
+            }
+            Ok(Ok(bm_store::BoundedAccountRead::TooLarge(_))) => (2, 0),
+            _ => (4, 0),
+        }
+    }
+
+    /// Memory-only, nonblocking lookahead hint. Inspect current hot/W2 keys,
+    /// including tombstones/absence, never bank scratch or historical values.
+    /// A true result conveys no account state and must be rechecked by the
+    /// worker under its normal hot guard and W2 admission reservation.
+    pub(crate) fn prefetch_candidate_hint(&self, key: &Pubkey) -> bool {
+        let Some(cache) = &self.inner.read_cache else {
+            return false;
+        };
+        let Ok(hot) = self.inner.writes.try_read() else {
+            return false;
+        };
+        !self.inner.flush_failed.load(Ordering::Acquire)
+            && !hot.entries.contains_key(key)
+            && cache.prefetch_miss_hint(key)
+    }
+
     /// `read_cache_bytes` is the W2 base read-cache byte budget; `0` disables it.
     pub fn spawn(base: Arc<AccountsStore>, read_cache_bytes: usize) -> (Self, OverlayFlushWorker) {
         let (flush_tx, flush_rx) = crossbeam_channel::bounded(FLUSH_QUEUE_CAPACITY);
@@ -2091,6 +2167,8 @@ mod tests {
     }
 
     thread_local! {
+        pub(super) static BEFORE_PREFETCH_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
         pub(super) static BEFORE_CACHE_FILL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
         pub(super) static AFTER_BASE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -2111,6 +2189,324 @@ mod tests {
             executable: true,
             rent_epoch: 17,
         })
+    }
+
+    #[test]
+    fn prefetch_refunds_oversize_error_and_refusal() {
+        let large = Pubkey::new_unique();
+        let bad = Pubkey::new_unique();
+        let (base, dir) = landed_base(
+            &[
+                (large, test_account(1, &[7; 8192])),
+                (bad, test_account(2, b"bad")),
+            ],
+            Some(bad),
+        );
+        let (mut overlay, rx) = overlay_without_worker(base.clone());
+        Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
+            Some(ReadCache::positive_only(32 * 1024));
+        assert_eq!(overlay.prefetch_durable(&large, 4096), (2, 0));
+        assert_eq!(overlay.prefetch_durable(&bad, 4096), (4, 0));
+        BEFORE_PREFETCH_READ
+            .with(|hook| *hook.borrow_mut() = Some(Box::new(|| panic!("optional store panic"))));
+        assert_eq!(overlay.prefetch_durable(&large, 8192), (4, 0));
+        assert_eq!(overlay.prefetch_durable(&large, 64 * 1024), (3, 0));
+        assert_eq!(
+            overlay
+                .inner
+                .read_cache
+                .as_ref()
+                .unwrap()
+                .take_stats()
+                .data_size,
+            0
+        );
+        assert!(
+            overlay.get(&bad).is_err(),
+            "optional failure cannot hide required failure"
+        );
+        assert_eq!(overlay.prefetch_durable(&large, 8192), (0, 8192));
+        assert_eq!(overlay.prefetch_durable(&large, 8192), (1, 0));
+        drop((overlay, rx, base));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prefetch_selection_skips_long_cached_prefix_and_bounds_borrowed_scan() {
+        use crate::feed::{run_durable_read_ahead, select_durable_read_ahead};
+        let key = |i: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&i.to_be_bytes());
+            Pubkey::new_from_array(bytes)
+        };
+        let prefix: Vec<_> = (0..2048).map(key).collect();
+        let cold: Vec<_> = (2048..2648).map(key).collect();
+        let value = test_account(10, b"cached");
+        let initial: Vec<_> = prefix
+            .iter()
+            .step_by(2)
+            .map(|key| (*key, value.clone()))
+            .collect();
+        let (base, dir) = landed_base(&initial, None);
+        let (mut overlay, rx) = overlay_without_worker(base.clone());
+        Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
+            Some(ReadCache::with_negative_entries(1 << 20));
+        // Fill positive and negative entries from their actual durable states.
+        for key in &prefix {
+            overlay.get(key).unwrap();
+        }
+        let hot = key(3000);
+        let tombstone = key(3001);
+        overlay
+            .stage_commit(101, vec![(hot, value), (tombstone, test_account(0, b""))])
+            .unwrap();
+        let baseline = overlay.retained_bytes();
+        {
+            let _guard = overlay.inner.writes.write().unwrap();
+            assert!(
+                !overlay.prefetch_candidate_hint(&cold[0]),
+                "busy hot state must decline without waiting"
+            );
+        }
+        overlay.take_read_stats();
+        let examined = std::cell::Cell::new(0);
+        let candidates = prefix
+            .iter()
+            .cycle()
+            .take(8192)
+            .chain([&hot, &tombstone])
+            .chain(cold.iter().flat_map(|key| [key, key]))
+            .inspect(|_| examined.set(examined.get() + 1));
+        let (charge, selected) = select_durable_read_ahead(&overlay, candidates);
+        assert_eq!(selected, cold[..512]);
+        assert_eq!(examined.get(), 8192 + 2 + 1023);
+        assert_eq!(overlay.retained_bytes(), baseline + 128 * 1024);
+        let stats = overlay.take_read_stats();
+        assert_eq!(
+            (
+                stats.get_hot,
+                stats.get_base,
+                stats.base_cache_hit,
+                stats.base_cache_miss
+            ),
+            (0, 0, 0, 0),
+            "selection never invokes the resolver"
+        );
+        drop((selected, charge));
+        assert_eq!(overlay.retained_bytes(), baseline);
+
+        let examined = std::cell::Cell::new(0);
+        let (charge, selected) = select_durable_read_ahead(
+            &overlay,
+            prefix
+                .iter()
+                .cycle()
+                .take(32768)
+                .chain(cold.iter())
+                .inspect(|_| examined.set(examined.get() + 1)),
+        );
+        assert!(selected.is_empty());
+        assert_eq!(examined.get(), 32768);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let (result, stats) = run_durable_read_ahead(&overlay, &pool, &selected, || 17);
+        assert_eq!(result, 17);
+        assert_eq!(
+            stats, [0; 6],
+            "fully cached lookahead launches no durable I/O"
+        );
+        drop((selected, charge));
+        assert_eq!(overlay.retained_bytes(), baseline);
+
+        // Required pressure refuses before even advancing the borrowed iterator.
+        let budget = overlay.retention_budget();
+        let pressure = budget.reserve(budget.limit() - baseline).unwrap();
+        let (charge, selected) = select_durable_read_ahead(
+            &overlay,
+            cold.iter()
+                .inspect(|_| panic!("selection before metadata admission")),
+        );
+        assert!(charge.is_none());
+        assert!(selected.is_empty());
+        drop(pressure);
+        drop((overlay, rx, base));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Own-file Linux experiment only. Refuses a warm starting file rather than
+    /// claiming that advisory eviction guarantees cold reads. No drop_caches.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "manual Linux own-file cold read-ahead benchmark"]
+    fn benchmark_durable_readahead_own_file_cold() {
+        use std::os::fd::AsRawFd;
+        let accounts: Vec<_> = (0..512u16)
+            .map(|i| {
+                let mut key = [0u8; 32];
+                key[..2].copy_from_slice(&i.to_be_bytes());
+                (
+                    Pubkey::new_from_array(key),
+                    test_account(1, &[7; 16 * 1024]),
+                )
+            })
+            .collect();
+        let (base, dir) = landed_base(&accounts, None);
+        drop(base);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("accounts/100.0"))
+            .unwrap();
+        file.sync_all().unwrap();
+        let len = file.metadata().unwrap().len() as usize;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for treatment in [false, true, true, false] {
+            // Previous iteration's store and mappings are dropped before advice.
+            assert_eq!(
+                unsafe {
+                    libc::posix_fadvise(
+                        file.as_raw_fd(),
+                        0,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    )
+                },
+                0
+            );
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            assert!(page_size > 0);
+            let map = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(map, libc::MAP_FAILED);
+            let mut residency = vec![0u8; len.div_ceil(page_size as usize)];
+            let result = unsafe { libc::mincore(map, len, residency.as_mut_ptr()) };
+            assert_eq!(unsafe { libc::munmap(map, len) }, 0);
+            assert_eq!(result, 0);
+            let resident = residency.iter().filter(|&&byte| byte & 1 != 0).count();
+            assert_eq!(resident, 0, "own-file advice did not produce a cold sample");
+            let base = Arc::new(AccountsStore::open(&dir).unwrap());
+            let (mut overlay, rx) = overlay_without_worker(base);
+            Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
+                Some(ReadCache::positive_only(16 << 20));
+            let start = Instant::now();
+            let (charge, keys) = if treatment {
+                crate::feed::select_durable_read_ahead(
+                    &overlay,
+                    accounts.iter().map(|(key, _)| key),
+                )
+            } else {
+                (None, Vec::new())
+            };
+            let (_, stats) = crate::feed::run_durable_read_ahead(&overlay, &pool, &keys, || {
+                for (key, expected) in &accounts {
+                    // Simulated serialized handler work; this is an I/O overlap
+                    // experiment, not a mainnet/SVM throughput claim.
+                    std::thread::sleep(Duration::from_micros(100));
+                    assert_eq!(overlay.get(key).unwrap().unwrap().account, *expected);
+                }
+            });
+            drop((keys, charge));
+            eprintln!(
+                "own_file_cold treatment={treatment} elapsed_us={} reads={} hits={} oversize={} refusals={} errors={} bytes={}",
+                start.elapsed().as_micros(),
+                stats[0] + stats[2] + stats[4],
+                stats[1],
+                stats[2],
+                stats[3],
+                stats[4],
+                stats[5]
+            );
+            drop((overlay, rx));
+        }
+        drop(file);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prefetch_blocks_mutation_preserves_positive_and_absent_pins() {
+        for (present, delete) in [(false, false), (true, false), (true, true)] {
+            let key = Pubkey::new_unique();
+            let old = test_account(10, b"old");
+            let initial = if present {
+                vec![(key, old.clone())]
+            } else {
+                vec![]
+            };
+            let (base, dir) = landed_base(&initial, None);
+            let (mut overlay, rx) = overlay_without_worker(base.clone());
+            Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
+                Some(ReadCache::with_negative_entries(1 << 20));
+            let pin = overlay.pin_current().unwrap();
+            let new = test_account(if delete { 0 } else { 20 }, b"new");
+            std::thread::scope(|scope| {
+                let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+                let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+                let reader = &overlay;
+                let read = scope.spawn(move || {
+                    BEFORE_PREFETCH_READ.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move || {
+                            ready_tx.send(()).unwrap();
+                            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }))
+                    });
+                    reader.prefetch_durable(&key, 4096)
+                });
+                ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(overlay.inner.writes.try_write().is_err());
+                assert!(
+                    overlay
+                        .inner
+                        .read_cache
+                        .as_ref()
+                        .unwrap()
+                        .take_stats()
+                        .data_size
+                        >= 4096
+                );
+                let writer = &overlay;
+                let new = new.clone();
+                let write = scope.spawn(move || writer.stage_commit(101, vec![(key, new)]));
+                release_tx.send(()).unwrap();
+                assert_eq!(read.join().unwrap().0, 0);
+                write.join().unwrap().unwrap();
+            });
+            assert_account(pin.get(&key).unwrap(), present.then_some((&old, 100)));
+            assert_account(overlay.get(&key).unwrap(), (!delete).then_some((&new, 101)));
+            assert_eq!(overlay.prefetch_durable(&key, 4096), (1, 0));
+            let positive_pin = overlay.pin_current().unwrap();
+            overlay
+                .stage_commit(102, vec![(key, test_account(0, b""))])
+                .unwrap();
+            assert_eq!(overlay.prefetch_durable(&key, 4096), (1, 0));
+            assert!(overlay.get(&key).unwrap().is_none());
+            let absent_pin = overlay.pin_current().unwrap();
+            let recreated = test_account(30, b"recreated");
+            overlay
+                .stage_commit(103, vec![(key, recreated.clone())])
+                .unwrap();
+            assert_account(
+                positive_pin.get(&key).unwrap(),
+                (!delete).then_some((&new, 101)),
+            );
+            assert!(absent_pin.get(&key).unwrap().is_none());
+            assert_account(pin.get(&key).unwrap(), present.then_some((&old, 100)));
+            assert_account(overlay.get(&key).unwrap(), Some((&recreated, 103)));
+            drop((pin, positive_pin, absent_pin, overlay, rx, base));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     // The store's base_round_trip_through_landed_appendvec fixture, reduced to
@@ -2329,6 +2725,19 @@ mod tests {
         let scratch = SpeculativeScratch::for_bank(overlay.clone(), 101, true).with_parent(parent);
         scratch.stage_write(absent, value.clone());
         scratch.stage_delete(present);
+        assert!(
+            overlay.prefetch_candidate_hint(&present),
+            "scratch tombstone is not a durable-cache entry"
+        );
+        assert!(
+            !overlay.prefetch_candidate_hint(&absent),
+            "cached durable absence is present despite private creation"
+        );
+        assert_eq!(
+            overlay.prefetch_durable(&present, 4096),
+            (0, value.data().len())
+        );
+        assert_eq!(overlay.prefetch_durable(&absent, 4096), (1, 0));
         assert_account(scratch.get(&absent, 101).unwrap(), Some((&value, 101)));
         assert!(scratch.get(&present, 101).unwrap().is_none());
         scratch.freeze(&HashMap::from([
@@ -2346,9 +2755,10 @@ mod tests {
             Some(None),
             "private write cannot seed current cache"
         );
-        assert!(
-            cache.load(&present).is_none(),
-            "private delete cannot seed current cache"
+        assert_eq!(
+            cache.load(&present),
+            Some(Some((value.clone(), 100))),
+            "private delete cannot replace prefetched current durable value"
         );
         assert_account(overlay.get(&present).unwrap(), Some((&value, 100)));
         assert!(overlay.get(&absent).unwrap().is_none());

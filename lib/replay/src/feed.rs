@@ -2946,6 +2946,125 @@ impl ReplayHarness {
     }
 }
 
+const READAHEAD_KEYS: usize = 512;
+const READAHEAD_WORKERS: usize = 4;
+const READAHEAD_PAYLOAD_CAP: usize = 16 * 1024;
+const READAHEAD_METADATA_BYTES: u64 = 128 * 1024;
+const READAHEAD_KEY_INSPECTIONS: usize = 32768;
+
+pub(crate) fn select_durable_read_ahead<'a>(
+    store: &crate::overlay::OverlayStore,
+    candidates: impl Iterator<Item = &'a Pubkey>,
+) -> (Option<crate::overlay::RetainedCharge>, Vec<Pubkey>) {
+    let budget = store.retention_budget();
+    let Ok(charge) = budget.reserve_below_as(
+        crate::overlay::RetainedOwner::Other,
+        READAHEAD_METADATA_BYTES,
+        budget.limit() - (budget.limit() >> 4),
+    ) else {
+        return (None, Vec::new());
+    };
+    // Only selected keys are retained: <=16 KiB of keys plus four helper jobs,
+    // covered conservatively by the unchanged 128 KiB reservation. Input stays
+    // borrowed; probes neither block nor clone account payloads.
+    let mut keys = Vec::with_capacity(READAHEAD_KEYS);
+    for key in candidates.take(READAHEAD_KEY_INSPECTIONS) {
+        if !keys.contains(key) && store.prefetch_candidate_hint(key) {
+            keys.push(*key);
+            if keys.len() == READAHEAD_KEYS {
+                break;
+            }
+        }
+    }
+    (Some(charge), keys)
+}
+
+pub(crate) fn run_durable_read_ahead<R>(
+    store: &crate::overlay::OverlayStore,
+    pool: &ThreadPool,
+    keys: &[Pubkey],
+    execute: impl FnOnce() -> R,
+) -> (R, [u64; 6]) {
+    if keys.is_empty() {
+        return (execute(), [0; 6]);
+    }
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let stats: [std::sync::atomic::AtomicU64; 6] =
+        std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0));
+    #[cfg(test)]
+    let prefetch_hook = TEST_READAHEAD_HOOK.with(|hook| hook.borrow().clone());
+    #[cfg(test)]
+    let after_cancel = TEST_READAHEAD_CANCEL.with(|hook| hook.borrow().clone());
+    let result = pool.in_place_scope(|helpers| {
+        struct CancelOnDrop<'a> {
+            flag: &'a std::sync::atomic::AtomicBool,
+            #[cfg(test)]
+            after_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
+        }
+        impl Drop for CancelOnDrop<'_> {
+            fn drop(&mut self) {
+                self.flag.store(true, std::sync::atomic::Ordering::Release);
+                #[cfg(test)]
+                if let Some(hook) = &self.after_cancel {
+                    hook();
+                }
+            }
+        }
+        let _cancel = CancelOnDrop {
+            flag: &cancelled,
+            #[cfg(test)]
+            after_cancel,
+        };
+        for keys in keys
+            .chunks(READAHEAD_KEYS / READAHEAD_WORKERS)
+            .take(READAHEAD_WORKERS)
+        {
+            let cancelled = &cancelled;
+            let stats = &stats;
+            #[cfg(test)]
+            let hook = prefetch_hook.clone();
+            helpers.spawn(move |_| {
+                for key in keys {
+                    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    #[cfg(test)]
+                    if let Some(hook) = hook.clone() {
+                        let key = *key;
+                        crate::overlay::on_next_prefetch_read(Box::new(move || hook(key)));
+                    }
+                    let (outcome, bytes) = store.prefetch_durable(key, READAHEAD_PAYLOAD_CAP);
+                    stats[outcome].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    stats[5].fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+        execute()
+    }); // joins on success, required errors and unwind, before freeze/restoration
+    (
+        result,
+        stats.map(|v| v.load(std::sync::atomic::Ordering::Relaxed)),
+    )
+}
+
+fn durable_readahead_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_READAHEAD.with(|enabled| enabled.get()) {
+        return enabled;
+    }
+    std::env::var("BM_DURABLE_READAHEAD").ok().as_deref() == Some("1")
+}
+
+#[cfg(test)]
+type ReadAheadHook = Arc<dyn Fn(Pubkey) + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_READAHEAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_READAHEAD_HOOK: std::cell::RefCell<Option<ReadAheadHook>> = const { std::cell::RefCell::new(None) };
+    static TEST_READAHEAD_CANCEL: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> = const { std::cell::RefCell::new(None) };
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn replay_slot(
     slot: Slot,
@@ -3084,50 +3203,85 @@ pub(crate) fn replay_slot(
     );
     wall.enter(3);
     let mut timeline_capture = None;
-    let execution_result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
-        let entries_ref: &[Entry] = &entries;
-        let verify_handle = scope.spawn(move || {
-            verify_block(
-                slot,
-                parent_slot,
-                entries_ref,
-                &poh_start_hash,
-                ticks_per_slot,
-                hashes_per_tick,
-                &unverified,
-                pool,
-            )
-        });
+    // Small ledger-order experiment. Charge key selection and four helper jobs
+    // before allocating, preserving the existing publication runway. W2 owns
+    // payload reservations separately within its unchanged soft watermark.
+    let prefetch_start = Instant::now();
+    let prefetch_enabled = durable_readahead_enabled();
+    let (prefetch_charge, prefetch_keys) = if prefetch_enabled {
+        select_durable_read_ahead(
+            &driver.store,
+            entry_txs
+                .iter()
+                .flatten()
+                .flat_map(|tx| tx.account_keys().iter()),
+        )
+    } else {
+        (None, Vec::new())
+    };
+    let execute = || {
+        std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
+            let entries_ref: &[Entry] = &entries;
+            let verify_handle = scope.spawn(move || {
+                verify_block(
+                    slot,
+                    parent_slot,
+                    entries_ref,
+                    &poh_start_hash,
+                    ticks_per_slot,
+                    hashes_per_tick,
+                    &unverified,
+                    pool,
+                )
+            });
 
-        // Admit original entries first, then dispatch singleton transactions.
-        // Keep transaction SVM weights in ledger order for the measured DAG.
-        let execution = {
-            let _join_tail = wall.enter_on_drop(4);
-            execute_slot_dataflow_capture(
-                slot,
-                driver,
-                &exec_env,
-                exec_threads,
-                entry_txs,
-                &positions,
-                &mut svm_ns_by_transaction,
-                &mut profile,
-                &mut votes,
-                &mut timeline_capture,
-            )
-        };
-        // Includes the implicit scoped join on an execution error. Preserve the
-        // existing error/panic precedence rather than changing verification policy.
-        execution?;
+            // Admit original entries first, then dispatch singleton transactions.
+            // Keep transaction SVM weights in ledger order for the measured DAG.
+            let execution = {
+                let _join_tail = wall.enter_on_drop(4);
+                execute_slot_dataflow_capture(
+                    slot,
+                    driver,
+                    &exec_env,
+                    exec_threads,
+                    entry_txs,
+                    &positions,
+                    &mut svm_ns_by_transaction,
+                    &mut profile,
+                    &mut votes,
+                    &mut timeline_capture,
+                )
+            };
+            // Includes the implicit scoped join on an execution error. Preserve the
+            // existing error/panic precedence rather than changing verification policy.
+            execution?;
 
-        // Join block verification before freeze — agave joins its async verify
-        // (`confirm_full_slot:1190-1195`) before `bank.freeze()`. A verify-thread
-        // panic is itself a fatal halt (never a silent skip).
-        verify_handle
-            .join()
-            .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
-        Ok(())
-    });
+            // Join block verification before freeze — agave joins its async verify
+            // (`confirm_full_slot:1190-1195`) before `bank.freeze()`. A verify-thread
+            // panic is itself a fatal halt (never a silent skip).
+            verify_handle
+                .join()
+                .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
+            Ok(())
+        })
+    };
+    let (execution_result, stats) =
+        run_durable_read_ahead(&driver.store, exec_pool, &prefetch_keys, execute);
+    if prefetch_enabled {
+        tracing::info!(
+            slot,
+            reads = stats[0] + stats[2] + stats[4],
+            hits = stats[1],
+            oversize = stats[2],
+            refusals = stats[3] + u64::from(prefetch_charge.is_none()),
+            errors = stats[4],
+            bytes = stats[5],
+            elapsed_us = prefetch_start.elapsed().as_micros() as u64,
+            "durable read-ahead (selection through execution and join)"
+        );
+    }
+    drop(prefetch_keys);
+    drop(prefetch_charge);
     // post_execute covers native cache sample emission and execution-result
     // propagation. Stage indices are labels, not chronological ordering.
     wall.enter(6);
@@ -4554,7 +4708,9 @@ mod tests {
             + rent.minimum_balance(rent_data.len()).max(1)
             + rent.minimum_balance(history_data.len()).max(1)
             + rent.minimum_balance(recent_blockhashes_data.len()).max(1);
-        let (overlay, worker) = OverlayStore::spawn(base, 0);
+        let cache_bytes =
+            TEST_READAHEAD.with(|mode| if mode.get().is_some() { 1 << 20 } else { 0 });
+        let (overlay, worker) = OverlayStore::spawn(base, cache_bytes);
 
         let accounts_lt_hash = [0u16; 1024];
         // Independent straight-line controls must start from identical hashes.
@@ -8161,6 +8317,290 @@ mod tests {
         );
         drop(result);
         drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn durable_readahead_real_svm_overlap_and_same_parent_equivalence() {
+        TEST_READAHEAD.with(|mode| mode.set(Some(false)));
+        let payer = Keypair::new();
+        let recipient = Pubkey::new_unique();
+        // new_unique fixtures share a leading-byte shard; use a distinct shard
+        // so intentionally blocked I/O does not also block the first payer read.
+        let cold = Pubkey::new_from_array([199; 32]);
+        let owner = solana_sdk_ids::system_program::id();
+        let accounts = vec![
+            (
+                owner,
+                solana_account::Account {
+                    lamports: 1,
+                    data: b"system".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: 0,
+                }
+                .into(),
+            ),
+            (
+                payer.pubkey(),
+                AccountSharedData::new(100_000_000, 0, &owner),
+            ),
+            (recipient, AccountSharedData::new(1_000_000, 0, &owner)),
+            (cold, AccountSharedData::new(1_000_000, 4096, &owner)),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 4);
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let helpers = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let anchor = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let hash = driver.last_blockhash().unwrap();
+        let first = Transaction::new_signed_with_payer(
+            &[solana_system_interface::instruction::transfer(
+                &payer.pubkey(),
+                &recipient,
+                7,
+            )],
+            Some(&payer.pubkey()),
+            &[&payer],
+            hash,
+        );
+        let mut ix =
+            solana_system_interface::instruction::transfer(&payer.pubkey(), &recipient, 11);
+        ix.accounts
+            .push(solana_instruction::AccountMeta::new_readonly(cold, false));
+        let second =
+            Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &[&payer], hash);
+        let failure = Transaction::new_signed_with_payer(
+            &[solana_system_interface::instruction::transfer(
+                &payer.pubkey(),
+                &recipient,
+                u64::MAX,
+            )],
+            Some(&payer.pubkey()),
+            &[&payer],
+            hash,
+        );
+        let fees_only = Transaction::new_signed_with_payer(
+            &[solana_instruction::Instruction::new_with_bytes(
+                Pubkey::new_unique(),
+                &[],
+                vec![],
+            )],
+            Some(&payer.pubkey()),
+            &[&payer],
+            hash,
+        );
+        let first = Entry::new(&hash, 1, vec![first]);
+        let second = Entry::new(&first.hash, 1, vec![second, failure, fees_only]);
+        let tick = Entry::new(&second.hash, 2, vec![]);
+        let entries = vec![first, second, tick];
+        let mut banks = Vec::new();
+        let mut statuses = Vec::new();
+        let metadata = retained_metadata(3, 2, anchor.metadata.block_id);
+        for treatment in [false, true] {
+            TEST_READAHEAD.with(|mode| mode.set(Some(treatment)));
+            driver.store.evict_read_ahead_test_key(&cold);
+            let (held_tx, held_rx) = bounded(1);
+            let (read_tx, read_rx) = bounded(1);
+            let predecessor_committed = Arc::new(AtomicBool::new(false));
+            if treatment {
+                TEST_READAHEAD_HOOK.with(|hook| {
+                    *hook.borrow_mut() = Some(Arc::new(move |key| {
+                        if key == cold {
+                            held_rx
+                                .recv_timeout(Duration::from_secs(10))
+                                .expect("first handler held");
+                            read_tx.send(()).unwrap();
+                        }
+                    }))
+                });
+                let committed = predecessor_committed.clone();
+                TEST_COMPLETION_HOOK.with(|hook| {
+                    *hook.borrow_mut() = Some(Arc::new(move |id, published| {
+                        if id == 0 && !published {
+                            held_tx.send(()).unwrap();
+                            read_rx
+                                .recv_timeout(Duration::from_secs(10))
+                                .expect("dependent cold read overlaps held handler");
+                            // Execution and commit have finished before this
+                            // pre-send hook. Publish the marker before completion
+                            // can reach the coordinator and release the dependent.
+                            committed.store(true, Ordering::Release);
+                        }
+                        if id == 1 {
+                            assert!(
+                                committed.load(Ordering::Acquire),
+                                "dependent output before predecessor commit"
+                            );
+                        }
+                    }))
+                });
+            }
+            let result = driver.with_retained_parent(&anchor, metadata, || {
+                replay_slot(3, 2, entries.clone(), &driver, &pool, &helpers, 2, 0)
+            });
+            TEST_READAHEAD_HOOK.with(|hook| *hook.borrow_mut() = None);
+            TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
+            let bank = result.unwrap().unwrap().bank.unwrap();
+            statuses.push(driver.status_checkpoint_sections(&bank).unwrap());
+            banks.push(bank);
+            assert_retained_checkpoint_unchanged(&driver, &before);
+        }
+        TEST_READAHEAD.with(|mode| mode.set(None));
+        assert_eq!(banks[0].hash, banks[1].hash);
+        assert_eq!(statuses[0], statuses[1]);
+        assert_eq!(
+            banks[0]
+                .accounts
+                .get(&payer.pubkey())
+                .unwrap()
+                .unwrap()
+                .account
+                .lamports(),
+            100_000_000 - 18 - 4 * 5_000,
+            "success, instruction failure and FeesOnly all preserve native fees"
+        );
+        let keys: std::collections::BTreeSet<_> = accounts
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(
+                banks
+                    .iter()
+                    .flat_map(|bank| bank.accounts.root_delta().keys().copied()),
+            )
+            .collect();
+        for key in keys {
+            assert_eq!(
+                banks[0].accounts.get(&key).unwrap().map(|v| v.account),
+                banks[1].accounts.get(&key).unwrap().map(|v| v.account)
+            );
+        }
+        assert_eq!(
+            banks[0].bank_snapshot().unwrap().capitalization(),
+            banks[1].bank_snapshot().unwrap().capitalization()
+        );
+        drop((banks, anchor, driver));
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn durable_readahead_cancel_error_and_unwind_join_and_refund() {
+        TEST_READAHEAD.with(|mode| mode.set(Some(false)));
+        let first = Pubkey::new_from_array([71; 32]);
+        let second = Pubkey::new_from_array([72; 32]);
+        let accounts = [first, second].map(|key| {
+            (
+                key,
+                AccountSharedData::new(1_000_000, 4096, &solana_sdk_ids::system_program::id()),
+            )
+        });
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 4);
+        let pool = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        for panic in [false, true] {
+            for key in [first, second] {
+                driver.store.evict_read_ahead_test_key(&key);
+            }
+            let before = driver.store.take_read_stats().base_cache_bytes;
+            let (started_tx, started_rx) = bounded(1);
+            let (cancel_tx, cancel_rx) = bounded(1);
+            let finished = Arc::new(AtomicBool::new(false));
+            let done = finished.clone();
+            TEST_READAHEAD_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Arc::new(move |key| {
+                    assert_eq!(key, first, "cancel must stop before the next durable call");
+                    started_tx.send(()).unwrap();
+                    cancel_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    done.store(true, Ordering::Release);
+                }))
+            });
+            TEST_READAHEAD_CANCEL.with(|hook| {
+                *hook.borrow_mut() = Some(Arc::new(move || {
+                    cancel_tx.send(()).unwrap();
+                }))
+            });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_durable_read_ahead(&driver.store, &pool, &[first, second], || {
+                    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    if panic {
+                        panic!("required execution panic");
+                    }
+                    Err::<(), _>("required execution failure")
+                })
+            }));
+            TEST_READAHEAD_HOOK.with(|hook| *hook.borrow_mut() = None);
+            TEST_READAHEAD_CANCEL.with(|hook| *hook.borrow_mut() = None);
+            assert!(
+                finished.load(Ordering::Acquire),
+                "helper must join before restoring the caller"
+            );
+            if panic {
+                assert!(result.is_err());
+            } else {
+                let (result, stats) = result.unwrap();
+                assert_eq!(result, Err("required execution failure"));
+                assert_eq!(stats, [1, 0, 0, 0, 0, 4096]);
+            }
+            driver.store.evict_read_ahead_test_key(&first);
+            assert_eq!(
+                driver.store.take_read_stats().base_cache_bytes,
+                before,
+                "all in-flight charges refunded"
+            );
+        }
+        TEST_READAHEAD.with(|mode| mode.set(None));
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn durable_readahead_caps_workers_and_actual_reads() {
+        TEST_READAHEAD.with(|mode| mode.set(Some(false)));
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 4);
+        let pool = ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        let keys: Vec<_> = (0..600u16)
+            .map(|i| {
+                let mut key = [0u8; 32];
+                key[..2].copy_from_slice(&i.to_be_bytes());
+                key[31] = 219;
+                Pubkey::new_from_array(key)
+            })
+            .collect();
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (read_tx, read_rx) = bounded(512);
+        let b = barrier.clone();
+        let r = running.clone();
+        let p = peak.clone();
+        TEST_READAHEAD_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Arc::new(move |key| {
+                let active = r.fetch_add(1, Ordering::AcqRel) + 1;
+                p.fetch_max(active, Ordering::AcqRel);
+                let i = u16::from_be_bytes(key.as_ref()[..2].try_into().unwrap());
+                if i % 128 == 0 {
+                    b.wait();
+                }
+                read_tx.send(i).unwrap();
+                r.fetch_sub(1, Ordering::AcqRel);
+            }))
+        });
+        let (_, stats) = run_durable_read_ahead(&driver.store, &pool, &keys, || {
+            barrier.wait();
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..512 {
+                seen.insert(read_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            }
+            assert_eq!(seen, (0..512).collect());
+        });
+        TEST_READAHEAD_HOOK.with(|hook| *hook.borrow_mut() = None);
+        TEST_READAHEAD.with(|mode| mode.set(None));
+        assert_eq!(peak.load(Ordering::Acquire), 4);
+        assert_eq!(running.load(Ordering::Acquire), 0);
+        assert_eq!(stats, [512, 0, 0, 0, 0, 0]);
         drop(driver);
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();

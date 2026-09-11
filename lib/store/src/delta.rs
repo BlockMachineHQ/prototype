@@ -874,12 +874,21 @@ impl Delta {
     }
 
     pub(crate) fn get(&self, pubkey: &Pubkey) -> Result<Lookup> {
+        self.get_bounded(pubkey, usize::MAX)
+            .map(|value| value.expect("unlimited read"))
+    }
+
+    pub(crate) fn get_bounded(
+        &self,
+        pubkey: &Pubkey,
+        limit: usize,
+    ) -> Result<std::result::Result<Lookup, usize>> {
         let arr = pubkey.as_array();
         let shard = arr[0] as usize;
         let index = self.index[shard].read().unwrap();
         let (seg, off, size) = match index.get(arr).copied() {
-            None => return Ok(Lookup::NotInDelta),
-            Some(Loc::Tomb) => return Ok(Lookup::Deleted),
+            None => return Ok(Ok(Lookup::NotInDelta)),
+            Some(Loc::Tomb) => return Ok(Ok(Lookup::Deleted)),
             Some(live @ Loc::Live { seg, size, .. }) => {
                 (seg, live.offset().expect("live loc has offset"), size)
             }
@@ -897,7 +906,10 @@ impl Delta {
                 reason: reason.into(),
             }
         })?;
-        Ok(Lookup::Found(AccountView {
+        if rec.data.len() > limit {
+            return Ok(Err(rec.data.len()));
+        }
+        Ok(Ok(Lookup::Found(AccountView {
             pubkey: *pubkey,
             modification_slot: rec.modification_slot,
             lamports: rec.lamports,
@@ -905,7 +917,7 @@ impl Delta {
             owner: Pubkey::new_from_array(rec.owner),
             executable: rec.executable,
             data: rec.data.to_vec(),
-        }))
+        })))
     }
 
     pub(crate) fn stats(&self) -> DeltaStats {

@@ -93,6 +93,53 @@ pub struct ReadCache {
     cache_absence: bool,
 }
 
+/// Keeps both in-flight capacity and the shard until publication. Required
+/// readers arriving after admission reuse the fill rather than copy it again.
+pub(crate) struct FillReservation<'a> {
+    cache: &'a ReadCache,
+    shard: std::sync::MutexGuard<'a, HashMap<Pubkey, CacheEntry>>,
+    key: Pubkey,
+    bytes: usize,
+}
+
+impl FillReservation<'_> {
+    pub(crate) fn publish(mut self, value: Option<(AccountSharedData, Slot)>) {
+        if value.is_none() && !self.cache.cache_absence {
+            return;
+        }
+        let actual = account_size(&value);
+        assert!(actual <= self.bytes);
+        let negative = value.is_none();
+        self.shard.insert(
+            self.key,
+            CacheEntry {
+                value,
+                last_update_time: AtomicU64::new(self.cache.inner.timestamp()),
+            },
+        );
+        self.cache
+            .inner
+            .data_size
+            .fetch_sub(self.bytes - actual, Ordering::AcqRel);
+        self.bytes = 0;
+        if negative {
+            self.cache
+                .inner
+                .negative_refills
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for FillReservation<'_> {
+    fn drop(&mut self) {
+        self.cache
+            .inner
+            .data_size
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 /// Counter deltas since [`ReadCache::take_stats`], plus current accounted bytes.
 #[derive(Default)]
 pub struct ReadCacheStats {
@@ -136,6 +183,43 @@ fn account_size(value: &Option<(AccountSharedData, Slot)>) -> usize {
 }
 
 impl ReadCache {
+    /// Nonblocking selection hint only: no account clone, allocation, LRU touch,
+    /// or backing read. Cached absence counts as present. Busy/poisoned shards
+    /// decline optional work without recovering poison.
+    pub(crate) fn prefetch_miss_hint(&self, key: &Pubkey) -> bool {
+        self.inner
+            .shard(key)
+            .try_lock()
+            .is_ok_and(|shard| !shard.contains_key(key))
+    }
+
+    /// Optional admission never recovers poisoned state. Ok(None) is a hit;
+    /// Err is refusal. Neither allocates or reads durable data.
+    pub(crate) fn reserve_fill(
+        &self,
+        key: Pubkey,
+        payload_cap: usize,
+    ) -> Result<Option<FillReservation<'_>>, ()> {
+        let shard = self.inner.shard(&key).lock().map_err(|_| ())?;
+        if shard.contains_key(&key) {
+            return Ok(None);
+        }
+        let bytes = ENTRY_OVERHEAD.checked_add(payload_cap).ok_or(())?;
+        self.inner
+            .data_size
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes)
+                    .filter(|&next| next <= self.inner.max_data_size_hi)
+            })
+            .map_err(|_| ())?;
+        Ok(Some(FillReservation {
+            cache: self,
+            shard,
+            key,
+            bytes,
+        }))
+    }
+
     /// Build a cache with a `max_bytes` byte budget (the hi watermark), spawning
     /// the background evictor. `max_bytes == 0` disables caching entirely (the
     /// A/B baseline) — callers use `Option<ReadCache>` for that.
@@ -380,6 +464,90 @@ fn evict(inner: &Inner, rng: &mut SmallRng) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn optional_fill_charges_inflight_transfers_and_refunds() {
+        let cache = ReadCache::positive_only(ENTRY_OVERHEAD + 4096);
+        let key = Pubkey::new_unique();
+        let fill = cache.reserve_fill(key, 4096).unwrap().unwrap();
+        assert_eq!(cache.take_stats().data_size as usize, ENTRY_OVERHEAD + 4096);
+        let mut other = key.to_bytes();
+        other[1] ^= 1; // another shard, so this checks capacity rather than locking
+        assert!(
+            cache
+                .reserve_fill(Pubkey::new_from_array(other), 1)
+                .is_err()
+        );
+        drop(fill);
+        assert_eq!(cache.take_stats().data_size, 0);
+        let value = AccountSharedData::new(3, 123, &Pubkey::new_unique());
+        cache
+            .reserve_fill(key, 4096)
+            .unwrap()
+            .unwrap()
+            .publish(Some((value.clone(), 9)));
+        assert_eq!(cache.take_stats().data_size as usize, ENTRY_OVERHEAD + 123);
+        assert!(cache.reserve_fill(key, 4096).unwrap().is_none());
+        assert_eq!(cache.load(&key), Some(Some((value, 9))));
+        cache.remove(&key);
+        assert_eq!(cache.take_stats().data_size, 0);
+        cache
+            .reserve_fill(key, 4096)
+            .unwrap()
+            .unwrap()
+            .publish(None);
+        assert_eq!(cache.take_stats().data_size, 0);
+        assert!(cache.reserve_fill(key, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn optional_fill_does_not_clear_poison() {
+        let cache = ReadCache::positive_only(4096);
+        let key = Pubkey::new_unique();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.inner.shard(&key).lock().unwrap();
+            panic!("poison fixture");
+        }));
+        assert!(cache.reserve_fill(key, 0).is_err());
+        assert!(!cache.prefetch_miss_hint(&key));
+        assert!(cache.inner.shard(&key).is_poisoned());
+        assert_eq!(cache.take_stats().data_size, 0);
+    }
+
+    #[test]
+    fn prefetch_probe_is_membership_only_and_nonblocking() {
+        let cache = ReadCache::with_negative_entries(1 << 20);
+        let key = Pubkey::new_unique();
+        assert!(cache.prefetch_miss_hint(&key));
+        {
+            let _guard = cache.inner.shard(&key).lock().unwrap();
+            assert!(!cache.prefetch_miss_hint(&key));
+        }
+        cache.store_value(key, None);
+        assert!(!cache.prefetch_miss_hint(&key));
+        cache.store(key, AccountSharedData::new(1, 4096, &key), 100);
+        let shard = cache.inner.shard(&key).lock().unwrap();
+        let timestamp = shard
+            .get(&key)
+            .unwrap()
+            .last_update_time
+            .load(Ordering::Relaxed);
+        drop(shard);
+        assert!(!cache.prefetch_miss_hint(&key));
+        assert_eq!(
+            cache
+                .inner
+                .shard(&key)
+                .lock()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .last_update_time
+                .load(Ordering::Relaxed),
+            timestamp
+        );
+        let stats = cache.take_stats();
+        assert_eq!((stats.hits, stats.misses, stats.negative_hits), (0, 0, 0));
+    }
     #[test]
     fn absence_opt_in_is_exact_and_defaults_off() {
         for value in [

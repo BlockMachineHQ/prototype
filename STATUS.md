@@ -1,5 +1,14 @@
 # bm v0.1 project tracker
 
+**Idle-CPU cause narrowed; bounded read-ahead selected (2026-09-11):** finite
+P1 CPU/rusage capture validates20,144 tasks across16 banks. Mean execution span
+457ms, handler-wall dependency path438ms, CPU-weighted path188ms; many paths have
+540–790 major faults in17–24 dependent transactions. Repeated-payer account loading
+dominates those paths, with negligible program-cache/JIT time. Opt-in durable
+read-ahead passed full local gate498/7 and independent coherence review after a
+test synchronization fix. P1 Linux benchmark/canary selected; A1 remains reference.
+No throughput gain claimed. [Evidence](docs/reports/2026-09-11-durable-readahead.md).
+
 **Fresh-run review / CPU diagnostic (2026-09-11):** P1 b844ca7 passed Linux gate
 and x86 residency differential (133→39 actual JITs), then cold-bootstrapped; A1
 84ee9ba is the fresh reference. Both passed image/self-check and entered replay.

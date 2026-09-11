@@ -514,6 +514,26 @@ impl AccountsStore {
         self.get_with_location(pubkey).map(|(account, _)| account)
     }
 
+    /// Optional owned read. Native parsers validate borrowed records before the
+    /// payload length check; no payload is copied for TooLarge or absence.
+    /// The limit bounds copied data, not mmap faults or kernel read-around.
+    pub fn get_bounded(&self, pubkey: &Pubkey, limit: usize) -> Result<crate::BoundedAccountRead> {
+        use crate::BoundedAccountRead;
+        let value = match self.delta.get_bounded(pubkey, limit)? {
+            Err(size) => return Ok(BoundedAccountRead::TooLarge(size)),
+            Ok(Lookup::Deleted) => None,
+            Ok(Lookup::Found(view)) => Some(view),
+            Ok(Lookup::NotInDelta) => match &self.base {
+                None => None,
+                Some(base) => match base.get_bounded(pubkey, limit)? {
+                    Ok(value) => value,
+                    Err(size) => return Ok(BoundedAccountRead::TooLarge(size)),
+                },
+            },
+        };
+        Ok(BoundedAccountRead::Value(value))
+    }
+
     /// Resolve an account and report the canonical tier used by the read. This
     /// is intended for fatal-path diagnostics where distinguishing a tombstone
     /// from a snapshot omission matters.
@@ -1450,6 +1470,18 @@ mod tests {
             assert_eq!(view.modification_slot, 100);
             assert_eq!(view.lamports, *lam);
             assert_eq!(view.owner.as_array(), &owner);
+            let key = Pubkey::new_from_array(*pk);
+            let crate::BoundedAccountRead::Value(Some(bounded)) =
+                store.get_bounded(&key, view.data.len()).unwrap()
+            else {
+                panic!("exact size must fit")
+            };
+            assert_eq!(bounded.data, view.data);
+            if !view.data.is_empty() {
+                assert!(
+                    matches!(store.get_bounded(&key, view.data.len() - 1).unwrap(), crate::BoundedAccountRead::TooLarge(n) if n == view.data.len())
+                );
+            }
         }
         // A delta write shadows the base; a delete tombstones it.
         let (pk0, _, _) = planned[0];
@@ -1472,12 +1504,23 @@ mod tests {
         let view = store.get(&pk0).unwrap().unwrap();
         assert_eq!(view.modification_slot, 101);
         assert_eq!(view.lamports, 777);
+        assert!(matches!(
+            store.get_bounded(&pk0, 5).unwrap(),
+            crate::BoundedAccountRead::TooLarge(6)
+        ));
+        assert!(
+            matches!(store.get_bounded(&pk0, 6).unwrap(), crate::BoundedAccountRead::Value(Some(v)) if v.data == b"shadow")
+        );
         assert_eq!(store.len(), 1500); // overwrote a base account, no net change
 
         store.commit_slot(102, &[], &[pk0], None).unwrap();
         assert!(store.get(&pk0).unwrap().is_none());
         assert_eq!(store.delta.index_snapshot(), vec![(pk0.to_bytes(), false)]);
         assert_eq!(store.len(), 1499);
+        assert!(matches!(
+            store.get_bounded(&pk0, 0).unwrap(),
+            crate::BoundedAccountRead::Value(None)
+        ));
         persist(&store);
         drop(store);
         let store = AccountsStore::open(dir.path()).unwrap();

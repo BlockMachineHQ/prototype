@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-11 (bounded durable read-ahead candidate)
+
+- Added exact opt-in `BM_DURABLE_READAHEAD=1`: existing-pool helpers fill current
+  durable W2 under existing coherence guards, while normal SVM execution remains
+  dependency-ordered and scratch/historical-first. Bounded reads check payload
+  length before copying; W2 permits reserve in-flight bytes before allocation.
+- Caps:32,768 memory-only key probes,512 selected reads,4 helpers,16KiB/account,
+  8MiB copied data and128KiB selection reservation. Errors/refusals skip optional
+  work; helpers join before freeze/restoration. Full local gate498/7, real-SVM
+  overlap/equivalence and independent review passed. Linux benefit pending.
+
 ## 2026-09-11 (finite CPU-aware execution evidence)
 
 - Added Linux thread-CPU stamps and per-task thread rusage boundaries to finite

@@ -618,9 +618,18 @@ impl Base {
     }
 
     pub(crate) fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {
+        self.get_bounded(pubkey, usize::MAX)
+            .map(|value| value.expect("unlimited read"))
+    }
+
+    pub(crate) fn get_bounded(
+        &self,
+        pubkey: &Pubkey,
+        limit: usize,
+    ) -> Result<std::result::Result<Option<AccountView>, usize>> {
         let arr = pubkey.as_array();
         let Some(entry) = self.shards[arr[0] as usize].get(arr) else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
         let append_vec = self
             .append_vecs
@@ -639,7 +648,10 @@ impl Base {
                 }
             })?;
         debug_assert_eq!(&rec.pubkey, arr, "base index points at the wrong record");
-        Ok(Some(AccountView {
+        if rec.data.len() > limit {
+            return Ok(Err(rec.data.len()));
+        }
+        Ok(Ok(Some(AccountView {
             pubkey: *pubkey,
             modification_slot: append_vec.modification_slot,
             lamports: rec.lamports,
@@ -647,7 +659,7 @@ impl Base {
             owner: Pubkey::new_from_array(rec.owner),
             executable: rec.executable,
             data: rec.data.to_vec(),
-        }))
+        })))
     }
 }
 

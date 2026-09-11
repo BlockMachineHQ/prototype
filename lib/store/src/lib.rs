@@ -22,6 +22,12 @@ mod encode;
 mod error;
 mod store;
 
+/// Result of a payload-bounded durable lookup; errors remain StoreError.
+pub enum BoundedAccountRead {
+    Value(Option<AccountView>),
+    TooLarge(usize),
+}
+
 pub use base::{BaseRecord, IndexEntry};
 pub use error::{Result, StoreError};
 pub use store::{
