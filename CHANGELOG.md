@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-11 (timeline analysis and late-oracle repro)
+
+- P1 finite16-bank capture validated transaction/dependency/handler ordering;
+  service-weighted critical paths expose cache/load latency but are not speedup
+  predictions. Both live runs continue gaining on tip; no extra speculative
+  warming/read-ahead policy was enabled.
+- Added two explicitly ignored known-bug regressions for late selected-source
+  votes. Original filter fails them; an experimental pending-only widening
+  passes, but was withheld for persistent allocation/context proof gaps.
+  Normal gate passes (475 replay passed,6 ignored); explicit repros fail as
+  documented. Production unchanged by these tests.
+
 ## 2026-09-11 (bounded execution timelines)
 
 - Added finite opt-in, precharged per-bank task timelines and a dependency/handler

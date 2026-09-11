@@ -1,5 +1,16 @@
 # bm v0.1 project tracker
 
+**Tip watch (2026-09-11, 09:55 UTC):** P1 c22cbd1 and A1 84ee9ba continue
+catching up without runtime changes. Processed gaps versus max(tip, ingress) are
+4,979 and644 slots; rooted-lag gauges5,009/680. Latest30-minute watch reduced
+processed gaps by1,246/950. Both zero mismatches/flush errors and retained~6.7GB.
+P1's16 finite timelines completed and validate; no further task capture is active.
+Unreconciled102/112 remain a correctness-coverage failure, now reproduced as
+late executed votes excluded by the applied-root interval. Production widening
+is withheld pending persistent-Oracle memory/context ownership. Two explicit
+known-bug repros are ignored in the normal gate and fail when run explicitly.
+[Reproduction](docs/reports/2026-09-11-late-oracle-projection-repro.md).
+
 **Execution timeline diagnostic (2026-09-11):** fresh research rejected small
 sanitation gain and registry shortcuts with changed pressure admission. Finite
 opt-in task timeline passed full local gate (475 replay passed,4 ignored) and

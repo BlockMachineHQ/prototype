@@ -3774,6 +3774,139 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "known late-vote projection bug; widening requires persistent-oracle budget ownership"]
+    fn late_selected_source_vote_reconciles_older_applied_root() {
+        late_selected_source_vote(false);
+    }
+
+    #[test]
+    #[ignore = "known late-vote projection bug; widening requires persistent-oracle budget ownership"]
+    fn late_selected_source_wrong_hash_is_typed_terminal() {
+        late_selected_source_vote(true);
+    }
+
+    fn late_selected_source_vote(wrong_hash: bool) {
+        let fixture = Fixture::with_split_stake(1024, true);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        let target = fixture.execute(writer.driver(), &base, 2, vec![]);
+        let first = fixture.execute(
+            writer.driver(),
+            &target,
+            3,
+            vec![fixture.vote_root_for(fixture.other_vote.as_ref().unwrap(), &target, 1)],
+        );
+        assert_eq!(
+            first.oracle_votes(),
+            &[(
+                fixture.other_vote.as_ref().unwrap().pubkey(),
+                2,
+                target.hash
+            )]
+        );
+        let evidence = CommitmentTracker::new(1, writer.driver().epoch_stake_catalog());
+        writer
+            .apply_authorized_root(
+                &target,
+                &first,
+                &[],
+                &evidence,
+                RootAuthorization::Tower {
+                    voted: (first.id.slot, first.hash),
+                },
+            )
+            .unwrap();
+        assert_eq!(writer.oracle.stats().matched, 0, "40% remains pending");
+        let middle = fixture.execute(writer.driver(), &first, 4, vec![]);
+        writer
+            .apply_authorized_root(
+                &first,
+                &middle,
+                &[],
+                &evidence,
+                RootAuthorization::Tower {
+                    voted: (middle.id.slot, middle.hash),
+                },
+            )
+            .unwrap();
+        assert!(writer.root().id.slot > target.id.slot);
+
+        // Real successful vote for the older applied root, using the current
+        // blockhash for transaction freshness. Its voter has the remaining 60%.
+        let mut tower = TowerSync::new_from_slot(target.id.slot, target.hash);
+        tower.root = Some(1);
+        tower.lockouts = std::collections::VecDeque::from([Lockout::new(target.id.slot)]);
+        let tx = solana_vote::vote_transaction::new_tower_sync_transaction(
+            tower,
+            Hash::new_from_array(middle.bank_snapshot().unwrap().latest_blockhash().hash),
+            &fixture.node,
+            &fixture.vote,
+            &fixture.voter,
+            None,
+        );
+        let mut source = fixture.execute(
+            writer.driver(),
+            &middle,
+            5,
+            if wrong_hash { vec![] } else { vec![tx] },
+        );
+        if !wrong_hash {
+            assert_eq!(
+                source.oracle_votes(),
+                &[(fixture.vote.pubkey(), 2, target.hash)]
+            );
+        }
+        let attested = if wrong_hash {
+            Hash::new_unique()
+        } else {
+            target.hash
+        };
+        if wrong_hash {
+            // Capture fault only: SVM would reject a real wrong-hash vote.
+            Arc::get_mut(&mut source)
+                .unwrap()
+                .inject_oracle_vote_for_test(fixture.vote.pubkey(), 2, attested);
+        }
+        let result = writer.apply_authorized_root(
+            &middle,
+            &source,
+            &[],
+            &evidence,
+            RootAuthorization::Tower {
+                voted: (source.id.slot, source.hash),
+            },
+        );
+        if wrong_hash {
+            assert!(
+                matches!(result, Err(RootWriteError::BankHashMismatch { slot: 2, computed, cluster })
+                if computed == target.hash && cluster == attested),
+                "{result:?}"
+            );
+            assert_eq!(writer.oracle.stats().mismatched, 1);
+            assert!(writer.driver().store.base().persist_on_shutdown().is_err());
+            assert!(matches!(writer.finish(), Err(RootWriteError::Failed)));
+            drop((base, target, first, middle, source, driver));
+            worker.join().unwrap();
+            assert!(matches!(
+                AccountsStore::open(&fixture.dir.join("db")),
+                Err(bm_store::StoreError::FreshSnapshotRequired { .. })
+            ));
+        } else {
+            assert!(result.unwrap());
+            assert_eq!(
+                writer.oracle.stats().matched,
+                1,
+                "late 60% must reconcile slot 2 after prior=3"
+            );
+            assert_eq!(writer.oracle.stats().computed_unreconciled, 0);
+            writer.finish().unwrap();
+            drop((base, target, first, middle, source));
+            Fixture::persist_clean_shutdown(driver, worker);
+        }
+    }
+
+    #[test]
     fn persistent_oracle_mismatch_is_typed_and_terminal_after_adoption() {
         let fixture = Fixture::new(1024);
         let (mut driver, worker, _) = fixture.open();

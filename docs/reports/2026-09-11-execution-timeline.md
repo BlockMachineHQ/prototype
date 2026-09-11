@@ -80,3 +80,44 @@ mismatch/prefetch/flush0; retained6.702/6.700GB at window end. At07:55UTC:
 P1 PID1827251 processed446097100, lag8234, unreconciled60;
 A1 PID2300977 processed446099280, lag6057, unreconciled61. Both now gained
 ground over that interval; full tip acceptance and oracle coverage remain open.
+
+## P1 capture and analysis
+
+P1 clean-stopped84ee9ba07:59:40UTC; checkpoint SHA256
+`95dbb3a03e30fb79e2f71333e5f17e30f8be45e89d715bb7658683882e54cb3e`.
+Linux gate passedc22cbd1 and same-store resume used the selected16/256 diagnostic
+settings in `bm-p1-c22cbd1`, PID2058697. Cache and seed timing settings unchanged.
+Sixteen complete JSONL files under logs/, slots446098377–446098392, total
+14,815,603 bytes. All passed the analyzer's event/handler/dependency checks.
+
+Mean across these selected instrumented banks:
+
+| Model/observation | ms |
+|---|---:|
+| Dispatch to last deschedule |191.012|
+| Handler-service lock DAG |170.165|
+| Handler-service fixed-handler plus lock DAG |179.923|
+| Optimistic cache-removal lock DAG |116.419|
+| Optimistic cache-removal fixed-handler DAG |144.765|
+| Cache elapsed on original service critical path |61.126|
+| JIT subset on that path |13.771|
+
+The change in the longest path matters: subtracting the original-path cache sum
+does not equal the recomputed model reduction. Compiler work, cooperative waits
+and loader/account costs overlap; these are not predicted recoverable milliseconds.
+Finite capture has ended; no ongoing transaction tracing/IO remains.
+
+Cold warming review returnedNO-GO: pinned cooperative load claims have no public
+cancel path; loader failures mix verification/JIT errors; optional new compilation
+lacks a proven pre-allocation/lifetime charge, including global JIT allocator reuse.
+Account pre-resolution also lacks bounded pre-admission in current get/cache APIs;
+hint-only page advice is technically possible but unbenchmarked and not enabled.
+No production behavior was changed by these rejected research paths.
+
+P1/A1 08:13–08:28 samples advanced3.659/3.717 slots/s with lag-447/-515.
+08:31–09:01 samples advanced3.599/4.130, lag-794/-1743. Both mismatch/prefetch/
+flush0; retained ends6.665/6.678GB. Evidence `sample-loop-{p1,a1}-0815.json` and
+`sample-loop-{p1,a1}-0830.json` under the respective logs/ directory.
+09:25–09:55 two-minute `watch-tip-{p1,a1}-0915.jsonl` samples further reduced
+processed gaps6225→4979 and1594→644. Both still short of tip. Growing age-outs
+are covered by the [late-vote reproduction](2026-09-11-late-oracle-projection-repro.md).
