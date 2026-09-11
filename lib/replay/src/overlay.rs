@@ -3,6 +3,7 @@ use std::str::FromStr as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{Builder, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ::metrics::counter;
 use bm_store::{
@@ -14,7 +15,10 @@ use solana_clock::Slot;
 use solana_pubkey::Pubkey;
 use thiserror::Error;
 
-use crate::metrics::{OVERLAY_ACCOUNTS_WRITTEN, OVERLAY_SLOTS_COMMITTED};
+use crate::metrics::{
+    OVERLAY_ACCOUNTS_WRITTEN, OVERLAY_FLUSH_STAGE_COUNT, OVERLAY_FLUSH_STAGE_NS,
+    OVERLAY_SLOTS_COMMITTED,
+};
 use crate::read_cache::ReadCache;
 
 /// Bound sealed-slot memory while the single store writer drains canonical
@@ -407,6 +411,88 @@ struct OverlayInner {
     /// Cumulative `commit_slot` nanoseconds (flush worker), swapped out at the
     /// feed's metrics cadence — no per-flush facade emit on the write path.
     flush_commit_ns: AtomicU64,
+    flush_stats: Mutex<FlushStats>,
+    /// Exactly BM_FLUSH_SEED_TIMING=1, sampled at spawn. Only this diagnostic
+    /// adds per-account clocks; cache.store itself is unchanged.
+    flush_seed_timing: bool,
+}
+
+/// Fixed-cardinality wall-clock diagnostics, in nanoseconds. Published once per
+/// returned request (no panic samples), then drained by the feed. `error` means
+/// the enclosing operation returned an error, not that every stage failed.
+/// Worker stages include slot AND shutdown checkpoint requests, never barriers.
+/// prepare builds borrowed AccountWrites; commit times commit_slot (no fsync
+/// attribution); cleanup includes hot-lock wait, seeding, tracing and unlock;
+/// cache_seed is nested in cleanup, counts only timed cache.store calls (including
+/// replacement/drop/accounting/shard wait), not deletes or newer hot entries.
+/// teardown drops borrowed writes then the request and its retained charges on
+/// both success/error. worker_total encloses all those stages and bookkeeping.
+/// submit includes sealing's pending drain through send return; send is nested
+/// and includes backpressure. Both exclude preflight check_flush_error failures.
+/// ack stages cover barrier replies: receipt_to_send starts when
+/// the worker receives the barrier (NOT the preceding slot); send_to_resume is
+/// pre-send Instant to caller select return, including channel/scheduler delay.
+/// receipt_to_send counts send attempts by channel result; send_to_resume counts
+/// received replies only, before the caller's existing flush-error check.
+/// Counts are stage invocations, not accounts except cache_seed. Empty requests
+/// still count prepare/commit/cleanup/teardown. Seed timing is opt-in; all other
+/// clocks are per-request and enabled by default. Snapshots are coherent.
+#[derive(Default)]
+pub(crate) struct FlushStats {
+    samples: [[FlushSample; 11]; 2],
+}
+
+const FLUSH_STAGES: [&str; 11] = [
+    "prepare",
+    "commit",
+    "hot_lock_wait",
+    "cleanup",
+    "cache_seed",
+    "teardown",
+    "worker_total",
+    "submit",
+    "send",
+    "receipt_to_send",
+    "send_to_resume",
+];
+
+#[derive(Clone, Copy, Default)]
+struct FlushSample {
+    ns: u64,
+    count: u64,
+}
+
+impl FlushStats {
+    /// Feed cadence only; never called by the flush worker or account loop.
+    pub(crate) fn emit(self) {
+        for (outcome, samples) in ["ok", "error"].into_iter().zip(self.samples) {
+            for (stage, sample) in FLUSH_STAGES.into_iter().zip(samples) {
+                counter!(OVERLAY_FLUSH_STAGE_NS, "stage" => stage, "outcome" => outcome)
+                    .increment(sample.ns);
+                counter!(OVERLAY_FLUSH_STAGE_COUNT, "stage" => stage, "outcome" => outcome)
+                    .increment(sample.count);
+            }
+        }
+    }
+}
+
+fn flush_ns(duration: Duration) -> u64 {
+    duration.as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+fn flush_sample(samples: &mut [FlushSample; 11], stage: usize, duration: Duration) {
+    samples[stage].ns = samples[stage].ns.saturating_add(flush_ns(duration));
+    samples[stage].count += 1;
+}
+
+impl OverlayInner {
+    fn record_flush(&self, samples: [FlushSample; 11], error: bool) {
+        let mut stats = self.flush_stats.lock().unwrap();
+        for (sum, sample) in stats.samples[usize::from(error)].iter_mut().zip(samples) {
+            sum.ns = sum.ns.saturating_add(sample.ns);
+            sum.count = sum.count.saturating_add(sample.count);
+        }
+    }
 }
 
 enum WriteAuthority {
@@ -468,7 +554,7 @@ struct FlushRequest {
     checkpoint: Option<Checkpoint>,
     /// Fatal-evidence FIFO barrier. A barrier carries no store mutation and is
     /// acknowledged only after every prior sealed-slot request has completed.
-    barrier: Option<Sender<()>>,
+    barrier: Option<Sender<Instant>>,
 }
 
 #[derive(Clone)]
@@ -752,6 +838,8 @@ impl OverlayStore {
             read_cache,
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
+            flush_stats: Mutex::new(FlushStats::default()),
+            flush_seed_timing: std::env::var("BM_FLUSH_SEED_TIMING").as_deref() == Ok("1"),
         });
         let worker_inner = inner.clone();
         let thread = Builder::new()
@@ -1202,6 +1290,7 @@ impl OverlayStore {
 
     fn seal_slot_inner(&self, slot: Slot) -> Result<()> {
         self.check_flush_error()?;
+        let submit_start = Instant::now();
 
         let mut pending = self.inner.pending.lock().unwrap();
         let actions = pending.remove(&slot).map(|mut slot_pending| {
@@ -1223,7 +1312,9 @@ impl OverlayStore {
         self.inner.sealed_floor.fetch_max(slot, Ordering::AcqRel);
         let (writes, deletes, charges) = actions.unwrap_or_default();
 
-        self.flush_tx
+        let send_start = Instant::now();
+        let result = self
+            .flush_tx
             .send(FlushRequest {
                 slot,
                 writes,
@@ -1232,7 +1323,12 @@ impl OverlayStore {
                 checkpoint: None,
                 barrier: None,
             })
-            .map_err(|_| OverlayError::FlushStopped)
+            .map_err(|_| OverlayError::FlushStopped);
+        let mut samples = [FlushSample::default(); 11];
+        flush_sample(&mut samples, 8, send_start.elapsed());
+        flush_sample(&mut samples, 7, submit_start.elapsed());
+        self.inner.record_flush(samples, result.is_err());
+        result
     }
 
     /// Queue the one reusable checkpoint after every sealed slot write. FIFO
@@ -1366,8 +1462,13 @@ impl OverlayStore {
             recv(done_rx) -> done => done.map_err(|_| OverlayError::FlushStopped),
             recv(self.flush_stopped) -> _ => Err(OverlayError::FlushStopped),
         };
+        if let Ok(sent) = &result {
+            let mut samples = [FlushSample::default(); 11];
+            flush_sample(&mut samples, 10, sent.elapsed());
+            self.inner.record_flush(samples, false);
+        }
         self.check_flush_error()?;
-        result
+        result.map(|_| ())
     }
 
     pub fn check_flush_error(&self) -> Result<()> {
@@ -1468,11 +1569,15 @@ impl OverlayStore {
             .record_bank_hash_mismatch(slot, computed, cluster)
     }
 
-    /// Cumulative nanoseconds spent inside `commit_slot` (the mutable-delta
-    /// write), swapped to 0 each read. Detects storage sliding before the flush
-    /// backlog explodes.
+    /// Cumulative nanoseconds inside successful `commit_slot` calls (including
+    /// shutdown checkpoints), swapped to 0 each read. Excludes failed calls and
+    /// cleanup; source-level wall time, not an fsync measurement.
     pub fn take_flush_commit_ns(&self) -> u64 {
         self.inner.flush_commit_ns.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn take_flush_stats(&self) -> FlushStats {
+        std::mem::take(&mut *self.inner.flush_stats.lock().unwrap())
     }
 
     #[cfg(test)]
@@ -1519,8 +1624,13 @@ fn run_flush_worker(inner: Arc<OverlayInner>, rx: Receiver<FlushRequest>) {
     // The bounded slab/free-list delta reuses freed slots in place, so there is
     // no periodic shrink/repack pass — capacity plateaus toward the live set.
     while let Ok(request) = rx.recv() {
+        let received = Instant::now();
         if let Some(done) = &request.barrier {
-            let _ = done.send(());
+            let sent = Instant::now();
+            let result = done.send(sent);
+            let mut samples = [FlushSample::default(); 11];
+            flush_sample(&mut samples, 9, sent.duration_since(received));
+            inner.record_flush(samples, result.is_err());
             continue;
         }
         if let Err(error) = flush_request(&inner, request) {
@@ -1534,41 +1644,65 @@ fn run_flush_worker(inner: Arc<OverlayInner>, rx: Receiver<FlushRequest>) {
 }
 
 fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
-    #[cfg(test)]
-    if inner.fail_next_flush.swap(false, Ordering::AcqRel) {
-        return Err(OverlayError::FlushFailed(
-            "injected sole-writer storage failure".into(),
-        ));
-    }
-    let writes: Vec<AccountWrite<'_>> = request
-        .writes
-        .iter()
-        .map(|(pubkey, account)| AccountWrite {
-            pubkey: *pubkey,
-            lamports: account.lamports(),
-            rent_epoch: account.rent_epoch(),
-            owner: *account.owner(),
-            executable: account.executable(),
-            data: account.data(),
-        })
-        .collect();
-    let commit_start = std::time::Instant::now();
-    inner.base.commit_slot(
-        request.slot,
-        &writes,
-        &request.deletes,
-        request.checkpoint.as_ref(),
-    )?;
-    inner.flush_commit_ns.fetch_add(
-        commit_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
-        Ordering::Relaxed,
-    );
-    if request.checkpoint.is_none() {
-        counter!(OVERLAY_SLOTS_COMMITTED).increment(1);
-        counter!(OVERLAY_ACCOUNTS_WRITTEN).increment(request.writes.len() as u64);
-        complete_flush(inner, request.slot, &request.writes, &request.deletes);
-    }
-    Ok(())
+    let start = Instant::now();
+    let mut samples = [FlushSample::default(); 11];
+    let mut writes = Vec::new();
+    let result = (|| {
+        #[cfg(test)]
+        if inner.fail_next_flush.swap(false, Ordering::AcqRel) {
+            return Err(OverlayError::FlushFailed(
+                "injected sole-writer storage failure".into(),
+            ));
+        }
+        let prepare_start = Instant::now();
+        writes = request
+            .writes
+            .iter()
+            .map(|(pubkey, account)| AccountWrite {
+                pubkey: *pubkey,
+                lamports: account.lamports(),
+                rent_epoch: account.rent_epoch(),
+                owner: *account.owner(),
+                executable: account.executable(),
+                data: account.data(),
+            })
+            .collect();
+        flush_sample(&mut samples, 0, prepare_start.elapsed());
+        let commit_start = Instant::now();
+        let result = inner.base.commit_slot(
+            request.slot,
+            &writes,
+            &request.deletes,
+            request.checkpoint.as_ref(),
+        );
+        let commit_elapsed = commit_start.elapsed();
+        flush_sample(&mut samples, 1, commit_elapsed);
+        result?;
+        inner
+            .flush_commit_ns
+            .fetch_add(flush_ns(commit_elapsed), Ordering::Relaxed);
+        if request.checkpoint.is_none() {
+            counter!(OVERLAY_SLOTS_COMMITTED).increment(1);
+            counter!(OVERLAY_ACCOUNTS_WRITTEN).increment(request.writes.len() as u64);
+            let cleanup_start = Instant::now();
+            complete_flush(
+                inner,
+                request.slot,
+                &request.writes,
+                &request.deletes,
+                &mut samples,
+            );
+            flush_sample(&mut samples, 3, cleanup_start.elapsed());
+        }
+        Ok(())
+    })();
+    let teardown_start = Instant::now();
+    drop(writes);
+    drop(request);
+    flush_sample(&mut samples, 5, teardown_start.elapsed());
+    flush_sample(&mut samples, 6, start.elapsed());
+    inner.record_flush(samples, result.is_err());
+    result
 }
 
 fn complete_flush(
@@ -1576,8 +1710,11 @@ fn complete_flush(
     slot: Slot,
     writes: &[(Pubkey, AccountSharedData)],
     deletes: &[Pubkey],
+    samples: &mut [FlushSample; 11],
 ) {
+    let lock_start = Instant::now();
     let mut hot = inner.writes.write().unwrap();
+    flush_sample(samples, 2, lock_start.elapsed());
     let mut seeded = 0u64;
     for (pubkey, _) in writes {
         let flushed = if matches!(hot.entries.get(pubkey), Some(HotEntry::Account(account)) if account.slot == slot)
@@ -1589,7 +1726,11 @@ fn complete_flush(
         if let Some(HotEntry::Account(flushed)) = flushed
             && let Some(cache) = &inner.read_cache
         {
+            let seed_start = inner.flush_seed_timing.then(Instant::now);
             cache.store(*pubkey, flushed.account, flushed.slot);
+            if let Some(start) = seed_start {
+                flush_sample(samples, 4, start.elapsed());
+            }
             seeded += 1;
         }
         if account_traced(pubkey) {
@@ -2586,7 +2727,7 @@ mod tests {
     fn fatal_barrier_waits_for_previous_flush_completion() {
         let dir = temp_store_dir();
         let base = Arc::new(AccountsStore::open(&dir).unwrap());
-        let (overlay, worker) = OverlayStore::spawn(base.clone(), 0);
+        let (overlay, worker) = OverlayStore::spawn(base.clone(), 1 << 20);
         let overlay = Arc::new(overlay);
         let pubkey = Pubkey::new_unique();
         overlay
@@ -2622,6 +2763,18 @@ mod tests {
         assert_eq!(base.bank_slot(), 1);
         assert_eq!(base.get(&pubkey).unwrap().unwrap().lamports, 10);
         assert!(overlay.is_empty(), "hot-tier handoff must precede the ack");
+        assert_eq!(overlay.retained_bytes(), 0, "request teardown precedes ack");
+        assert_eq!(overlay.take_read_stats().base_cache_seed, 1);
+        assert_eq!(
+            overlay.get_with_location(&pubkey).unwrap().1,
+            OverlayAccountLocation::ReadCache
+        );
+        let samples = overlay.take_flush_stats().samples[0];
+        assert_eq!(samples[3].count, 1);
+        assert_eq!(samples[5].count, 1);
+        assert_eq!(samples[10].count, 1);
+        assert!(samples[3].ns >= samples[2].ns);
+        assert!(samples[6].ns >= samples[3].ns + samples[1].ns + samples[0].ns + samples[5].ns);
         drop(overlay);
         worker.join().unwrap();
         drop(base);
@@ -2877,6 +3030,8 @@ mod tests {
             read_cache: Some(ReadCache::new(1 << 20)),
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
+            flush_stats: Mutex::new(FlushStats::default()),
+            flush_seed_timing: false,
         });
         let overlay = OverlayStore {
             inner,
@@ -2991,6 +3146,143 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn flush_diagnostics_units_nesting_and_returned_failure() {
+        assert_eq!(flush_ns(Duration::ZERO), 0);
+        assert_eq!(flush_ns(Duration::from_micros(1234)), 1_234_000);
+        assert_eq!(flush_ns(Duration::from_secs(u64::MAX)), u64::MAX);
+        let collector = bm_metrics::Collector::default();
+        ::metrics::with_local_recorder(&collector, || {
+            let mut stats = FlushStats::default();
+            flush_sample(&mut stats.samples[1], 1, Duration::from_micros(1234));
+            stats.emit();
+        });
+        let rendered = collector.render();
+        assert!(
+            rendered.contains(
+                "bm_overlay_flush_stage_ns_total{stage=\"commit\",outcome=\"error\"} 1234000\n"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains(
+            "bm_overlay_flush_stage_count_total{stage=\"commit\",outcome=\"error\"} 1\n"
+        ));
+        assert!(rendered.contains(
+            "bm_overlay_flush_stage_count_total{stage=\"cleanup\",outcome=\"error\"} 0\n"
+        ));
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|line| line.starts_with("bm_overlay_flush_stage_"))
+                .count(),
+            44
+        );
+        for timing in [false, true] {
+            for reverse in [false, true] {
+                for empty in [false, true] {
+                    let dir = temp_store_dir();
+                    let base = Arc::new(AccountsStore::open(&dir).unwrap());
+                    let (mut overlay, rx) = overlay_without_worker(base.clone());
+                    let inner = Arc::get_mut(&mut overlay.inner).unwrap();
+                    inner.read_cache = Some(ReadCache::new(1 << 20));
+                    inner.flush_seed_timing = timing;
+                    let keys = [
+                        Pubkey::new_unique(),
+                        Pubkey::new_unique(),
+                        Pubkey::new_unique(),
+                    ];
+                    let mut data = if empty {
+                        Vec::new()
+                    } else {
+                        vec![
+                            (keys[0], AccountSharedData::new(10, 0, &keys[0])),
+                            (keys[1], AccountSharedData::new(20, 137, &keys[0])),
+                            (keys[2], AccountSharedData::default()),
+                        ]
+                    };
+                    if reverse {
+                        data.reverse();
+                    }
+                    overlay.stage_commit(1, data).unwrap();
+                    overlay.seal_slot(1).unwrap();
+                    // A later hot value must neither be removed nor seeded by
+                    // the older request, irrespective of hash iteration order.
+                    if !empty {
+                        overlay
+                            .stage_commit(
+                                2,
+                                vec![(keys[1], AccountSharedData::new(30, 0, &keys[0]))],
+                            )
+                            .unwrap();
+                    }
+                    flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+                    let stats = overlay.take_flush_stats();
+                    let s = stats.samples[0];
+                    for stage in [0, 1, 2, 3, 5, 6, 7, 8] {
+                        assert_eq!(s[stage].count, 1);
+                    }
+                    assert_eq!(s[4].count, u64::from(timing && !empty));
+                    assert!(s[3].ns >= s[2].ns + s[4].ns);
+                    assert!(s[6].ns >= s[0].ns + s[1].ns + s[3].ns + s[5].ns);
+                    assert!(s[7].ns >= s[8].ns);
+                    assert_eq!(overlay.take_flush_commit_ns(), s[1].ns);
+                    assert!(stats.samples[1].iter().all(|s| s.count == 0 && s.ns == 0));
+                    // Real store rejection after preparation, with zero or
+                    // permuted writes/deletes; cleanup must not run on error.
+                    if !empty {
+                        let mut updates = vec![
+                            (keys[0], AccountSharedData::new(40, 99, &keys[0])),
+                            (keys[2], AccountSharedData::default()),
+                        ];
+                        if reverse {
+                            updates.reverse();
+                        }
+                        overlay.stage_commit(2, updates).unwrap();
+                    }
+                    overlay.seal_slot(2).unwrap();
+                    let mut request = rx.recv().unwrap();
+                    request.writes.sort_by_key(|(key, _)| *key);
+                    if reverse {
+                        request.writes.reverse();
+                    }
+                    request.checkpoint = Some(Checkpoint {
+                        lt_hash: Vec::new(),
+                        bank_hashes: Vec::new(),
+                        recent_blockhashes: Vec::new(),
+                        running_state: Vec::new(),
+                        sections: Vec::new(),
+                    });
+                    assert!(flush_request(&overlay.inner, request).is_err());
+                    let failed = overlay.take_flush_stats().samples[1];
+                    for stage in [0, 1, 5, 6] {
+                        assert_eq!(failed[stage].count, 1);
+                    }
+                    for stage in [2, 3, 4] {
+                        assert_eq!((failed[stage].ns, failed[stage].count), (0, 0));
+                    }
+                    assert!(failed[6].ns >= failed[0].ns + failed[1].ns + failed[5].ns);
+                    assert_eq!(
+                        overlay.take_flush_commit_ns(),
+                        0,
+                        "failed commits do not enter the old success-only counter"
+                    );
+                    assert_eq!(overlay.retained_bytes(), 0);
+                    assert_eq!(base.bank_slot(), 1);
+                    assert!(
+                        overlay
+                            .take_flush_stats()
+                            .samples
+                            .iter()
+                            .flatten()
+                            .all(|s| s.ns == 0 && s.count == 0)
+                    );
+                    drop((overlay, rx, base));
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
+            }
+        }
+    }
+
     fn overlay_without_worker(base: Arc<AccountsStore>) -> (OverlayStore, Receiver<FlushRequest>) {
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
         let inner = Arc::new(OverlayInner {
@@ -3007,6 +3299,8 @@ mod tests {
             read_cache: None,
             read_stats: ReadStats::default(),
             flush_commit_ns: AtomicU64::new(0),
+            flush_stats: Mutex::new(FlushStats::default()),
+            flush_seed_timing: false,
         });
         (
             OverlayStore {

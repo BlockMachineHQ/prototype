@@ -1,5 +1,15 @@
 # bm — changelog
 
+## 2026-09-11 (flush service timing)
+
+- Added fixed-stage per-request wall timings, counts and returned-result labels
+  at the existing feed cadence. Per-account cache-seed timing requires exact
+  `BM_FLUSH_SEED_TIMING=1`. Existing success-only commit counter semantics stay.
+- Covers preparation, commit, hot-lock wait, inclusive cleanup, nested seed,
+  request teardown, submission/send and barrier acknowledgement. Tests preserve
+  cleanup/charge release before ack and returned failure ordering. Full local
+  gate passed (470 replay passed,4 ignored). Live diagnostic pending.
+
 ## 2026-09-11 (shared-read parallel stake rebasing)
 
 - Added bounded, precharged parallel preparation on the existing execution pool,

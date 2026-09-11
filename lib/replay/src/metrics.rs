@@ -209,6 +209,8 @@ pub const OVERLAY_DELTA_OCCUPIED_SLOT_BYTES: &str = "bm_overlay_delta_occupied_s
 pub const OVERLAY_DELTA_ALLOCATIONS: &str = "bm_overlay_delta_allocations_total";
 pub const OVERLAY_DELTA_REUSED_ALLOCATIONS: &str = "bm_overlay_delta_reused_allocations_total";
 pub const OVERLAY_FLUSH_COMMIT_NS: &str = "bm_overlay_flush_commit_ns_total";
+pub const OVERLAY_FLUSH_STAGE_NS: &str = "bm_overlay_flush_stage_ns_total";
+pub const OVERLAY_FLUSH_STAGE_COUNT: &str = "bm_overlay_flush_stage_count_total";
 pub const STORE_DISK_AVAILABLE_BYTES: &str = "bm_store_disk_available_bytes";
 pub const REPLAY_VOTE_TIMESTAMP_NS: &str = "bm_replay_vote_timestamp_ns_total";
 // ---- overlay read path ----
@@ -800,7 +802,15 @@ pub fn describe() {
     );
     describe_counter!(
         OVERLAY_FLUSH_COMMIT_NS,
-        "Nanoseconds committing flushed slots into the mutable delta; detects storage sliding before backlog explodes"
+        "Nanoseconds in successful commit_slot calls, including shutdown checkpoints; excludes failed calls and cleanup; no fsync attribution"
+    );
+    describe_counter!(
+        OVERLAY_FLUSH_STAGE_NS,
+        "Wall nanoseconds by fixed stage and enclosing operation outcome; worker includes slots/checkpoints, excludes panics; cleanup includes hot_lock_wait and opt-in cache_seed (BM_FLUSH_SEED_TIMING=1); worker_total includes prepare/commit/cleanup/teardown; submit includes send; ack timings cover barriers only; stages overlap, do not sum"
+    );
+    describe_counter!(
+        OVERLAY_FLUSH_STAGE_COUNT,
+        "Timed stage invocations by enclosing operation outcome; cache_seed counts timed cache.store calls only (zero when disabled), other stages count requests reaching that stage; commit error includes returned store errors, not pre-commit injection; receipt_to_send outcome is channel send result, send_to_resume counts received replies"
     );
     describe_gauge!(
         STORE_DISK_AVAILABLE_BYTES,

@@ -74,3 +74,56 @@ all metric/proc endpoints at04:43:14–04:48:14UTC.
 
 This is a baseline, not a controlled same-input comparison between hosts.
 P1 deployment and live effect remain pending.
+
+## Linux deployment and measurements
+
+P1 clean-stopped bc2f8ef04:52:22UTC. Checkpoint SHA256
+`e0dfceeea6a3a4551b88ee086573906ed26bcfbc6363bc224ff883efb26f4902`.
+Full Linux gate and explicit ignored shared-read benchmark passed4e122fd;
+benchmark8-worker speedups2.578x growing stakes,4.644x vote-heavy,3.658x large
+stakes, identical serial outputs. Logs `gate-4e122fd.txt` and
+`benchmark-rebase-4e122fd.txt`. Resumed same paths/settings in `bm-p1-4e122fd`,
+PID1597855. A1 clean-stopped05:09:31UTC, checkpoint SHA256
+`c7a373d710c1fe1b0a9bb03db40192e34c9fd49c3dedea4e18f88353472a925a`, then full
+Linux gate/resume in `bm-a1-4e122fd`, PID2023262. Tier3 and ranking settings unchanged.
+
+| Host/sample artifact in logs/ | UTC window | Advanced/s | Lag delta | Unreconciled delta |
+|---|---|---:|---:|---:|
+| P1 sample-rebase-p1-after-1.json |04:58–05:08|3.412|-149|+2|
+| P1 sample-rebase-p1-after-2.json |05:10–05:20|3.540|-214|+7|
+| P1 sample-rebase-p1-after-3.json |05:24–05:34|3.273|-69|+9|
+| A1 sample-rebase-a1-after-1.json |05:14–05:24|3.481|-192|+6|
+| A1 sample-rebase-a1-after-2.json |05:24–05:34|3.009|+87|+7|
+
+All windows were600-second scale; zero mismatch/prefetch/flush errors. Latest
+unreconciled20 on both is an open coverage issue. Thus some windows exceed the
+minimum, but sustained acceptance remains open. A1 unchanged-control sample
+`sample-rebase-a1-control-1.json`04:56–05:06 advanced3.224/s, lag-45; workload
+variation matters and the full before/after speedup cannot be attributed solely
+to the patch.
+
+P1 first canary normalized by applied roots: rebase wall33.651→12.580ms,
+total feed-root87.012→65.309ms, flush barrier33.901→33.681ms. Stake worker
+elapsed sums30.905→32.860ms/root illustrate why they are not wall partitions.
+This is live evidence of the targeted stage improvement alongside x86 fixtures,
+not a same-input production experiment or a guarantee of4slots/s.
+
+## Next: flush service partition
+
+Flush barrier remains~30–40ms/root. It includes preceding worker commit and
+post-commit hot-map cleanup/cache seeding; subtracting whole commit totals from
+barrier totals is invalid because commit can overlap producer submission.
+
+New fixed-stage wall-nanosecond/count diagnostics: prepare, commit,
+hot_lock_wait, cleanup (inclusive), cache_seed (nested), teardown, worker_total,
+submit, send (nested), receipt_to_send and send_to_resume. Outcome labels ok/error
+describe enclosing returned operations; panic samples excluded.44 series maximum.
+Worker stages include slot/checkpoint requests, ack stages barriers only.
+Per-account clocks are opt-in `BM_FLUSH_SEED_TIMING=1`, sampled at overlay spawn;
+all other clocks are per request. Local accumulation, feed-cadence publication.
+No new handshake or store ordering; Instant piggybacks the existing barrier reply.
+No fsync attribution. Default seed timing/count remain zero when disabled.
+
+Synchronized cleanup/cache seed/charge release before ack, stage units/nesting,
+empty/permuted data, newer hot versions and real store failure regressions passed.
+Full local gate470 replay passed,4 ignored. P1 diagnostic deployment pending.

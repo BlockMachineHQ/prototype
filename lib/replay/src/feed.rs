@@ -4065,6 +4065,7 @@ fn emit_log(
     counter!(OVERLAY_DELTA_REUSED_ALLOCATIONS).absolute(delta.reused);
     gauge!(STORE_DISK_AVAILABLE_BYTES).set(delta.disk_available_bytes as f64);
     counter!(OVERLAY_FLUSH_COMMIT_NS).increment(driver.store.take_flush_commit_ns());
+    driver.store.take_flush_stats().emit();
     counter!(REPLAY_VOTE_TIMESTAMP_NS).increment(driver.take_vote_timestamp_ns());
 
     tracing::info!(

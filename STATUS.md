@@ -1,5 +1,14 @@
 # bm v0.1 project tracker
 
+**Rebase live; flush diagnostic next (2026-09-11):** both hosts clean-stopped,
+passed Linux gates and resumed selected stores on4e122fd. P1 rebase wall fell
+33.65→12.58ms/root with nearly unchanged flush barrier; P1 ten-minute rates
+3.412/3.540/3.273, A1 3.481/3.009 slots/s. Latest paired window lost ground on
+A1; sustained catch-up remains open. Mismatch/prefetch/flush errors0, but both
+unreconciled counts reached20. Bounded flush-stage timing passed full local gate
+(470 replay passed,4 ignored); P1 diagnostic selected with seed timing enabled.
+[Rebase evidence](docs/reports/2026-09-11-shared-read-rebase.md).
+
 **Shared-read rebase candidate (2026-09-11):** independent review and full local
 gate passed (469 replay passed,4 ignored). Optional preparation now declines
 poisoned/unavailable state without overtaking required serial errors. Shared
