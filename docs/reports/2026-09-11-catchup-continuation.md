@@ -166,3 +166,39 @@ quota reporting use the same budget-specific value.
 Concurrent tier3 pressure retains ancestor charges, refunds failed owner claims,
 and leaves publication reserve available. Full local gate466 passed,3 ignored.
 Next live comparison changes only this allocation on each host.
+
+Both1659429 legs clean-stopped02:13:35UTC. Verified state SHA256 P1
+`ead6f8d755202d83f3b4dcbcd3c58f05a05d9e0277e79bb05dcb8e813447c81b`, A1
+`98a5b149be5c22fe527a0c7f96facae309c09139f03aa08f05c505d0dea92fa7`.
+Full Linux gates passed38fa528, then same-store resume in `bm-p1-38fa528`/
+`bm-a1-38fa528`, PIDs1340122/1598341; both multiplier3, P1 byte-ranking1,
+A1 default ranking. Quota metrics2818572288 payload/134217728 metadata confirm
+selection. Total limit8GiB remains.
+
+First300s samples after150 replayed banks, `logs/sample-38fa528-tier3-1.json`:
+P1 02:20:14–02:25:14, A1 02:19:35–02:24:35UTC. Processed+732/+783,
+2.439/2.609 per second; lag+226/+168. Computed+758/+764, matched+757/+763;
+pending16→14/12→13, unreconciled16→19/23→23. Mismatch/prefetch/flush0.
+Cold loads8164/9565 (27.2/31.9 per second); JIT43.394/44.068 worker-seconds,
+calls468.009/439.645; transactions900705/915375. This supports a lower cache
+cost but is not same-input timing attribution. Feed idle30.943/46.250s,
+root70.104/62.963s. Retained6.367→6.836GB/6.419→6.740GB, with status charge
+warm-up;02:41 check6.862/6.835GB, status0.852/0.847GB, processes advancing.
+
+## Repair selection root gap
+
+Window root pruning invalidates repair selection's old root. Existing
+repair_targets and response admission fail closed on mismatch, while feed
+previously republished only before pruning/after next candidate execution.
+Thus useful repair could be disabled across long execution intervals. Fix
+rebuilds via the authoritative post-root frozen/HSF/commitment publication path
+immediately after actual pruning at BOTH coordinator sites; no blind restamp.
+
+Regression uses a real root application, holds feed before next candidate,
+and a separate repair worker targets/inserts a valid above-root missing shred
+through existing authenticated-payload harness, completing the slot. A new
+ticket has current root/new generation; old ticket refused. Unchanged-root
+maintenance preserves the new ticket. Removing only refresh makes test fail
+at the post-root target assertion. Added unlabeled stale-target-selection-call
+counter, not a wall-time measure.2 coordinator/27 repair tests, clippy and full
+local gate passed (466 replay passed,3 ignored). Live benefit pending.

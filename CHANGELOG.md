@@ -1,5 +1,14 @@
 # bm — changelog
 
+## 2026-09-11 (post-root repair selection refresh)
+
+- Refresh authoritative repair selection immediately after actual window-root
+  pruning at both coordinator sites. Preserve all generation/identity checks.
+- Coordinator regression proves next-slot repair completes while feed is held,
+  old tickets are rejected and unchanged-root maintenance preserves new tickets;
+  removing the refresh reproduces failure. Added bounded stale-selection counter.
+  Full local gate passed (466 replay passed,3 ignored); live benefit pending.
+
 ## 2026-09-11 (authorized bounded cache allocation tiers)
 
 - Added strict opt-in payload multipliers1/2/3 within the same total retained

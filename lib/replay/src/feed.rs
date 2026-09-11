@@ -872,7 +872,15 @@ fn run(
                 drain.as_mut().map(|(_, obligation)| obligation),
             )?;
             wall.enter(3);
-            maintain_window_root(&window, &filter, writer.driver(), &confirmed_chain.frozen)?;
+            maintain_window_root(
+                &window,
+                &filter,
+                writer.driver(),
+                &mut confirmed_chain.frozen,
+                &mut shadow,
+                &commitment,
+                &mut observer_forks,
+            )?;
             // Root adoption reconstructs the program cache graph. Restore spool
             // and repaired edges independently of vote processing.
             seed_fork_ancestry_from_spool(&slots, &writer.driver().fork_graph);
@@ -935,7 +943,15 @@ fn run(
                     drain.as_mut().map(|(_, obligation)| obligation),
                 )?;
                 wall.enter(3);
-                maintain_window_root(&window, &filter, writer.driver(), &confirmed_chain.frozen)?;
+                maintain_window_root(
+                    &window,
+                    &filter,
+                    writer.driver(),
+                    &mut confirmed_chain.frozen,
+                    &mut shadow,
+                    &commitment,
+                    &mut observer_forks,
+                )?;
             }
             wall.enter(0);
             filter.set_max_slot(forward_prefilter_max(
@@ -2105,11 +2121,14 @@ fn install_shred_admission(
     }
 }
 
-fn maintain_window_root(
+pub(crate) fn maintain_window_root(
     window: &ShredWindow,
     filter: &ShredFilterState,
     driver: &ReplayDriver,
-    frozen: &crate::frozen_banks::FrozenBanks,
+    frozen: &mut crate::frozen_banks::FrozenBanks,
+    shadow: &mut crate::shadow::ShadowSelector,
+    commitment: &Mutex<CommitmentTracker>,
+    forks: &mut crate::observer::ObserverForks,
 ) -> Result<(), ReplayFeedError> {
     let root = driver.applied_root();
     if window.root() != root {
@@ -2122,6 +2141,11 @@ fn maintain_window_root(
         }
         filter.set_root(root);
         window.prune_below(root)?;
+        // Pruning invalidates the old root-qualified repair selection. Rebuild
+        // from the authoritative post-root banks/HSF before another candidate
+        // can run: otherwise sends and responses are refused throughout its
+        // execution. Keep the window's fail-closed checks during this transition.
+        publish_repair_selection(window, frozen, shadow, commitment, driver, forks)?;
     }
     Ok(())
 }

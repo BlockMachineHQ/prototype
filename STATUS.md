@@ -1,5 +1,14 @@
 # bm v0.1 project tracker
 
+**Post-root repair outage fixed locally (2026-09-11):** root pruning left repair
+selection on the previous root across candidate execution, suppressing requests
+and responses. Both maintenance sites now rebuild authoritative selection after
+pruning; old tickets still fail. Negative-control coordinator regression and
+full local gate passed (466 replay passed,3 ignored). Live deployment pending.
+Tier3 cache live samples improved to P1 2.439/s, A1 2.609/s but still fail3.333/s;
+JIT ~0.145 worker-seconds/second, retained ~6.8–6.9GB at02:41UTC. Both live38fa528.
+[Evidence](docs/reports/2026-09-11-catchup-continuation.md).
+
 **Cache allocation experiment authorized (2026-09-11):** operator selected
 reallocation within the existing8GiB retained ceiling: compiled payload tier2
 1.75GiB or tier3 2.625GiB, default896MiB unchanged. New strict opt-in

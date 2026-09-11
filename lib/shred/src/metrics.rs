@@ -108,6 +108,7 @@ pub const WINDOW_PENDING_PROMOTIONS: &str = "bm_shred_pending_promotions";
 pub const REPAIR_IN_FLIGHT: &str = "bm_repair_in_flight";
 pub const REPAIR_VERIFIED_PEERS: &str = "bm_repair_verified_peers";
 pub const REPAIR_HEARTBEAT: &str = "bm_repair_heartbeat_total";
+pub const REPAIR_SELECTION_STALE_TICKS: &str = "bm_repair_selection_stale_ticks_total";
 pub const REPAIR_TARGET_SLOTS: &str = "bm_repair_target_slots_total";
 pub const REPAIR_TARGET_UNKNOWN_SLOTS: &str = "bm_repair_target_unknown_slots_total";
 pub const REPAIR_TARGET_MISSING_SHREDS: &str = "bm_repair_target_missing_shreds_total";
@@ -313,6 +314,10 @@ pub fn describe() {
     describe_gauge!(REPAIR_IN_FLIGHT, "In-flight repair requests");
     describe_gauge!(REPAIR_VERIFIED_PEERS, "Pong-verified repair peers");
     describe_counter!(REPAIR_HEARTBEAT, "Repair loop iterations (liveness)");
+    describe_counter!(
+        REPAIR_SELECTION_STALE_TICKS,
+        "Repair target selections suppressed by a stale selection root (one per call, not elapsed time)"
+    );
     describe_counter!(
         REPAIR_TARGET_SLOTS,
         "Repair target slots selected across repair ticks"

@@ -1502,6 +1502,9 @@ mod tests {
             &mut shadow,
             &mut tower,
         );
+        // Keep an authoritative replacement intent alive across root adoption;
+        // the source bank's normal feed publication installs its old-root ticket.
+        chain.frozen.duplicate_repairs.insert(8, Hash::new_unique());
         let source = execute(
             &writer,
             &mut forks,
@@ -1516,6 +1519,39 @@ mod tests {
             commitment.lock().unwrap().root_source_bank(),
             Some((5, source.hash))
         );
+        let old_ticket = window.duplicate_repair(8).unwrap();
+        let repair_data = |slot| {
+            use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
+            let entries = solana_entry::entry::create_ticks(
+                slot - source.id.slot,
+                1,
+                Hash::new_from_array(source.bank_snapshot().unwrap().latest_blockhash().hash),
+            );
+            Shredder::new(slot, source.id.slot, 0, 0)
+                .unwrap()
+                .entries_to_merkle_shreds_for_tests(
+                    &fixture.node,
+                    &entries,
+                    true,
+                    source.id.block_id,
+                    0,
+                    0,
+                    &ReedSolomonCache::default(),
+                    &mut ProcessShredsStats::default(),
+                )
+                .0
+        };
+        let pending_data = repair_data(7);
+        let replacement_data = repair_data(8);
+        for (index, shred) in pending_data.iter().enumerate() {
+            if index != 1 {
+                window.insert_payload(shred.payload()).unwrap();
+            }
+        }
+        let pending_version = window
+            .repair_version(7, pending_data[0].merkle_root().unwrap())
+            .unwrap();
+        assert!(window.completed_versions(7).is_empty());
         crate::feed::apply_cluster_roots(
             &mut writer,
             &bridge,
@@ -1527,6 +1563,82 @@ mod tests {
             None,
         )
         .unwrap();
+        let filter = bm_shred::prefilter::ShredFilterState::new(0);
+        crate::feed::maintain_window_root(
+            &window,
+            &filter,
+            writer.driver(),
+            &mut chain.frozen,
+            &mut shadow,
+            &commitment,
+            &mut forks,
+        )
+        .unwrap();
+        // Hold the feed at the next-candidate boundary until the repair worker
+        // finishes. No candidate freeze/outer-loop publication may heal selection.
+        let applied_root = writer.root().id.slot;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    assert!(
+                        window
+                            .repair_targets(128, 128, 32, &[])
+                            .iter()
+                            .any(|target| {
+                                target.slot == 7
+                                    && target.version == Some(pending_version)
+                                    && target.missing.contains(&pending_data[1].index())
+                            }),
+                        "post-root repair must prepare the next chain before another bank freezes"
+                    );
+                    assert!(matches!(
+                        window
+                            .insert_repair_payload(pending_data[1].payload())
+                            .unwrap(),
+                        bm_shred::window::InsertResult::Completed(_)
+                    ));
+                    let new_ticket = window.duplicate_repair(8).unwrap();
+                    assert_ne!(new_ticket, old_ticket);
+                    assert_ne!(new_ticket.generation, old_ticket.generation);
+                    assert_eq!(new_ticket.root, applied_root);
+                    assert!(matches!(
+                        window
+                            .insert_duplicate_repair_payload(
+                                replacement_data[0].payload(),
+                                old_ticket
+                            )
+                            .unwrap(),
+                        bm_shred::window::InsertResult::Ignored
+                    ));
+                    assert!(matches!(
+                        window
+                            .insert_duplicate_repair_payload(
+                                replacement_data[0].payload(),
+                                new_ticket
+                            )
+                            .unwrap(),
+                        bm_shred::window::InsertResult::Inserted
+                    ));
+                })
+                .join()
+                .unwrap();
+        });
+        assert_eq!(
+            window.completed_versions(7),
+            vec![pending_version.version_tag]
+        );
+        let refreshed_ticket = window.duplicate_repair(8).unwrap();
+        crate::feed::maintain_window_root(
+            &window,
+            &filter,
+            writer.driver(),
+            &mut chain.frozen,
+            &mut shadow,
+            &commitment,
+            &mut forks,
+        )
+        .unwrap();
+        assert_eq!(window.duplicate_repair(8), Some(refreshed_ticket));
         assert_eq!(writer.root().id, winner.id);
         assert!(Arc::ptr_eq(
             chain.frozen.banks[&(2, winner.hash)]

@@ -1570,6 +1570,7 @@ impl ShredWindow {
         }
         let selection = inner.repair_selection.as_ref();
         if selection.is_some_and(|s| s.root != inner.root) {
+            metrics::counter!(crate::metrics::REPAIR_SELECTION_STALE_TICKS).increment(1);
             return Vec::new();
         }
         let confirmed_chain = selection.map_or(confirmed_chain, |s| s.confirmed_chain.as_slice());
