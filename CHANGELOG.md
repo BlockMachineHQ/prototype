@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-11 (shared-read and persistent-worker integration)
+
+- Merged base4e122fd into the storage-independent branch, preserving the Agave
+  pin and both histories. Extended the root-rebase pressure regression to reuse
+  the transaction harness pool before/after rebasing, with real transfer effects
+  and equal serial/parallel hashes. Corrected two recipient fixture assumptions.
+- Aligned rebase dashboard tooltips with overlapping worker elapsed sums and
+  retry-inclusive attempts. Focused checks and full local gate passed
+  (470 replay passed,4 ignored); dashboard structure/coverage checks passed.
+  [Integration evidence](docs/reports/2026-09-11-shared-read-worker-integration.md).
+
 ## 2026-09-11 (catch-up base integration)
 
 - Merged committed catch-up base0d11fd6 into the storage-independent line,
@@ -34,6 +45,26 @@
   and invalid-request regressions. Full local gate passed (replay465 passed,
   3 ignored); native55 logic/28 pool tests passed serially. Live performance
   remains unmeasured. [Evidence and limitations](docs/reports/2026-09-11-storage-independent-replay-workers.md).
+
+## 2026-09-11 (shared-read parallel stake rebasing)
+
+- Added bounded, precharged parallel preparation on the existing execution pool,
+  sharing immutable views under the original guards. Parent-first publication,
+  lifetime accounting, required-error ordering and serial fallback are retained.
+- Review found and fixed optional eligibility panics overtaking structural errors;
+  seven-case regression preserves poison and original errors. Telemetry explicitly
+  distinguishes worker elapsed sums/attempt counts from enclosing wall time.
+- Full local gate passed (469 replay passed,4 ignored), independent review GO.
+  Live validation pending. [Evidence](docs/reports/2026-09-11-shared-read-rebase.md).
+
+## 2026-09-11 (cold bootstrap and replay monitoring)
+
+- Observed both fresh bc2f8ef runs pass account-image verification and bank-hash
+  self-check, followed by two ten-minute replay samples. Zero mismatches,
+  unreconciled age-outs, prefetch faults and flush errors; throughput still below
+  tip pace with growing lag. Resources stabilized after heavy bootstrap scanning.
+- Saved minute-level metric/proc/log evidence on both hosts; running binaries and
+  settings unchanged. [Results](docs/reports/2026-09-11-cold-run-monitoring.md).
 
 ## 2026-09-11 (operator-selected fresh cold runs)
 

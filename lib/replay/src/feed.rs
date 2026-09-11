@@ -861,7 +861,7 @@ fn run(
                 &commitment,
             )?;
             wall.enter(5);
-            apply_cluster_roots(
+            apply_cluster_roots_with_pool(
                 &mut writer,
                 &bridge,
                 &commitment,
@@ -870,6 +870,7 @@ fn run(
                 &mut shadow,
                 &mut shadow_tower,
                 drain.as_mut().map(|(_, obligation)| obligation),
+                Some(&exec_pool),
             )?;
             wall.enter(3);
             maintain_window_root(
@@ -932,7 +933,7 @@ fn run(
                 // Apply roots between banks so capacity never requires a fifth
                 // execution before newly available root evidence is adjudicated.
                 wall.enter(5);
-                apply_cluster_roots(
+                apply_cluster_roots_with_pool(
                     &mut writer,
                     &bridge,
                     &commitment,
@@ -941,6 +942,7 @@ fn run(
                     &mut shadow,
                     &mut shadow_tower,
                     drain.as_mut().map(|(_, obligation)| obligation),
+                    Some(&exec_pool),
                 )?;
                 wall.enter(3);
                 maintain_window_root(
@@ -1339,6 +1341,7 @@ pub(crate) fn select_processed_bank(
 /// Unlike Agave's BankForks, the registry does not retain a historical serving
 /// floor below its root; unavailable older finality preserves the last valid pin.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn apply_cluster_roots(
     writer: &mut crate::observer_root::ObserverRootWriter<'_>,
     bridge: &Bridge,
@@ -1348,6 +1351,31 @@ pub(crate) fn apply_cluster_roots(
     shadow: &mut crate::shadow::ShadowSelector,
     shadow_tower: &mut crate::shadow::ShadowTower,
     obligation: Option<&mut ShutdownObligation>,
+) -> Result<(), ReplayFeedError> {
+    apply_cluster_roots_with_pool(
+        writer,
+        bridge,
+        commitment,
+        confirmed_chain,
+        forks,
+        shadow,
+        shadow_tower,
+        obligation,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_cluster_roots_with_pool(
+    writer: &mut crate::observer_root::ObserverRootWriter<'_>,
+    bridge: &Bridge,
+    commitment: &Mutex<CommitmentTracker>,
+    confirmed_chain: &mut crate::confirmed::ConfirmedChain,
+    forks: &mut crate::observer::ObserverForks,
+    shadow: &mut crate::shadow::ShadowSelector,
+    shadow_tower: &mut crate::shadow::ShadowTower,
+    obligation: Option<&mut ShutdownObligation>,
+    exec_pool: Option<&ThreadPool>,
 ) -> Result<(), ReplayFeedError> {
     // This lock serializes fresh crossings, root evidence and authorization.
     let mut wall = crate::wall_metrics::Wall::new("root", crate::wall_metrics::ROOT);
@@ -1560,7 +1588,7 @@ pub(crate) fn apply_cluster_roots(
     forks.refresh_rebased_execution(key, None);
     retire_rooted_execution(writer.driver(), forks, &mut confirmed_chain.frozen)?;
     wall.enter(4);
-    writer.rebase_descendants(&mut confirmed_chain.frozen, forks)?;
+    writer.rebase_descendants_with_pool(&mut confirmed_chain.frozen, forks, exec_pool)?;
     wall.enter(5);
     confirmed_chain.retire_below(target);
     tracker.note_applied_root(target);
@@ -2875,6 +2903,11 @@ impl ReplayHarness {
 
     pub fn oracle(&self) -> &Oracle {
         &self.oracle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execution_pool(&self) -> &ThreadPool {
+        &self.exec_pool
     }
 
     /// Execute, freeze, and reconcile. The caller still promotes and roots the

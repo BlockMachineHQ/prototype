@@ -271,13 +271,15 @@ def supplemental():
             ("unknown frontier probes", gauge("bm_repair_last_target_unknown_slots")),
         ], "suffix:slots")
     add(5, 2024, "Root rebase detail — measured elapsed (ms/s)",
-        "Selected rebase account/stake/charge operations, nested within root work. Not an exhaustive partition. "
-        "Read with root rebase wall and descendant/work counters; do not add to enclosing lifecycle time.", [
+        "Elapsed sums for rebase execution attempts reaching detail emission. Parallel stake-worker intervals overlap; "
+        "these are not wall-time partitions. Retries can emit again. Use enclosing root rebase wall for performance; "
+        "do not add these sums to lifecycle time.", [
             ("{{stage}}", f"{rate('bm_replay_rebase_detail_ns_total', by='stage')} / 1e6"),
         ], "suffix:ms/s")
     add(5, 2025, "Root rebase work (/s)",
-        "Rebase detail counts by stage, including descendants and stake undo/override entries. "
-        "Different work units; compare each series to its own prior window.", [
+        "Rebase execution-attempt counts, including descendant attempts and stake undo/override entries. "
+        "Retries can count again; these are not unique published descendants. Different work units; "
+        "compare each series to its own prior window.", [
             ("{{stage}}", rate("bm_replay_rebase_detail_total", by="stage")),
         ], "ops")
     add(5, 2026, "Account read path mix (/s)",

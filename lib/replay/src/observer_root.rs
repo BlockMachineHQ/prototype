@@ -497,16 +497,26 @@ impl<'a> ObserverRootWriter<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn rebase_descendants(
         &mut self,
         banks: &mut crate::frozen_banks::FrozenBanks,
         forks: &mut crate::observer::ObserverForks,
     ) -> Result<(), RootWriteError> {
+        self.rebase_descendants_with_pool(banks, forks, None)
+    }
+
+    pub(crate) fn rebase_descendants_with_pool(
+        &mut self,
+        banks: &mut crate::frozen_banks::FrozenBanks,
+        forks: &mut crate::observer::ObserverForks,
+        exec_pool: Option<&rayon::ThreadPool>,
+    ) -> Result<(), RootWriteError> {
         if self.failed {
             return Err(RootWriteError::Failed);
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            banks.rebase_descendants(self.driver, &self.root, forks)
+            banks.rebase_descendants(self.driver, &self.root, forks, exec_pool)
         }));
         match result {
             Ok(Ok(())) => Ok(()),
@@ -1202,6 +1212,18 @@ mod tests {
             slot: Slot,
             transactions: Vec<solana_transaction::Transaction>,
         ) -> Result<Arc<FrozenBank>, Box<dyn std::error::Error + Send + Sync>> {
+            let mut harness = crate::feed::ReplayHarness::new(driver, 2).unwrap();
+            self.try_execute_with_harness(driver, parent, slot, transactions, &mut harness)
+        }
+
+        fn try_execute_with_harness(
+            &self,
+            driver: &ReplayDriver,
+            parent: &FrozenBank,
+            slot: Slot,
+            transactions: Vec<solana_transaction::Transaction>,
+            harness: &mut crate::feed::ReplayHarness,
+        ) -> Result<Arc<FrozenBank>, Box<dyn std::error::Error + Send + Sync>> {
             use solana_entry::entry::Entry;
             use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
             let start = parent.bank_snapshot().unwrap().latest_blockhash().hash;
@@ -1236,7 +1258,6 @@ mod tests {
                 version_tag: data[0].merkle_root().unwrap(),
                 block_id: data.last().unwrap().merkle_root().unwrap(),
             };
-            let mut harness = crate::feed::ReplayHarness::new(driver, 2).unwrap();
             Ok(driver
                 .with_frozen_parent(
                     parent,
@@ -3071,85 +3092,273 @@ mod tests {
     }
 
     #[test]
-    fn descendant_rebase_capacity_failure_poisoned_writer_cannot_checkpoint() {
+    fn parallel_rebase_publication_matches_serial_under_pressure() {
         let fixture = Fixture::new(1024);
         let (mut driver, worker, _) = fixture.open();
         let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
         let base = writer.root().clone();
         let root = fixture.execute(writer.driver(), &base, 2, vec![]);
+        let sibling = fixture.execute(writer.driver(), &root, 3, vec![]);
         let child = fixture.execute(writer.driver(), &root, 4, vec![]);
-        let source = fixture.execute(
-            writer.driver(),
-            &child,
-            5,
-            vec![fixture.vote_root(&child, 2)],
-        );
+        // Real execution -> parallel root rebase -> real execution on ONE pool.
+        // Reusing workers here covers the composition of the two branch changes.
+        let mut harness = crate::feed::ReplayHarness::new(writer.driver(), 4).unwrap();
+        let source = fixture
+            .try_execute_with_harness(
+                writer.driver(),
+                &child,
+                5,
+                vec![fixture.vote_root(&child, 2)],
+                &mut harness,
+            )
+            .unwrap();
         let evidence = fixture.evidence(writer.driver(), &source, 2);
-        let timings = bm_metrics::Collector::default();
-        metrics::with_local_recorder(&timings, || {
-            writer
-                .apply_root(&root, &source, std::slice::from_ref(&child), &evidence)
-                .unwrap()
-        });
-        let timings = timings.render();
-        crate::wall_metrics::assert_partition(&timings, "root_write");
-        assert!(
-            timings.contains("scope=\"root_write\",outcome=\"applied\"} 1\n"),
-            "{timings}"
-        );
-        let mut frozen = crate::frozen_banks::FrozenBanks::default();
-        for (bank, parent) in [(writer.root(), &base), (&child, &root), (&source, &child)] {
-            let key = (bank.id.slot, bank.hash);
+        writer
+            .apply_root(&root, &source, std::slice::from_ref(&child), &evidence)
+            .unwrap();
+        let inventory = [
+            (writer.root().clone(), base.clone()),
+            (sibling.clone(), root.clone()),
+            (child.clone(), root.clone()),
+            (source.clone(), child.clone()),
+        ];
+        let make_registry = || {
+            let mut frozen = crate::frozen_banks::FrozenBanks::default();
+            for (bank, parent) in &inventory {
+                let key = (bank.id.slot, bank.hash);
+                frozen
+                    .record(
+                        key,
+                        (parent.id.slot, parent.hash),
+                        false,
+                        &writer.driver().store,
+                    )
+                    .unwrap();
+                frozen.banks.get_mut(&key).unwrap().state = Some(bank.clone());
+            }
             frozen
-                .record(
-                    key,
-                    (parent.id.slot, parent.hash),
-                    false,
-                    &writer.driver().store,
+        };
+        let mut serial = make_registry();
+        let mut parallel = make_registry();
+        let used = writer.driver().store.retained_bytes();
+        writer
+            .rebase_descendants(&mut serial, &mut crate::observer::ObserverForks::new())
+            .unwrap();
+        let required = writer.driver().store.retained_bytes() - used;
+        let used = writer.driver().store.retained_bytes();
+        // Exactly the serial replacements fit. Optional outputs must not make
+        // the last required publication fail, even with all old handles pinned.
+        writer.driver().store.set_retained_limit(used + required);
+        let prepared = writer
+            .driver()
+            .prepare_rebase_stakes(
+                [&sibling, &child, &source]
+                    .into_iter()
+                    .map(|bank| Some(bank.as_ref())),
+                writer.root(),
+                harness.execution_pool(),
+            )
+            .expect("pressure fixture must actually admit optional scratch");
+        let scratch = writer.driver().store.retained_bytes() - used;
+        assert!(scratch > 0);
+        drop(prepared);
+        writer
+            .rebase_descendants_with_pool(
+                &mut parallel,
+                &mut crate::observer::ObserverForks::new(),
+                Some(harness.execution_pool()),
+            )
+            .unwrap();
+        assert_eq!(writer.driver().store.retained_bytes(), used + required);
+        for (key, original) in &serial.banks {
+            let a = original.state.as_ref().unwrap();
+            let b = parallel.banks[key].state.as_ref().unwrap();
+            assert_eq!(
+                (a.id, a.hash, a.parent_slot, a.anchor, a.accounts.depth),
+                (b.id, b.hash, b.parent_slot, b.anchor, b.accounts.depth)
+            );
+            assert_eq!(a.completion(), b.completion());
+            for account in [fixture.winner, fixture.sink, fixture.loser] {
+                assert_eq!(
+                    a.accounts
+                        .get(&account)
+                        .unwrap()
+                        .map(|entry| (entry.slot, entry.account)),
+                    b.accounts
+                        .get(&account)
+                        .unwrap()
+                        .map(|entry| (entry.slot, entry.account))
+                );
+            }
+        }
+        writer
+            .driver()
+            .store
+            .set_retained_limit(crate::overlay::MAX_RETAINED_BYTES);
+        // Executing children from both published topologies must agree too.
+        for bank in [&sibling, &child, &source] {
+            let key = (bank.id.slot, bank.hash);
+            let parent = serial.banks[&key].state.as_ref().unwrap();
+            // Existing non-leader account: isolate the transfer from rent
+            // admission and the fee collector's separate credit.
+            let recipient = fixture.drain.pubkey();
+            let before = parent
+                .accounts
+                .get(&recipient)
+                .unwrap()
+                .unwrap()
+                .account
+                .lamports();
+            let transactions = vec![fixture.transfer(&fixture.payer, recipient, 1, parent)];
+            let a = fixture
+                .try_execute_with_harness(
+                    writer.driver(),
+                    parent,
+                    7,
+                    transactions.clone(),
+                    &mut harness,
                 )
                 .unwrap();
-            frozen.banks.get_mut(&key).unwrap().state = Some(bank.clone());
+            let b = fixture
+                .try_execute_with_harness(
+                    writer.driver(),
+                    parallel.banks[&key].state.as_ref().unwrap(),
+                    7,
+                    transactions,
+                    &mut harness,
+                )
+                .unwrap();
+            assert_eq!(a.hash, b.hash);
+            for bank in [&a, &b] {
+                assert_eq!(
+                    bank.accounts
+                        .get(&recipient)
+                        .unwrap()
+                        .unwrap()
+                        .account
+                        .lamports(),
+                    before + 1,
+                );
+            }
         }
-        let used = writer.driver().store.retained_bytes();
-        let probe = writer
-            .driver()
-            .rebase_observer_execution(&child, writer.root(), writer.root())
-            .unwrap();
-        let snapshot = probe.bank_snapshot().unwrap();
-        let one_bank = writer.driver().store.retained_bytes() - used;
-        drop((probe, snapshot));
-        assert_eq!(writer.driver().store.retained_bytes(), used);
-        // External bank handles deliberately keep the originals alive. The first
-        // replacement fits, the second cannot: partial publication stays terminal.
-        writer.driver().store.set_retained_limit(used + one_bank);
-        assert!(matches!(
-            writer.rebase_descendants(&mut frozen, &mut crate::observer::ObserverForks::new()),
-            Err(RootWriteError::Storage(
-                OverlayError::RetentionExceeded { .. }
-            )),
+        drop(harness);
+        writer.finish().unwrap();
+        drop((
+            base, root, sibling, child, source, inventory, serial, parallel, driver,
         ));
-        assert_eq!(
-            frozen.banks[&(4, child.hash)]
-                .state
-                .as_ref()
-                .unwrap()
-                .accounts
-                .depth,
-            1
-        );
-        assert_eq!(
-            frozen.banks[&(5, source.hash)]
-                .state
-                .as_ref()
-                .unwrap()
-                .accounts
-                .depth,
-            3
-        );
-        assert_eq!(writer.driver().store.retained_bytes(), used + one_bank);
-        assert!(matches!(writer.finish(), Err(RootWriteError::Failed)));
-        drop((base, root, child, source, frozen, driver));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn descendant_rebase_capacity_failure_poisoned_writer_cannot_checkpoint() {
+        for missing_parent in [false, true] {
+            let mut serial_failure = None;
+            for parallel in [false, true] {
+                let fixture = Fixture::new(1024);
+                let (mut driver, worker, _) = fixture.open();
+                let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+                let base = writer.root().clone();
+                let root = fixture.execute(writer.driver(), &base, 2, vec![]);
+                let child = fixture.execute(writer.driver(), &root, 4, vec![]);
+                let source = fixture.execute(
+                    writer.driver(),
+                    &child,
+                    5,
+                    vec![fixture.vote_root(&child, 2)],
+                );
+                let evidence = fixture.evidence(writer.driver(), &source, 2);
+                let timings = bm_metrics::Collector::default();
+                metrics::with_local_recorder(&timings, || {
+                    writer
+                        .apply_root(&root, &source, std::slice::from_ref(&child), &evidence)
+                        .unwrap()
+                });
+                let timings = timings.render();
+                crate::wall_metrics::assert_partition(&timings, "root_write");
+                assert!(
+                    timings.contains("scope=\"root_write\",outcome=\"applied\"} 1\n"),
+                    "{timings}"
+                );
+                let mut frozen = crate::frozen_banks::FrozenBanks::default();
+                for (bank, parent) in [(writer.root(), &base), (&child, &root), (&source, &child)] {
+                    let key = (bank.id.slot, bank.hash);
+                    frozen
+                        .record(
+                            key,
+                            (parent.id.slot, parent.hash),
+                            false,
+                            &writer.driver().store,
+                        )
+                        .unwrap();
+                    frozen.banks.get_mut(&key).unwrap().state = Some(bank.clone());
+                }
+                let used = writer.driver().store.retained_bytes();
+                let probe = writer
+                    .driver()
+                    .rebase_observer_execution(&child, writer.root(), writer.root())
+                    .unwrap();
+                let snapshot = probe.bank_snapshot().unwrap();
+                let one_bank = writer.driver().store.retained_bytes() - used;
+                drop((probe, snapshot));
+                assert_eq!(writer.driver().store.retained_bytes(), used);
+                // External bank handles deliberately keep the originals alive. The first
+                // replacement fits, the second cannot: partial publication stays terminal.
+                if missing_parent {
+                    frozen.banks.get_mut(&(5, source.hash)).unwrap().parent = (99, Hash::default());
+                } else {
+                    writer.driver().store.set_retained_limit(used + one_bank);
+                }
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(4)
+                    .build()
+                    .unwrap();
+                let error = writer
+                    .rebase_descendants_with_pool(
+                        &mut frozen,
+                        &mut crate::observer::ObserverForks::new(),
+                        parallel.then_some(&pool),
+                    )
+                    .unwrap_err();
+                if missing_parent {
+                    assert!(
+                        matches!(&error, RootWriteError::Invalid(message) if message == "rebase parent missing")
+                    );
+                } else {
+                    assert!(matches!(
+                        error,
+                        RootWriteError::Storage(OverlayError::RetentionExceeded { .. })
+                    ));
+                }
+                let failure = format!("{error:?}");
+                if parallel {
+                    assert_eq!(Some(failure), serial_failure);
+                } else {
+                    serial_failure = Some(failure);
+                }
+                assert_eq!(
+                    frozen.banks[&(4, child.hash)]
+                        .state
+                        .as_ref()
+                        .unwrap()
+                        .accounts
+                        .depth,
+                    1
+                );
+                assert_eq!(
+                    frozen.banks[&(5, source.hash)]
+                        .state
+                        .as_ref()
+                        .unwrap()
+                        .accounts
+                        .depth,
+                    3
+                );
+                assert_eq!(writer.driver().store.retained_bytes(), used + one_bank);
+                assert!(matches!(writer.finish(), Err(RootWriteError::Failed)));
+                drop((base, root, child, source, frozen, driver));
+                worker.join().unwrap();
+            }
+        }
     }
 
     #[test]

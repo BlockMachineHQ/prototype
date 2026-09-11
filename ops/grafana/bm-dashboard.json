@@ -7192,7 +7192,7 @@
           "id": 2024,
           "type": "timeseries",
           "title": "Root rebase detail — measured elapsed (ms/s)",
-          "description": "Selected rebase account/stake/charge operations, nested within root work. Not an exhaustive partition. Read with root rebase wall and descendant/work counters; do not add to enclosing lifecycle time.",
+          "description": "Elapsed sums for rebase execution attempts reaching detail emission. Parallel stake-worker intervals overlap; these are not wall-time partitions. Retries can emit again. Use enclosing root rebase wall for performance; do not add these sums to lifecycle time.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -7255,7 +7255,7 @@
           "id": 2025,
           "type": "timeseries",
           "title": "Root rebase work (/s)",
-          "description": "Rebase detail counts by stage, including descendants and stake undo/override entries. Different work units; compare each series to its own prior window.",
+          "description": "Rebase execution-attempt counts, including descendant attempts and stake undo/override entries. Retries can count again; these are not unique published descendants. Different work units; compare each series to its own prior window.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"

@@ -1,11 +1,20 @@
 # bm v0.1 project tracker
 
+**Shared-read integration (2026-09-11, local):** merged committed base4e122fd
+into88c794a, including the previously deferred stake-rebase candidate and cold-run
+evidence. Extended the pressure regression to execute/rebase/execute on one
+persistent pool, with successful transfers and equal serial/parallel bank hashes.
+Focused checks and full local gate passed (470 replay passed,4 ignored).
+Dashboard rebase tooltips now identify overlapping worker time and retry counts.
+Agave remains39fe69b. Combined-revision live validation remains open. Last D1
+observation was88c794a at04:57UTC, tier1,2.012/s with increasing lag; no host was
+changed by this integration. [Evidence](docs/reports/2026-09-11-shared-read-worker-integration.md).
+
 **Catch-up integration (2026-09-11, local):** merged committed base0d11fd6 into
 the storage-independent line atda9345a: opt-in cache tiers, immediate post-root
 repair refresh, dashboard v23 and host evidence. Persistent workers and pinned
 Agave39fe69b remain integrated; full local gate passed (467 replay passed,
-3 ignored). The base worktree's uncommitted shared-read stake-rebase candidate
-is a separate follow-up. This combined revision has no live validation yet;
+3 ignored). Shared-read stake rebasing was deferred at that integration;
 catch-up requires positive gain against observed tip and shrinking lag.
 [Integration and checks](docs/reports/2026-09-11-storage-independent-catchup-integration.md).
 
@@ -31,6 +40,27 @@ parallel cleaner-test race remains documented; snapshot test-server framing
 was fixed after gate failures. Throughput/RSS benefit and sustained acceptance
 remain unmeasured. [Implementation and validation](docs/reports/2026-09-11-storage-independent-replay-workers.md).
 
+**Shared-read rebase candidate (2026-09-11):** independent review and full local
+gate passed (469 replay passed,4 ignored). Optional preparation now declines
+poisoned/unavailable state without overtaking required serial errors. Shared
+historical guards permit immutable parallel stake transformations on the existing
+execution pool; scratch is reserved before allocation and publication remains
+ordered, with capacity fallback. P1 canary selected; live benefit pending.
+Fresh04:43–04:48UTC baseline: P1 3.024/s, A1 3.113/s, lag+45/+17, zero mismatch,
+unreconciled age-out, prefetch and flush errors. Cache settings remain fixed.
+[Rebase evidence](docs/reports/2026-09-11-shared-read-rebase.md).
+
+**Cold-run monitoring (2026-09-11, through 04:28 UTC):** both fresh bc2f8ef
+runs passed snapshot image verification and bank-hash self-check, then entered
+replay. Two roughly ten-minute samples measured P1 2.444→2.570 slots/s and
+A1 2.755→2.721 slots/s; both remain below observed tip pace and lag is growing.
+Latest lag P1 5,999/A1 5,395. Computed/matched/pending: P1 3472/3465/7,
+A1 4089/4079/10; mismatch, unreconciled age-out, prefetch and flush errors zero.
+Retained allocation stabilized around 7.1–7.4 GB inside the 8 GiB ceiling;
+memory PSI subsided. Both remain live in their cold-run tmux sessions, unchanged.
+Sustained catch-up acceptance remains open. This sample predates the published
+rebase candidate above. [Monitoring evidence](docs/reports/2026-09-11-cold-run-monitoring.md).
+
 **Fresh cold runs launched (2026-09-11, 03:40 UTC):** operator ended the
 large-gap runs and authorized clearing their current stores. Both bc2f8ef legs
 clean-stopped; checkpoint identity evidence and all logs/profiles retained.
@@ -40,7 +70,7 @@ checkouts, multiplier3 within8GiB; P1 retains opt-in byte ranking, A1 default.
 PIDs1490920/1817106, tmux `bm-p1-bc2f8ef-cold`/`bm-a1-bc2f8ef-cold`.
 At03:41:54UTC both were actively downloading/extracting the full snapshot;
 selected incremental slot446056509. Bootstrap verification/replay pending.
-Local shared-read rebase candidate remains uncommitted and undeployed.
+This handoff predates the published shared-read rebase candidate above.
 [Fresh-run handoff](docs/reports/2026-09-11-fresh-cold-bootstrap-handoff.md).
 
 **Operator dashboard and pace interpretation (2026-09-11):** operator reports
