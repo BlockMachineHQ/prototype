@@ -1,5 +1,14 @@
 # bm — changelog
 
+## 2026-09-11 (operator-selected fresh cold runs)
+
+- Clean-stopped P1/A1 bc2f8ef, verified retirement evidence, removed their current
+  default ledgers, and launched fresh snapshot bootstraps on the same revision
+  and runtime settings. Verified both processes and active streamed extraction.
+  Logs/profiles retained; bootstrap/replay acceptance remains pending.
+- Recorded the pre-retirement performance windows and the undeployed local
+  rebase candidate. [Handoff](docs/reports/2026-09-11-fresh-cold-bootstrap-handoff.md).
+
 ## 2026-09-11 (minimal dashboard guidance)
 
 - Moved section-reading guidance from full-width text panels into the first

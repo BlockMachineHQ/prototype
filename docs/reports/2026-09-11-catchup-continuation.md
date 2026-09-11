@@ -202,3 +202,16 @@ maintenance preserves the new ticket. Removing only refresh makes test fail
 at the post-root target assertion. Added unlabeled stale-target-selection-call
 counter, not a wall-time measure.2 coordinator/27 repair tests, clippy and full
 local gate passed (466 replay passed,3 ignored). Live benefit pending.
+
+Both hosts subsequently passed their bc2f8ef Linux gates and resumed. The
+ten-minute `sample-bc2f8ef-repair-1.json` artifacts (02:51–03:01 UTC) measured
+P1 2.754 and A1 2.903 processed slots/s. Feed idle delta was zero on both;
+root wall143.022/152.124 seconds, candidate454.471/445.578 seconds. Matches
++1650/+1737, unreconciled+3/+2, mismatch/prefetch/flush errors zero. Lag+240/+143.
+Required3.333/s was not achieved in these windows. Later bounded log windows
+ending03:34UTC measured root advancement2.681/3.007 per second, while A1 showed
+short smoothed windows3.3–3.4/s. These are distinct denominators/windows.
+
+Operator then selected clearing the current stores and starting fresh cold
+bootstrap runs instead of another patch iteration. Retirement and current
+processes are recorded in the [fresh-run handoff](2026-09-11-fresh-cold-bootstrap-handoff.md).

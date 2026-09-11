@@ -1,5 +1,17 @@
 # bm v0.1 project tracker
 
+**Fresh cold runs launched (2026-09-11, 03:40 UTC):** operator ended the
+large-gap runs and authorized clearing their current stores. Both bc2f8ef legs
+clean-stopped; checkpoint identity evidence and all logs/profiles retained.
+The two default ledgers (~539 GiB each) were removed; snapshot directories were
+already absent. Fresh `--fresh-snapshot` runs now use the same clean bc2f8ef
+checkouts, multiplier3 within8GiB; P1 retains opt-in byte ranking, A1 default.
+PIDs1490920/1817106, tmux `bm-p1-bc2f8ef-cold`/`bm-a1-bc2f8ef-cold`.
+At03:41:54UTC both were actively downloading/extracting the full snapshot;
+selected incremental slot446056509. Bootstrap verification/replay pending.
+Local shared-read rebase candidate remains uncommitted and undeployed.
+[Fresh-run handoff](docs/reports/2026-09-11-fresh-cold-bootstrap-handoff.md).
+
 **Operator dashboard and pace interpretation (2026-09-11):** operator reports
 300 ms mainnet slots active and 200 ms scheduled for future gate activation.
 The historical >=3.333/s target is now approximately nominal pace, not sufficient
