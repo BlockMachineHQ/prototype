@@ -461,6 +461,20 @@ fn ranked_cache_replacement_reclaims_only_after_last_bank_pin() {
 #[test]
 #[ignore = "128-bank real-SVM pressure experiment; run explicitly with --ignored --nocapture"]
 fn program_cache_score_history_starves_recurring_newcomer() {
+    program_cache_ranking_experiment(None);
+}
+
+#[test]
+#[ignore = "real-SVM byte-ranking comparison; run explicitly with --ignored --nocapture"]
+fn program_cache_byte_ranking_experiment() {
+    program_cache_ranking_experiment(Some(false));
+    program_cache_ranking_experiment(Some(true));
+}
+
+// Some(expensive) compares current history-enabled policy with byte ranking.
+// Padding changes real payload size, not executed code complexity; recovery
+// costs below are controlled inputs, never claimed as measured compile times.
+fn program_cache_ranking_experiment(byte_experiment: Option<bool>) {
     use crate::overlay::RetainedOwner::{ProgramCache, ProgramCacheMetadata};
     use solana_entry::entry::Entry;
     use solana_keypair::Keypair;
@@ -532,7 +546,8 @@ fn program_cache_score_history_starves_recurring_newcomer() {
     ];
     // Valid no-op ELF with unequal trailing padding: real Executable::mem_size
     // and account-image pressure, NOT heterogeneous executed code/JIT complexity.
-    for (key, size) in keys.into_iter().zip([10 << 20, 8 << 20]) {
+    let payload_sizes = if byte_experiment.is_some() { [9 << 20, 2 << 20] } else { [10 << 20, 8 << 20] };
+    for (key, size) in keys.into_iter().zip(payload_sizes) {
         let mut elf = include_bytes!("../../../bin/bm/tests/fixtures/noop_aligned.so").to_vec();
         elf.resize(size, 0);
         writes.push((key, AccountSharedData::from(solana_account::Account {
@@ -553,11 +568,15 @@ fn program_cache_score_history_starves_recurring_newcomer() {
     let anchor = driver.pin_current_bank().unwrap();
     let checkpoint = driver.shutdown_checkpoint(2);
     let budget = driver.store.retention_budget();
-    driver.store.set_retained_limit(160 << 20);
+    // Scale pressure to valid <=10 MiB program accounts. Both policy arms use
+    // the identical quota formula and limit; production remains 896 MiB.
+    driver.store.set_retained_limit(if byte_experiment.is_some() { 96 << 20 } else { 160 << 20 });
     let quota = ProgramCache.cache_quota(budget.limit()).unwrap();
     let metadata_before = budget.owner_bytes(ProgramCacheMetadata);
     let mut results = Vec::new();
-    for carry_history in [false, true] {
+    for treatment in [false, true] {
+        let carry_history = byte_experiment.is_some() || treatment;
+        driver.experimental_byte_cache_ranking.store(byte_experiment.is_some() && treatment, Ordering::Relaxed);
         driver.disable_cache_ranking_history.store(!carry_history, Ordering::Relaxed);
         let mut ring = VecDeque::from([anchor.clone()]);
         let mut loads = [0u64; 2];
@@ -636,7 +655,8 @@ fn program_cache_score_history_starves_recurring_newcomer() {
                     }
                     // Only normalize noisy cost (as in the existing fixture).
                     // Native uses/access/JIT counters in production arm untouched.
-                    entry.stats.compilation_time_ema.store(1, Ordering::Relaxed);
+                    let cost = if byte_experiment == Some(true) && i == 0 { 1024 } else { 1 };
+                    entry.stats.compilation_time_ema.store(cost, Ordering::Relaxed);
                     scores[i] = Some(entry.retention_score());
                     let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(executable) = &entry.program else { panic!("real loaded ELF") };
                     sizes[i] = (executable.mem_size() + std::mem::size_of_val(entry.as_ref())
@@ -663,7 +683,7 @@ fn program_cache_score_history_starves_recurring_newcomer() {
             }
             if index >= WARMUP {
                 assert!(sizes[0] > sizes[1] && sizes[0] <= quota && sizes[1] <= quota);
-                assert!(sizes.iter().sum::<u64>() > quota, "each fits, pair cannot");
+                assert!(sizes.iter().sum::<u64>() > quota, "each fits, pair cannot: sizes={sizes:?} quota={quota}");
                 if !carry_history {
                     assert!(result.outcome[0] > result.outcome[1], "historical frequency defeats 16x recurring rate");
                     assert_eq!(selected, [true, false]);
@@ -693,7 +713,21 @@ fn program_cache_score_history_starves_recurring_newcomer() {
             assert!(budget.owner_bytes(ProgramCacheMetadata) <= ProgramCacheMetadata.cache_quota(budget.limit()).unwrap());
             trace.push((index, result.outcome, selected, budget.owner_bytes(ProgramCache)));
         }
-        if carry_history {
+        if byte_experiment.is_some() {
+            if byte_experiment == Some(true) {
+                assert_eq!(loads, [1, BANKS - WARMUP], "expensive large program remains worth keeping");
+                assert_eq!(first_deselected, None);
+                assert_eq!(first_admitted, None);
+            } else {
+                assert_eq!(loads, if treatment { [21, 38] } else { [15, 62] });
+                assert_eq!(first_deselected, Some(if treatment { 10 } else { 11 }));
+                assert_eq!(original_released, Some(if treatment { 44 } else { 68 }));
+                assert_eq!(first_admitted, Some(if treatment { 45 } else { 69 }));
+                let admitted = first_admitted.unwrap();
+                assert!(admitted > original_released.unwrap());
+                assert!(original_released.unwrap() >= first_deselected.unwrap() + RING as u64 - 1);
+            }
+        } else if carry_history {
             assert_eq!(loads, [15, 62], "observed history changes actual cold-load count");
             assert_eq!(first_deselected, Some(11));
             assert_eq!(original_released, Some(68));
@@ -706,7 +740,12 @@ fn program_cache_score_history_starves_recurring_newcomer() {
             assert_eq!(first_admitted, None);
             assert_eq!(original_released, None);
         }
-        println!("SCORE_HISTORY carry={carry_history} arch={} banks={BANKS} warmup={WARMUP} ring={RING} quota={quota} sizes={sizes:?} uses={total_uses:?} loads={loads:?} jit={jit:?} deselected={first_deselected:?} released={original_released:?} admitted={first_admitted:?}", std::env::consts::ARCH);
+        println!("SCORE_HISTORY byte_experiment={byte_experiment:?} treatment={treatment} carry={carry_history} arch={} banks={BANKS} warmup={WARMUP} ring={RING} quota={quota} sizes={sizes:?} uses={total_uses:?} loads={loads:?} jit={jit:?} deselected={first_deselected:?} released={original_released:?} admitted={first_admitted:?}", std::env::consts::ARCH);
+        if byte_experiment.is_some() {
+            let cold_payload_bytes: u64 = loads.iter().zip(sizes).map(|(loads, bytes)| loads * bytes).sum();
+            let normalized_recovery_units = loads[0] * if byte_experiment == Some(true) { 1024 } else { 1 } + loads[1];
+            println!("BYTE_RANKING treatment={treatment} expensive={} cold_payload_bytes={cold_payload_bytes} normalized_recovery_units={normalized_recovery_units} (controlled_cost_not_measured_time)", byte_experiment == Some(true));
+        }
         println!("SCORE_HISTORY_HASH carry={carry_history} anchor={} final={}", anchor.hash, hashes.last().unwrap());
         for row in trace.iter().filter(|(i, _, _, _)| [WARMUP, 31, 39, 40, 63, 71, 72, BANKS - 1].contains(i)) {
             println!("SCORE_HISTORY_TRACE (index,native_scores,selected,bytes) carry={carry_history} {row:?}");
@@ -723,9 +762,15 @@ fn program_cache_score_history_starves_recurring_newcomer() {
     }
     assert_eq!(results[0].0, results[1].0, "every bank hash unchanged");
     assert_eq!(results[0].1, results[1].1, "every touched/program account unchanged");
-    assert!(results[1].2.iter().sum::<u64>() < results[0].2.iter().sum::<u64>());
+    if byte_experiment == Some(true) {
+        assert_eq!(results[1].2, results[0].2);
+    } else {
+        assert!(results[1].2.iter().sum::<u64>() < results[0].2.iter().sum::<u64>());
+    }
     #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
-    assert!(results[1].3.iter().sum::<u64>() > 0 && results[1].3.iter().sum::<u64>() < results[0].3.iter().sum::<u64>());
+    if byte_experiment != Some(true) {
+        assert!(results[1].3.iter().sum::<u64>() > 0 && results[1].3.iter().sum::<u64>() < results[0].3.iter().sum::<u64>());
+    }
     assert_eq!(driver.shutdown_checkpoint(2).sections, checkpoint.sections);
     assert_eq!(driver.shutdown_checkpoint(2).lt_hash, checkpoint.lt_hash);
     drop(anchor);

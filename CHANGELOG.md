@@ -1,5 +1,14 @@
 # bm — changelog
 
+## 2026-09-11 (opt-in byte-ranking experiment)
+
+- Added exact-opt-in `BM_EXPERIMENTAL_BYTE_CACHE_RANKING=1` for byte-penalized
+  optional selection under the same lifetime quotas and protocol fences.
+  Default selection unchanged. Differential fixtures cover equal modeled costs
+  and an expensive large incumbent, identical bank hashes/accounts and owner
+  release. Full local gate passed (462 replay passed,3 ignored), explicit
+  experiment passed. x86 and live throughput benefit pending.
+
 ## 2026-09-11 (catch-up history diagnostic)
 
 - Added bounded history-ranking outcomes and once-per-Discovery suppression

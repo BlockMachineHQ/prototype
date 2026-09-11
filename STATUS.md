@@ -8,6 +8,12 @@ Bounded ranking-history effectiveness diagnostics passed full local `make gate`
 (462 replay passed,2 ignored). Deployment and >=3.333/s acceptance remain open.
 [Continuation evidence](docs/reports/2026-09-11-catchup-continuation.md).
 
+P1 clean-stopped aa378be, passed Linux gate and resumed on0dbc965. History is
+active (46,725 used, zero native reloads), but cold loads remain high. Next
+opt-in byte-aware ranking experiment passed local full gate and real-SVM
+differential (77→59 cold loads, identical hashes; modeled costs, ARM no JIT).
+No production-default change or live speedup is claimed. A1 remains aa378be.
+
 **lib honesty audit Tier3 (2026-09-11, local):** deferred audit decisions resolved;
 full `make gate` passed (replay461 passed,2 manual tests ignored). Conflicting
 slot-parent hints now remain ambiguous; exact private ancestry is preserved.

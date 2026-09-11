@@ -58,3 +58,32 @@ names alone cannot distinguish expected channel parking from lock contention.
 Bounded history-used/fallback outcomes and once-per-lifetime suppression counter.
 No policy/quotas/pins changed.15 focused tests and full local gate passed,
 462 replay passed,2 ignored. Deployment/live effectiveness remains pending.
+
+## P1 deployment and next experiment
+
+P1 aa378be stopped via `make stop`: status0 and clean checkpoint verified,
+SHA256 `0c2738e0efb71b65cfd4fddf067fcf83bcae168e114c1d8816cf2c46bfca58c6`.
+Pulled0dbc965 and ran `make gate && make run` in tmux `bm-p1-0dbc965` with
+default paths/flags. Gate output `logs/gate-0dbc965.txt` passed. At00:47UTC
+PID1178003 advancing, mismatch/unreconciled0. History used46725, no native
+reloads, cold loads28431, ranked-out32278 in~409 banks: suppression is not the
+observed limit. A1 unchanged aa378be.
+
+Stake pointer-equality experiment rejected: 1024-voter fixture,128 rebases/sample,
+9 alternating samples: native12.985ms versus candidate13.071ms (768 shared
+inners); no-shared12.902 versus12.851ms. Outputs matched,27 focused tests
+passed, timing direction changed across runs. Experiment removed, no speedup.
+
+Next candidate opts in ONLY with `BM_EXPERIMENTAL_BYTE_CACHE_RANKING=1`, sampled
+at driver creation. Subtract floor(log2(charged payload bytes)) from ranking
+score using signed arithmetic. Default is unchanged. Same ownership/runway/
+quotas and native loader inputs. The effect on heterogeneous live work is unknown.
+
+Explicit real-SVM128-bank comparison,32-bank owner ring, identical11,010,048-byte
+scaled test quota, padded valid ELF payloads9,438,754/2,098,722 bytes, equal
+modeled recovery cost: loads[15,62]→[21,38], total77→59. Cold payload bytes
+271,702,074→277,965,270 (increase); this is NOT measured recovered CPU time.
+At1024x modeled large-program recovery cost both keep it: loads[1,120]. All
+bank hashes/accounts/checkpoint sections match. ARM JIT counters zero. Local
+full gate462 passed,3 ignored; explicit `cargo test -p bm-replay --release
+program_cache_byte_ranking_experiment -- --ignored --nocapture` passed.

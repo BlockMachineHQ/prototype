@@ -1012,6 +1012,9 @@ pub struct ReplayDriver {
     disable_ranked_cache_selection: AtomicBool,
     #[cfg(test)]
     disable_cache_ranking_history: AtomicBool,
+    // Opt-in diagnostic policy; all loader fences and lifetime charges are shared
+    // with the default selection. Kept atomic for same-input test comparisons.
+    experimental_byte_cache_ranking: AtomicBool,
     status: Mutex<Option<StatusRuntime>>,
     pub store: Arc<OverlayStore>,
     /// Behind an `RwLock` so a group of entries can execute concurrently under a
@@ -2222,6 +2225,9 @@ impl ReplayDriver {
             disable_ranked_cache_selection: AtomicBool::new(false),
             #[cfg(test)]
             disable_cache_ranking_history: AtomicBool::new(false),
+            experimental_byte_cache_ranking: AtomicBool::new(
+                std::env::var("BM_EXPERIMENTAL_BYTE_CACHE_RANKING").as_deref() == Ok("1"),
+            ),
             status: Mutex::new(None),
             processor: RwLock::new(processor),
             fork_graph,
@@ -6897,9 +6903,35 @@ impl ReplayDriver {
         if candidates.is_empty() {
             return Ok(None);
         }
-        candidates.sort_unstable_by(|(key_a, score_a, _), (key_b, score_b, _)| {
-            score_b.cmp(score_a).then_with(|| key_a.cmp(key_b))
-        });
+        // Experiment only: signed arithmetic preserves ordering even at early
+        // slots. Penalize floor(log2(actual charged payload bytes)), retaining
+        // native recovery/frequency/access and exact-identity history semantics.
+        if self.experimental_byte_cache_ranking.load(Ordering::Relaxed) {
+            let adjusted = |score: u64, entry: &SvmArc<ProgramCacheEntry>| {
+                let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(
+                    executable,
+                ) = &entry.program
+                else {
+                    unreachable!("filtered loaded candidate")
+                };
+                let bytes = executable
+                    .mem_size()
+                    .saturating_add(std::mem::size_of_val(entry.as_ref()))
+                    .saturating_add(std::mem::size_of_val(entry.stats.as_ref()))
+                    .saturating_add(std::mem::size_of::<RetainedCompiledProgram>())
+                    .saturating_add(6 * std::mem::size_of::<usize>());
+                i128::from(score) - i128::from(bytes.max(1).ilog2())
+            };
+            candidates.sort_unstable_by(|(ka, sa, a), (kb, sb, b)| {
+                adjusted(*sb, b)
+                    .cmp(&adjusted(*sa, a))
+                    .then_with(|| ka.cmp(kb))
+            });
+        } else {
+            candidates.sort_unstable_by(|(key_a, score_a, _), (key_b, score_b, _)| {
+                score_b.cmp(score_a).then_with(|| key_a.cmp(key_b))
+            });
+        }
         let metadata_bytes = (std::mem::size_of::<FrozenProgramCache>()
             + 2 * std::mem::size_of::<usize>()
             + candidates.len() * std::mem::size_of::<(Pubkey, Arc<RetainedCompiledProgram>)>())
