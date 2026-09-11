@@ -520,12 +520,18 @@ pub struct ReadStatsSnapshot {
     pub get_scratch: u64,
     pub get_hot: u64,
     pub get_base: u64,
+    /// Entry hits, including negative hits returning None when opted in.
     pub base_cache_hit: u64,
     pub base_cache_miss: u64,
     pub base_cache_evicts: u64,
     pub base_cache_seed: u64,
     /// Current accounted cache bytes, not a delta or allocator/RSS measurement.
     pub base_cache_bytes: u64,
+    /// Fixed-cardinality opt-in diagnostics; see ReadCacheStats for event scope.
+    pub base_cache_negative_hit: u64,
+    pub base_cache_negative_refill: u64,
+    pub base_cache_durable_not_found: u64,
+    pub base_cache_absence_enabled: bool,
 }
 
 /// Net write-set buffered per slot until `seal_slot`. Keyed by pubkey so
@@ -656,29 +662,39 @@ impl OverlayInner {
         }
         self.read_stats.get_base.fetch_add(1, Ordering::Relaxed);
         if let Some(cache) = &self.read_cache
-            && let Some((account, slot)) = cache.load(pubkey)
+            && let Some(value) = cache.load(pubkey)
         {
             return Ok((
-                Some(OverlayAccount { account, slot }),
+                value.map(|(account, slot)| OverlayAccount { account, slot }),
                 OverlayAccountLocation::ReadCache,
             ));
         }
         self.base.get_with_location(pubkey).map(|(view, location)| {
             let overlay = view.map(account_from_view);
+            if overlay.is_none()
+                && let Some(cache) = &self.read_cache
+            {
+                cache.record_durable_not_found();
+            }
             #[cfg(test)]
             tests::AFTER_BASE_READ.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().take() {
                     hook();
                 }
             });
-            if refill && let (Some(cache), Some(overlay)) = (&self.read_cache, &overlay) {
+            if refill && let Some(cache) = &self.read_cache {
                 #[cfg(test)]
                 tests::BEFORE_CACHE_FILL.with(|hook| {
                     if let Some(hook) = hook.borrow_mut().take() {
                         hook();
                     }
                 });
-                cache.store(*pubkey, overlay.account.clone(), overlay.slot);
+                cache.store_value(
+                    *pubkey,
+                    overlay
+                        .as_ref()
+                        .map(|overlay| (overlay.account.clone(), overlay.slot)),
+                );
             }
             (overlay, overlay_location(location))
         })
@@ -1008,7 +1024,10 @@ impl OverlayStore {
             .read_cache
             .as_ref()
             .and_then(|cache| cache.load(pubkey))
-            .map(|(_, slot)| format!("cache=hit(slot={slot})"))
+            .map(|value| match value {
+                Some((_, slot)) => format!("cache=hit(slot={slot})"),
+                None => "cache=hit(absent)".to_string(),
+            })
             .unwrap_or_else(|| "cache=miss".to_string());
         let base = match self.inner.base.get_with_location(pubkey) {
             Ok((Some(view), location)) => format!(
@@ -1094,6 +1113,10 @@ impl OverlayStore {
             base_cache_evicts: cache.evicts,
             base_cache_seed: s.base_cache_seed.swap(0, Ordering::Relaxed),
             base_cache_bytes: cache.data_size,
+            base_cache_negative_hit: cache.negative_hits,
+            base_cache_negative_refill: cache.negative_refills,
+            base_cache_durable_not_found: cache.durable_not_found,
+            base_cache_absence_enabled: cache.absence_enabled,
         }
     }
 
@@ -2121,6 +2144,305 @@ mod tests {
             actual.map(|value| (value.account, value.slot)),
             expected.map(|(account, slot)| (account.clone(), slot)),
         );
+    }
+
+    #[test]
+    fn negative_cache_live_counters_distinguish_events_and_reset() {
+        for enabled in [false, true] {
+            let present = Pubkey::new_unique();
+            let missing = Pubkey::new_unique();
+            let preflight = Pubkey::new_unique();
+            let value = test_account(10, b"present");
+            let (base, dir) = landed_base(&[(present, value)], None);
+            let (mut overlay, rx) = overlay_without_worker(base.clone());
+            Arc::get_mut(&mut overlay.inner).unwrap().read_cache = Some(if enabled {
+                ReadCache::with_negative_entries(1 << 20)
+            } else {
+                ReadCache::positive_only(1 << 20)
+            });
+            for _ in 0..2 {
+                assert!(overlay.get(&missing).unwrap().is_none());
+                assert!(overlay.get(&present).unwrap().is_some());
+            }
+            // Non-refilling preflight observes durable None but cannot seed W2.
+            {
+                let hot = overlay.inner.writes.read().unwrap();
+                assert!(
+                    overlay
+                        .inner
+                        .resolve_with_hot(&hot, &preflight, false)
+                        .unwrap()
+                        .0
+                        .is_none()
+                );
+            }
+            let stats = overlay.take_read_stats();
+            assert_eq!(stats.base_cache_absence_enabled, enabled);
+            assert_eq!(stats.get_base, 5);
+            assert_eq!(
+                (
+                    stats.base_cache_negative_hit,
+                    stats.base_cache_negative_refill,
+                    stats.base_cache_durable_not_found
+                ),
+                if enabled { (1, 1, 2) } else { (0, 0, 0) }
+            );
+            assert_eq!(
+                (stats.base_cache_hit, stats.base_cache_miss),
+                if enabled { (2, 3) } else { (1, 4) }
+            );
+            assert_eq!(stats.base_cache_seed, 0);
+            let reset = overlay.take_read_stats();
+            assert_eq!(
+                (
+                    reset.base_cache_negative_hit,
+                    reset.base_cache_negative_refill,
+                    reset.base_cache_durable_not_found
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(reset.base_cache_absence_enabled, enabled);
+            assert_eq!(reset.base_cache_bytes, stats.base_cache_bytes);
+            drop((overlay, rx, base));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn negative_cache_absent_refill_blocks_creation_and_preserves_pins() {
+        let key = Pubkey::new_unique();
+        let (base, dir) = landed_base(&[], None);
+        let (mut overlay, rx) = overlay_without_worker(base.clone());
+        Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
+            Some(ReadCache::with_negative_entries(1 << 20));
+        let absent_pin = overlay.pin_current().unwrap();
+        let new = test_account(9, b"created");
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+            let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+            let reader = &overlay;
+            let read = scope.spawn(move || {
+                BEFORE_CACHE_FILL.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        ready_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }));
+                });
+                reader.get(&key).unwrap()
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let blocked = overlay.inner.writes.try_write().is_err();
+            let writer = &overlay;
+            let new = new.clone();
+            let write = scope.spawn(move || writer.stage_commit(101, vec![(key, new)]));
+            release_tx.send(()).unwrap();
+            assert!(read.join().unwrap().is_none());
+            write.join().unwrap().unwrap();
+            assert!(blocked, "creation cannot pass an old absent refill");
+        });
+        let cache = overlay.inner.read_cache.as_ref().unwrap();
+        assert!(
+            cache.load(&key).is_none(),
+            "staging invalidates negative entry"
+        );
+        assert_account(overlay.get(&key).unwrap(), Some((&new, 101)));
+        overlay.seal_slot(101).unwrap();
+        flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+        assert!(absent_pin.get(&key).unwrap().is_none());
+        assert_account(overlay.get(&key).unwrap(), Some((&new, 101)));
+        let positive_pin = overlay.pin_current().unwrap();
+        overlay
+            .stage_commit(102, vec![(key, AccountSharedData::default())])
+            .unwrap();
+        assert!(cache.load(&key).is_none());
+        assert!(overlay.get(&key).unwrap().is_none());
+        assert!(
+            cache.load(&key).is_none(),
+            "hot tombstone does not seed cache"
+        );
+        overlay.seal_slot(102).unwrap();
+        flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+        assert!(overlay.get(&key).unwrap().is_none());
+        assert_eq!(cache.load(&key), Some(None));
+        assert_account(positive_pin.get(&key).unwrap(), Some((&new, 101)));
+        assert_eq!(
+            cache.load(&key),
+            Some(None),
+            "old positive pin cannot seed W2"
+        );
+        let deleted_pin = overlay.pin_current().unwrap();
+        overlay.stage_commit(103, vec![(key, new.clone())]).unwrap();
+        assert!(cache.load(&key).is_none());
+        overlay.seal_slot(103).unwrap();
+        flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+        for pin in [&absent_pin, &deleted_pin] {
+            assert!(pin.get(&key).unwrap().is_none());
+            assert_account(overlay.get(&key).unwrap(), Some((&new, 103)));
+        }
+        assert_account(positive_pin.get(&key).unwrap(), Some((&new, 101)));
+        drop((absent_pin, deleted_pin, positive_pin, overlay, rx, base));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn negative_cache_scratch_and_frozen_state_remain_authoritative() {
+        use crate::observer::{FrozenAccountView, SpeculativeScratch};
+        let present = Pubkey::new_unique();
+        let absent = Pubkey::new_unique();
+        let value = test_account(10, b"base");
+        let (base, dir) = landed_base(&[(present, value.clone())], None);
+        let (mut overlay, rx) = overlay_without_worker(base.clone());
+        Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
+            Some(ReadCache::with_negative_entries(1 << 20));
+        let overlay = Arc::new(overlay);
+        assert!(overlay.get(&absent).unwrap().is_none());
+        assert!(overlay.get(&absent).unwrap().is_none());
+        let stats = overlay.take_read_stats();
+        assert_eq!(
+            (stats.get_base, stats.base_cache_hit, stats.base_cache_miss),
+            (2, 1, 1)
+        );
+        let parent = FrozenAccountView::anchor(100, overlay.pin_current().unwrap()).unwrap();
+        let scratch = SpeculativeScratch::for_bank(overlay.clone(), 101, true).with_parent(parent);
+        scratch.stage_write(absent, value.clone());
+        scratch.stage_delete(present);
+        assert_account(scratch.get(&absent, 101).unwrap(), Some((&value, 101)));
+        assert!(scratch.get(&present, 101).unwrap().is_none());
+        scratch.freeze(&HashMap::from([
+            (absent, value.clone()),
+            (present, AccountSharedData::default()),
+        ]));
+        let frozen = scratch.take_frozen_view().unwrap();
+        for _ in 0..2 {
+            assert_account(frozen.get(&absent).unwrap(), Some((&value, 101)));
+            assert!(frozen.get(&present).unwrap().is_none());
+        }
+        let cache = overlay.inner.read_cache.as_ref().unwrap();
+        assert_eq!(
+            cache.load(&absent),
+            Some(None),
+            "private write cannot seed current cache"
+        );
+        assert!(
+            cache.load(&present).is_none(),
+            "private delete cannot seed current cache"
+        );
+        assert_account(overlay.get(&present).unwrap(), Some((&value, 100)));
+        assert!(overlay.get(&absent).unwrap().is_none());
+        drop((scratch, frozen, overlay, rx, base));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn negative_cache_errors_and_failed_stage_do_not_publish_absence() {
+        let bad = Pubkey::new_unique();
+        let absent = Pubkey::new_unique();
+        let value = test_account(10, b"bad offset");
+        let (base, dir) = landed_base(&[(bad, value.clone())], Some(bad));
+        let (mut overlay, rx) = overlay_without_worker(base.clone());
+        Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
+            Some(ReadCache::with_negative_entries(1 << 20));
+        let pin = overlay.pin_current().unwrap();
+        let cache = overlay.inner.read_cache.as_ref().unwrap();
+        for _ in 0..2 {
+            assert!(overlay.get(&bad).is_err());
+            assert!(cache.load(&bad).is_none());
+        }
+        assert!(
+            overlay
+                .stage_commit(101, vec![(absent, value.clone()), (bad, value)])
+                .is_err()
+        );
+        assert!(
+            cache.load(&absent).is_none(),
+            "preflight absence cannot refill"
+        );
+        assert!(pin.is_current());
+        assert!(pin.anchor.preimages.lock().unwrap().is_empty());
+        assert!(overlay.is_empty());
+        assert!(rx.try_recv().is_err());
+        drop((pin, overlay, rx, base));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Real mmap base/index + delta lookup, same positive-cache control and hot
+    /// guard in both arms. Timed loop includes every cold refill, result drop,
+    /// and counter; fixture/key construction, cache teardown and assertions are
+    /// outside. No prewarming of either cache. Alternating order limits drift.
+    #[test]
+    #[ignore = "manual release benchmark; synthetic repetition is not live evidence"]
+    fn negative_cache_overlay_benchmark() {
+        use std::hint::black_box;
+        fn key(i: u64) -> Pubkey {
+            let mut bytes = [0; 32];
+            for j in 0..4 {
+                bytes[j * 8..(j + 1) * 8].copy_from_slice(
+                    &i.wrapping_mul(0x9e3779b97f4a7c15)
+                        .rotate_left(j as u32 * 13)
+                        .to_le_bytes(),
+                );
+            }
+            Pubkey::new_from_array(bytes)
+        }
+        const READS: usize = 500_000;
+        for population in [16_384, 262_144] {
+            let value = test_account(10, &[7; 128]);
+            let accounts: Vec<_> = (0..population).map(|i| (key(i), value.clone())).collect();
+            let (base, dir) = landed_base(&accounts, None);
+            for (case, missing_percent, unique) in [
+                ("repeat_absent", 100, false),
+                ("mixed_50", 50, false),
+                ("mixed_10", 10, false),
+                ("present_only", 0, false),
+                ("cold_unique_absent", 100, true),
+            ] {
+                let keys: Vec<_> = (0..READS)
+                    .map(|i| {
+                        if i % 100 < missing_percent {
+                            key(population + if unique { i as u64 } else { (i % 4096) as u64 })
+                        } else {
+                            key((i as u64) % population)
+                        }
+                    })
+                    .collect();
+                for round in 0..4 {
+                    for negative in if round % 2 == 0 {
+                        [false, true]
+                    } else {
+                        [true, false]
+                    } {
+                        let (mut overlay, rx) = overlay_without_worker(base.clone());
+                        Arc::get_mut(&mut overlay.inner).unwrap().read_cache = Some(if negative {
+                            ReadCache::with_negative_entries(128 << 20)
+                        } else {
+                            ReadCache::positive_only(128 << 20)
+                        });
+                        let start = Instant::now();
+                        let mut found = 0;
+                        for key in &keys {
+                            found += usize::from(
+                                black_box(overlay.get(black_box(key)).unwrap()).is_some(),
+                            );
+                        }
+                        let elapsed = start.elapsed();
+                        let stats = overlay.take_read_stats();
+                        assert_eq!(found, READS / 100 * (100 - missing_percent));
+                        assert_eq!(stats.base_cache_hit + stats.base_cache_miss, READS as u64);
+                        assert_eq!(stats.base_cache_evicts, 0);
+                        eprintln!(
+                            "negative-cache population={population} case={case} round={round} negative={negative} ns/read={:.2} hits={} durable_reads={} bytes={}",
+                            elapsed.as_nanos() as f64 / READS as f64,
+                            stats.base_cache_hit,
+                            stats.base_cache_miss,
+                            stats.base_cache_bytes
+                        );
+                        drop((overlay, rx));
+                    }
+                }
+            }
+            drop(base);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

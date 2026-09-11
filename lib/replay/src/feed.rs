@@ -4148,6 +4148,14 @@ fn emit_log(
     counter!(OVERLAY_BASE_CACHE_MISS).increment(read_stats.base_cache_miss);
     counter!(OVERLAY_BASE_CACHE_EVICTS).increment(read_stats.base_cache_evicts);
     counter!(OVERLAY_BASE_CACHE_SEED).increment(read_stats.base_cache_seed);
+    gauge!(crate::metrics::OVERLAY_BASE_CACHE_ABSENCE_ENABLED)
+        .set(u8::from(read_stats.base_cache_absence_enabled) as f64);
+    counter!(crate::metrics::OVERLAY_BASE_CACHE_NEGATIVE_HIT)
+        .increment(read_stats.base_cache_negative_hit);
+    counter!(crate::metrics::OVERLAY_BASE_CACHE_NEGATIVE_REFILL)
+        .increment(read_stats.base_cache_negative_refill);
+    counter!(crate::metrics::OVERLAY_BASE_CACHE_DURABLE_NOT_FOUND)
+        .increment(read_stats.base_cache_durable_not_found);
     gauge!(REPLAY_EXECUTED_FRONTIER).set(current_slot as f64);
     gauge!(REPLAY_ORACLE_RECONCILED_FRONTIER).set(oracle.reconciled_frontier() as f64);
     gauge!(REPLAY_BUFFERED_SLOTS).set(slots.len() as f64);

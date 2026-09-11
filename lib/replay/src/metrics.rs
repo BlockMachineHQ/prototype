@@ -224,6 +224,11 @@ pub const OVERLAY_BASE_CACHE_BYTES: &str = "bm_overlay_base_cache_bytes";
 pub const OVERLAY_BASE_CACHE_HIT: &str = "bm_overlay_base_cache_hit_total";
 pub const OVERLAY_BASE_CACHE_MISS: &str = "bm_overlay_base_cache_miss_total";
 pub const OVERLAY_BASE_CACHE_EVICTS: &str = "bm_overlay_base_cache_evicts_total";
+pub const OVERLAY_BASE_CACHE_NEGATIVE_HIT: &str = "bm_overlay_base_cache_negative_hit_total";
+pub const OVERLAY_BASE_CACHE_NEGATIVE_REFILL: &str = "bm_overlay_base_cache_negative_refill_total";
+pub const OVERLAY_BASE_CACHE_DURABLE_NOT_FOUND: &str =
+    "bm_overlay_base_cache_durable_not_found_total";
+pub const OVERLAY_BASE_CACHE_ABSENCE_ENABLED: &str = "bm_overlay_base_cache_absence_enabled";
 // base_cache_seed: successfully flushed accounts handed straight to the read
 // cache as they leave the hot map, so the next reader avoids rematerializing the
 // durable delta record.
@@ -838,11 +843,11 @@ pub fn describe() {
     );
     describe_counter!(
         OVERLAY_BASE_CACHE_HIT,
-        "Base reads served by the W2 read cache (Arc-clone, no re-deserialize)"
+        "W2 entry hits: present Arc-clones plus cached absence; includes diagnostic probes"
     );
     describe_counter!(
         OVERLAY_BASE_CACHE_MISS,
-        "Base reads that missed the W2 read cache (mmap base read + parse)"
+        "W2 lookups with no cache entry, including diagnostic probes; durable fallback may return present, absent or error"
     );
     describe_counter!(
         OVERLAY_BASE_CACHE_EVICTS,
@@ -851,5 +856,21 @@ pub fn describe() {
     describe_counter!(
         OVERLAY_BASE_CACHE_SEED,
         "Successfully flushed accounts seeded into the read cache as they leave the hot map"
+    );
+    describe_gauge!(
+        OVERLAY_BASE_CACHE_ABSENCE_ENABLED,
+        "1 when the allocated W2 cache sampled exactly BM_CACHE_ABSENCE=1 at construction; otherwise 0"
+    );
+    describe_counter!(
+        OVERLAY_BASE_CACHE_NEGATIVE_HIT,
+        "Opt-in W2 hits returning cached absence, subset of cache hits; includes probes; zero when off"
+    );
+    describe_counter!(
+        OVERLAY_BASE_CACHE_NEGATIVE_REFILL,
+        "Opt-in W2 absent-value stores, including concurrent same-key refills; not distinct keys; zero when off"
+    );
+    describe_counter!(
+        OVERLAY_BASE_CACHE_DURABLE_NOT_FOUND,
+        "Opt-in successful durable None observations in overlay resolution, including non-refilling stage preflight; excludes errors, probes, hot and historical/local absence; zero when off"
     );
 }

@@ -64,8 +64,8 @@ const ENTRY_OVERHEAD: usize = std::mem::size_of::<CacheEntry>() + std::mem::size
 const EVICT_SAMPLE_SIZE: usize = 8;
 
 struct CacheEntry {
-    account: AccountSharedData,
-    modification_slot: Slot,
+    /// None is authoritative current durable absence, with no invented slot.
+    value: Option<(AccountSharedData, Slot)>,
     /// ns since cache start; the LRU key for sampled eviction.
     last_update_time: AtomicU64,
 }
@@ -80,20 +80,36 @@ struct Inner {
     hits: AtomicU64,
     misses: AtomicU64,
     evicts: AtomicU64,
+    negative_hits: AtomicU64,
+    negative_refills: AtomicU64,
+    durable_not_found: AtomicU64,
 }
 
 pub struct ReadCache {
     inner: Arc<Inner>,
     exit: Arc<AtomicBool>,
     evictor: Option<JoinHandle<()>>,
+    /// Exactly BM_CACHE_ABSENCE=1, sampled once at construction.
+    cache_absence: bool,
 }
 
 /// Counter deltas since [`ReadCache::take_stats`], plus current accounted bytes.
 #[derive(Default)]
 pub struct ReadCacheStats {
+    /// Entry hits, including cached absence (which returns no account).
     pub hits: u64,
+    /// No cache entry; a durable absent result is still a miss on first read.
     pub misses: u64,
     pub evicts: u64,
+    /// Subset of hits returning cached None. All three diagnostics are zero
+    /// when disabled; independently drained atomics are not a coherent snapshot.
+    pub negative_hits: u64,
+    /// Stores of None, including concurrent same-key replacements; not uniques.
+    pub negative_refills: u64,
+    /// Successful durable None results, including non-refilling stage preflight.
+    /// Excludes errors, hot tombstones, historical preimages and scratch/frozen.
+    pub durable_not_found: u64,
+    pub absence_enabled: bool,
     /// Data lengths plus entry/key overhead, loaded without resetting. This is
     /// existing soft-watermark accounting, not exact allocated memory. Concurrent
     /// map mutations and accounting updates are not one atomic snapshot.
@@ -112,8 +128,11 @@ impl Inner {
     }
 }
 
-fn account_size(account: &AccountSharedData) -> usize {
-    ENTRY_OVERHEAD + account.data().len()
+fn account_size(value: &Option<(AccountSharedData, Slot)>) -> usize {
+    ENTRY_OVERHEAD
+        + value
+            .as_ref()
+            .map_or(0, |(account, _)| account.data().len())
 }
 
 impl ReadCache {
@@ -121,6 +140,17 @@ impl ReadCache {
     /// the background evictor. `max_bytes == 0` disables caching entirely (the
     /// A/B baseline) — callers use `Option<ReadCache>` for that.
     pub fn new(max_bytes: usize) -> Self {
+        let cache_absence = absence_enabled(std::env::var("BM_CACHE_ABSENCE").ok().as_deref());
+        tracing::info!(
+            cache_absence,
+            max_bytes,
+            negative_entry_bytes = ENTRY_OVERHEAD,
+            "base read cache configured (soft byte budget)"
+        );
+        Self::with_mode(max_bytes, cache_absence)
+    }
+
+    fn with_mode(max_bytes: usize, cache_absence: bool) -> Self {
         let max_data_size_hi = max_bytes;
         // Local ~3% hysteresis; Agave accepts independently configured lo/hi.
         let max_data_size_lo = max_bytes - max_bytes / 32;
@@ -137,6 +167,9 @@ impl ReadCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evicts: AtomicU64::new(0),
+            negative_hits: AtomicU64::new(0),
+            negative_refills: AtomicU64::new(0),
+            durable_not_found: AtomicU64::new(0),
         });
         let exit = Arc::new(AtomicBool::new(false));
         let evictor = spawn_evictor(inner.clone(), exit.clone());
@@ -144,23 +177,44 @@ impl ReadCache {
             inner,
             exit,
             evictor: Some(evictor),
+            cache_absence,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_negative_entries(max_bytes: usize) -> Self {
+        Self::with_mode(max_bytes, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn positive_only(max_bytes: usize) -> Self {
+        Self::with_mode(max_bytes, false)
+    }
+
+    /// Observation only; does not cache and never guesses an absence slot.
+    pub fn record_durable_not_found(&self) {
+        if self.cache_absence {
+            self.inner.durable_not_found.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Look up `pubkey`. On a hit, refresh its LRU timestamp and return an
-    /// Arc-clone of the account (no re-deserialize); on a miss, return `None`.
-    pub fn load(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
+    /// Arc-clone of the account (no re-deserialize). Outer None is a cache miss;
+    /// Some(None) is a negative hit. Both kinds of entry use the same eviction.
+    pub fn load(&self, pubkey: &Pubkey) -> Option<Option<(AccountSharedData, Slot)>> {
         let shard = self.inner.shard(pubkey).lock().unwrap();
         match shard.get(pubkey) {
             Some(entry) => {
                 entry
                     .last_update_time
                     .store(self.inner.timestamp(), Ordering::Relaxed);
-                let account = entry.account.clone();
-                let modification_slot = entry.modification_slot;
+                let value = entry.value.clone();
                 drop(shard);
                 self.inner.hits.fetch_add(1, Ordering::Relaxed);
-                Some((account, modification_slot))
+                if value.is_none() {
+                    self.inner.negative_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(value)
             }
             None => {
                 drop(shard);
@@ -172,7 +226,17 @@ impl ReadCache {
 
     /// Populate (or refresh) `pubkey`'s cached value, updating the byte budget.
     pub fn store(&self, pubkey: Pubkey, account: AccountSharedData, modification_slot: Slot) {
-        let new_size = account_size(&account);
+        self.store_value(pubkey, Some((account, modification_slot)));
+    }
+
+    /// Caller holds the overlay hot guard through durable read and refill.
+    /// Historical preimages and local frozen tombstones must never enter here.
+    pub fn store_value(&self, pubkey: Pubkey, value: Option<(AccountSharedData, Slot)>) {
+        if value.is_none() && !self.cache_absence {
+            return;
+        }
+        let new_size = account_size(&value);
+        let negative = value.is_none();
         let ts = self.inner.timestamp();
         let mut shard = self.inner.shard(&pubkey).lock().unwrap();
         // Single hash lookup (agave uses the entry API the same way,
@@ -181,13 +245,11 @@ impl ReadCache {
         let old = shard.insert(
             pubkey,
             CacheEntry {
-                account,
-                modification_slot,
+                value,
                 last_update_time: AtomicU64::new(ts),
             },
         );
-        drop(shard);
-        let old_size = old.map(|e| account_size(&e.account));
+        let old_size = old.as_ref().map(|e| account_size(&e.value));
         match old_size {
             Some(old) => {
                 // Net delta; avoids underflow on the AtomicUsize.
@@ -205,16 +267,23 @@ impl ReadCache {
                 self.inner.data_size.fetch_add(new_size, Ordering::Relaxed);
             }
         }
+        // Account under the shard lock: a concurrent remove/replacement must
+        // not subtract a charge that has not yet been published.
+        drop(shard);
+        drop(old);
+        if negative {
+            self.inner.negative_refills.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Invalidate `pubkey` (called when an account is written). Idempotent.
     pub fn remove(&self, pubkey: &Pubkey) {
         let mut shard = self.inner.shard(pubkey).lock().unwrap();
         if let Some(entry) = shard.remove(pubkey) {
-            drop(shard);
             self.inner
                 .data_size
-                .fetch_sub(account_size(&entry.account), Ordering::Relaxed);
+                .fetch_sub(account_size(&entry.value), Ordering::Relaxed);
+            drop(shard);
         }
     }
 
@@ -224,9 +293,17 @@ impl ReadCache {
             hits: self.inner.hits.swap(0, Ordering::Relaxed),
             misses: self.inner.misses.swap(0, Ordering::Relaxed),
             evicts: self.inner.evicts.swap(0, Ordering::Relaxed),
+            negative_hits: self.inner.negative_hits.swap(0, Ordering::Relaxed),
+            negative_refills: self.inner.negative_refills.swap(0, Ordering::Relaxed),
+            durable_not_found: self.inner.durable_not_found.swap(0, Ordering::Relaxed),
+            absence_enabled: self.cache_absence,
             data_size: self.inner.data_size.load(Ordering::Relaxed) as u64,
         }
     }
+}
+
+fn absence_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 impl Drop for ReadCache {
@@ -289,11 +366,11 @@ fn evict(inner: &Inner, rng: &mut SmallRng) {
         if let Some((shard_idx, key)) = victim {
             let mut shard = inner.shards[shard_idx].lock().unwrap();
             if let Some(entry) = shard.remove(&key) {
-                drop(shard);
                 inner
                     .data_size
-                    .fetch_sub(account_size(&entry.account), Ordering::Relaxed);
+                    .fetch_sub(account_size(&entry.value), Ordering::Relaxed);
                 inner.evicts.fetch_add(1, Ordering::Relaxed);
+                drop(shard);
             }
         }
     }
@@ -302,6 +379,38 @@ fn evict(inner: &Inner, rng: &mut SmallRng) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absence_opt_in_is_exact_and_defaults_off() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("01"),
+            Some(" 1"),
+            Some("1\n"),
+        ] {
+            assert!(!absence_enabled(value));
+        }
+        assert!(absence_enabled(Some("1")));
+        let cache = ReadCache::positive_only(1 << 20);
+        let key = Pubkey::new_unique();
+        cache.record_durable_not_found();
+        cache.store_value(key, None);
+        assert!(cache.load(&key).is_none());
+        let stats = cache.take_stats();
+        assert!(!stats.absence_enabled);
+        assert_eq!(
+            (
+                stats.negative_hits,
+                stats.negative_refills,
+                stats.durable_not_found,
+                stats.data_size
+            ),
+            (0, 0, 0, 0)
+        );
+    }
 
     fn account(lamports: u64, data: &[u8]) -> AccountSharedData {
         let mut a = AccountSharedData::new(lamports, data.len(), &Pubkey::new_unique());
@@ -315,7 +424,7 @@ mod tests {
         let pk = Pubkey::new_unique();
         assert!(cache.load(&pk).is_none());
         cache.store(pk, account(10, b"hello"), 42);
-        let (got, slot) = cache.load(&pk).expect("hit after store");
+        let (got, slot) = cache.load(&pk).expect("hit after store").unwrap();
         assert_eq!(slot, 42);
         assert_eq!(got.lamports(), 10);
         assert_eq!(got.data(), b"hello");
@@ -360,6 +469,70 @@ mod tests {
         cache.remove(&pk); // idempotent removal does not subtract twice
         assert_eq!(cache.take_stats().data_size, ENTRY_OVERHEAD as u64);
         cache.remove(&second);
+        assert_eq!(cache.take_stats().data_size, 0);
+    }
+
+    #[test]
+    fn negative_entries_charge_metadata_replace_and_evict() {
+        let mut cache = ReadCache::with_negative_entries(ENTRY_OVERHEAD * 32);
+        // Drive eviction synchronously below for deterministic occupancy checks.
+        cache.exit.store(true, Ordering::Relaxed);
+        cache.evictor.take().unwrap().join().unwrap();
+        let key = Pubkey::new_unique();
+        cache.store_value(key, None);
+        assert_eq!(cache.load(&key), Some(None));
+        assert_eq!(cache.take_stats().data_size, ENTRY_OVERHEAD as u64);
+        cache.store(key, account(1, b"positive"), 9);
+        assert_eq!(cache.take_stats().data_size, (ENTRY_OVERHEAD + 8) as u64);
+        cache.store_value(key, None);
+        assert_eq!(cache.take_stats().data_size, ENTRY_OVERHEAD as u64);
+        cache.remove(&key);
+        assert_eq!(cache.take_stats().data_size, 0);
+        // Occupy every shard so the unchanged sampled evictor finds candidates.
+        for i in 0..NUM_SHARDS {
+            let mut bytes = [0; 32];
+            bytes[..2].copy_from_slice(&(i as u16).to_be_bytes());
+            cache.store_value(Pubkey::new_from_array(bytes), None);
+        }
+        let mut rng = SmallRng::seed_from_u64(123);
+        for _ in 0..1000 {
+            evict(&cache.inner, &mut rng);
+        }
+        let stats = cache.take_stats();
+        assert!(stats.evicts > 0);
+        assert!(stats.data_size <= cache.inner.max_data_size_lo as u64);
+        let entries: usize = cache
+            .inner
+            .shards
+            .iter()
+            .map(|s| s.lock().unwrap().len())
+            .sum();
+        assert_eq!(stats.data_size, (entries * ENTRY_OVERHEAD) as u64);
+    }
+
+    #[test]
+    fn concurrent_negative_positive_replacement_and_removal_account_exactly() {
+        let cache = ReadCache::with_negative_entries(1 << 20);
+        let key = Pubkey::new_unique();
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let cache = &cache;
+                scope.spawn(move || {
+                    for i in 0..2000 {
+                        match (i + worker) % 3 {
+                            0 => cache.store_value(key, None),
+                            1 => cache.store(key, account(7, b"payload"), 77),
+                            _ => cache.remove(&key),
+                        }
+                        if let Some(Some((value, slot))) = cache.load(&key) {
+                            assert_eq!((value.lamports(), slot), (7, 77));
+                            assert_eq!(value.data(), b"payload");
+                        }
+                    }
+                });
+            }
+        });
+        cache.remove(&key);
         assert_eq!(cache.take_stats().data_size, 0);
     }
 }

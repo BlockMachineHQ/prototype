@@ -1,5 +1,13 @@
 # bm v0.1 project tracker
 
+**Negative-cache canary selected (2026-09-11):** heavier replay intervals erased
+some catch-up gains; A1 touched head at10:07UTC but did not hold it, and P1 remains
+behind. Both still zero mismatches. Opt-in `BM_CACHE_ABSENCE=1` candidate passed
+full local gate (482 replay passed,7 ignored), enabled-mode tests and independent
+coherence review. Uses the existing4GiB read-cache soft budget; defaults off.
+P1 canary will measure negative-hit reuse, bytes and end-to-end cost. No live gain
+claimed. [Candidate/evidence](docs/reports/2026-09-11-negative-cache-canary.md).
+
 **Tip watch (2026-09-11, 09:55 UTC):** P1 c22cbd1 and A1 84ee9ba continue
 catching up without runtime changes. Processed gaps versus max(tip, ingress) are
 4,979 and644 slots; rooted-lag gauges5,009/680. Latest30-minute watch reduced

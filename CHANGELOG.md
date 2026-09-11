@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-11 (opt-in durable absence cache)
+
+- Added exact opt-in `BM_CACHE_ABSENCE=1`, distinct miss/absence/present results,
+  metadata charging within existing W2 soft watermarks, and fixed counters for
+  negative hits/refills/durable not-found observations. Historical/private absence
+  never seeds the unversioned cache; normal staged invalidation remains required.
+- Fixed cache accounting publication under shard locks. Creation/refill races,
+  pins, tombstones/recreation, errors and eviction/accounting tests pass. Full
+  local gate482 replay passed,7 ignored; enabled-mode overlay tests passed and
+  independent review GO. Default remains positive-only; P1 trial pending.
+
 ## 2026-09-11 (timeline analysis and late-oracle repro)
 
 - P1 finite16-bank capture validated transaction/dependency/handler ordering;
