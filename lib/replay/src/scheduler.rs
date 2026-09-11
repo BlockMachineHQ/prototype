@@ -2,7 +2,10 @@
 //! The coordinator is a fresh scoped thread: native tokens may be initialized
 //! exactly once per thread lifetime, not once per slot on the feed thread.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use solana_pubkey::Pubkey;
 pub(crate) use solana_unified_scheduler_logic::Task;
@@ -20,7 +23,11 @@ pub(crate) fn retained_bytes(transactions: usize, requests: usize) -> u64 {
     // Two crossbeam channels allocate blocks, even for a tiny slot. Reserve
     // fixed block slack here rather than pretending it scales down to one task.
     let baseline = size_of::<SchedulingStateMachine>() + 1024 * size_of::<Task>() + 2 * 32 * 512;
-    let per_task = size_of::<TaskInner>() + 2 * size_of::<usize>() + 512;
+    // Pending inputs own the moved inline transaction until native admission.
+    // Charge their allocation even after popping (VecDeque retains capacity),
+    // including minimum/geometric growth, independently of native task storage.
+    let per_task =
+        size_of::<TaskInner>() + 2 * size_of::<usize>() + 512 + 4 * size_of::<ReplayTransaction>();
     let per_request =
         16 + 4 * 16 + 56 + 2 * size_of::<usize>() + 4 * (size_of::<(Pubkey, UsageQueue)>() + 1);
     (baseline as u64)
@@ -56,6 +63,9 @@ pub(crate) fn with_scheduler<R: Send>(
                     state,
                     queues: HashMap::new(),
                     dispatched: Vec::new(),
+                    pending: VecDeque::new(),
+                    running: 0,
+                    width: width.max(1),
                 };
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut scheduler)));
@@ -73,12 +83,20 @@ pub(crate) struct Scheduler {
     state: SchedulingStateMachine,
     queues: HashMap<Pubkey, UsageQueue>,
     dispatched: Vec<Option<Task>>,
+    pending: VecDeque<ReplayTransaction>,
+    running: usize,
+    width: usize,
 }
 
 impl Scheduler {
     /// Caller admits original entries and reserves all metadata before this.
-    /// Buffer singleton transactions in ledger order, with dense u128 native IDs.
+    /// Retain inputs in ledger order; native admission happens only on demand.
     pub(crate) fn buffer(&mut self, transaction: ReplayTransaction) {
+        self.pending.push_back(transaction);
+    }
+
+    fn create_next(&mut self) -> Option<Task> {
+        let transaction = self.pending.pop_front()?;
         let id = self.dispatched.len();
         let task = SchedulingStateMachine::create_task(transaction, id as u128, &mut |key| {
             self.queues
@@ -87,11 +105,11 @@ impl Scheduler {
                 .clone()
         });
         self.dispatched.push(None);
-        self.state.buffer_task(task);
+        Some(task)
     }
 
-    pub(crate) fn has_active(&self) -> bool {
-        !self.state.has_no_active_task()
+    pub(crate) fn is_done(&self) -> bool {
+        self.pending.is_empty() && self.state.has_no_active_task()
     }
 
     pub(crate) fn has_running(&self) -> bool {
@@ -99,12 +117,32 @@ impl Scheduler {
     }
 
     pub(crate) fn pop_runnable(&mut self) -> Option<Task> {
-        let task = self.state.schedule_next_unblocked_task()?;
+        // Do not fill the native ready FIFO with the independent ledger tail:
+        // newly unblocked chains should get the next available handler. Inputs
+        // still enter native account queues strictly in ledger order, so later
+        // readers cannot overtake a queued writer. Scan past blocked inputs only
+        // while there is spare running capacity; this is not an active-task cap.
+        if self.running == self.width {
+            return None;
+        }
+        let task = loop {
+            if let Some(task) = self.state.schedule_next_unblocked_task() {
+                break task;
+            }
+            if self.pending.is_empty() {
+                return None;
+            }
+            let task = self.create_next().expect("pending input");
+            if let Some(task) = self.state.schedule_or_buffer_task(task, false) {
+                break task;
+            }
+        };
         assert!(
             self.dispatched[task.task_id() as usize]
                 .replace(task.clone())
                 .is_none()
         );
+        self.running += 1;
         Some(task)
     }
 
@@ -115,6 +153,7 @@ impl Scheduler {
             .expect("task dispatched once");
         assert!(Arc::ptr_eq(&saved, &task));
         self.state.deschedule_task(&task);
+        self.running -= 1;
     }
 
     fn clear_after_worker_join(&mut self) {
@@ -122,9 +161,13 @@ impl Scheduler {
         // joined before this fallback releases their native locks.
         for task in self.dispatched.iter_mut().filter_map(Option::take) {
             self.state.deschedule_task(&task);
+            self.running -= 1;
         }
+        assert_eq!(self.running, 0);
         assert!(self.state.has_no_running_task());
         self.state.clear_and_reinitialize();
+        self.pending.clear();
+        assert!(self.is_done());
         assert!(self.state.has_no_active_task());
     }
 }
@@ -189,7 +232,7 @@ mod tests {
             let mut running: Vec<Task> = Vec::new();
             let mut order = Vec::new();
             let mut peak = 0;
-            while sched.has_active() {
+            while !sched.is_done() {
                 while let Some(task) = sched.pop_runnable() {
                     for other in &running {
                         assert!(!contexts[task.task_id() as usize].iter().any(|(k, w)| {
@@ -199,6 +242,7 @@ mod tests {
                         }));
                     }
                     running.push(task);
+                    assert!(running.len() <= width.max(1));
                 }
                 peak = peak.max(running.len());
                 assert!(!running.is_empty(), "active scheduler must make progress");
@@ -270,6 +314,129 @@ mod tests {
     #[test]
     fn empty_schedule_is_immediately_done() {
         assert_eq!(drive(vec![], 4), (vec![], 0));
+    }
+
+    #[test]
+    fn incremental_admission_prioritizes_unblocked_chain_over_independent_backlog() {
+        // Hold task 3 while completing the other handler deterministically.
+        // Both policies use the SAME pinned FIFO account-lock implementation;
+        // eager reproduces the former production buffer-all admission path.
+        let payer = Keypair::new();
+        let transactions: Vec<_> = (0..3)
+            .map(|_| transfer(&payer))
+            .chain((0..9).map(|_| transfer(&Keypair::new())))
+            .collect();
+        let mut orders = Vec::new();
+        for eager in [true, false] {
+            let budget = Arc::new(RetainedBudget::default());
+            let charge = budget.reserve(retained_bytes(12, 36)).unwrap();
+            let order = with_scheduler(2, charge, |sched| {
+                for tx in &transactions {
+                    sched.buffer(
+                        ReplayTransaction::try_create(
+                            tx.to_versioned_transaction(),
+                            solana_transaction::sanitized::MessageHash::Compute,
+                            None,
+                            solana_message::SimpleAddressLoader::Disabled,
+                            &HashSet::new(),
+                            false,
+                        )
+                        .unwrap(),
+                    );
+                }
+                assert!(!sched.is_done(), "unadmitted inputs are unfinished");
+                assert!(sched.state.has_no_active_task());
+                if eager {
+                    while let Some(task) = sched.create_next() {
+                        sched.state.buffer_task(task);
+                    }
+                }
+                let mut order = Vec::new();
+                let mut running = Vec::<Task>::new();
+                while !sched.is_done() {
+                    while let Some(task) = sched.pop_runnable() {
+                        order.push(task.task_id() as usize);
+                        running.push(task);
+                        assert!(running.len() <= 2);
+                    }
+                    if order.len() == 2 {
+                        assert_eq!(order, [0, 3]);
+                        assert_eq!(sched.pending.len(), if eager { 0 } else { 8 });
+                        assert_eq!(sched.state.total_task_count(), if eager { 12 } else { 4 });
+                        // Repeated polling at capacity must not admit the tail.
+                        assert!(sched.pop_runnable().is_none());
+                        assert_eq!(sched.state.total_task_count(), if eager { 12 } else { 4 });
+                    }
+                    let index = running
+                        .iter()
+                        .position(|task| task.task_id() != 3)
+                        .unwrap_or(0);
+                    sched.finish(running.remove(index));
+                }
+                assert_eq!(sched.state.dropped_task_count(), 0);
+                // The chain's conflicting transactions retain ledger order.
+                assert_eq!(
+                    order
+                        .iter()
+                        .copied()
+                        .filter(|id| *id < 3)
+                        .collect::<Vec<_>>(),
+                    [0, 1, 2]
+                );
+                order
+            })
+            .unwrap();
+            assert_eq!(budget.used(), 0);
+            orders.push(order);
+        }
+        assert_eq!(orders[0], [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 2]);
+        assert_eq!(orders[1], [0, 3, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11]);
+        eprintln!(
+            "controlled native dispatch: eager={:?}, incremental={:?}",
+            orders[0], orders[1]
+        );
+    }
+
+    #[test]
+    fn unwind_releases_running_blocked_and_unadmitted_inputs() {
+        let budget = Arc::new(RetainedBudget::default());
+        let charge = budget.reserve(retained_bytes(12, 36)).unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        assert!(
+            with_scheduler(2, charge, |sched| {
+                let payer = Keypair::new();
+                sched.buffer(transfer(&payer));
+                sched.buffer(transfer(&payer));
+                for _ in 0..10 {
+                    sched.buffer(transfer(&Keypair::new()));
+                }
+                let first = sched.pop_runnable().unwrap();
+                // Capture a weak handle to a native blocked task, not merely a
+                // dispatched one, to prove cleanup breaks native ownership cycles.
+                let blocked = sched.create_next().unwrap();
+                send.send(Arc::downgrade(&blocked)).unwrap();
+                assert!(
+                    sched
+                        .state
+                        .schedule_or_buffer_task(blocked, false)
+                        .is_none()
+                );
+                let second = sched.pop_runnable().unwrap();
+                send.send(Arc::downgrade(&first)).unwrap();
+                send.send(Arc::downgrade(&second)).unwrap();
+                assert_eq!(sched.pending.len(), 9);
+                std::thread::scope(|scope| {
+                    scope.spawn(move || drop((first, second)));
+                    panic!("failure with running, native-blocked and unadmitted work");
+                });
+            })
+            .is_err()
+        );
+        drop(send);
+        for task in recv {
+            assert!(task.upgrade().is_none());
+        }
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

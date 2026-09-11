@@ -3338,7 +3338,7 @@ fn execute_slot_dataflow(
             // Initial dispatch: fill the handler slots with runnable transactions.
             dispatch_runnable(sched, positions, &job_tx);
 
-            while sched.has_active() {
+            while !sched.is_done() {
                 let ExecDone { id, task, outcome } =
                     done_rx.recv().expect("replay handler result channel");
                 // Everything from here to the next `recv` is feed-thread-serial work
@@ -7629,14 +7629,14 @@ mod tests {
     }
 
     #[test]
-    fn native_transaction_dataflow_unblocks_a_while_same_entry_b_is_held() {
+    fn native_transaction_dataflow_prioritizes_unblocked_chain_with_real_svm_backlog() {
         let a = Keypair::new();
         let b = Keypair::new();
         let wallet = Keypair::new();
         let sink = Pubkey::new_unique();
         let other_sink = Pubkey::new_unique();
         let system = solana_sdk_ids::system_program::id();
-        let accounts = vec![
+        let mut accounts = vec![
             (a.pubkey(), AccountSharedData::new(50_000_000, 0, &system)),
             (b.pubkey(), AccountSharedData::new(50_000_000, 0, &system)),
             (sink, AccountSharedData::new(1_000_000, 0, &system)),
@@ -7653,6 +7653,16 @@ mod tests {
                 .into(),
             ),
         ];
+        let backlog: Vec<_> = (0..8)
+            .map(|_| (Keypair::new(), Pubkey::new_unique()))
+            .collect();
+        for (payer, recipient) in &backlog {
+            accounts.push((
+                payer.pubkey(),
+                AccountSharedData::new(50_000_000, 0, &system),
+            ));
+            accounts.push((*recipient, AccountSharedData::new(1_000_000, 0, &system)));
+        }
         let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 4);
         let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let anchor = retained_anchor(&driver, &pool);
@@ -7675,6 +7685,8 @@ mod tests {
             1,
             vec![
                 transfer(&a, &wallet.pubkey(), 2_000_000),
+                // Admitted behind A while looking for the second runnable task.
+                transfer(&wallet, &sink, 500_000),
                 transfer(&b, &other_sink, 100),
             ],
         );
@@ -7685,31 +7697,30 @@ mod tests {
                 wallet.pubkey(),
                 false,
             ));
-        let second = Entry::new(
-            &first.hash,
-            1,
-            vec![
-                // This must load A's committed funding while B's completion is held.
-                transfer(&wallet, &sink, 500_000),
-                Transaction::new_signed_with_payer(&[read_wallet], Some(&a.pubkey()), &[&a], hash),
-                transfer(&wallet, &sink, 100_000),
-                transfer(&b, &other_sink, 101),
-                transfer(&a, &wallet.pubkey(), 200_000),
-                transfer(&wallet, &sink, 100_001),
-                // Processed instruction failure and FeesOnly must retain their fees.
-                transfer(&a, &sink, u64::MAX),
-                Transaction::new_signed_with_payer(
-                    &[solana_instruction::Instruction::new_with_bytes(
-                        Pubkey::new_unique(),
-                        &[],
-                        vec![],
-                    )],
-                    Some(&b.pubkey()),
-                    &[&b],
-                    hash,
-                ),
-            ],
-        );
+        let mut remaining: Vec<_> = backlog
+            .iter()
+            .map(|(payer, recipient)| transfer(payer, recipient, 100))
+            .collect();
+        remaining.extend([
+            Transaction::new_signed_with_payer(&[read_wallet], Some(&a.pubkey()), &[&a], hash),
+            transfer(&wallet, &sink, 100_000),
+            transfer(&b, &other_sink, 101),
+            transfer(&a, &wallet.pubkey(), 200_000),
+            transfer(&wallet, &sink, 100_001),
+            // Processed instruction failure and FeesOnly must retain their fees.
+            transfer(&a, &sink, u64::MAX),
+            Transaction::new_signed_with_payer(
+                &[solana_instruction::Instruction::new_with_bytes(
+                    Pubkey::new_unique(),
+                    &[],
+                    vec![],
+                )],
+                Some(&b.pubkey()),
+                &[&b],
+                hash,
+            ),
+        ]);
+        let second = Entry::new(&first.hash, 1, remaining);
         let tick = Entry::new(&second.hash, 2, vec![]);
         let entries = vec![first, second, tick];
         let mut banks = Vec::new();
@@ -7718,13 +7729,23 @@ mod tests {
         for width in [1, 2] {
             let (send, recv) = bounded(1);
             if width == 2 {
+                let chain_completed = AtomicBool::new(false);
                 TEST_COMPLETION_HOOK.with(|hook| {
                     *hook.borrow_mut() = Some(Arc::new(move |id, sent| {
-                        if id == 1 && !sent {
+                        if id == 2 && !sent {
                             recv.recv_timeout(Duration::from_secs(10))
                                 .expect("A-dependent must finish before B is released");
                         }
-                        if id == 2 && sent {
+                        if id == 1 && !sent {
+                            chain_completed.store(true, Ordering::Release);
+                        }
+                        if (3..11).contains(&id) && !sent {
+                            assert!(
+                                chain_completed.load(Ordering::Acquire),
+                                "independent backlog overtook native-unblocked funding/spend chain"
+                            );
+                        }
+                        if id == 1 && sent {
                             send.send(()).unwrap();
                         }
                     }))
@@ -7736,9 +7757,9 @@ mod tests {
             TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
             let result = result.unwrap().unwrap();
             assert_eq!(result.outcome.entry_count, 3);
-            assert_eq!(result.outcome.tx_count, 10);
-            assert_eq!(result.outcome.profile.exec_groups, 10);
-            assert_eq!(result.outcome.profile.execute_batches, 10);
+            assert_eq!(result.outcome.tx_count, 18);
+            assert_eq!(result.outcome.profile.exec_groups, 18);
+            assert_eq!(result.outcome.profile.execute_batches, 18);
             let bank = result.bank.unwrap();
             status_sections.push(driver.status_checkpoint_sections(&bank).unwrap());
             banks.push(bank);

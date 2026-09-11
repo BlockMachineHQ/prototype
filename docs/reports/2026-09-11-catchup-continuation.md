@@ -87,3 +87,45 @@ At1024x modeled large-program recovery cost both keep it: loads[1,120]. All
 bank hashes/accounts/checkpoint sections match. ARM JIT counters zero. Local
 full gate462 passed,3 ignored; explicit `cargo test -p bm-replay --release
 program_cache_byte_ranking_experiment -- --ignored --nocapture` passed.
+
+P1 clean-stopped0dbc965, checkpoint SHA256
+`5c208ed720ee4d4007aec5af9cf8bc349ad4a2fb8d1a2ae93cf5ee29af807839`.
+Full Linux gate and explicit x86 experiment passed b319bbd: actual JIT77→59,
+cost-controlled large-program regression1+120 in both arms. Logs
+`gate-b319bbd.txt`, `byte-experiment-b319bbd.txt`. Resumed opt-in in tmux
+`bm-p1-b319bbd`, PID1225503, same defaults and selected clean store.
+
+A1 scheduler-switch profiling attempt (10s, dwarf4096, sample period20) produced
+355322 samples/1597.592MB and139 lost chunks; unusable for quantitative waits.
+File `logs/waits-aa378be-current.data` retained. Its report exceeded240s and
+was terminated directly (only perf PID1445389, not bm). Exclude tracing and
+report processing intervals, including the concurrent resource-report window
+01:12–01:13UTC, from unperturbed A1 performance claims.
+
+Paired01:14:35–01:19:35UTC artifact snapshots including all metrics and proc
+counters: P1 `logs/sample-b319bbd-byte-1.json`, A1
+`logs/sample-aa378be-control-1.json`. P1 advanced645/300.074s=2.149/s,
+A1 628/300.109s=2.093/s; lag+305/+319. Computed626/620; matched625/620,
+computed-pending21→21/17→14, unreconciled1→2/8→11; mismatch, prefetch,
+flush errors0. JIT128.765/147.149 summed-worker seconds; cold notifications
+27946/32957; transactions733709/739825. Different executed slots mean this
+is not a causal comparison. Retained bytes4.780→4.896GB/4.910→5.011GB.
+P1 feed idle15.820s, root54.063s, candidate229.669s; A1 idle0, root60.079s,
+candidate238.410s. Required3.333/s still failed.
+
+## Incremental native admission
+
+Pinned f03c7c3 buffer_task forces runnable tasks into one FIFO; newly unblocked
+tasks append behind them. Native pool avoids long-chain tails through immediate
+admission and unblocked-work priority. bm now admits ledger-ordered pending
+inputs only while worker capacity exists, first serving native-unblocked work.
+Uses existing public schedule_or_buffer_task(task,false), unchanged native
+running limit, conflict order, commit-before-deschedule and failure precedence.
+Pending inline allocations are conservatively charged and cleared after joins.
+
+Width2 deterministic fixture, task3 held: old dispatch
+`0,3,4,5,6,7,8,9,10,11,1,2`; candidate`0,3,1,2,4,5,6,7,8,9,10,11`.
+Real18-transaction backlog fixture matches serial hashes, compared accounts,
+status sections and capitalization; wallet1,484,999 lamports. Native blocked,
+running and unadmitted cleanup tested.13 scheduler/76 feed tests and full local
+gate passed (464 replay passed,3 ignored). No measured percentage speedup yet.

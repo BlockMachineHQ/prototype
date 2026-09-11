@@ -1,5 +1,14 @@
 # bm v0.1 project tracker
 
+**Catch-up scheduler candidate (2026-09-11):** paired01:14:35–01:19:35 UTC
+sample still below target: P1 b319bbd opt-in byte ranking2.149/s, A1 aa378be
+2.093/s, lag+305/+319. Mismatch/prefetch/flush errors0; unreconciled+1/+3.
+Native scheduler review reproduced ready dependency chains waiting behind the
+whole-slot independent backlog. Incremental ledger-ordered admission with
+unblocked-first dispatch passed full local gate (464 replay passed,3 ignored)
+and real-SVM output/cleanup regressions. Live throughput pending.
+[Continuation evidence](docs/reports/2026-09-11-catchup-continuation.md).
+
 **Three-host resource sample (2026-09-11, 01:12:20–01:13:20 UTC):** P1 was
 replaying on clean `b319bbd` after an intervening restart; A1 remained clean
 `aa378be`. Concurrent 60s observations measured P1 1.72/s, A1 2.35/s and external

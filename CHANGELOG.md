@@ -1,5 +1,15 @@
 # bm — changelog
 
+## 2026-09-11 (incremental native scheduler admission)
+
+- Replaced eager whole-slot native buffering with ledger-ordered incremental
+  admission and unblocked-first dispatch at the same worker width. Pending
+  inputs are charged and included in completion/cleanup conditions.
+- Controlled dispatch fixture demonstrates chain-before-independent-backlog
+  ordering;18-transaction real-SVM test preserves serial hashes/accounts/status/
+  capitalization.13 scheduler and76 feed tests passed; full local gate passed
+  (464 replay passed,3 ignored). Live performance pending.
+
 ## 2026-09-11 (concurrent P1/A1/Agave resource evidence)
 
 - Recorded a read-only concurrent 60s CPU, RSS, page-cache, I/O and replay sample
