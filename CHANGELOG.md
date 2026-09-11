@@ -1,5 +1,14 @@
 # bm — changelog
 
+## 2026-09-11 (cold bootstrap and replay monitoring)
+
+- Observed both fresh bc2f8ef runs pass account-image verification and bank-hash
+  self-check, followed by two ten-minute replay samples. Zero mismatches,
+  unreconciled age-outs, prefetch faults and flush errors; throughput still below
+  tip pace with growing lag. Resources stabilized after heavy bootstrap scanning.
+- Saved minute-level metric/proc/log evidence on both hosts; running binaries and
+  settings unchanged. [Results](docs/reports/2026-09-11-cold-run-monitoring.md).
+
 ## 2026-09-11 (operator-selected fresh cold runs)
 
 - Clean-stopped P1/A1 bc2f8ef, verified retirement evidence, removed their current

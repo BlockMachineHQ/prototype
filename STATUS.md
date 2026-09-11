@@ -1,5 +1,16 @@
 # bm v0.1 project tracker
 
+**Cold-run monitoring (2026-09-11, through 04:28 UTC):** both fresh bc2f8ef
+runs passed snapshot image verification and bank-hash self-check, then entered
+replay. Two roughly ten-minute samples measured P1 2.444→2.570 slots/s and
+A1 2.755→2.721 slots/s; both remain below observed tip pace and lag is growing.
+Latest lag P1 5,999/A1 5,395. Computed/matched/pending: P1 3472/3465/7,
+A1 4089/4079/10; mismatch, unreconciled age-out, prefetch and flush errors zero.
+Retained allocation stabilized around 7.1–7.4 GB inside the 8 GiB ceiling;
+memory PSI subsided. Both remain live in their cold-run tmux sessions, unchanged.
+Sustained catch-up acceptance remains open. Local rebase candidate remains
+uncommitted/undeployed. [Monitoring evidence](docs/reports/2026-09-11-cold-run-monitoring.md).
+
 **Fresh cold runs launched (2026-09-11, 03:40 UTC):** operator ended the
 large-gap runs and authorized clearing their current stores. Both bc2f8ef legs
 clean-stopped; checkpoint identity evidence and all logs/profiles retained.
