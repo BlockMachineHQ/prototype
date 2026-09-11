@@ -1,5 +1,14 @@
 # bm v0.1 project tracker
 
+**Delta overwrite candidate (2026-09-11):** P1 flush diagnostics isolate commit
+at30.3ms of34.4ms worker service; cleanup3.75ms, lock/send/ack negligible.
+Flush-thread profile shows Delta::put, page faults and old-segment cleanup.
+Same-class/exact-size allocation reuse passed independent single-writer review
+and full local gate (470 replay;46 store passed,1 store benchmark ignored).
+P1 canary selected; no live gain yet. Both hosts still advance with zero
+mismatch/prefetch/flush errors; sustained speed and oracle coverage remain open.
+[Flush/delta evidence](docs/reports/2026-09-11-delta-overwrite.md).
+
 **Rebase live; flush diagnostic next (2026-09-11):** both hosts clean-stopped,
 passed Linux gates and resumed selected stores on4e122fd. P1 rebase wall fell
 33.65→12.58ms/root with nearly unchanged flush barrier; P1 ten-minute rates

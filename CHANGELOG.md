@@ -1,5 +1,15 @@
 # bm — changelog
 
+## 2026-09-11 (same-allocation delta overwrite)
+
+- Reuse a live delta location for same slab class/width or exact-size dedicated
+  replacement, holding the index write guard through byte copy and size update.
+  Readers retain owned complete versions; fallback, schema and dirty lifecycle stay.
+- Added concurrent-reader, placement/accounting/restore, clean-reopen and dirty
+  refusal tests, plus explicit disk-backed old/new benchmark. Independent review
+  GO for the existing single-writer contract; full local gate passed (470 replay,
+  46 store passed). Linux/live benefit pending.
+
 ## 2026-09-11 (flush service timing)
 
 - Added fixed-stage per-request wall timings, counts and returned-result labels

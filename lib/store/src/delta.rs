@@ -9,8 +9,9 @@
 //! reader threads (the execute pool drives `get`). A reader retains its pubkey
 //! index-shard read lock until it has copied the complete record. Repointing that
 //! pubkey therefore waits for every reader that could have observed the old
-//! location, after which the writer can recycle it immediately. Segment unlink
-//! stays `Arc`-guarded.
+//! location, after which the writer can recycle it immediately. Same-class
+//! overwrites hold the write lock through the byte copy and size publication.
+//! Segment unlink stays `Arc`-guarded.
 //!
 //! Free-lists are not serialized; `restore` rebuilds them by scanning each
 //! class-homogeneous segment's slot grid against occupied slots.
@@ -416,7 +417,7 @@ impl AllocState {
             (info.occupied, is_active)
         };
 
-        // Dedicated segments are never reused; a drained non-active slab segment
+        // Freed dedicated segments are never reused; a drained non-active slab segment
         // is unlinked (Arc keeps a mid-read reader's mmap alive).
         if class == DEDICATED || (occupied_now == 0 && !is_active) {
             self.unlink_segment(segments, seg);
@@ -766,8 +767,55 @@ impl Delta {
         self.alloc.lock().unwrap().free(&self.segments, old);
     }
 
-    /// Allocate, write, and publish one current account value.
+    /// Write and publish one current account value, retaining its allocation
+    /// only when placement is unchanged. Exactly one writer, as for allocation.
     pub(crate) fn put(&self, pubkey: &[u8; 32], record: &[u8]) -> Result<Option<bool>> {
+        let old_size = {
+            let mut shard = self.index[pubkey[0] as usize].write().unwrap();
+            match shard.get_mut(pubkey) {
+                Some(Loc::Live {
+                    seg,
+                    slot,
+                    size,
+                    class,
+                    slot_size,
+                }) if match placement_of(record.len()) {
+                    Placement::Slab {
+                        class: new_class,
+                        slot_size: new_slot_size,
+                    } => *class == new_class && *slot_size == new_slot_size,
+                    Placement::Dedicated => {
+                        *class == DEDICATED && *slot_size as usize == record.len()
+                    }
+                } =>
+                {
+                    // Same order as get: index -> segments, never allocator.
+                    // Readers retain the index guard until their owned copy is
+                    // complete; no borrowed record survives this exclusive guard.
+                    let segments = self.segments.read().unwrap();
+                    let segment = segments.get(seg).expect("index references a live segment");
+                    segment.write_at(*slot as usize * *slot_size as usize, record);
+                    let old = *size;
+                    *size = record.len() as u32;
+                    Some(old)
+                }
+                _ => None,
+            }
+        };
+        if let Some(old_size) = old_size {
+            // Release index/segments before allocator: snapshot_ref takes index
+            // then allocator, while allocation takes allocator then segments.
+            // Occupancy/capacity and extra_len do not change. Allocation/free-list
+            // counters continue to count actual allocations/free-list pops only.
+            let mut state = self.alloc.lock().unwrap();
+            state.alive_bytes = state.alive_bytes - u64::from(old_size) + record.len() as u64;
+            return Ok(Some(true));
+        }
+        self.put_allocated(pubkey, record)
+    }
+
+    /// Original allocate/write/repoint/free path; also the benchmark control.
+    fn put_allocated(&self, pubkey: &[u8; 32], record: &[u8]) -> Result<Option<bool>> {
         let (seg_arc, off, loc) = {
             let mut state = self.alloc.lock().unwrap();
             let (seg, off, loc) = state.alloc(&self.segments, record.len())?;
@@ -987,6 +1035,240 @@ mod tests {
         }
     }
 
+    fn location(d: &Delta, pk: &[u8; 32]) -> Loc {
+        d.index[pk[0] as usize].read().unwrap()[pk]
+    }
+
+    #[test]
+    fn overwrite_placement_accounting_and_restore() {
+        let dir = tempdir().unwrap();
+        let key = [42; 32];
+        let other = [43; 32];
+        let d = Delta::create_with_capacity(dir.path(), 4096).unwrap();
+        // Seed with the old path and restore its unchanged serialized format.
+        d.put_allocated(&key, &record(1, 100)).unwrap();
+        d.put_allocated(&other, &record(2, 100)).unwrap();
+        d.add_extra_len(2);
+        d.flush_segments().unwrap();
+        let snapshot = bincode::serialize(&d.snapshot_ref()).unwrap();
+        drop(d);
+        let d = Delta::restore(dir.path(), bincode::deserialize(&snapshot).unwrap()).unwrap();
+        let initial = location(&d, &key);
+        let initial_stats = d.stats();
+        for len in [110, 90, 100] {
+            assert_eq!(d.put(&key, &record(3, len)).unwrap(), Some(true));
+            let Loc::Live {
+                seg,
+                slot,
+                class,
+                slot_size,
+                ..
+            } = initial
+            else {
+                panic!()
+            };
+            assert!(matches!(location(&d, &key), Loc::Live {
+                seg: s, slot: t, class: c, slot_size: w, ..
+            } if (s, t, c, w) == (seg, slot, class, slot_size)));
+            assert_eq!(
+                d.stats().alive_bytes,
+                (record(3, len).len() + record(2, 100).len()) as u64
+            );
+            assert_eq!(d.stats().allocations, 0);
+            assert_eq!(d.stats().capacity_bytes, initial_stats.capacity_bytes);
+            assert_eq!(
+                d.stats().occupied_slot_bytes,
+                initial_stats.occupied_slot_bytes
+            );
+            assert_eq!(d.extra_len(), 2);
+            assert_eq!(found_data(&d, &key).unwrap(), vec![3; len]);
+        }
+        // Cross-class growth/shrink and dedicated size changes must allocate.
+        for len in [
+            3000,
+            100,
+            2 * 1024 * 1024,
+            2 * 1024 * 1024 + 8,
+            2 * 1024 * 1024,
+            100,
+        ] {
+            let before = d.stats().allocations;
+            let old = location(&d, &key);
+            d.put(&key, &record(4, len)).unwrap();
+            assert!(location(&d, &key) != old);
+            assert_eq!(d.stats().allocations, before + 1);
+            assert_eq!(found_data(&d, &key).unwrap(), vec![4; len]);
+        }
+        for retain in [true, false] {
+            assert_eq!(d.delete(&key, retain), Some(true));
+            d.add_extra_len(-1);
+            assert_eq!(d.stats().alive_bytes, record(2, 100).len() as u64);
+            assert_eq!(
+                d.put(&key, &record(5, 100)).unwrap(),
+                retain.then_some(false)
+            );
+            d.add_extra_len(1);
+        }
+        d.put(&key, &record(6, 2 * 1024 * 1024)).unwrap();
+        let old = location(&d, &key);
+        let before = d.stats();
+        d.put(&key, &record(7, 2 * 1024 * 1024)).unwrap();
+        assert!(location(&d, &key) == old);
+        let after = d.stats();
+        assert_eq!(
+            after.alive_bytes,
+            (record(7, 2 * 1024 * 1024).len() + record(2, 100).len()) as u64
+        );
+        assert_eq!(
+            after.occupied_slot_bytes,
+            record(7, 2 * 1024 * 1024).len() as u64 + 192
+        );
+        assert_eq!(after.allocations, before.allocations);
+        assert_eq!(after.capacity_bytes, before.capacity_bytes);
+        assert_eq!(after.occupied_slot_bytes, before.occupied_slot_bytes);
+        assert_eq!(after.alive_bytes, before.alive_bytes);
+        d.flush_segments().unwrap();
+        let snapshot = bincode::serialize(&d.snapshot_ref()).unwrap();
+        drop(d);
+        let d = Delta::restore(dir.path(), bincode::deserialize(&snapshot).unwrap()).unwrap();
+        assert_eq!(d.extra_len(), 2);
+        assert_eq!(d.stats().alive_bytes, after.alive_bytes);
+        assert_eq!(d.stats().occupied_slot_bytes, after.occupied_slot_bytes);
+        assert_eq!(found_data(&d, &key).unwrap(), vec![7; 2 * 1024 * 1024]);
+        d.put(&key, &record(8, 2 * 1024 * 1024)).unwrap();
+        assert_eq!(d.stats().allocations, 0);
+        assert_eq!(found_data(&d, &other).unwrap(), vec![2; 100]);
+    }
+
+    #[test]
+    fn overwrite_readers_copy_complete_versions_including_dedicated() {
+        use std::sync::Barrier;
+        for len in [100, 2 * 1024 * 1024] {
+            let dir = tempdir().unwrap();
+            let d = Delta::create_with_capacity(dir.path(), 4096).unwrap();
+            let key = [7; 32];
+            d.put(&key, &record(1, len)).unwrap();
+            let retained = match d.get(&Pubkey::new_from_array(key)).unwrap() {
+                Lookup::Found(v) => v,
+                _ => panic!(),
+            };
+            let barrier = Barrier::new(5);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    let d = &d;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let mut complete_versions = true;
+                        for round in 0..64 {
+                            barrier.wait();
+                            complete_versions &= match d.get(&Pubkey::new_from_array(key)) {
+                                Ok(Lookup::Found(v)) => {
+                                    v.data.len() == len
+                                        && (v.modification_slot == round + 1
+                                            || v.modification_slot == round + 2)
+                                        && v.owner.to_bytes() == [v.modification_slot as u8; 32]
+                                        && v.data
+                                            .iter()
+                                            .all(|b| u64::from(*b) == v.modification_slot)
+                                }
+                                _ => false,
+                            };
+                            barrier.wait();
+                        }
+                        // Report failure after all barriers, so a bad read cannot
+                        // strand the writer at the next round's barrier.
+                        assert!(complete_versions);
+                    });
+                }
+                for i in 0..64 {
+                    let bytes = record(i + 2, len);
+                    barrier.wait();
+                    d.put(&key, &bytes).unwrap();
+                    barrier.wait();
+                }
+            });
+            assert_eq!(retained.data, vec![1; len]);
+            assert_eq!(retained.modification_slot, 1);
+            assert_eq!(d.stats().allocations, 1);
+        }
+    }
+
+    /// Run with --release --ignored --nocapture. Real segment files, paired
+    /// alternating order, seeded before timing. No per-write msync (production
+    /// flush worker doesn't do that); report final msync separately.
+    #[test]
+    #[ignore = "manual disk-backed wall benchmark"]
+    fn benchmark_same_allocation_overwrite() {
+        use std::time::Instant;
+        for (name, sizes, keys, rounds) in [
+            ("slab", vec![0, 165, 512, 4096, 32 * 1024], 1024, 1280),
+            ("dedicated", vec![2 * 1024 * 1024], 8, 32),
+            (
+                "mixed",
+                vec![165, 512, 4096, 32 * 1024, 2 * 1024 * 1024],
+                40,
+                32,
+            ),
+        ] {
+            for pair in 0..5 {
+                for reuse in if pair % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
+                    // Explicit workspace tempdir avoids a possible RAM-backed /tmp.
+                    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+                    let d = Delta::create(dir.path()).unwrap();
+                    let keys: Vec<_> = (0..keys as u32)
+                        .map(|i| {
+                            let mut key = [0; 32];
+                            key[..4].copy_from_slice(&i.to_le_bytes());
+                            key
+                        })
+                        .collect();
+                    let records: Vec<_> = [1, 2]
+                        .into_iter()
+                        .map(|v| sizes.iter().map(|len| record(v, *len)).collect::<Vec<_>>())
+                        .collect();
+                    for (i, key) in keys.iter().enumerate() {
+                        d.put_allocated(key, &records[0][i % sizes.len()]).unwrap();
+                    }
+                    d.flush_segments().unwrap();
+                    let start = Instant::now();
+                    for round in 0..rounds {
+                        for (i, key) in keys.iter().enumerate() {
+                            let bytes = &records[round % 2][i % sizes.len()];
+                            if reuse {
+                                d.put(key, bytes)
+                            } else {
+                                d.put_allocated(key, bytes)
+                            }
+                            .unwrap();
+                        }
+                    }
+                    let write_wall = start.elapsed();
+                    let sync = Instant::now();
+                    d.flush_segments().unwrap();
+                    let sync_wall = sync.elapsed();
+                    for (i, key) in keys.iter().enumerate() {
+                        assert_eq!(
+                            found_data(&d, key).unwrap(),
+                            vec![2; sizes[i % sizes.len()]]
+                        );
+                    }
+                    eprintln!(
+                        "{name} pair={pair} reuse={reuse} writes={} write_ms={:.3} sync_ms={:.3} allocations={} capacity={}",
+                        keys.len() * rounds,
+                        write_wall.as_secs_f64() * 1000.,
+                        sync_wall.as_secs_f64() * 1000.,
+                        d.stats().allocations,
+                        d.stats().capacity_bytes
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn size_class_boundaries() {
         // Fine 64B granularity through 1 KiB, then powers of two.
@@ -1061,7 +1343,8 @@ mod tests {
             "hot-key churn must not grow capacity ({cap_after_first} -> {cap_final})"
         );
         let stats = d.stats();
-        assert!(stats.reused > 0, "expected free-list reuse");
+        assert_eq!(stats.allocations, 1);
+        assert_eq!(stats.reused, 0, "overwrite does not pop the free-list");
     }
 
     #[test]
@@ -1168,7 +1451,7 @@ mod tests {
         let big = 2 * 1024 * 1024; // > 1 MiB max slab class
         d.put(&pk, &record(7, big)).unwrap();
         assert_eq!(found_data(&d, &pk).unwrap().len(), big);
-        // Overwriting frees the dedicated segment and makes a new one.
+        // Same allocated size retains the dedicated segment.
         d.put(&pk, &record(8, big)).unwrap();
         assert_eq!(found_data(&d, &pk).unwrap()[0], 8);
     }
