@@ -1,5 +1,13 @@
 # bm — changelog
 
+## 2026-09-11 (concurrent P1/A1/Agave resource evidence)
+
+- Recorded a read-only concurrent 60s CPU, RSS, page-cache, I/O and replay sample
+  on P1, A1 and operator-selected `sahil` running Agave4.2.1. Captured revision
+  differences, P1's intervening restart/warm-up, cgroup limits, exact counter
+  deltas and comparison limits. No causal speedup or sustained acceptance claim.
+  [Report](docs/reports/2026-09-11-p1-a1-agave-resource-sample.md).
+
 ## 2026-09-11 (opt-in byte-ranking experiment)
 
 - Added exact-opt-in `BM_EXPERIMENTAL_BYTE_CACHE_RANKING=1` for byte-penalized

@@ -1,5 +1,13 @@
 # bm v0.1 project tracker
 
+**Three-host resource sample (2026-09-11, 01:12:20–01:13:20 UTC):** P1 was
+replaying on clean `b319bbd` after an intervening restart; A1 remained clean
+`aa378be`. Concurrent 60s observations measured P1 1.72/s, A1 2.35/s and external
+Agave4.2.1 5.68/s, occupying 3.39/3.37/11.15 logical CPUs respectively. bm lag
+increased; Agave's reported lag shrank. Different revisions, slot ranges and
+P1 cache warm-up prevent a controlled comparison. Sustained acceptance remains
+open. [Resource evidence](docs/reports/2026-09-11-p1-a1-agave-resource-sample.md).
+
 **Catch-up continuation (2026-09-11 UTC):** live inspection found both hosts on
 clean `aa378be`, default paths, P1 PID1071136/A1 PID1257538. Short independent
 samples measured P1 2.115/s (120s), A1 2.246/s (60s), increasing lag. Fresh CPU
