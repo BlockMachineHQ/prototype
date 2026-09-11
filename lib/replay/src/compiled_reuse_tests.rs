@@ -42,7 +42,11 @@ fn retain(entry: SvmArc<ProgramCacheEntry>, active: &ActiveReuse) -> Arc<Retaine
             .reserve_as(RetainedOwner::ProgramCache, bytes as u64)
             .unwrap(),
     });
-    active.discovery.register(&program, &active.global);
+    active
+        .discovery
+        .as_ref()
+        .unwrap()
+        .register(&program, &active.global);
     program
 }
 
@@ -56,8 +60,200 @@ fn account() -> AccountSharedData {
     })
 }
 
+#[test]
+fn exporter_insertion_bound_covers_more_than_512_real_native_versions() {
+    use solana_program_runtime::loaded_programs::ProgramCache;
+    let global = Arc::new(RetainedBudget::default());
+    let env = super::super::build_runtime(&Default::default()).0;
+    let key = Pubkey::new_unique();
+    let data_key = Pubkey::new_unique();
+    let loader = solana_sdk_ids::bpf_loader_upgradeable::id();
+    let mut program = account();
+    program.set_owner(loader);
+    program.set_data_from_slice(
+        &bincode::serialize(&UpgradeableLoaderState::Program {
+            programdata_address: data_key,
+        })
+        .unwrap(),
+    );
+    let mut cache = ProgramCache::<super::super::ForkAncestry>::new(0);
+    for slot in 1..=513 {
+        let mut data = account();
+        data.set_owner(loader);
+        data.set_executable(false);
+        let mut bytes = bincode::serialize(&UpgradeableLoaderState::ProgramData {
+            slot,
+            upgrade_authority_address: Some(key),
+        })
+        .unwrap();
+        bytes.resize(UpgradeableLoaderState::size_of_programdata_metadata(), 0);
+        bytes.extend_from_slice(account().data());
+        data.set_data_from_slice(&bytes);
+        let source = Source(BTreeMap::from([
+            (key, (program.clone(), slot)),
+            (data_key, (data, slot)),
+        ]));
+        let entry = load_program_with_pubkey_and_cache(
+            &source,
+            &env,
+            &key,
+            1024,
+            &mut Default::default(),
+            None,
+        )
+        .unwrap()
+        .0;
+        assert!(matches!(entry.program, ProgramCacheEntryType::Loaded(_)));
+        assert_eq!(entry.deployment_slot, slot);
+        assert!(!cache.assign_program(&env, key, slot, entry));
+        let bound = cache.stats.insertions.load(Ordering::Relaxed);
+        assert_eq!(bound, slot);
+        let bytes = selection_bytes(bound).unwrap();
+        let charge = global
+            .reserve_as(RetainedOwner::ProgramCacheMetadata, bytes)
+            .unwrap();
+        let exported = cache.get_flattened_entries();
+        assert_eq!(exported.len(), slot as usize);
+        assert!((exported.capacity() * std::mem::size_of_val(&exported[0]) * 2) as u64 <= bytes);
+        drop(exported);
+        drop(charge);
+        assert_eq!(global.used(), 0);
+    }
+    assert_eq!(cache.get_slot_versions_for_tests(&key).len(), 513);
+    cache.prune_by_deployment_slot(1);
+    assert_eq!(cache.get_slot_versions_for_tests(&key).len(), 512);
+    assert_eq!(cache.stats.insertions.load(Ordering::Relaxed), 513);
+    let last = cache
+        .get_slot_versions_for_tests(&key)
+        .last()
+        .unwrap()
+        .clone();
+    cache.remove_programs(std::iter::once(key));
+    assert!(cache.get_flattened_entries().is_empty());
+    assert_eq!(cache.stats.insertions.load(Ordering::Relaxed), 513);
+    assert!(!cache.assign_program(&env, key, 513, SvmArc::new(last.to_unloaded().unwrap())));
+    assert_eq!(cache.stats.insertions.load(Ordering::Relaxed), 514);
+    assert!(!cache.assign_program(&env, key, 513, last));
+    assert_eq!(cache.stats.reloads.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.stats.insertions.load(Ordering::Relaxed), 514);
+    assert_eq!(cache.get_flattened_entries().len(), 1);
+    assert!(selection_bytes(u64::MAX).is_none());
+    assert!(selection_bytes(1 << 63).is_none());
+    assert!(selection_bytes(0).unwrap() >= 1024);
+}
+
+#[test]
+fn parent_leases_without_discovery_are_count_bounded_and_refusal_never_exposes_code() {
+    let global = Arc::new(RetainedBudget::default());
+    let discovery = Discovery::new(&global).unwrap();
+    let provenance = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+    let env = super::super::build_runtime(&Default::default()).0;
+    let leases = ActiveReuse::new_private(None, global.clone()).unwrap();
+    let residency = Residency::new(&global).unwrap();
+    let mut batch = solana_program_runtime::loaded_programs::ProgramCacheForTxBatch::new(20);
+    let mut native =
+        solana_program_runtime::loaded_programs::ProgramCache::<super::super::ForkAncestry>::new(0);
+    let mut weak = Vec::new();
+    let mut total = 0;
+    for index in 0..=MAX_RECORDS {
+        let key = Pubkey::new_unique();
+        let source = Source(BTreeMap::from([(key, (account(), 7))]));
+        let entry = load(&source, &key, &env, &provenance);
+        let retained = retain(entry, &provenance);
+        if index == MAX_RECORDS {
+            assert!(
+                retained.receipt.is_none(),
+                "native provenance record cap independently refuses"
+            );
+            assert!(!leases.acquire(&retained));
+            assert!(leases.acquired(&retained.entry).is_none());
+            continue;
+        }
+        total += retained._charge.bytes();
+        weak.push(Arc::downgrade(&retained));
+        assert!(leases.acquire(&retained));
+        batch.replenish(key, retained.entry.clone());
+        assert!(!native.assign_program(&env, key, 7, retained.entry.clone()));
+        residency.insert(retained);
+    }
+    assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), total);
+    residency.retain(|_| false);
+    assert!(weak.iter().all(|seed| seed.upgrade().is_some()));
+    assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), total);
+    // The actual native cache dies before the last lease, not vice versa.
+    drop(native);
+    assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), total);
+    assert!(weak.iter().all(|seed| seed.upgrade().is_some()));
+    drop(batch);
+    assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), total);
+    drop(leases);
+    assert!(weak.iter().all(|seed| seed.upgrade().is_none()));
+    assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), 0);
+    drop(residency);
+    drop(provenance);
+    discovery.prune();
+    drop(discovery);
+    assert_eq!(global.used(), 0);
+}
+
+#[test]
+fn fixed_pool_and_private_lease_metadata_refusal_are_cold_without_partial_owners() {
+    let global = Arc::new(RetainedBudget::default());
+    let original_limit = global.limit();
+    global.set_limit(1024);
+    assert!(Residency::new(&global).is_none());
+    assert!(Discovery::new(&global).is_none());
+    assert!(ActiveReuse::new_private(None, global.clone()).is_none());
+    assert_eq!(global.used(), 0);
+    global.set_limit(original_limit);
+    let discovery = Discovery::new(&global).unwrap();
+    let producer = ActiveReuse::new(discovery.clone(), global.clone()).unwrap();
+    let env = super::super::build_runtime(&Default::default()).0;
+    let key = Pubkey::new_unique();
+    let source = Source(BTreeMap::from([(key, (account(), 7))]));
+    // No hook: a genuine successful native load lacking a receipt, just like
+    // discovery-disabled parent retention (not a fabricated certificate).
+    let entry =
+        load_program_with_pubkey_and_cache(&source, &env, &key, 20, &mut Default::default(), None)
+            .unwrap()
+            .0;
+    let retained = retain(entry, &producer);
+    assert!(retained.receipt.is_none());
+    let weak = Arc::downgrade(&retained);
+    let active = ActiveReuse::new_private(None, global.clone()).unwrap();
+    let metadata = global.owner_bytes(RetainedOwner::ProgramCacheMetadata);
+    let pressure = global
+        .reserve_as(
+            RetainedOwner::ProgramCacheMetadata,
+            global
+                .cache_quota(RetainedOwner::ProgramCacheMetadata)
+                .unwrap()
+                - metadata,
+        )
+        .unwrap();
+    assert!(!active.acquire(&retained));
+    assert!(active.records.lock().unwrap().is_empty());
+    drop(pressure);
+    assert_eq!(
+        global.owner_bytes(RetainedOwner::ProgramCacheMetadata),
+        metadata
+    );
+    assert!(active.acquire(&retained));
+    assert!(active.receipt(&retained.entry).is_none());
+    let bytes = retained._charge.bytes();
+    drop(retained);
+    assert!(weak.upgrade().is_some());
+    assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), bytes);
+    drop(active);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), 0);
+    drop(producer);
+    drop(discovery);
+    assert_eq!(global.used(), 0);
+}
+
 fn observe_history(active: &ActiveReuse, entry: &SvmArc<ProgramCacheEntry>) -> Option<u64> {
-    active.discovery.ranking_score(
+    active.discovery.as_ref()?.ranking_score(
         &active.receipt(entry)?,
         entry,
         entry.program.get_environment()?,
@@ -640,6 +836,11 @@ fn history_native_reload_suppression_case(boundary: &str) {
     }
     // The teardown-only case simulates rejection/abort without any freeze.
     driver.end_speculative(snapshot);
+    driver
+        .compiled_residency
+        .as_ref()
+        .unwrap()
+        .retain(|_| false);
     assert!(discovery.history_suppressed.load(Ordering::Acquire));
     assert!(discovery.history.lock().unwrap().is_empty());
     assert_eq!(
@@ -812,25 +1013,21 @@ fn history_refusal_preserves_production_native_selection_and_loading_fences() {
             .unwrap()
     };
     let all = freeze(20).unwrap();
-    let bytes = all.entries[0].1._charge.bytes();
+    let bytes = all.entries[0].1.upgrade().unwrap()._charge.bytes();
     assert_eq!(all.entries.len(), 2);
     assert!(discovery.history.lock().unwrap().is_empty());
     drop(all);
+    // Both real entries remain leased by this processor. Exhaust NEW payload
+    // admission; history refusal must still preserve their native eligibility.
     let payload = global
         .reserve_as(
             RetainedOwner::ProgramCache,
-            RetainedOwner::ProgramCache
-                .cache_quota(global.limit())
-                .unwrap()
-                - bytes,
+            global.cache_quota(RetainedOwner::ProgramCache).unwrap() - 2 * bytes,
         )
         .unwrap();
     let selected = freeze(20).unwrap();
-    assert_eq!(selected.entries.len(), 1);
-    assert_eq!(
-        selected.entries[0].0, keys[1],
-        "native score wins on history refusal"
-    );
+    assert_eq!(selected.entries.len(), 2);
+    assert!(entries[1].retention_score() > entries[0].retention_score());
     drop(selected);
     drop(payload);
     drop(pressure);
@@ -941,107 +1138,124 @@ fn weak_upgrade_pins_payload_while_active_admission_is_blocked() {
 fn abandoned_driver_drop_releases_discovery_with_poisoned_outer_locks() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    for (poison_processor, poison_active) in
-        [(false, false), (true, false), (false, true), (true, true)]
-    {
-        let (driver, stakes, worker, dir) = super::super::tests::bare_stake_cache_test_driver();
-        let global = driver.store.retention_budget();
-        let local = driver.compiled_discovery.as_ref().unwrap().budget.clone();
-        // Catch the entire fixture body as well as the destructor, so a failed
-        // assertion still drops all sender owners before joining the store worker.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let parent = driver.pin_current_bank().unwrap();
-            let env = parent.state.runtime_environment.clone();
-            let key = Pubkey::new_unique();
-            let source = Source(BTreeMap::from([(key, (account(), 7))]));
-            let producer = ActiveReuse::new(
-                driver.compiled_discovery.as_ref().unwrap().clone(),
-                global.clone(),
-            )
-            .unwrap();
-            let old = retain(load(&source, &key, &env, &producer), &producer);
-            let weak = Arc::downgrade(&old);
-            let native = SvmArc::downgrade(&old.entry);
-            let bytes = old._charge.bytes();
-            drop(producer);
-            // Exact normal private-scope initialization, but deliberately no
-            // replay/freeze, canonical restoration, or end_speculative call.
-            let snapshot = driver.begin_speculative_from(Some(&parent)).unwrap();
-            let private_cache = {
-                let active = driver.active_compiled_reuse.read().unwrap();
-                let entry = load(&source, &key, &env, active.as_ref().unwrap());
-                assert!(SvmArc::ptr_eq(&entry, &old.entry));
-                assert!(Arc::ptr_eq(
-                    &active.as_ref().unwrap().acquired(&entry).unwrap(),
-                    &old
-                ));
-                let processor = driver.processor.read().unwrap();
-                assert!(
-                    !processor
-                        .global_program_cache
+    for exact_parent_acquisition in [false, true] {
+        for (poison_processor, poison_active) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (driver, stakes, worker, dir) = super::super::tests::bare_stake_cache_test_driver();
+            let global = driver.store.retention_budget();
+            let local = driver.compiled_discovery.as_ref().unwrap().budget.clone();
+            // Catch the entire fixture body as well as the destructor, so a failed
+            // assertion still drops all sender owners before joining the store worker.
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let parent = driver.pin_current_bank().unwrap();
+                let env = parent.state.runtime_environment.clone();
+                let key = Pubkey::new_unique();
+                let source = Source(BTreeMap::from([(key, (account(), 7))]));
+                let producer = ActiveReuse::new(
+                    driver.compiled_discovery.as_ref().unwrap().clone(),
+                    global.clone(),
+                )
+                .unwrap();
+                let old = retain(load(&source, &key, &env, &producer), &producer);
+                let weak = Arc::downgrade(&old);
+                let native = SvmArc::downgrade(&old.entry);
+                let bytes = old._charge.bytes();
+                drop(producer);
+                driver
+                    .disable_compiled_discovery
+                    .store(exact_parent_acquisition, Ordering::Relaxed);
+                // Exact normal private-scope initialization, but deliberately no
+                // replay/freeze, canonical restoration, or end_speculative call.
+                let snapshot = driver.begin_speculative_from(Some(&parent)).unwrap();
+                let private_cache = {
+                    let active = driver.active_compiled_reuse.read().unwrap();
+                    let entry = if exact_parent_acquisition {
+                        assert!(!active.as_ref().unwrap().discovery_enabled());
+                        assert!(active.as_ref().unwrap().acquire(&old));
+                        old.entry.clone()
+                    } else {
+                        load(&source, &key, &env, active.as_ref().unwrap())
+                    };
+                    assert!(SvmArc::ptr_eq(&entry, &old.entry));
+                    assert!(Arc::ptr_eq(
+                        &active.as_ref().unwrap().acquired(&entry).unwrap(),
+                        &old
+                    ));
+                    let processor = driver.processor.read().unwrap();
+                    processor
+                        .epoch_boundary_preparation
                         .write()
                         .unwrap()
-                        .assign_program(&env, key, 7, entry)
+                        .programs_to_recompile
+                        .push((key, entry.clone()));
+                    assert!(
+                        !processor
+                            .global_program_cache
+                            .write()
+                            .unwrap()
+                            .assign_program(&env, key, 7, entry)
+                    );
+                    SvmArc::downgrade(&processor.global_program_cache)
+                };
+                drop(old);
+                assert_eq!(
+                    weak.strong_count(),
+                    1,
+                    "active context is the last wrapper owner"
                 );
-                SvmArc::downgrade(&processor.global_program_cache)
-            };
-            drop(old);
-            assert_eq!(
-                weak.strong_count(),
-                1,
-                "active context is the last wrapper owner"
-            );
-            assert_eq!(
-                native.strong_count(),
-                2,
-                "wrapper and private cache own native entry"
-            );
-            assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), bytes);
-            if poison_processor {
+                assert_eq!(
+                    native.strong_count(),
+                    3,
+                    "wrapper, private cache and native preparation queue own entry"
+                );
+                assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), bytes);
+                if poison_processor {
+                    assert!(
+                        catch_unwind(AssertUnwindSafe(|| {
+                            let _guard = driver.processor.write().unwrap();
+                            panic!("poison abandoned outer processor");
+                        }))
+                        .is_err()
+                    );
+                }
+                if poison_active {
+                    assert!(
+                        catch_unwind(AssertUnwindSafe(|| {
+                            let _guard = driver.active_compiled_reuse.write().unwrap();
+                            panic!("poison abandoned outer active context");
+                        }))
+                        .is_err()
+                    );
+                }
+                assert_eq!(driver.processor.is_poisoned(), poison_processor);
+                assert_eq!(driver.active_compiled_reuse.is_poisoned(), poison_active);
+                let dropped = catch_unwind(AssertUnwindSafe(|| drop(driver)));
                 assert!(
-                    catch_unwind(AssertUnwindSafe(|| {
-                        let _guard = driver.processor.write().unwrap();
-                        panic!("poison abandoned outer processor");
-                    }))
-                    .is_err()
+                    dropped.is_ok(),
+                    "destructor must recover poisoned outer locks"
                 );
-            }
-            if poison_active {
-                assert!(
-                    catch_unwind(AssertUnwindSafe(|| {
-                        let _guard = driver.active_compiled_reuse.write().unwrap();
-                        panic!("poison abandoned outer active context");
-                    }))
-                    .is_err()
-                );
-            }
-            assert_eq!(driver.processor.is_poisoned(), poison_processor);
-            assert_eq!(driver.active_compiled_reuse.is_poisoned(), poison_active);
-            let dropped = catch_unwind(AssertUnwindSafe(|| drop(driver)));
-            assert!(
-                dropped.is_ok(),
-                "destructor must recover poisoned outer locks"
-            );
-            // These assert terminal ownership/refunds. Without a native payload
-            // or reservation drop hook they do not observe the instant of refund;
-            // processor-before-active ordering remains explicit in driver Drop.
-            assert!(private_cache.upgrade().is_none());
-            assert!(weak.upgrade().is_none());
-            assert!(native.upgrade().is_none());
-            assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), 0);
-            assert_eq!(global.owner_bytes(RetainedOwner::ProgramCacheMetadata), 0);
+                // These assert terminal ownership/refunds. Without a native payload
+                // or reservation drop hook they do not observe the instant of refund;
+                // processor-before-active ordering remains explicit in driver Drop.
+                assert!(private_cache.upgrade().is_none());
+                assert!(weak.upgrade().is_none());
+                assert!(native.upgrade().is_none());
+                assert_eq!(global.owner_bytes(RetainedOwner::ProgramCache), 0);
+                assert_eq!(global.owner_bytes(RetainedOwner::ProgramCacheMetadata), 0);
+                assert_eq!(local.used(), 0);
+                // The saved canonical processor and parent are explicit independent
+                // fixture owners; neither may own the discovered private payload.
+                drop(snapshot);
+                drop(parent);
+            }));
+            drop(stakes);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(global.used(), 0);
             assert_eq!(local.used(), 0);
-            // The saved canonical processor and parent are explicit independent
-            // fixture owners; neither may own the discovered private payload.
-            drop(snapshot);
-            drop(parent);
-        }));
-        drop(stakes);
-        worker.join().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(global.used(), 0);
-        assert_eq!(local.used(), 0);
-        result.unwrap();
+            result.unwrap();
+        }
     }
 }
 

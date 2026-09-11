@@ -1,5 +1,15 @@
 # bm — changelog
 
+## 2026-09-11 (bounded compiled residency ownership)
+
+- Replaced production frozen strong payload pins with weak seeds and a bounded
+  driver residency pool. Exact-parent and discovery imports acquire charged private
+  leases before native exposure; teardown releases processors before leases.
+- Added pre-export candidate bounds, pressure fallback and same-input control/
+  treatment/cold proofs, including expired historical code and native Bank results.
+  Final full local gate486 replay passed,7 ignored; independent review GO. Linux
+  canary pending; no live speedup claim.
+
 ## 2026-09-11 (opt-in durable absence cache)
 
 - Added exact opt-in `BM_CACHE_ABSENCE=1`, distinct miss/absence/present results,

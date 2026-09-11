@@ -1,4 +1,5 @@
-//! Optional weak discovery and ranking history, never a second native cache.
+//! Bounded residency, private leases and optional weak discovery/ranking history.
+//! None of these structures is a native visibility index.
 //! Native identities bind complete program/programdata bytes (including loader
 //! state/authority), addresses, owners, executable flags, modification slots and
 //! native size/deployment/effective slots. They exclude balances, rent_epoch and
@@ -53,7 +54,65 @@ struct HistoryRecord {
 
 struct DiscoveryCharge {
     _global: RetainedCharge,
-    _local: RetainedCharge,
+    _local: Option<RetainedCharge>,
+}
+
+/// Strong residency is driver-scoped, not frozen-bank-scoped. The fixed backing
+/// is reserved before allocation and never grows. No native work runs under this
+/// mutex. Entries precede the charge so destruction refunds only after dropping
+/// the backing and its owners.
+pub(super) struct Residency {
+    entries: Mutex<Vec<Arc<RetainedCompiledProgram>>>,
+    _charge: RetainedCharge,
+}
+
+impl Residency {
+    pub(super) fn new(global: &Arc<RetainedBudget>) -> Option<Self> {
+        let charge = global
+            .reserve_below_as(
+                RetainedOwner::ProgramCacheMetadata,
+                RECORD_BYTES * (MAX_RECORDS as u64 + 1),
+                global.limit() - (global.limit() >> 4),
+            )
+            .ok()?;
+        Some(Self {
+            entries: Mutex::new(Vec::with_capacity(MAX_RECORDS)),
+            _charge: charge,
+        })
+    }
+
+    pub(super) fn retain(&self, wanted: impl Fn(&SvmArc<ProgramCacheEntry>) -> bool) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|program| wanted(&program.entry));
+    }
+
+    pub(super) fn insert(&self, program: Arc<RetainedCompiledProgram>) {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if entries.iter().any(|old| Arc::ptr_eq(old, &program)) {
+            return;
+        }
+        assert!(entries.len() < MAX_RECORDS, "bounded resident selection");
+        entries.push(program);
+    }
+}
+
+/// f03c7c3's exporter collects a filtered/flattened iterator with geometric Vec
+/// growth. Cover capacity rounding AND overlapping old/new backing during growth.
+/// This is an insertion bound, deliberately not MAX_LOADED_ENTRY_COUNT.
+pub(super) fn selection_bytes(insertions: u64) -> Option<u64> {
+    let count = usize::try_from(insertions).ok()?;
+    let capacity = count.max(1).checked_next_power_of_two()?.max(4);
+    let bytes = capacity
+        .checked_mul(4)?
+        .checked_mul(std::mem::size_of::<(
+            solana_pubkey::Pubkey,
+            u64,
+            SvmArc<ProgramCacheEntry>,
+        )>())?
+        .checked_add(1024)?;
+    u64::try_from(bytes).ok()
 }
 
 #[derive(Default)]
@@ -102,7 +161,7 @@ impl Discovery {
             .ok()?;
         Some(DiscoveryCharge {
             _global: global,
-            _local: local,
+            _local: Some(local),
         })
     }
 
@@ -305,22 +364,35 @@ fn history_score(last_access: u64, recovery_cost: u64, uses: u64) -> u64 {
 }
 
 pub(super) struct ActiveReuse {
-    discovery: Arc<Discovery>,
+    discovery: Option<Arc<Discovery>>,
     global: Arc<RetainedBudget>,
     records: Mutex<BTreeMap<usize, ActiveRecord>>,
     _charge: DiscoveryCharge,
 }
 
 struct ActiveRecord {
-    receipt: VerifiedProgramReceipt,
+    receipt: Option<VerifiedProgramReceipt>,
     acquired: Option<Arc<RetainedCompiledProgram>>,
     _charge: DiscoveryCharge,
 }
 
 impl ActiveReuse {
+    pub(super) fn discovery_enabled(&self) -> bool {
+        self.discovery.is_some()
+    }
+    #[cfg(test)]
     pub(super) fn new(discovery: Arc<Discovery>, global: Arc<RetainedBudget>) -> Option<Self> {
-        discovery.prune();
-        let charge = discovery.reserve(&global).or_else(|| {
+        Self::new_private(Some(discovery), global)
+    }
+
+    pub(super) fn new_private(
+        discovery: Option<Arc<Discovery>>,
+        global: Arc<RetainedBudget>,
+    ) -> Option<Self> {
+        if let Some(discovery) = &discovery {
+            discovery.prune();
+        }
+        let charge = Self::reserve_in(discovery.as_deref(), &global).or_else(|| {
             event("refused");
             None
         })?;
@@ -330,6 +402,52 @@ impl ActiveReuse {
             records: Mutex::new(BTreeMap::new()),
             _charge: charge,
         })
+    }
+
+    fn reserve_in(
+        discovery: Option<&Discovery>,
+        global: &Arc<RetainedBudget>,
+    ) -> Option<DiscoveryCharge> {
+        if let Some(discovery) = discovery {
+            return discovery.reserve(global);
+        }
+        Some(DiscoveryCharge {
+            _global: global
+                .reserve_below_as(
+                    RetainedOwner::ProgramCacheMetadata,
+                    RECORD_BYTES,
+                    global.limit() - (global.limit() >> 4),
+                )
+                .ok()?,
+            _local: None,
+        })
+    }
+
+    /// Mandatory for EVERY imported native Arc, including receipt-less exact
+    /// parent seeds. Reserve and install ownership before exposing the native Arc.
+    /// Refusal is a cold fallback, not a borrowed/unaccounted seed.
+    pub(super) fn acquire(&self, program: &Arc<RetainedCompiledProgram>) -> bool {
+        let key = SvmArc::as_ptr(&program.entry) as usize;
+        let mut records = self.records.lock().unwrap();
+        if let Some(record) = records.get_mut(&key) {
+            record.acquired = Some(program.clone());
+            return true;
+        }
+        if records.len() == MAX_RECORDS {
+            return false;
+        }
+        let Some(charge) = Self::reserve_in(self.discovery.as_deref(), &self.global) else {
+            return false;
+        };
+        records.insert(
+            key,
+            ActiveRecord {
+                receipt: program.receipt.clone(),
+                acquired: Some(program.clone()),
+                _charge: charge,
+            },
+        );
+        true
     }
 
     pub(super) fn acquired(
@@ -356,10 +474,11 @@ impl ActiveReuse {
             .filter(|record| {
                 record
                     .receipt
-                    .entry()
+                    .as_ref()
+                    .and_then(|receipt| receipt.entry())
                     .is_some_and(|old| SvmArc::ptr_eq(&old, entry))
             })
-            .map(|record| record.receipt.clone())
+            .and_then(|record| record.receipt.clone())
     }
 }
 
@@ -369,7 +488,8 @@ impl ProgramLoadCache for ActiveReuse {
         identity: &ProgramAccountIdentity,
         environment: &ProgramRuntimeEnvironment,
     ) -> Option<VerifiedProgramReceipt> {
-        let mut discovered = self.discovery.records.lock().unwrap();
+        let discovery = self.discovery.as_ref()?;
+        let mut discovered = discovery.records.lock().unwrap();
         discovered.retain(|_, record| record.program.strong_count() != 0);
         for ((digest, _), record) in
             discovered.range((*identity.as_bytes(), 0)..=(*identity.as_bytes(), usize::MAX))
@@ -392,27 +512,9 @@ impl ProgramLoadCache for ActiveReuse {
                 continue;
             }
             let receipt = receipt.clone();
-            let key = SvmArc::as_ptr(&program.entry) as usize;
-            let mut records = self.records.lock().unwrap();
-            if let Some(record) = records.get_mut(&key) {
-                record.acquired = Some(program);
-            } else {
-                if records.len() == MAX_RECORDS {
-                    event("refused");
-                    break;
-                }
-                let Some(charge) = self.discovery.reserve(&self.global) else {
-                    event("refused");
-                    break;
-                };
-                records.insert(
-                    key,
-                    ActiveRecord {
-                        receipt: receipt.clone(),
-                        acquired: Some(program),
-                        _charge: charge,
-                    },
-                );
+            if !self.acquire(&program) {
+                event("refused");
+                break;
             }
             // The wrapper is now pinned through private processor destruction,
             // not merely until this callback (or this SVM entry call) returns.
@@ -435,7 +537,7 @@ impl ProgramLoadCache for ActiveReuse {
             event("refused");
             return;
         }
-        let Some(charge) = self.discovery.reserve(&self.global) else {
+        let Some(charge) = Self::reserve_in(self.discovery.as_deref(), &self.global) else {
             event("refused");
             return;
         };
@@ -444,7 +546,7 @@ impl ProgramLoadCache for ActiveReuse {
         records.insert(
             key,
             ActiveRecord {
-                receipt: receipt.clone(),
+                receipt: Some(receipt.clone()),
                 acquired: None,
                 _charge: charge,
             },

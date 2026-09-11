@@ -2041,6 +2041,14 @@ mod tests {
 
     #[test]
     fn compiled_cache_subquota_preserves_first_root_runway_and_hot_seed() {
+        for multiplier in [1, 3] {
+            crate::overlay::with_test_program_cache_multiplier(multiplier, || {
+                compiled_cache_root_runway_case(multiplier);
+            });
+        }
+    }
+
+    fn compiled_cache_root_runway_case(multiplier: u64) {
         use crate::overlay::RetainedOwner;
         use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
         let mut fixture = Fixture::new(1024);
@@ -2056,7 +2064,7 @@ mod tests {
         // ELF trailing padding makes the payload quota bind deterministically
         // on both interpreter and JIT hosts without expensive instruction loops.
         let mut elf = include_bytes!("../../../bin/bm/tests/fixtures/noop_aligned.so").to_vec();
-        elf.resize(2 << 20, 0);
+        elf.resize((2 * multiplier as usize) << 20, 0);
         let executable = AccountSharedData::from(Account {
             lamports: solana_rent::Rent::default().minimum_balance(elf.len()),
             data: elf,
@@ -2136,6 +2144,7 @@ mod tests {
         let mut slots = BTreeMap::new();
         let mut parent = writer.root().clone();
         let mut hot = None;
+        let mut cold_fallbacks = 0;
         let metrics = bm_metrics::Collector::default();
         for slot in 2..=41 {
             let hash =
@@ -2235,16 +2244,25 @@ mod tests {
                 1_000_000 + slot - 1,
                 "both real programs must execute before the transfer"
             );
-            let retained_hot = parent
-                .compiled_program_for_test(&programs[0])
-                .expect("hot seed retained despite full compiled quota");
-            if let Some((entry, _)) = &hot {
-                assert!(
-                    Arc::ptr_eq(entry, &retained_hot.0),
-                    "same environment/payload must not be charged as a new compilation each bank"
-                );
+            if let Some(retained_hot) = parent.compiled_program_for_test(&programs[0]) {
+                if let Some((entry, _)) = &hot {
+                    assert!(
+                        Arc::ptr_eq(entry, &retained_hot.0),
+                        "same environment/payload must not be charged as a new compilation each bank"
+                    );
+                } else {
+                    hot = Some(retained_hot);
+                }
             } else {
-                hot = Some(retained_hot);
+                assert_eq!(
+                    multiplier, 3,
+                    "tier-1 hot seed must retain its original runway"
+                );
+                // Optional global-metadata refusal retires pool residency. The
+                // test's explicit native entry/charge handle is also released;
+                // subsequent cold execution must still reach the real root.
+                hot = None;
+                cold_fallbacks += 1;
             }
             for owner in [
                 RetainedOwner::ProgramCache,
@@ -2252,7 +2270,12 @@ mod tests {
             ] {
                 assert!(
                     writer.driver().store.retained_owner_bytes(owner)
-                        <= owner.cache_quota(limit).unwrap()
+                        <= writer
+                            .driver()
+                            .store
+                            .retention_budget()
+                            .cache_quota(owner)
+                            .unwrap()
                 );
             }
             assert!(
@@ -2290,6 +2313,9 @@ mod tests {
             "durability progressed, not just simulated votes"
         );
         fixture.assert_root_accounts_hash(writer.driver());
+        println!(
+            "RESIDENCY_ROOT multiplier={multiplier} selected=40 applied_root=10 durable_root=10 cold_fallbacks={cold_fallbacks} root_accounts_hash=match"
+        );
         let text = metrics.render();
         assert!(
             text.contains(
@@ -2297,9 +2323,13 @@ mod tests {
             ),
             "payload quota must actually bind: {text}"
         );
-        assert!(!text.contains(
-            "bm_replay_program_cache_reservation_refused_total{owner=\"program_cache_metadata\"}"
-        ));
+        if multiplier == 1 {
+            assert!(!text.contains("bm_replay_program_cache_reservation_refused_total{owner=\"program_cache_metadata\"}"));
+            assert_eq!(cold_fallbacks, 0);
+        } else {
+            assert!(text.contains("bm_replay_program_cache_reservation_refused_total{owner=\"program_cache_metadata\"}"));
+            assert!(cold_fallbacks > 0);
+        }
         drop(hot);
         drop(parent);
         writer.finish().unwrap();

@@ -91,6 +91,7 @@ fn rediscovered_payload_outlives_source_bank_until_private_teardown() {
             vec![entry, tick],
         )
     };
+    for import in ["discovery", "parent", "parent_disabled", "parent_no_discovery", "parent_missing_receipt"] {
     for case in [
         "freeze",
         "freeze_refused",
@@ -100,6 +101,7 @@ fn rediscovered_payload_outlives_source_bank_until_private_teardown() {
         "zero_lamports",
     ] {
         driver.compiled_discovery.as_ref().unwrap().prune();
+        driver.disable_compiled_discovery.store(import == "parent_missing_receipt", Ordering::Relaxed);
         let (metadata, entries) = inputs(&anchor, 3);
         let mut source = driver
             .with_retained_parent(&anchor, metadata, || {
@@ -132,12 +134,13 @@ fn rediscovered_payload_outlives_source_bank_until_private_teardown() {
             .find(|(id, _)| *id == key)
             .unwrap()
             .1
-            .clone();
+            .upgrade().unwrap();
         let weak = Arc::downgrade(&wrapper);
         let native_weak = SvmArc::downgrade(&wrapper.entry);
         let bytes = wrapper._charge.bytes();
         let mut state = bank.state.clone();
-        state.program_cache = None;
+        if import == "discovery" || case == "zero_lamports" { state.program_cache = None; }
+        if import == "parent_missing_receipt" { assert!(wrapper.receipt.is_none()); }
         let parent = FrozenBank {
             account_identity: bank.account_identity.clone(),
             driver_id: bank.driver_id.clone(),
@@ -152,6 +155,8 @@ fn rediscovered_payload_outlives_source_bank_until_private_teardown() {
             _charge: bank._charge.clone(),
         };
         drop(wrapper);
+        driver.disable_compiled_discovery.store(import == "parent_disabled", Ordering::Relaxed);
+        let saved_discovery = if import == "parent_no_discovery" { driver.compiled_discovery.take() } else { None };
         let (metadata, entries) = inputs(&parent, 4);
         let mut pressure = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -221,6 +226,7 @@ fn rediscovered_payload_outlives_source_bank_until_private_teardown() {
                     drop(acquired);
                     drop(current);
                     drop(source.take());
+                    driver.compiled_residency.as_ref().unwrap().retain(|_| false);
                     assert!(
                         weak.upgrade().is_some(),
                         "last old bank is gone, but private processor owns a lease"
@@ -275,7 +281,7 @@ fn rediscovered_payload_outlives_source_bank_until_private_teardown() {
                     .iter()
                     .find(|(id, _)| *id == key)
                     .unwrap()
-                    .1,
+                    .1.upgrade().unwrap(),
                 &weak.upgrade().unwrap()
             ));
             assert_eq!(budget.owner_bytes(ProgramCache), payload_before + bytes);
@@ -293,13 +299,17 @@ fn rediscovered_payload_outlives_source_bank_until_private_teardown() {
             }
         }
         assert!(driver.active_compiled_reuse.read().unwrap().is_none());
+        driver.compiled_residency.as_ref().unwrap().retain(|_| false);
         assert!(weak.upgrade().is_none());
         assert!(native_weak.upgrade().is_none());
+        drop(parent);
+        if let Some(discovery) = saved_discovery { driver.compiled_discovery = Some(discovery); }
         driver.compiled_discovery.as_ref().unwrap().prune();
         assert_eq!(budget.owner_bytes(ProgramCache), payload_before);
         assert_eq!(budget.owner_bytes(ProgramCacheMetadata), metadata_before);
         assert_eq!(driver.shutdown_checkpoint(2).sections, checkpoint.sections);
         assert_eq!(driver.shutdown_checkpoint(2).lt_hash, checkpoint.lt_hash);
+    }
     }
     drop(anchor);
     drop(driver);
@@ -317,6 +327,8 @@ fn ranked_cache_replacement_reclaims_only_after_last_bank_pin() {
     use crate::overlay::RetainedOwner::ProgramCache;
 
     let (mut driver, stakes, worker, dir) = stake_cache_test_driver_with_inputs(EpochSchedule::custom(1024, 1024, false), 0, &[]);
+    // Historical rank-selection differential: explicitly preserve old ownership.
+    driver.legacy_strong_compiled_owners.store(true, Ordering::Relaxed);
     driver.hashes_per_tick_enabled = false;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
     let payer = Keypair::new_from_array([61; 32]);
@@ -412,10 +424,10 @@ fn ranked_cache_replacement_reclaims_only_after_last_bank_pin() {
             }).unwrap().unwrap_or_else(|| panic!("ranked={ranked} index={index} retained={} limit={limit}", budget.used()));
             let bank = result.bank.unwrap();
             let compiled = |key| bank.state.program_cache.as_ref().and_then(|c|
-                c.entries.iter().find(|(k, _)| *k == key).map(|(_, p)| p));
+                c.entries.iter().find(|(k, _)| *k == key).and_then(|(_, p)| p.upgrade()));
             if index == 0 {
                 let p = compiled(keys[0]).unwrap();
-                old = Some(Arc::downgrade(p));
+                old = Some(Arc::downgrade(&p));
                 old_bytes = p._charge.bytes();
                 assert!(old_bytes <= quota && 2 * old_bytes > quota);
             }
@@ -516,6 +528,8 @@ fn program_cache_ranking_experiment(byte_experiment: Option<bool>) {
             recent_blockhashes: vec![fixed_hash(78)], hard_forks: vec![],
         })),
     ));
+    // Historical ranking-only control. Residency differential is separate.
+    driver.legacy_strong_compiled_owners.store(true, Ordering::Relaxed);
     driver.initialize_stakes_cache_from_durable_delta(
         Vec::<(Pubkey, AccountSharedData)>::new(), Vec::<Pubkey>::new(), None,
     ).unwrap();
@@ -672,14 +686,14 @@ fn program_cache_ranking_experiment(byte_experiment: Option<bool>) {
             if let Some(cache) = &bank.state.program_cache {
                 for (key, wrapper) in &cache.entries {
                     let i = keys.iter().position(|id| id == key).unwrap();
-                    assert_eq!(wrapper._charge.bytes(), sizes[i]);
+                    assert_eq!(wrapper.upgrade().unwrap()._charge.bytes(), sizes[i]);
                 }
             }
             if index == 0 {
                 let cache = bank.state.program_cache.as_ref().unwrap();
-                let wrapper = &cache.entries.iter().find(|(id, _)| *id == keys[0]).unwrap().1;
+                let wrapper = cache.entries.iter().find(|(id, _)| *id == keys[0]).unwrap().1.upgrade().unwrap();
                 assert_eq!(wrapper._charge.bytes(), sizes[0]);
-                incumbent = Some(Arc::downgrade(wrapper));
+                incumbent = Some(Arc::downgrade(&wrapper));
             }
             if index >= WARMUP {
                 assert!(sizes[0] > sizes[1] && sizes[0] <= quota && sizes[1] <= quota);
@@ -978,9 +992,13 @@ fn program_cache_retention_repeat_workload_baseline() {
                 .entries
                 .iter()
                 .find(|(id, _)| *id == key)
-                .map(|(_, entry)| entry.clone())
+                .and_then(|(_, entry)| entry.upgrade())
         })
     };
+    // This archived baseline interleaves two arms in one driver's discovery;
+    // keep its explicit old-owner model rather than pretending they are isolated
+    // production residency pools. The new residency experiment uses serial arms.
+    driver.legacy_strong_compiled_owners.store(true, Ordering::Relaxed);
     for pattern in ["alternating", "rotating", "sparse_gap10", "payload_refused"] {
         let mut expected_hashes = None;
         for sample in 0..=5 {
@@ -1299,6 +1317,7 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
     use solana_program_runtime::program_cache_entry::ProgramCacheEntry;
 
     let (driver, stakes, worker, dir) = stake_cache_test_driver();
+    driver.legacy_strong_compiled_owners.store(true, Ordering::Relaxed);
     let parent = driver.pin_current_bank().unwrap();
     let budget = driver.store.retention_budget();
     let payload_before = budget.owner_bytes(ProgramCache);
@@ -1364,13 +1383,13 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
         all.entries.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
         keys
     );
-    let bytes = all.entries[0].1._charge.bytes();
+    let bytes = all.entries[0].1.upgrade().unwrap()._charge.bytes();
     assert!(last_metrics.borrow().contains("bm_replay_program_cache_admission_total{outcome=\"admitted\"} 3\n"));
     assert!(last_metrics.borrow().contains(&format!("bm_replay_program_cache_admission_bytes_total{{outcome=\"admitted\"}} {}\n", 3 * bytes)));
     assert!(
         all.entries
             .iter()
-            .all(|(_, entry)| entry._charge.bytes() == bytes)
+            .all(|(_, entry)| entry.upgrade().unwrap()._charge.bytes() == bytes)
     );
     assert_eq!(budget.owner_bytes(ProgramCache), payload_before + 3 * bytes);
     assert_eq!(
@@ -1418,7 +1437,7 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
         .reserve_program_cache_bytes(ProgramCache, quota - payload_before - bytes)
         .unwrap();
     let old = retain(&parent, 10).unwrap();
-    let wrapper = old.entries[0].1.clone();
+    let wrapper = old.entries[0].1.upgrade().unwrap();
     let weak = Arc::downgrade(&wrapper);
     // A newly hot competitor cannot refund an older bank's payload reservation.
     programs[0].stats.uses.store(1 << 40, Ordering::Relaxed);
@@ -1442,7 +1461,7 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
     let child = retain(&inherited, 18).unwrap();
     assert!(last_metrics.borrow().contains("bm_replay_program_cache_admission_total{outcome=\"inherited\"} 1\n"));
     assert_eq!(child.entries.len(), 1);
-    assert!(Arc::ptr_eq(&child.entries[0].1, &wrapper));
+    assert!(Arc::ptr_eq(&child.entries[0].1.upgrade().unwrap(), &wrapper));
     assert_eq!(programs[2].latest_access_slot.load(Ordering::Relaxed), 10);
     assert_eq!(budget.owner_bytes(ProgramCache), quota);
     assert!(
@@ -1473,12 +1492,11 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
     // is optional, leaves no partial payload/metadata charge, and returns no error.
     let selection_bytes = {
         let processor = driver.processor.read().unwrap();
-        let candidates = processor
+        let cache = processor
             .global_program_cache
             .read()
-            .unwrap()
-            .get_flattened_entries();
-        (candidates.capacity() * std::mem::size_of_val(&candidates[0])) as u64
+            .unwrap();
+        compiled_reuse::selection_bytes(cache.stats.insertions.load(Ordering::Relaxed)).unwrap()
     };
     let metadata_quota = ProgramCacheMetadata.cache_quota(budget.limit()).unwrap();
     for remaining in [0, selection_bytes] {
@@ -1491,7 +1509,7 @@ fn program_cache_retention_score_admission_and_lifetime_accounting() {
         let used = budget.owner_bytes(ProgramCacheMetadata);
         assert!(retain(&parent, 19).is_none());
         let outcome = if remaining == 0 { "selection_metadata" } else { "output_metadata" };
-        let count = if remaining == 0 { 3 } else { 1 };
+        let count = 1;
         assert!(last_metrics.borrow().contains(&format!("bm_replay_program_cache_admission_total{{outcome=\"{outcome}\"}} {count}\n")));
         assert_eq!(budget.owner_bytes(ProgramCacheMetadata), used);
         assert_eq!(budget.owner_bytes(ProgramCache), payload_before);
@@ -1513,6 +1531,7 @@ fn program_cache_retention_latest_version_barrier_overrides_future_stats() {
 
     let (driver, stakes, worker, dir) = stake_cache_test_driver();
     let parent = driver.pin_current_bank().unwrap();
+    let snapshot = driver.begin_speculative_from(Some(&parent)).unwrap();
     let environment = driver
         .processor
         .read()
@@ -1618,6 +1637,7 @@ fn program_cache_retention_latest_version_barrier_overrides_future_stats() {
     assert_eq!(
         retained.entries[0]
             .1
+            .upgrade().unwrap()
             .entry
             .latest_access_slot
             .load(Ordering::Relaxed),
@@ -1626,12 +1646,14 @@ fn program_cache_retention_latest_version_barrier_overrides_future_stats() {
     assert_eq!(
         retained.entries[1]
             .1
+            .upgrade().unwrap()
             .entry
             .latest_access_slot
             .load(Ordering::Relaxed),
         u64::MAX
     );
     drop(retained);
+    driver.end_speculative(snapshot);
     drop(parent);
     drop(driver);
     drop(stakes);

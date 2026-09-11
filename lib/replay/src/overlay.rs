@@ -153,7 +153,7 @@ impl Default for RetainedBudget {
     fn default() -> Self {
         // Tests configure individual budgets, never process-global environment.
         #[cfg(test)]
-        let multiplier = 1;
+        let multiplier = TEST_PROGRAM_CACHE_MULTIPLIER.get();
         #[cfg(not(test))]
         let multiplier = match std::env::var("BM_PROGRAM_CACHE_MULTIPLIER") {
             Ok(value) => parse_program_cache_multiplier(Some(&value)),
@@ -162,6 +162,29 @@ impl Default for RetainedBudget {
         };
         Self::with_program_cache_multiplier(max_retained_bytes(), multiplier)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PROGRAM_CACHE_MULTIPLIER: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// Construct a real store/driver fixture with a chosen immutable cache tier,
+/// without process environment races or mutating quotas after allocation.
+#[cfg(test)]
+pub(crate) fn with_test_program_cache_multiplier<T>(
+    multiplier: u64,
+    create: impl FnOnce() -> T,
+) -> T {
+    assert!((1..=3).contains(&multiplier));
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PROGRAM_CACHE_MULTIPLIER.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_PROGRAM_CACHE_MULTIPLIER.replace(multiplier));
+    create()
 }
 
 fn parse_program_cache_multiplier(value: Option<&str>) -> u64 {

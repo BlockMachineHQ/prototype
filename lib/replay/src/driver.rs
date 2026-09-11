@@ -90,7 +90,7 @@ use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhash
 mod cache_admission_metrics;
 #[path = "compiled_reuse.rs"]
 mod compiled_reuse;
-use compiled_reuse::{ActiveReuse, Discovery};
+use compiled_reuse::{ActiveReuse, Discovery, Residency};
 
 /// Slot-keyed ancestry adapter for the program cache's `ForkGraph` surface.
 /// Above the root it walks observed `(slot → parent)` edges; at/below the root
@@ -540,12 +540,29 @@ struct RetainedCompiledProgram {
     _charge: RetainedCharge,
 }
 
+/// Exact-bank weak seed. Expiration is an optional cold miss, never a change to
+/// accounts or visibility. The explicit strong variant is ONLY a test control.
+enum FrozenCompiledSeed {
+    Weak(std::sync::Weak<RetainedCompiledProgram>),
+    #[cfg(test)]
+    Strong(Arc<RetainedCompiledProgram>),
+}
+
+impl FrozenCompiledSeed {
+    fn upgrade(&self) -> Option<Arc<RetainedCompiledProgram>> {
+        match self {
+            Self::Weak(program) => program.upgrade(),
+            #[cfg(test)]
+            Self::Strong(program) => Some(program.clone()),
+        }
+    }
+}
+
 /// Immutable, exact-bank cache seed. Never a shared ProgramCache/fork graph.
-/// Payload charges follow compiled Arc ownership across descendants and rebases.
 struct FrozenProgramCache {
     bank: StatusBankId,
     bank_hash: Hash,
-    entries: Vec<(Pubkey, Arc<RetainedCompiledProgram>)>,
+    entries: Vec<(Pubkey, FrozenCompiledSeed)>,
     _charge: RetainedCharge,
 }
 
@@ -622,7 +639,7 @@ impl FrozenBank {
             .entries
             .binary_search_by_key(key, |(key, _)| *key)
             .ok()?;
-        let program = &cache.entries[index].1;
+        let program = cache.entries[index].1.upgrade()?;
         Some((program.entry.clone(), program._charge.clone()))
     }
 
@@ -1004,11 +1021,14 @@ pub struct ReplayDriver {
     pub(crate) timeline: Option<crate::feed::timeline::Control>,
     identity: Arc<()>,
     compiled_discovery: Option<Arc<Discovery>>,
+    compiled_residency: Option<Residency>,
     // Not branch state: restoring the canonical branch must not release leases
     // while the private native processor still references recovered payloads.
     active_compiled_reuse: RwLock<Option<ActiveReuse>>,
     #[cfg(test)]
     disable_compiled_discovery: AtomicBool,
+    #[cfg(test)]
+    legacy_strong_compiled_owners: AtomicBool,
     #[cfg(test)]
     disable_ranked_cache_selection: AtomicBool,
     #[cfg(test)]
@@ -2217,6 +2237,9 @@ impl ReplayDriver {
 
         Self {
             compiled_discovery: Discovery::new(&store.retention_budget()),
+            compiled_residency: Residency::new(&store.retention_budget()),
+            #[cfg(test)]
+            legacy_strong_compiled_owners: AtomicBool::new(false),
             timeline: crate::feed::timeline::Control::from_env(&store.retention_budget()),
             store,
             identity: Arc::new(()),
@@ -5299,6 +5322,7 @@ impl ReplayDriver {
         let config = TransactionProcessingConfig {
             program_load_cache: active_reuse
                 .as_ref()
+                .filter(|reuse| reuse.discovery_enabled())
                 .map(|reuse| reuse as &dyn solana_svm::program_loader::ProgramLoadCache),
             // No simulation account overrides during replay.
             account_overrides: None,
@@ -6382,6 +6406,20 @@ impl ReplayDriver {
             }
         }
         let graph = SvmArc::new(SvmRwLock::new(graph));
+        let discovery_enabled = parent.is_some();
+        #[cfg(test)]
+        let discovery_enabled =
+            discovery_enabled && !self.disable_compiled_discovery.load(Ordering::Relaxed);
+        // Declare leases before the private processor: local unwinding must drop
+        // the processor first, including panic during exact-parent assignment.
+        let active_reuse = parent.and_then(|_| {
+            ActiveReuse::new_private(
+                discovery_enabled
+                    .then(|| self.compiled_discovery.clone())
+                    .flatten(),
+                self.store.retention_budget(),
+            )
+        });
         let mut processor = TransactionBatchProcessor::new_uninitialized(state.slot, ec.epoch);
         processor.program_runtime_environment = parent.map_or_else(
             || state.runtime_environment.clone(),
@@ -6423,7 +6461,16 @@ impl ReplayDriver {
                 Err(error) => panic!("compiled cache metadata reservation: {error}"),
             };
             let mut cache = processor.global_program_cache.write().unwrap();
-            for (key, program) in &retained.entries {
+            for (key, seed) in &retained.entries {
+                let Some(program) = seed.upgrade() else {
+                    continue;
+                };
+                if !active_reuse
+                    .as_ref()
+                    .is_some_and(|reuse| reuse.acquire(&program))
+                {
+                    continue;
+                }
                 // V1 ignores last_modification_slot, just as the pinned public
                 // get_flattened_entries exporter returns zero for this field.
                 assert!(!cache.assign_program(
@@ -6443,6 +6490,9 @@ impl ReplayDriver {
             None => cache.begin_speculative(),
         }
         let mut bh = lock_recover(&self.branch.bankhash);
+        // From here on defensive driver teardown owns the leases, before the
+        // private processor can be installed in the driver by the snapshot swap.
+        *self.active_compiled_reuse.write().unwrap() = active_reuse;
         let snapshot = SpeculativeSnapshot {
             _program_map_charge: program_map_charge,
             state,
@@ -6462,17 +6512,6 @@ impl ReplayDriver {
         };
         *self.active_fork_graph.lock().unwrap() = Some(graph);
         *self.active_parent.lock().unwrap() = parent.map(|parent| parent.accounts.clone());
-        let discovery_enabled = parent.is_some();
-        #[cfg(test)]
-        let discovery_enabled =
-            discovery_enabled && !self.disable_compiled_discovery.load(Ordering::Relaxed);
-        *self.active_compiled_reuse.write().unwrap() = discovery_enabled
-            .then(|| {
-                self.compiled_discovery.as_ref().and_then(|discovery| {
-                    ActiveReuse::new(discovery.clone(), self.store.retention_budget())
-                })
-            })
-            .flatten();
         self.speculative.store(true, Ordering::Relaxed);
         Some(snapshot)
     }
@@ -6856,6 +6895,22 @@ impl ReplayDriver {
         use cache_admission_metrics::{AdmissionMetrics, Outcome};
         use solana_program_runtime::loaded_programs::MAX_LOADED_ENTRY_COUNT;
         let mut admission = AdmissionMetrics::default();
+        let legacy_owners = false;
+        #[cfg(test)]
+        let legacy_owners =
+            legacy_owners || self.legacy_strong_compiled_owners.load(Ordering::Relaxed);
+        // An unavailable optional capture must not leave stale pool owners
+        // pinning publication runway indefinitely. Active leases still defer
+        // every refund until the native private processor has been destroyed.
+        let abandon_residency = || {
+            if !legacy_owners && let Some(pool) = &self.compiled_residency {
+                pool.retain(|_| false);
+            }
+        };
+        if !legacy_owners && self.compiled_residency.is_none() {
+            admission.count(Outcome::PoolUnavailable, 1);
+            return Ok(None);
+        }
         let processor = self.processor.read().unwrap();
         let cache = processor.global_program_cache.read().unwrap();
         let native_reloads = cache.stats.reloads.load(Ordering::Relaxed) != 0;
@@ -6871,6 +6926,41 @@ impl ReplayDriver {
             .upgrade()
             .expect("live private graph");
         let graph = graph.read().unwrap();
+        // f03c7c3: a fresh private cache starts with zero insertions. Every V1
+        // slot-version insertion (including seeds, builtins, migration merges and
+        // cooperative loads) increments insertions before inserting; replacement,
+        // unloading and pruning cannot increase cardinality. Neither bm metrics
+        // nor SVM resets these stats. Hold the read lock through export.
+        // This counter is per private bank, not cumulative replay uptime. Native
+        // loading and modified-entry merge add at most two versions per account
+        // key per transaction (<=256 keys); cooperative retries of an existing
+        // version do not add cardinality. replay_slot owns a finite decoded input,
+        // not a stream capable of cycling a private bank forever. Even the <=57
+        // usable VA bits of our x86_64/aarch64 targets, allowing just ONE 8-byte
+        // handle per owned transaction, bound this by 2^63 insertions plus the
+        // fixed seed/builtin/migration tables, below u64 wrap. Actual transaction
+        // storage, block-cost limits and host RAM are much tighter bounds. No
+        // upcoming-program queue is inherited/recompiled by this private path.
+        // Checked arithmetic refuses bounds too large for optional scratch;
+        // neither the reservation nor the proof assumes 512 resident entries.
+        let Some(selection_bytes) =
+            compiled_reuse::selection_bytes(cache.stats.insertions.load(Ordering::Relaxed))
+        else {
+            abandon_residency();
+            return Ok(None);
+        };
+        let selection_charge = match self.reserve_program_cache_bytes(
+            crate::overlay::RetainedOwner::ProgramCacheMetadata,
+            selection_bytes,
+        ) {
+            Ok(charge) => charge,
+            Err(OverlayError::RetentionExceeded { .. }) => {
+                admission.count(Outcome::SelectionMetadata, 1);
+                abandon_residency();
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let mut candidates = cache.get_flattened_entries();
         let active_reuse = self.active_compiled_reuse.read().unwrap();
         candidates.sort_unstable_by_key(|(key, _, _)| *key);
@@ -6878,21 +6968,9 @@ impl ReplayDriver {
         admission.count(Outcome::Candidate, candidates.len());
         if candidates.is_empty() || candidates.len() > MAX_LOADED_ENTRY_COUNT {
             admission.count(Outcome::EntryLimit, candidates.len());
+            abandon_residency();
             return Ok(None);
         }
-        // Reuse the native tuple's slot field for a captured score, rather than
-        // allocating another candidate array. Charge its full backing capacity.
-        let selection_charge = match self.reserve_program_cache_bytes(
-            crate::overlay::RetainedOwner::ProgramCacheMetadata,
-            (candidates.capacity() * std::mem::size_of_val(&candidates[0])) as u64,
-        ) {
-            Ok(charge) => charge,
-            Err(OverlayError::RetentionExceeded { .. }) => {
-                admission.count(Outcome::SelectionMetadata, candidates.len());
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
         candidates.retain_mut(|(key, score, candidate)| {
             // This accessor is public and UNGATED in pin 39bf2ac despite its
             // name. Inspect the latest entry, not just the loaded exporter:
@@ -6957,7 +7035,7 @@ impl ReplayDriver {
                             .entries
                             .binary_search_by_key(key, |(key, _)| *key)
                             .ok()
-                            .map(|index| &cache.entries[index].1)
+                            .and_then(|index| cache.entries[index].1.upgrade())
                             .filter(|program| SvmArc::ptr_eq(&program.entry, entry))
                             .and_then(|program| program.receipt.clone())
                     })
@@ -6977,6 +7055,7 @@ impl ReplayDriver {
             true
         });
         if candidates.is_empty() {
+            abandon_residency();
             return Ok(None);
         }
         // Experiment only: signed arithmetic preserves ordering even at early
@@ -7008,10 +7087,41 @@ impl ReplayDriver {
                 score_b.cmp(score_a).then_with(|| key_a.cmp(key_b))
             });
         }
+        // First determine the desired set, then drop unwanted pool owners BEFORE
+        // trying new payload reservations. Imported private leases intentionally
+        // survive: reclamation can wait until teardown and next-bank admission.
+        let mut desired_bytes = self
+            .store
+            .retention_budget()
+            .cache_quota(crate::overlay::RetainedOwner::ProgramCache)
+            .expect("payload quota");
+        let rank_selection = true;
+        #[cfg(test)]
+        let rank_selection =
+            rank_selection && !self.disable_ranked_cache_selection.load(Ordering::Relaxed);
+        candidates.retain(|(_, _, entry)| {
+            let bytes = Self::compiled_payload_bytes(entry);
+            if rank_selection {
+                let Some(remaining) = desired_bytes.checked_sub(bytes) else {
+                    admission.payload(Outcome::RankedOut, bytes);
+                    return false;
+                };
+                desired_bytes = remaining;
+            }
+            true
+        });
+        if !legacy_owners && let Some(pool) = &self.compiled_residency {
+            pool.retain(|entry| {
+                candidates
+                    .iter()
+                    .any(|(_, _, selected)| SvmArc::ptr_eq(entry, selected))
+            });
+        }
         let metadata_bytes = (std::mem::size_of::<FrozenProgramCache>()
             + 2 * std::mem::size_of::<usize>()
-            + candidates.len() * std::mem::size_of::<(Pubkey, Arc<RetainedCompiledProgram>)>())
-            as u64;
+            // Includes frozen weak-held wrapper/control blocks after payload
+            // expiration, Vec backing and allocation/charge headers.
+            + candidates.len() * 1024) as u64;
         let metadata_charge = match self.reserve_program_cache_bytes(
             crate::overlay::RetainedOwner::ProgramCacheMetadata,
             metadata_bytes,
@@ -7019,53 +7129,21 @@ impl ReplayDriver {
             Ok(charge) => charge,
             Err(OverlayError::RetentionExceeded { .. }) => {
                 admission.count(Outcome::OutputMetadata, candidates.len());
+                abandon_residency();
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
         let mut entries = Vec::with_capacity(candidates.len());
-        // Rank the desired resident set independently of current lifetime
-        // ownership. A refused higher-ranked payload still consumes its place:
-        // otherwise lower-ranked inherited owners propagate forever and prevent
-        // replacement. Deselection refunds NOTHING; ancestor/private leases
-        // retain their charges until their actual last owner drops.
-        let mut desired_bytes = self
-            .store
-            .retention_budget()
-            .cache_quota(crate::overlay::RetainedOwner::ProgramCache)
-            .expect("payload quota");
         for (key, _, entry) in candidates {
-            let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(
-                executable,
-            ) = &entry.program
-            else {
-                unreachable!("filtered loaded candidate")
-            };
-            let bytes = executable
-                .mem_size()
-                .saturating_add(std::mem::size_of_val(entry.as_ref()))
-                .saturating_add(std::mem::size_of_val(entry.stats.as_ref()))
-                .saturating_add(std::mem::size_of::<RetainedCompiledProgram>())
-                .saturating_add(6 * std::mem::size_of::<usize>()) as u64;
-            let rank_selection = true;
-            #[cfg(test)]
-            let rank_selection =
-                rank_selection && !self.disable_ranked_cache_selection.load(Ordering::Relaxed);
-            if rank_selection {
-                let Some(remaining) = desired_bytes.checked_sub(bytes) else {
-                    admission.payload(Outcome::RankedOut, bytes);
-                    continue;
-                };
-                desired_bytes = remaining;
-            }
+            let bytes = Self::compiled_payload_bytes(&entry);
             let inherited = parent.state.program_cache.as_ref().and_then(|cache| {
                 cache
                     .entries
                     .binary_search_by_key(&key, |(key, _)| *key)
                     .ok()
-                    .map(|index| &cache.entries[index].1)
+                    .and_then(|index| cache.entries[index].1.upgrade())
                     .filter(|program| SvmArc::ptr_eq(&program.entry, &entry))
-                    .cloned()
             });
             let source = if inherited.is_some() {
                 Outcome::Inherited
@@ -7077,9 +7155,8 @@ impl ReplayDriver {
                     .as_ref()
                     .and_then(|reuse| reuse.acquired(&entry))
             });
-            let retained = if let Some(inherited) = inherited {
-                admission.payload(source, inherited._charge.bytes());
-                inherited.clone()
+            let (retained, outcome) = if let Some(inherited) = inherited {
+                (inherited, source)
             } else {
                 // SBPF mem_size includes ELF/rodata/registry and JIT allocation.
                 // Conservatively include entry/stat/Arc metadata as well.
@@ -7093,25 +7170,49 @@ impl ReplayDriver {
                     }
                     Err(error) => return Err(error),
                 };
-                admission.payload(Outcome::Admitted, bytes);
-                Arc::new(RetainedCompiledProgram {
-                    entry: entry.clone(),
-                    receipt: active_reuse
-                        .as_ref()
-                        .and_then(|reuse| reuse.receipt(&entry)),
-                    _charge: charge,
-                })
+                (
+                    Arc::new(RetainedCompiledProgram {
+                        entry: entry.clone(),
+                        receipt: active_reuse
+                            .as_ref()
+                            .and_then(|reuse| reuse.receipt(&entry)),
+                        _charge: charge,
+                    }),
+                    Outcome::Admitted,
+                )
             };
+            // Also lease newly charged entries: an optional second capture or a
+            // refused publication must not refund while this processor owns code.
+            let leased = active_reuse
+                .as_ref()
+                .is_some_and(|reuse| reuse.acquire(&retained));
+            // The explicit old-owner control also supports historical standalone
+            // selector fixtures which have no running private processor scope.
+            if !leased && !legacy_owners {
+                admission.payload(Outcome::PrivateLeaseRefused, bytes);
+                continue;
+            }
+            admission.payload(outcome, retained._charge.bytes());
             if retained.receipt.is_none() {
                 admission.count(Outcome::MissingReceipt, 1);
             }
-            if active_reuse.is_some() {
-                self.compiled_discovery
-                    .as_ref()
-                    .expect("active discovery")
-                    .register(&retained, &self.store.retention_budget());
+            if let Some(discovery) = &self.compiled_discovery {
+                discovery.register(&retained, &self.store.retention_budget());
             }
-            entries.push((key, retained));
+            let seed = FrozenCompiledSeed::Weak(Arc::downgrade(&retained));
+            #[cfg(test)]
+            let seed = if legacy_owners {
+                FrozenCompiledSeed::Strong(retained.clone())
+            } else {
+                seed
+            };
+            if !legacy_owners {
+                self.compiled_residency
+                    .as_ref()
+                    .expect("resident owner")
+                    .insert(retained);
+            }
+            entries.push((key, seed));
         }
         if entries.is_empty() {
             return Ok(None);
@@ -7124,6 +7225,20 @@ impl ReplayDriver {
             entries,
             _charge: metadata_charge,
         })))
+    }
+
+    fn compiled_payload_bytes(entry: &SvmArc<ProgramCacheEntry>) -> u64 {
+        let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(executable) =
+            &entry.program
+        else {
+            unreachable!("filtered loaded candidate")
+        };
+        executable
+            .mem_size()
+            .saturating_add(std::mem::size_of_val(entry.as_ref()))
+            .saturating_add(std::mem::size_of_val(entry.stats.as_ref()))
+            .saturating_add(std::mem::size_of::<RetainedCompiledProgram>())
+            .saturating_add(6 * std::mem::size_of::<usize>()) as u64
     }
 
     fn retain_epoch_context(
@@ -8336,6 +8451,7 @@ mod tests {
     include!("reward_integration_tests.rs");
     include!("migration_env.rs");
     include!("program_cache_retention_tests.rs");
+    include!("compiled_residency_tests.rs");
     include!("fee_governor_tests.rs");
     use super::*;
     use std::sync::atomic::AtomicBool;
@@ -9586,7 +9702,8 @@ mod tests {
                 .find(|(id, _)| *id == key)
                 .unwrap()
                 .1
-                .clone()
+                .upgrade()
+                .unwrap()
         }
 
         let (mut driver, stakes, worker, dir) = stake_cache_test_driver();
@@ -9881,6 +9998,7 @@ mod tests {
             )
             .bank
             .unwrap();
+            let changed_program = (action < 2).then(|| compiled(&changed, program));
             driver
                 .disable_compiled_discovery
                 .store(true, Ordering::Relaxed);
@@ -9905,7 +10023,7 @@ mod tests {
                 "same-slot upgrade/close cannot invoke old code"
             );
             if action < 2 {
-                let new = compiled(&changed, program);
+                let new = changed_program.as_ref().unwrap();
                 assert_eq!(new.entry.deployment_slot, 4);
                 assert!(!SvmArc::ptr_eq(&new.entry, &original.entry));
             } else {
@@ -9914,16 +10032,16 @@ mod tests {
                     "new close must hide old loaded entry"
                 );
             }
-            siblings.push((action, changed));
+            siblings.push((action, changed, changed_program));
         }
         assert!(
             !SvmArc::ptr_eq(
-                &compiled(&siblings[0].1, program).entry,
-                &compiled(&siblings[1].1, program).entry
+                &siblings[0].2.as_ref().unwrap().entry,
+                &siblings[1].2.as_ref().unwrap().entry
             ),
             "same-slot conflicting compiled code must stay distinct"
         );
-        for (action, changed) in siblings.iter().rev() {
+        for (action, changed, _explicit_test_lease) in siblings.iter().rev() {
             let next_metadata = metadata(changed, 5);
             let instructions = if *action == 2 {
                 // A failed re-upgrade after close cannot revive the cached code.
@@ -9940,6 +10058,8 @@ mod tests {
                 vec![invoke()]
             };
             let next = execute(changed, next_metadata, instructions.clone());
+            let next_program =
+                (*action < 2).then(|| compiled(next.bank.as_ref().unwrap(), program));
             driver
                 .disable_compiled_discovery
                 .store(true, Ordering::Relaxed);
@@ -9962,7 +10082,7 @@ mod tests {
             if *action < 2 {
                 assert!(Arc::ptr_eq(
                     &compiled(changed, program),
-                    &compiled(&next, program)
+                    next_program.as_ref().unwrap()
                 ));
             }
         }
@@ -10043,17 +10163,22 @@ mod tests {
         drop(siblings);
         let weak = Arc::downgrade(&original);
         let compiled_bytes = original._charge.bytes();
+        driver
+            .compiled_residency
+            .as_ref()
+            .unwrap()
+            .retain(|_| false);
+        let used = driver.store.retained_bytes();
         drop(original);
         drop(warm);
         assert!(
-            weak.upgrade().is_some(),
-            "descendant holds the charged executable"
+            weak.upgrade().is_none(),
+            "weak descendants do not pin the executable after explicit test lease/pool release"
         );
-        let used = driver.store.retained_bytes();
         drop(reused);
         assert!(
             weak.upgrade().is_none(),
-            "last bank releases the compiled reservation"
+            "expired weak bank cannot revive the compiled reservation"
         );
         assert!(used - driver.store.retained_bytes() >= compiled_bytes);
         drop(anchor);

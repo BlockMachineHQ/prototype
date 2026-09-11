@@ -1,5 +1,23 @@
 # bm v0.1 project tracker
 
+**Fresh residency canary selected (2026-09-11, 16:49 UTC):** operator requested
+cold restarts and an unattended keep/remove review focused on idle CPU. Both
+lagged runs clean-stopped and their selected ledgers were retired after identity
+evidence preservation. The authorized residency treatment passed final local gate
+(486 replay passed,7 ignored) and independent ownership review, with explicit
+expired-incumbent historical loading added. P1 fresh canary follows Linux gate;
+A1 fresh reference remains84ee9ba. Runtime results pending.
+[Residency proof](docs/reports/2026-09-11-compiled-residency.md).
+
+**Compiled residency ownership change authorized (2026-09-11):** operator selected
+“Authorize gated ownership change”: prototype bounded strong residency with weak
+frozen seeds and explicit active-processor leases, then differential tests/full
+gates/independent review and P1 before A1 canaries. Private visibility/native
+loading and the2.625GiB payload/8GiB retained ceilings remain required. Existing
+runs continue while local work proceeds. This supersedes ancestor strong-payload
+pin preservation only for the newly authorized optional residency treatment;
+actual acquired native/VM leases must still retain original charges until release.
+
 **Negative-cache canary selected (2026-09-11):** heavier replay intervals erased
 some catch-up gains; A1 touched head at10:07UTC but did not hold it, and P1 remains
 behind. Both still zero mismatches. Opt-in `BM_CACHE_ABSENCE=1` candidate passed
