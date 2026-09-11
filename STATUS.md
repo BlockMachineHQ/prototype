@@ -1,5 +1,14 @@
 # bm v0.1 project tracker
 
+**Catch-up integration (2026-09-11, local):** merged committed base0d11fd6 into
+the storage-independent line atda9345a: opt-in cache tiers, immediate post-root
+repair refresh, dashboard v23 and host evidence. Persistent workers and pinned
+Agave39fe69b remain integrated; full local gate passed (467 replay passed,
+3 ignored). The base worktree's uncommitted shared-read stake-rebase candidate
+is a separate follow-up. This combined revision has no live validation yet;
+catch-up requires positive gain against observed tip and shrinking lag.
+[Integration and checks](docs/reports/2026-09-11-storage-independent-catchup-integration.md).
+
 **D1 operator-selected monitoring (2026-09-11, 04:20 UTC):** clean `05e83e9`
 on `bm-storage-independent-replay`, PID15806 in tmux `0:1.1`, completed snapshot
 verification at446060409 and entered replay. First five-minute replay sample
@@ -21,6 +30,51 @@ success/rejection/success preserves tested outputs and restoration. Native
 parallel cleaner-test race remains documented; snapshot test-server framing
 was fixed after gate failures. Throughput/RSS benefit and sustained acceptance
 remain unmeasured. [Implementation and validation](docs/reports/2026-09-11-storage-independent-replay-workers.md).
+
+**Fresh cold runs launched (2026-09-11, 03:40 UTC):** operator ended the
+large-gap runs and authorized clearing their current stores. Both bc2f8ef legs
+clean-stopped; checkpoint identity evidence and all logs/profiles retained.
+The two default ledgers (~539 GiB each) were removed; snapshot directories were
+already absent. Fresh `--fresh-snapshot` runs now use the same clean bc2f8ef
+checkouts, multiplier3 within8GiB; P1 retains opt-in byte ranking, A1 default.
+PIDs1490920/1817106, tmux `bm-p1-bc2f8ef-cold`/`bm-a1-bc2f8ef-cold`.
+At03:41:54UTC both were actively downloading/extracting the full snapshot;
+selected incremental slot446056509. Bootstrap verification/replay pending.
+Local shared-read rebase candidate remains uncommitted and undeployed.
+[Fresh-run handoff](docs/reports/2026-09-11-fresh-cold-bootstrap-handoff.md).
+
+**Operator dashboard and pace interpretation (2026-09-11):** operator reports
+300 ms mainnet slots active and 200 ms scheduled for future gate activation.
+The historical >=3.333/s target is now approximately nominal pace, not sufficient
+catch-up headroom. Catch-up requires sustained positive advancement gain against
+the observed tip and shrinking lag, alongside existing fidelity/coverage gates.
+Future 5/s is a readiness reference, not a current activation claim. Dashboard
+v23 source separates those references and provides question-led replay, repair,
+storage and trust views. Local synthetic validation passed; Cloud publication and
+live datasource/label validation remain pending. Ready-work/starvation attribution,
+repair-to-unblock joins and automatic build/restart identity remain evidence gaps.
+See [operator guide](ops/grafana/README.md).
+
+**Post-root repair outage fixed and deployed (2026-09-11):** root pruning left repair
+selection on the previous root across candidate execution, suppressing requests
+and responses. Both maintenance sites now rebuild authoritative selection after
+pruning; old tickets still fail. Negative-control coordinator regression and
+full local gate passed (466 replay passed,3 ignored). Both hosts subsequently
+passed Linux gates on bc2f8ef. The 02:51–03:01 UTC sample measured P1 2.754/s,
+A1 2.903/s, lag+240/+143, mismatch/prefetch/flush errors0 and unreconciled+3/+2.
+These runs were later retired for the fresh bootstraps recorded above; sustained
+catch-up and causal performance attribution remain open.
+[Evidence](docs/reports/2026-09-11-catchup-continuation.md).
+
+**Cache allocation experiment authorized (2026-09-11):** operator selected
+reallocation within the existing8GiB retained ceiling: compiled payload tier2
+1.75GiB or tier3 2.625GiB, default896MiB unchanged. New strict opt-in
+`BM_PROGRAM_CACHE_MULTIPLIER=1|2|3` uses budget-specific quotas for admission,
+selection and telemetry; metadata/publication reserve unchanged. Full local
+gate passed (466 replay passed,3 ignored). Both hosts gated/resumed38fa528 with
+multiplier3. First five-minute samples measured P1 2.439/s, A1 2.609/s, increasing
+lag; subsequent repair-fix and fresh-run observations are recorded above.
+See [continuation](docs/reports/2026-09-11-catchup-continuation.md).
 
 **Catch-up scheduler candidate (2026-09-11):** paired01:14:35–01:19:35 UTC
 sample still below target: P1 b319bbd opt-in byte ranking2.149/s, A1 aa378be

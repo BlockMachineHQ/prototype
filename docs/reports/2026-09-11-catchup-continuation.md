@@ -129,3 +129,89 @@ Real18-transaction backlog fixture matches serial hashes, compared accounts,
 status sections and capitalization; wallet1,484,999 lamports. Native blocked,
 running and unadmitted cleanup tested.13 scheduler/76 feed tests and full local
 gate passed (464 replay passed,3 ignored). No measured percentage speedup yet.
+
+At01:37:53UTC both previous processes were verified against unchanged clean
+checkouts, then stopped with `make stop`; status0, clean checkpoint verified.
+P1 SHA256`36a58a7fb849074ef07bd4ad394adb61f276d4dbfa12d1ad9998e0f762b3d89d`,
+A1`4b162bd7f9acf3107dd9dd9cdc6f785307880b4f32dfbab8906201531bf55c17`.
+Full gates passed1659429; tmux`bm-p1-1659429`/`bm-a1-1659429`, defaultpaths;
+P1 preserves byte-ranking opt-in, A1 stays default. PIDs1277838/1523115.
+Independent source review GO for native counts, FIFO dependencies, progress,
+join/clear ownership and pending allocation accounting.
+
+Ten-minute paired artifact `logs/sample-1659429-scheduler-1.json` on each host,
+01:43:14–01:53:14UTC: P1 advanced1254/600.193s=2.089/s, A1
+1211/600.149s=2.018/s. Lag+687/+706. Root applications1254/1211.
+Computed+1255/+1229, matches+1251/+1226, pending13→16/15→16,
+unreconciled12→13/14→16, mismatch/prefetch/flush0. No speedup claim.
+Feed idle50.058/60.266s; candidate432.100/440.334s; root116.476/97.901s.
+SVM calls1143.425/1147.116 worker-seconds, cache490.899/582.724s,
+JIT255.723/298.755s; cold loads57862/72378; transactions1,462,630/1,489,036.
+Retained4.584→4.871GB/4.488→4.863GB. A1 per replayed slot: execution258.5ms,
+dependency-path225.2ms, parent restoration45.8ms, root79.7ms, selection24.9ms,
+idle49.0ms. Stage boundaries and attempt windows differ slightly.
+A1 repair4,009,217 requests/2,169,385 responses,1,824,555 expirations;
+2,425 no-work attempts. Restart repaired-input availability is now a contributor.
+
+## Authorized cache-budget reallocation
+
+Operator selected 'Reallocate within 8 GiB': full global
+ceiling, publication reserve and lifetime accounting stay intact. Payload may
+use tier2 (1.75GiB) or tier3 (2.625GiB) instead of896MiB. Added strict
+`BM_PROGRAM_CACHE_MULTIPLIER`, default1, only exact1/2/3 accepted; immutable
+per budget, division-first quota `(limit/64)*7*multiplier`. Metadata stays
+`limit/64`. Invalid config fails at construction. Unit tests configure budgets
+directly rather than changing process environment. All live admission/selection/
+quota reporting use the same budget-specific value.
+Concurrent tier3 pressure retains ancestor charges, refunds failed owner claims,
+and leaves publication reserve available. Full local gate466 passed,3 ignored.
+Next live comparison changes only this allocation on each host.
+
+Both1659429 legs clean-stopped02:13:35UTC. Verified state SHA256 P1
+`ead6f8d755202d83f3b4dcbcd3c58f05a05d9e0277e79bb05dcb8e813447c81b`, A1
+`98a5b149be5c22fe527a0c7f96facae309c09139f03aa08f05c505d0dea92fa7`.
+Full Linux gates passed38fa528, then same-store resume in `bm-p1-38fa528`/
+`bm-a1-38fa528`, PIDs1340122/1598341; both multiplier3, P1 byte-ranking1,
+A1 default ranking. Quota metrics2818572288 payload/134217728 metadata confirm
+selection. Total limit8GiB remains.
+
+First300s samples after150 replayed banks, `logs/sample-38fa528-tier3-1.json`:
+P1 02:20:14–02:25:14, A1 02:19:35–02:24:35UTC. Processed+732/+783,
+2.439/2.609 per second; lag+226/+168. Computed+758/+764, matched+757/+763;
+pending16→14/12→13, unreconciled16→19/23→23. Mismatch/prefetch/flush0.
+Cold loads8164/9565 (27.2/31.9 per second); JIT43.394/44.068 worker-seconds,
+calls468.009/439.645; transactions900705/915375. This supports a lower cache
+cost but is not same-input timing attribution. Feed idle30.943/46.250s,
+root70.104/62.963s. Retained6.367→6.836GB/6.419→6.740GB, with status charge
+warm-up;02:41 check6.862/6.835GB, status0.852/0.847GB, processes advancing.
+
+## Repair selection root gap
+
+Window root pruning invalidates repair selection's old root. Existing
+repair_targets and response admission fail closed on mismatch, while feed
+previously republished only before pruning/after next candidate execution.
+Thus useful repair could be disabled across long execution intervals. Fix
+rebuilds via the authoritative post-root frozen/HSF/commitment publication path
+immediately after actual pruning at BOTH coordinator sites; no blind restamp.
+
+Regression uses a real root application, holds feed before next candidate,
+and a separate repair worker targets/inserts a valid above-root missing shred
+through existing authenticated-payload harness, completing the slot. A new
+ticket has current root/new generation; old ticket refused. Unchanged-root
+maintenance preserves the new ticket. Removing only refresh makes test fail
+at the post-root target assertion. Added unlabeled stale-target-selection-call
+counter, not a wall-time measure.2 coordinator/27 repair tests, clippy and full
+local gate passed (466 replay passed,3 ignored). Live benefit pending.
+
+Both hosts subsequently passed their bc2f8ef Linux gates and resumed. The
+ten-minute `sample-bc2f8ef-repair-1.json` artifacts (02:51–03:01 UTC) measured
+P1 2.754 and A1 2.903 processed slots/s. Feed idle delta was zero on both;
+root wall143.022/152.124 seconds, candidate454.471/445.578 seconds. Matches
++1650/+1737, unreconciled+3/+2, mismatch/prefetch/flush errors zero. Lag+240/+143.
+Required3.333/s was not achieved in these windows. Later bounded log windows
+ending03:34UTC measured root advancement2.681/3.007 per second, while A1 showed
+short smoothed windows3.3–3.4/s. These are distinct denominators/windows.
+
+Operator then selected clearing the current stores and starting fresh cold
+bootstrap runs instead of another patch iteration. Retirement and current
+processes are recorded in the [fresh-run handoff](2026-09-11-fresh-cold-bootstrap-handoff.md).

@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-11 (catch-up base integration)
+
+- Merged committed catch-up base0d11fd6 into the storage-independent line,
+  preserving persistent workers, Agave39fe69b and original commit identities.
+  Code merged automatically; reconciled both documentation histories and updated
+  stale cache/repair deployment summaries from the incoming dated evidence.
+- Focused cache-tier, post-root repair, scheduler, persistent-worker, real-SBF
+  rollback and source-provenance checks passed. Full local `make gate` passed
+  (467 replay passed,3 ignored); dashboard structure/coverage checks passed.
+  [Integration evidence](docs/reports/2026-09-11-storage-independent-catchup-integration.md).
+
 ## 2026-09-11 (D1 first storage-independent replay observation)
 
 - Operator-selected read-only D1 monitoring verified clean05e83e9 and observed
@@ -23,6 +34,53 @@
   and invalid-request regressions. Full local gate passed (replay465 passed,
   3 ignored); native55 logic/28 pool tests passed serially. Live performance
   remains unmeasured. [Evidence and limitations](docs/reports/2026-09-11-storage-independent-replay-workers.md).
+
+## 2026-09-11 (operator-selected fresh cold runs)
+
+- Clean-stopped P1/A1 bc2f8ef, verified retirement evidence, removed their current
+  default ledgers, and launched fresh snapshot bootstraps on the same revision
+  and runtime settings. Verified both processes and active streamed extraction.
+  Logs/profiles retained; bootstrap/replay acceptance remains pending.
+- Recorded the pre-retirement performance windows and the undeployed local
+  rebase candidate. [Handoff](docs/reports/2026-09-11-fresh-cold-bootstrap-handoff.md).
+
+## 2026-09-11 (minimal dashboard guidance)
+
+- Moved section-reading guidance from full-width text panels into the first
+  panel's info tooltip in each row. Sections now open directly onto metrics.
+  Local dashboard structure, coverage and idempotence checks passed.
+
+## 2026-09-11 (BM metrics operator dashboard)
+
+- Reworked dashboard v23 around useful advancement, catch-up, starvation evidence,
+  exclusive replay timing, program reuse, repair, database cost and fidelity.
+  Preserved UID `bm-substrate`; added a source-linked metric coverage index and
+  an idempotent layout/query checker. Title is **BM metrics**.
+- Incorporated operator-confirmed 5s Alloy cadence and operator-reported current
+  300ms / future 200ms nominal pace. Performance windows are independent of the
+  time picker; catch-up is judged against observed tip movement and lag decline.
+- Local Grafana/Prometheus synthetic checks passed: all 421 queries executed,
+  expected advancement/net-gain transition reproduced, and 18,049 shared samples
+  were identical across zoom and query-step changes. Cloud publication and live
+  datasource/label verification remain pending. [Operator guide](ops/grafana/README.md);
+  [validation evidence](docs/reports/2026-09-11-dashboard-operator-validation.md).
+
+## 2026-09-11 (post-root repair selection refresh)
+
+- Refresh authoritative repair selection immediately after actual window-root
+  pruning at both coordinator sites. Preserve all generation/identity checks.
+- Coordinator regression proves next-slot repair completes while feed is held,
+  old tickets are rejected and unchanged-root maintenance preserves new tickets;
+  removing the refresh reproduces failure. Added bounded stale-selection counter.
+  Full local gate passed (466 replay passed,3 ignored); live benefit pending.
+
+## 2026-09-11 (authorized bounded cache allocation tiers)
+
+- Added strict opt-in payload multipliers1/2/3 within the same total retained
+  ceiling. Default, metadata quota, atomic lifetime charging and publication
+  reserve unchanged. Admission, desired-set and quota metrics agree per budget.
+- Tier3 concurrent-pressure/last-owner/refund tests and full local gate passed
+  (466 replay passed,3 ignored). Live result pending.
 
 ## 2026-09-11 (incremental native scheduler admission)
 
