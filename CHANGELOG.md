@@ -79,6 +79,23 @@
   access, commit, deployment, or performance claim.
   [Usage and limitations](ops/profile-replay-night.md).
 
+## 2026-09-13 (local bounded Yellowstone reference client)
+
+- Added an isolated headless Rust polling workspace in
+  [`ops/yellowstone-reference`](ops/yellowstone-reference/README.md), using client
+  13.5.0/proto12.7.0 with explicit TLS crypto support, env-only credentials,
+  bounded request/run/output handling and allowlisted JSONL observations.
+- Provider processed/finalized slot and latest-blockhash requests retain separate
+  timestamps/context slots; optional explicit loopback BM metric scrapes preserve
+  observation skew. BM comparison is processed-only; provider finalized rows do
+  not establish BM finality. No bank-hash validation or exact-slot block-meta
+  subscription is implemented. Explicit limits permit 12 hours/432,000 rounds;
+  short-run defaults and first-provider-failure termination remain in effect.
+- Offline build, six unit tests, two CLI subprocess tests and strict all-target
+  Clippy passed locally. Inspected sibling yellow-diff without modifying it.
+  No provider connection, secret-file access or host work; live validation remains
+  with the primary operator. Product dependency manifests and lockfile unchanged.
+
 ## 2026-09-12 (degraded D1 capture and memory evidence)
 
 - At operator request, trimmed both local D1 reports to READMEs, numeric summaries,
