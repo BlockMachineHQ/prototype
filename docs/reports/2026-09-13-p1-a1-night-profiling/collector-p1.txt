@@ -1,0 +1,2 @@
+    PID    PPID                  STARTED     ELAPSED     TIME   RSS COMMAND
+1605685  817761 Sat Sep 12 23:59:32 2026       01:29 00:00:00 30124 python3 -B /home/bm/.blockmachine/logs/night-tools-d2a4fd4/profile-replay-night.py --pid 295233 --expected-revision 8f09ea15765de3cc7e9687d13e265f66c3f610b8 --output /home/bm/.blockmachine/logs/night-8h-d2a4fd4-pid295233 --duration 28800 --interval 15 --budget-mib 2048

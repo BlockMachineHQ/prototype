@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "historical": true,
+  "last_host_observation_utc": "2026-09-12T22:35:25Z",
+  "lifecycle_handoff": "Operator reports separate agents stopping P1/A1 for fresh bootstrap; final states not verified by profiler.",
+  "identities": {
+    "p1": {"pid": 295233, "start_ticks": 38158691, "revision": "8f09ea15765de3cc7e9687d13e265f66c3f610b8"},
+    "a1": {"pid": 1173544, "start_ticks": 28120579, "revision": "f48f4157ce0a08d84ab213cf422ffb80adc4021c"}
+  },
+  "comparison_sources": {
+    "canary-compare-finite.json": "dd5f644efc1f35bdb8865038be5e946dd1244f354994463873e1086e3ccad18c",
+    "baseline-compare-finite.json": "2b46154ac39bd48a5a362d49b82e7611d94f5840f6abd2b36128750b07c73425"
+  },
+  "comparisons": [
+    {"window": "canary", "host": "p1", "valid_intervals": 3, "seconds": 45.09179297101218, "slots_per_second": 1.3084420936184302, "quality": {}, "unavailable_series": {"bm_catchup_eta_seconds": 3}, "execute_ms_per_advanced_slot": 601.4344617288136, "root_flush_barrier_ms_per_advanced_slot": 42.431770796610174},
+    {"window": "canary", "host": "a1", "valid_intervals": 3, "seconds": 44.947242433030624, "slots_per_second": 1.5573814145394316, "quality": {}, "unavailable_series": {"bm_catchup_eta_seconds": 3}, "execute_ms_per_advanced_slot": 451.42500602857143, "root_flush_barrier_ms_per_advanced_slot": 64.43675250000001},
+    {"window": "initial_baseline", "host": "p1", "valid_intervals": 6, "seconds": 90.09420228248928, "slots_per_second": 1.2431432563088285, "quality": {}, "unavailable_series": {"bm_catchup_eta_seconds": 6}, "execute_ms_per_advanced_slot": 586.5669117767857, "root_flush_barrier_ms_per_advanced_slot": 92.87821951785715},
+    {"window": "initial_baseline", "host": "a1", "valid_intervals": 7, "seconds": 105.0663830654812, "slots_per_second": 1.5323645423261494, "quality": {}, "unavailable_series": {"bm_catchup_eta_seconds": 7}, "execute_ms_per_advanced_slot": 476.82632232298135, "root_flush_barrier_ms_per_advanced_slot": 42.26768001242236}
+  ],
+  "cpu_attempts": {
+    "requested_seconds": 20, "frequency_hz": 49, "accepted": false,
+    "p1": {"basename": "cpu-221440", "returncode": 255, "log_bytes": 0},
+    "a1": {"basename": "cpu-221441", "returncode": 255, "log_bytes": 0}
+  },
+  "scheduler": {
+    "basename": "scheduler-221508", "requested_seconds": 10, "record_returncode": 0,
+    "p1": {
+      "source_sha256": "f78fe913ba4443f2aa96ede6b4da58b882fa826546a458519fe1fc154a4e89aa",
+      "covered_seconds": 10.010704545, "events": 466575,
+      "state_thread_seconds": {"running": 28.885753018, "runnable": 15.534661711, "sleeping": 736.375632161, "uninterruptible": 2.406970235, "unknown": 156.489804267},
+      "running_share_percent": {"handlers": 55.91449176324187, "verification": 13.46517449822502, "feed_shared_name": 5.864462238337345, "flush": 0.8554640062387034, "exec_pool_helpers": 2.6511064278739793},
+      "quality": {"redundant_or_racing_wakeup": 172, "switch_out_without_observed_running": 31, "switch_out_previous_runnable": 30, "switch_out_previous_sleeping": 1, "unmatched_or_ambiguous_blocked_intervals": 84042},
+      "out_of_order_decode_events": 1
+    },
+    "a1": {
+      "source_sha256": "b486f036dae9eed36d6628fdaacfa0ce7ac13b1d1bc8ff6f4225a280ee926b85",
+      "covered_seconds": 10.008991946, "events": 595873,
+      "state_thread_seconds": {"running": 27.233138717, "runnable": 10.541617733, "sleeping": 876.297275575, "uninterruptible": 1.247034422, "unknown": 352.41987816},
+      "running_share_percent": {"handlers": 52.15581982525397, "verification": 13.284039363195816, "feed_shared_name": 7.424995289792839, "flush": 1.2293229711014364, "exec_pool_helpers": 0.9934041309425758},
+      "quality": {"redundant_or_racing_wakeup": 379, "switch_out_without_observed_running": 23, "switch_out_previous_runnable": 21, "switch_out_previous_sleeping": 2, "unmatched_or_ambiguous_blocked_intervals": 94172},
+      "out_of_order_decode_events": 0
+    },
+    "stack_matched_blocked_seconds": 0,
+    "limits": "All blocked time is stack-unattributed. Observed running shares are scheduler-state accounting, not sampled stack costs. Unknown state is not sleep. Generic trace-field warnings were retained in full summaries; no loss warning reported."
+  },
+  "limits": "Historical independent hosts/revisions/windows, not causal speedup. Baseline is initial exported telemetry only. Fourteen cgroup sources per sample unavailable. Wall scopes overlap and must not be summed. Raw and full derived evidence remain outside git."
+}

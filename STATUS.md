@@ -1,5 +1,40 @@
 # bm v0.1 project tracker
 
+**Profiling lifecycle handoff (2026-09-13, operator update):** separate lifecycle
+agents are stopping P1/A1 for user-directed fresh bootstrap. The profiling
+observations below are historical, not current running-state assertions.
+Clean-stop/bootstrap completion and final collector status are not verified by
+this profiling workstream; no further host access was made during finalization.
+[Evidence retention and export gaps](docs/reports/2026-09-13-p1-a1-night-profiling/EVIDENCE.md).
+
+**P1/A1 profiling follow-up (historical 2026-09-12,22:35 UTC):** valid nonfinite metrics
+now make only their series unavailable; finite canary/baseline comparisons work.
+19 tests and both self-tests pass. Old-run20s CPU attempts failed perf255 with
+empty logs; no accepted CPU-stack attribution. Separate10s scheduler captures
+completed: handlers55.91%/52.16% of observed BM running time, all blocked time
+stack-unattributed. Raw perf remains root-owned on hosts; summaries exported.
+At that observation no perf remained; the same BM/telemetry PIDs and clean
+revisions were present. This does not describe the subsequent lifecycle handoff.
+[Comparison reports, scheduler attribution and blockers](docs/reports/2026-09-13-p1-a1-night-profiling/COMPARE-AND-SPARSE.md).
+
+**P1/A1 telemetry launch (historical 2026-09-12, 22:01 UTC):** independent eight-hour,
+15-second, 2-GiB collectors observed exact P1 PID295233/8f09ea1 and
+A1 PID1173544/f48f415; both clean checkouts and initial samples verified.
+Collectors exit on target end, without reattach. Live canaries exposed/fixed proc
+sysctl oversized-read ENOMEM;18 tests and both self-tests passed at launch.
+Raw collection succeeded; the initial comparison failure on infinite catch-up
+ETA was fixed in the follow-up above. Selected finite rates1.308/1.557 slots/s,
+increasing lag, were observational only. Perf was disabled at this launch.
+[Review, raw evidence, paths and handoff](docs/reports/2026-09-13-p1-a1-night-profiling/README.md).
+
+**Overnight profiling tools (2026-09-13, local):** standalone P1/A1-only finite
+raw metrics/proc/cgroup collection and explicit sparse CPU capture are implemented
+on `night/replay-profiling-tools`. Offline comparison retains interval/reset/
+missing-source quality and separate wall scopes; arbitrary CPU capture names are
+supported. Initial synthetic validation preceded the historical host observations
+above. Full-duration results and sustained collection overhead remain unmeasured.
+[Launch commands, evidence contract and limits](ops/profile-replay-night.md).
+
 **D1 soak degraded (2026-09-12, 19:47 UTC):** same clean f9bb453/PID408418
 survives, but processed gap12464/reported lag12492. Bounded degraded profile
 measured1.915/s versus earlier3.971/s; execution139→368ms and flush-barrier
