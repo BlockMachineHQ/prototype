@@ -5342,7 +5342,6 @@ impl ReplayDriver {
         let mut signature_count: u64 = 0;
         let mut transaction_fee: u64 = 0;
         let mut prioritization_fee: u64 = 0;
-        let mut writes: HashMap<Pubkey, solana_account::AccountSharedData> = HashMap::new();
         let mut successful_tx_indices = Vec::new();
         let mut oracle_votes = Vec::new();
         let mut stake_cache_updates = Vec::new();
@@ -5488,33 +5487,9 @@ impl ReplayDriver {
                                 .take(tx.account_keys().len())
                                 .cloned(),
                         );
-                        for (index, (pubkey, account)) in executed
-                            .loaded_transaction
-                            .accounts
-                            .iter()
-                            .take(tx.account_keys().len())
-                            .enumerate()
-                        {
-                            if tx.is_writable(index)
-                                && executed.loaded_transaction.touched_flags[index]
-                                && !(tx.is_invoked(index) && !tx.is_instruction_account(index))
-                            {
-                                writes.insert(*pubkey, account.clone());
-                            }
-                        }
-                    } else {
-                        for (pubkey, account) in
-                            executed.loaded_transaction.rollback_accounts.iter()
-                        {
-                            writes.insert(*pubkey, account.clone());
-                        }
                     }
                 }
-                ProcessedTransaction::FeesOnly(fees_only) => {
-                    for (pubkey, account) in fees_only.rollback_accounts.iter() {
-                        writes.insert(*pubkey, account.clone());
-                    }
-                }
+                ProcessedTransaction::FeesOnly(_) => {}
             }
         }
         let mode = if self.is_speculative() {
@@ -5533,11 +5508,15 @@ impl ReplayDriver {
                 }
             }
         }
-        let collect_ns = elapsed_ns(collect_start);
-
         if let Some(error) = first_error {
             return Err(error);
         }
+
+        // Bank's selector skips individual unprocessed transactions; BM rejects
+        // the entire group first. Keep diagnostics and admission above in their
+        // existing order, then deduplicate native writes in transaction order.
+        let writes = collect_native_writes(txs, &output.processing_results);
+        let collect_ns = elapsed_ns(collect_start);
 
         Ok(EntryExec {
             oracle_votes,
@@ -7717,6 +7696,18 @@ const VOTE_FUNNEL_ERRORS: [&str; 5] = [
     "other",
 ];
 
+fn collect_native_writes(
+    txs: &[ReplayTransaction],
+    results: &[TransactionProcessingResult],
+) -> HashMap<Pubkey, AccountSharedData> {
+    let transaction_refs: Option<Vec<&solana_transaction::sanitized::SanitizedTransaction>> = None;
+    let (accounts, _) = solana_runtime::collect_accounts_to_store(txs, &transaction_refs, results);
+    accounts
+        .into_iter()
+        .map(|(key, account)| (*key, account.clone()))
+        .collect()
+}
+
 fn vote_funnel_verdict(result: &TransactionProcessingResult) -> (usize, usize) {
     let (verdict, error) = match result {
         Err(error) => (1, error),
@@ -7740,6 +7731,10 @@ fn vote_funnel_verdict(result: &TransactionProcessingResult) -> (usize, usize) {
     };
     (verdict, error)
 }
+
+#[cfg(test)]
+#[path = "native_write_tests.rs"]
+mod native_write_tests;
 
 #[cfg(test)]
 mod vote_funnel_diagnostic_tests {

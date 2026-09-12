@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-13 (shared native account selection)
+
+- Imported Agave's existing Bank write selector, replacing duplicated selection.
+  Pinned all75 Agave dependencies to published930d26a and updated source hashes.
+  Group rejection, last-write semantics and independent execution effects retain
+  their contracts.
+- No-override BM write2 plus real-SVM/rejection/stake7 and provenance5 tests
+  passed. Full locked gate passed (844 tests,3 ignored; replay449,2 ignored),
+  including workspace check, Clippy, release tests and release build. Initial
+  cold release compilation hit the600s tool limit; the resumed full gate passed.
+- Earlier native selector7 and existing loader15 tests passed. Targeted
+  cooperative panic reproduction was not attempted; loader suite success does
+  not establish cooperative-wait behavior. Performance acceptance remains open.
+  [Commands, failures and evidence](docs/reports/2026-09-13-native-account-selection.md).
+
 ## 2026-09-12 (degraded D1 capture and memory evidence)
 
 - At operator request, trimmed both local D1 reports to READMEs, numeric summaries,
