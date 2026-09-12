@@ -1,5 +1,18 @@
 # bm — changelog
 
+## 2026-09-11 (upstream Agave 64 GB reference observed to OOM on sahil)
+
+- Read-only end-to-end observation of the operator's fresh upstream
+  agave-validator 4.2.1 (`src:c4b48df9`, the pin's upstream base) on sahil
+  (62 GiB, no swap; A1 hardware class): launch→replay 1 h 55 m 34 s, near-tip
+  ~3 h 05 m, ~3.16 slots/s held ~14 h at tip, root = processed−32.
+- Anonymous RSS peaked 54.6 GiB in the minimal-index build, then grew
+  +3.4 GiB/h at tip to a kernel OOM kill at hour 17 (anon-rss 57.97 GiB,
+  file-rss 324 kB); page cache fully evicted first; degradation visible hours
+  ahead. Live bm `4e122fd` legs compared the same morning: pace-matched 3.2/s
+  but 6–7k lag not closing, ~9–10 GiB committed anonymous.
+- [Timeline, resources, comparison and caveats](docs/reports/2026-09-11-agave-sahil-fresh-bootstrap-64gb.md).
+
 ## 2026-09-11 (durable read-ahead Linux validation and P1 comparison)
 
 - `8f09ea1` passed Linux gate. Cold-file benchmark rejected RAM-backed `/tmp`;

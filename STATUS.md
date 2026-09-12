@@ -1,5 +1,20 @@
 # bm v0.1 project tracker
 
+**Upstream Agave 64 GB reference observed to OOM (2026-09-11, sahil):** the
+operator's fresh minimal upstream agave-validator 4.2.1 (`src:c4b48df9`, the
+pin's upstream base) on sahil-server (EPYC 9645 16 vCPU, 62 GiB, no swap; A1
+hardware class) was observed read-only end-to-end. Launch→replay 1 h 55 m 34 s
+(75.6 m of it the 112-GiB full-archive download at ~26.5 MB/s, then serial
+untar 25.5 m, minimal-index build 3.6 m, startup 7.5 m); near-tip pace-hold
+~3 h 05 m; then ~3.16 slots/s at tip for ~14 h with root=processed−32 and a
+residual fluctuating 0.2–0.5k-slot lag. Anonymous RSS peaked 54.6 GiB in the
+index build, then grew +3.4 GiB/h to a kernel OOM kill at 16:18:44Z
+(anon-rss 57.97 GiB, file-rss 324 kB), presaged by 25× serialize degradation
+and a rising fault rate. Live `4e122fd` legs the same morning: bm pace-matched
+3.2/s but stranded ~6–7k lag with ~9–10 GiB committed anonymous. Agave wins
+replay; bm wins the bounded envelope; single-run caveats in the report.
+[Evidence and comparison](docs/reports/2026-09-11-agave-sahil-fresh-bootstrap-64gb.md).
+
 **Read-ahead Linux canary / off comparison (2026-09-11, 20:27 UTC):** P1
 8f09ea1 passed Linux gate and disk-backed cold-file benchmark (~7% fixture wall
 reduction). Read-ahead-on live windows achieved2.359/2.293 slots/s; subsequent
