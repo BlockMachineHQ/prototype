@@ -11,6 +11,10 @@ self-tests passed. Product Agave remains `930d26a`. Live correctness, overhead,
 catch-up and RSS acceptance remain open. Historical observations below are dated
 evidence, not current liveness.
 [Combined validation and source review](docs/reports/2026-09-13-night-integration.md).
+Standalone Yellowstone probe is integrated at `a91f37f` (six unit/two subprocess
+tests passed separately); provider connectivity timed out, so no mainnet comparison
+is claimed. P1/A1 telemetry completion is unverified; D1 remains deferred.
+[Exact session, cleanup and collector handoff](docs/reports/2026-09-13-night-handoff.md).
 
 **Native account-selection integration (2026-09-13, local):** BM imports Bank's
 existing selector from published Agave `930d26a`; all75 Cargo patches/lock entries
