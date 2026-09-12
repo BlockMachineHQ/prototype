@@ -31,6 +31,19 @@
   Final full local gate486 replay passed,7 ignored; independent review GO. Linux
   canary pending; no live speedup claim.
 
+## 2026-09-11 (replay phase-history visualization)
+
+- Recovered47 valid saved P1/A1 replay windows through bounded read-only SSH;
+  built15-milestone host charts,90-timer matrices,28 SVG plots and CSV exports
+  with source hashes, revision provenance and explicit unavailable history.
+- All329 exclusive partition checks close to floating-point precision. Headed
+  browser rendering, host filtering and matrix expansion passed. Corrected
+  candidate-versus-inner-execution labels and recorded enabled P1 absence-cache
+  canary evidence; no causal performance or tip-hold acceptance inferred.
+  At operator request, retained only the written report and36-page PDF after
+  export; removed supporting visualization/data artifacts and the generator.
+  [Report and PDF](docs/reports/2026-09-11-replay-phase-history/README.md).
+
 ## 2026-09-11 (opt-in durable absence cache)
 
 - Added exact opt-in `BM_CACHE_ABSENCE=1`, distinct miss/absence/present results,

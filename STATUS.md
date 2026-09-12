@@ -28,6 +28,14 @@ expired-incumbent historical loading added. P1 fresh canary follows Linux gate;
 A1 fresh reference remains84ee9ba. Runtime results pending.
 [Residency proof](docs/reports/2026-09-11-compiled-residency.md).
 
+**Phase-history evidence refresh (2026-09-11):** read-only host inspection and
+saved samples supersede the earlier pending canary handoff: P1 runs c640bf4 and
+its saved12:25/12:35 and14:35UTC windows show absence caching enabled; A1 remains
+84ee9ba. Both later watches still lose ground; no causal cache gain or tip-hold
+acceptance. Full candidate wall in the11:18 slowdown was369/388ms per advanced
+slot;303/321ms described inner slot execution, not the enclosing lifecycle.
+[47-window phase history and corrections](docs/reports/2026-09-11-replay-phase-history/README.md).
+
 **Compiled residency ownership change authorized (2026-09-11):** operator selected
 “Authorize gated ownership change”: prototype bounded strong residency with weak
 frozen seeds and explicit active-processor leases, then differential tests/full
