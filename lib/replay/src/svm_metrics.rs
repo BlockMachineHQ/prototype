@@ -94,8 +94,8 @@ pub(crate) fn record(values: [u64; 15], mode: &'static str) {
 }
 
 /// Native scalar deltas over one slot's execution/verification boundary. Sample
-/// the exact cache Arc, never the per-program index or eviction map. Seed and
-/// retention propagation are outside this interval. A poisoned cache is omitted.
+/// the exact cache Arc, never the per-program index or eviction map. Between-bank
+/// pruning is outside this interval. A poisoned cache is omitted.
 pub(crate) struct CacheSample<FG: solana_program_runtime::loaded_programs::ForkGraph> {
     cache: std::sync::Arc<
         std::sync::RwLock<solana_program_runtime::loaded_programs::ProgramCache<FG>>,

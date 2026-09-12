@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-12 (native count-based program cache)
+
+- Replaced BM's freeze-time retention, discovery, ranking history and byte quotas
+  with persistent native cache sharing and Agave's count-based eviction. A small
+  exact-bank lifecycle adapter invokes native pruning on switches/rejection and
+  root adoption. Removed four custom cache/test modules and obsolete cache tiers.
+- Kept upcoming-epoch preparation bank-local after the migration rollback test
+  exposed accidental sharing. Updated private-cache-only assertions to shared
+  identity, native invalidation and transaction/account-result checks.
+- Native eviction, real-SBF sibling upgrades/close, rollback, root continuity,
+  historical-parent and epoch tests passed; full local gate447 replay passed,
+  2 ignored. Removed seven obsolete metric families and three dashboard panels;
+  structure/coverage checks passed. Agave pin unchanged; live benefit unmeasured.
+  [Evidence](docs/reports/2026-09-12-native-program-cache-replacement.md).
+
 ## 2026-09-11 (shared-read and persistent-worker integration)
 
 - Merged base4e122fd into the storage-independent branch, preserving the Agave

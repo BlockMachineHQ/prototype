@@ -165,17 +165,10 @@ Every exported `bm_*` family is selectable in row 09, including optional series 
 | `bm_replay_overlay_unsealed_slots` | gauge | Confirmed chain & pending-root window |
 | `bm_replay_parent_stall` | gauge | Catch-up distances & parent stall |
 | `bm_replay_prepare_slot_ns_total` | counter | Recorded stage elapsed time (thread-seconds/s); Replay cost per transaction (µs/tx); Replay wall cost per slot |
-| `bm_replay_program_cache_admission_bytes_total` | counter | Cache admission bytes by outcome (/s) |
-| `bm_replay_program_cache_admission_total` | counter | Cache discovery, ranking and admission outcomes (/s) |
-| `bm_replay_program_cache_discovery_total` | counter | Cache discovery, ranking and admission outcomes (/s) |
-| `bm_replay_program_cache_history_suppressed_total` | counter | Cache discovery, ranking and admission outcomes (/s) |
-| `bm_replay_program_cache_history_total` | counter | Cache discovery, ranking and admission outcomes (/s) |
-| `bm_replay_program_cache_quota_bytes` | gauge | Compiled-cache ownership and configured quotas |
-| `bm_replay_program_cache_reservation_refused_total` | counter | Cache discovery, ranking and admission outcomes (/s) |
 | `bm_replay_rebase_detail_ns_total` | counter | Root rebase detail — measured elapsed (ms/s) |
 | `bm_replay_rebase_detail_total` | counter | Root rebase work (/s) |
 | `bm_replay_retained_bytes` | gauge | Retained memory accounting by owner (not RSS); Retained-budget pressure — deferral headroom |
-| `bm_replay_retained_bytes_owner` | gauge | Compiled-cache ownership and configured quotas; Retained memory accounting by owner (not RSS) |
+| `bm_replay_retained_bytes_owner` | gauge | Retained memory accounting by owner (not RSS) |
 | `bm_replay_retained_limit` | gauge | Retained memory accounting by owner (not RSS); Retained-budget pressure — deferral headroom |
 | `bm_replay_root_applied_supermajority_total` | counter | Root and processed selection events (/s) |
 | `bm_replay_root_applied_tower_total` | counter | Root and processed selection events (/s) |

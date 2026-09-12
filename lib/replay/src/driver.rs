@@ -86,12 +86,6 @@ use crate::status_cache::{
 };
 use crate::sysvars::{MAX_RECENT_BLOCKHASHES, SlotSysvars, parse_recent_blockhashes};
 
-#[path = "cache_admission_metrics.rs"]
-mod cache_admission_metrics;
-#[path = "compiled_reuse.rs"]
-mod compiled_reuse;
-use compiled_reuse::{ActiveReuse, Discovery};
-
 /// Slot-keyed ancestry adapter for the program cache's `ForkGraph` surface.
 /// Above the root it walks observed `(slot → parent)` edges; at/below the root
 /// it treats slot ordering as committed-chain ancestry. Missing edges can yield
@@ -107,7 +101,7 @@ pub struct ForkAncestry {
     root: Slot,
     /// Observed `slot → parent` edges for slots strictly above `root`.
     parents: HashMap<Slot, Option<Slot>>,
-    /// A private cache contains only one exact retained path. Unknown visibility
+    /// The executing cache view contains only one exact retained path. Unknown visibility
     /// there is an account/ancestry fault, not permission to retry forever.
     strict: bool,
     #[cfg(test)]
@@ -518,7 +512,6 @@ struct FrozenBranchState {
     blockhash_ages: VecDeque<u64>,
     epoch: Arc<EpochContext>,
     runtime_environment: ProgramRuntimeEnvironment,
-    program_cache: Option<Arc<FrozenProgramCache>>,
     upcoming_environment: (Epoch, Option<ProgramRuntimeEnvironment>),
     rewards: rewards::RewardStatus,
     reward_charge: Option<Arc<RetainedCharge>>,
@@ -534,23 +527,8 @@ struct FrozenBranchState {
     vote_timestamps: HashMap<Pubkey, (Slot, UnixTimestamp)>,
 }
 
-struct RetainedCompiledProgram {
-    entry: SvmArc<ProgramCacheEntry>,
-    receipt: Option<solana_svm::program_loader::VerifiedProgramReceipt>,
-    _charge: RetainedCharge,
-}
-
-/// Immutable, exact-bank cache seed. Never a shared ProgramCache/fork graph.
-/// Payload charges follow compiled Arc ownership across descendants and rebases.
-struct FrozenProgramCache {
-    bank: StatusBankId,
-    bank_hash: Hash,
-    entries: Vec<(Pubkey, Arc<RetainedCompiledProgram>)>,
-    _charge: RetainedCharge,
-}
-
 /// Exact executed bank with sender-free accounts and a historical raw cache pin.
-/// Only exact-parent compiled entries seed private caches; pinned account,
+/// Native cache sharing is coordinated between exact bank executions; account,
 /// deployment, environment and delayed-visibility checks still run in the SVM.
 pub(crate) struct RetainedExecution {
     pub metadata: CompletedSlotVersion,
@@ -612,20 +590,6 @@ impl bm_bridge::BankAccountReader for FrozenSnapshotReader {
 }
 
 impl FrozenBank {
-    #[cfg(test)]
-    pub(crate) fn compiled_program_for_test(
-        &self,
-        key: &Pubkey,
-    ) -> Option<(SvmArc<ProgramCacheEntry>, RetainedCharge)> {
-        let cache = self.state.program_cache.as_ref()?;
-        let index = cache
-            .entries
-            .binary_search_by_key(key, |(key, _)| *key)
-            .ok()?;
-        let program = &cache.entries[index].1;
-        Some((program.entry.clone(), program._charge.clone()))
-    }
-
     pub(crate) fn parent_hash(&self) -> Option<Hash> {
         self.state.parent_hash
     }
@@ -819,7 +783,6 @@ pub(crate) struct SpeculativeSnapshot {
     actual_cost_exceeded: bool,
     vote_timestamp_ns: u64,
     fatal_capture: Option<FatalTxCapture>,
-    _program_map_charge: Option<RetainedCharge>,
 }
 
 struct BankHashState {
@@ -1002,19 +965,10 @@ struct EpochContext {
 
 pub struct ReplayDriver {
     identity: Arc<()>,
-    compiled_discovery: Option<Arc<Discovery>>,
-    // Not branch state: restoring the canonical branch must not release leases
-    // while the private native processor still references recovered payloads.
-    active_compiled_reuse: RwLock<Option<ActiveReuse>>,
-    #[cfg(test)]
-    disable_compiled_discovery: AtomicBool,
-    #[cfg(test)]
-    disable_ranked_cache_selection: AtomicBool,
-    #[cfg(test)]
-    disable_cache_ranking_history: AtomicBool,
-    // Opt-in diagnostic policy; all loader fences and lifetime charges are shared
-    // with the default selection. Kept atomic for same-input test comparisons.
-    experimental_byte_cache_ranking: AtomicBool,
+    /// Exact tip whose unrooted deployments may inhabit the shared native cache.
+    /// A different parent (including a same-slot sibling) discards unrooted
+    /// entries using native pruning before executing against another account view.
+    program_cache_bank: Mutex<Option<StatusBankId>>,
     status: Mutex<Option<StatusRuntime>>,
     pub store: Arc<OverlayStore>,
     /// Behind an `RwLock` so a group of entries can execute concurrently under a
@@ -1049,7 +1003,8 @@ pub struct ReplayDriver {
     /// Discard/promotion must never restore the bootstrap direct-write allowance.
     replay_started: AtomicBool,
     /// Serial speculative execution borrows the live stakes cache under sparse
-    /// undo and uses a private processor/cache. No canonical publication occurs.
+    /// undo and uses a bank-local processor with a shared native code cache.
+    /// No canonical account publication occurs.
     speculative: AtomicBool,
     /// Highest applied writer-root slot, initialized at the bootstrap/checkpoint
     /// slot. Production `observer_root` commits the selected retained path through
@@ -1096,30 +1051,9 @@ pub struct ReplayDriver {
     fatal_evidence_dir: Mutex<Option<std::path::PathBuf>>,
 }
 
-impl Drop for ReplayDriver {
-    fn drop(&mut self) {
-        // Defensive teardown for an abandoned/terminal private scope. Exclusive
-        // driver ownership implies no handler can still borrow the processor.
-        let active = self
-            .active_compiled_reuse
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        if active.is_some() {
-            let private = std::mem::replace(
-                self.processor.get_mut().unwrap_or_else(|p| p.into_inner()),
-                TransactionBatchProcessor::new_uninitialized(0, 0),
-            );
-            drop(private);
-        }
-        drop(active);
-    }
-}
-
 /// Active bank workspace plus canonical-only account publication state. Execution
 /// windows are serial; entry handlers can still run concurrently within a bank.
 struct BranchLocalState {
-    program_cache: Mutex<Option<Arc<FrozenProgramCache>>>,
     execution: Mutex<Option<(StatusBankId, Option<Slot>)>>,
     completion: Mutex<Option<CompletedSlotVersion>>,
     parent_hash: Mutex<Option<Hash>>,
@@ -1421,9 +1355,16 @@ impl ReplayDriver {
                     .ok_or("frozen raw stake context unavailable")?,
             )
             .map_err(|e| e.to_string())?;
-        let mut processor =
-            TransactionBatchProcessor::new_uninitialized(bank.id.slot, bank.state.epoch.epoch);
+        self.select_program_cache_bank(Some(bank.id));
+        let mut processor = self
+            .processor
+            .read()
+            .unwrap()
+            .new_from(bank.id.slot, bank.state.epoch.epoch);
         processor.program_runtime_environment = bank.state.runtime_environment.clone();
+        // BM retains independently executable epoch contexts. Share native code,
+        // but keep upcoming-environment selection local to the installed bank.
+        processor.epoch_boundary_preparation = SvmArc::new(SvmRwLock::new(Default::default()));
         processor.set_execution_cost(
             ComputeBudget::new_with_defaults(
                 bank.state
@@ -1433,16 +1374,20 @@ impl ReplayDriver {
             )
             .to_cost(),
         );
-        {
+        let crossed = {
             let mut preparation = processor.epoch_boundary_preparation.write().unwrap();
             preparation.upcoming_epoch = bank.state.upcoming_environment.0;
             preparation.upcoming_environment = bank.state.upcoming_environment.1.clone();
-            preparation.reroot(bank.state.epoch.epoch);
-        }
+            preparation.reroot(bank.state.epoch.epoch).is_some()
+        };
         *self.fork_graph.write().unwrap() = ForkAncestry::new(bank.id.slot);
         {
             let mut programs = processor.global_program_cache.write().unwrap();
-            programs.latest_root_slot = bank.id.slot;
+            programs.prune(
+                bank.id.slot,
+                crossed.then(|| bank.state.runtime_environment.clone()),
+                &self.fork_graph.read().unwrap(),
+            );
             programs.set_fork_graph(SvmArc::downgrade(&self.fork_graph));
         }
         register_builtins(&processor, &bank.state.epoch.feature_set);
@@ -1455,6 +1400,7 @@ impl ReplayDriver {
         self.set_applied_root(bank.id.slot);
         self.publish_retained_root_epoch_artifacts(bank, (bank.id.slot, bank.hash))?;
         self.refresh_sysvar_cache(bank.id.slot);
+        *self.program_cache_bank.lock().unwrap() = Some(bank.id);
         Ok(())
     }
 
@@ -2215,19 +2161,9 @@ impl ReplayDriver {
         };
 
         Self {
-            compiled_discovery: Discovery::new(&store.retention_budget()),
             store,
             identity: Arc::new(()),
-            active_compiled_reuse: RwLock::new(None),
-            #[cfg(test)]
-            disable_compiled_discovery: AtomicBool::new(false),
-            #[cfg(test)]
-            disable_ranked_cache_selection: AtomicBool::new(false),
-            #[cfg(test)]
-            disable_cache_ranking_history: AtomicBool::new(false),
-            experimental_byte_cache_ranking: AtomicBool::new(
-                std::env::var("BM_EXPERIMENTAL_BYTE_CACHE_RANKING").as_deref() == Ok("1"),
-            ),
+            program_cache_bank: Mutex::new(None),
             status: Mutex::new(None),
             processor: RwLock::new(processor),
             fork_graph,
@@ -2248,7 +2184,6 @@ impl ReplayDriver {
             epoch_schedule,
             hard_forks,
             branch: BranchLocalState {
-                program_cache: Mutex::new(None),
                 execution: Mutex::new(None),
                 completion: Mutex::new(None),
                 parent_hash: Mutex::new(None),
@@ -3384,11 +3319,12 @@ impl ReplayDriver {
     }
 
     /// Pinned Bank::prune_program_cache, using the actual root's environment,
-    /// not the potentially newer canonical workspace. Frozen private caches
-    /// remain independent; this only reroots the shared canonical cache.
+    /// not the potentially newer workspace. Prune unrooted code first when the
+    /// shared cache last executed a different exact bank.
     pub fn reroot_program_cache_at(&self, root: &FrozenBank) {
         assert!(Arc::ptr_eq(&self.identity, &root.driver_id));
         assert!(!self.is_speculative());
+        self.select_program_cache_bank(Some(root.id));
         let processor = self.processor.read().unwrap();
         let crossed = processor
             .epoch_boundary_preparation
@@ -5277,11 +5213,8 @@ impl ReplayDriver {
         // protocol-execution config) so a new SVM field fails the build and forces
         // a review instead of silently taking a default. Values match agave's
         // startup block replay.
-        let active_reuse = self.active_compiled_reuse.read().unwrap();
         let config = TransactionProcessingConfig {
-            program_load_cache: active_reuse
-                .as_ref()
-                .map(|reuse| reuse as &dyn solana_svm::program_loader::ProgramLoadCache),
+            program_load_cache: None,
             // No simulation account overrides during replay.
             account_overrides: None,
             // Agave's BankForks enables this during startup replay above the
@@ -6270,7 +6203,6 @@ impl ReplayDriver {
                 signature_count: bh.signature_count,
                 ..bh.fee_governor.clone()
             },
-            program_cache: self.branch.program_cache.lock().unwrap().clone(),
             slot,
             execution: *self.branch.execution.lock().unwrap(),
             completion: *self.branch.completion.lock().unwrap(),
@@ -6308,7 +6240,6 @@ impl ReplayDriver {
     }
 
     fn install_branch_state(&self, state: FrozenBranchState) {
-        *lock_recover(&self.branch.program_cache) = state.program_cache;
         *lock_recover(&self.branch.execution) = state.execution;
         *lock_recover(&self.branch.completion) = state.completion;
         *lock_recover(&self.branch.parent_hash) = state.parent_hash;
@@ -6338,6 +6269,41 @@ impl ReplayDriver {
         bh.vote_timestamps = state.vote_timestamps;
     }
 
+    /// Native V1 entries are slot-qualified, not block-hash-qualified. Keep
+    /// rooted entries across every execution, but retain unrooted entries only
+    /// when extending the exact bank which last populated this cache. On a
+    /// switch, a root-only graph makes native pruning discard ALL unrooted
+    /// versions (including tombstones/unloaded entries), before another view
+    /// can load code. No cache index or eviction policy is maintained by BM.
+    fn select_program_cache_bank(&self, parent: Option<StatusBankId>) {
+        let mut cached = self.program_cache_bank.lock().unwrap();
+        if parent.is_none() || *cached != parent {
+            let processor = self.processor.read().unwrap();
+            let mut cache = processor.global_program_cache.write().unwrap();
+            let root = cache.latest_root_slot;
+            cache.prune(root, None, &ForkAncestry::new(root));
+        }
+        // A failure or unwind before publishing an executed bank must not mark
+        // the resulting native mutations as an eligible parent cache.
+        *cached = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compiled_program_for_test(
+        &self,
+        key: &Pubkey,
+    ) -> Option<SvmArc<ProgramCacheEntry>> {
+        self.processor
+            .read()
+            .unwrap()
+            .global_program_cache
+            .read()
+            .unwrap()
+            .get_slot_versions_for_tests(key)
+            .last()
+            .cloned()
+    }
+
     fn begin_speculative_from(&self, parent: Option<&FrozenBank>) -> Option<SpeculativeSnapshot> {
         {
             let scratch = self.active_scratch.lock().unwrap();
@@ -6349,6 +6315,7 @@ impl ReplayDriver {
         }
         let ec = parent.map_or_else(|| self.epoch_ctx(), |parent| parent.state.epoch.clone());
         let state = self.capture_branch_state(self.current_slot());
+        self.select_program_cache_bank(parent.map(|bank| bank.id));
         let mut graph = ForkAncestry::new(parent.map_or(state.slot, |parent| parent.anchor.0));
         graph.strict = true;
         if let Some(parent) = parent {
@@ -6357,11 +6324,16 @@ impl ReplayDriver {
             }
         }
         let graph = SvmArc::new(SvmRwLock::new(graph));
-        let mut processor = TransactionBatchProcessor::new_uninitialized(state.slot, ec.epoch);
+        let mut processor = self
+            .processor
+            .read()
+            .unwrap()
+            .new_from(state.slot, ec.epoch);
         processor.program_runtime_environment = parent.map_or_else(
             || state.runtime_environment.clone(),
             |parent| parent.state.runtime_environment.clone(),
         );
+        processor.epoch_boundary_preparation = SvmArc::new(SvmRwLock::new(Default::default()));
         {
             let inherited = parent.map_or(&state, |parent| &parent.state);
             let mut preparation = processor.epoch_boundary_preparation.write().unwrap();
@@ -6374,42 +6346,11 @@ impl ReplayDriver {
         );
         {
             let mut cache = processor.global_program_cache.write().unwrap();
-            cache.latest_root_slot = parent.map_or(state.slot, |parent| parent.anchor.0);
             cache.set_fork_graph(SvmArc::downgrade(&graph));
         }
-        register_builtins(&processor, &ec.feature_set);
-        let program_map_charge = parent.and_then(|parent| {
-            let retained = parent.state.program_cache.as_ref()?;
-            assert_eq!(
-                (retained.bank, retained.bank_hash),
-                (parent.id, parent.hash)
-            );
-            // One entry per key. Covers private HashMap buckets, minimum Vec
-            // allocation and Arc handles conservatively; source index is opaque.
-            let bytes = std::mem::size_of_val(&*processor.global_program_cache.read().unwrap())
-                as u64
-                + retained.entries.len() as u64 * 512;
-            let charge = match self.reserve_program_cache_bytes(
-                crate::overlay::RetainedOwner::ProgramCacheMetadata,
-                bytes,
-            ) {
-                Ok(charge) => charge,
-                Err(OverlayError::RetentionExceeded { .. }) => return None,
-                Err(error) => panic!("compiled cache metadata reservation: {error}"),
-            };
-            let mut cache = processor.global_program_cache.write().unwrap();
-            for (key, program) in &retained.entries {
-                // V1 ignores last_modification_slot, just as the pinned public
-                // get_flattened_entries exporter returns zero for this field.
-                assert!(!cache.assign_program(
-                    &processor.program_runtime_environment,
-                    *key,
-                    0,
-                    program.entry.clone()
-                ));
-            }
-            Some(charge)
-        });
+        if ec.epoch != state.epoch.epoch {
+            register_builtins(&processor, &ec.feature_set);
+        }
         let cache = self
             .ready_stakes_cache()
             .expect("speculative execution requires the live stake cache");
@@ -6419,7 +6360,6 @@ impl ReplayDriver {
         }
         let mut bh = lock_recover(&self.branch.bankhash);
         let snapshot = SpeculativeSnapshot {
-            _program_map_charge: program_map_charge,
             state,
             processor: std::mem::replace(&mut *self.processor.write().unwrap(), processor),
             fee_collector: bh.fee_collector,
@@ -6437,17 +6377,6 @@ impl ReplayDriver {
         };
         *self.active_fork_graph.lock().unwrap() = Some(graph);
         *self.active_parent.lock().unwrap() = parent.map(|parent| parent.accounts.clone());
-        let discovery_enabled = parent.is_some();
-        #[cfg(test)]
-        let discovery_enabled =
-            discovery_enabled && !self.disable_compiled_discovery.load(Ordering::Relaxed);
-        *self.active_compiled_reuse.write().unwrap() = discovery_enabled
-            .then(|| {
-                self.compiled_discovery.as_ref().and_then(|discovery| {
-                    ActiveReuse::new(discovery.clone(), self.store.retention_budget())
-                })
-            })
-            .flatten();
         self.speculative.store(true, Ordering::Relaxed);
         Some(snapshot)
     }
@@ -6488,32 +6417,20 @@ impl ReplayDriver {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
             snapshot.processor,
         );
-        // Entry handlers and their native batch caches have joined/unwound before
-        // this boundary. Destroy the last private cache BEFORE recovered leases.
-        // Even a rejected/unfrozen bank can merge native counters into a shared
-        // rediscovered entry. Do not carry an ambiguous history into the next
-        // bank merely because freeze/ranking was skipped on this attempt. Source
-        // and destination can both outlive this scope: suppression is permanent
-        // for the Discovery lifetime, not a reset of just today's observations.
-        if private_processor
-            .global_program_cache
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .stats
-            .reloads
-            .load(Ordering::Relaxed)
-            != 0
-            && let Some(discovery) = &self.compiled_discovery
+        // Handler scopes have joined. The restored processor shares this cache;
+        // rebind its graph before releasing the active exact-lineage graph.
         {
-            discovery.suppress_history();
+            let mut cache = private_processor
+                .global_program_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if lock_recover(&self.program_cache_bank).is_none() {
+                let root = cache.latest_root_slot;
+                cache.prune(root, None, &ForkAncestry::new(root));
+            }
+            cache.set_fork_graph(SvmArc::downgrade(&self.fork_graph));
         }
         drop(private_processor);
-        drop(
-            self.active_compiled_reuse
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .take(),
-        );
         *lock_recover(&self.active_parent) = None;
         *lock_recover(&self.active_fork_graph) = None;
         *lock_recover(&self.branch.cost_tracker) = snapshot.cost_tracker;
@@ -6614,9 +6531,6 @@ impl ReplayDriver {
         );
         let accounts = crate::observer::FrozenAccountView::anchor(slot, self.store.pin_current()?)?;
         let mut state = self.capture_branch_state(slot);
-        state.program_cache = state
-            .program_cache
-            .filter(|cache| cache.bank == id && cache.bank_hash == hash);
         state.reward_charge = state.rewards.retain(&accounts.anchor)?;
         state.context_charge = Some(self.retain_epoch_context(&state, &accounts.anchor)?);
         let stakes = self
@@ -6799,308 +6713,6 @@ impl ReplayDriver {
             .saturating_add((depth as u64).saturating_mul(64))
     }
 
-    /// Optional reuse only: inability to retain code must not reject a bank that
-    /// otherwise fits. All workers have joined before this snapshot is taken.
-    fn reserve_program_cache_bytes(
-        &self,
-        owner: crate::overlay::RetainedOwner,
-        bytes: u64,
-    ) -> Result<RetainedCharge, OverlayError> {
-        let budget = self.store.retention_budget();
-        let limit = budget.limit();
-        ::metrics::gauge!(crate::metrics::PROGRAM_CACHE_QUOTA, "owner" => owner.key())
-            .set(budget.cache_quota(owner).expect("cache owner") as f64);
-        // The owner subquota applies across retained lifetimes, in addition to
-        // preserving the feed's global 1/16 required-publication headroom.
-        let result = budget.reserve_below_as(owner, bytes, limit - (limit >> 4));
-        if matches!(&result, Err(OverlayError::RetentionExceeded { .. })) {
-            counter!(crate::metrics::PROGRAM_CACHE_REFUSED, "owner" => owner.key()).increment(1);
-        }
-        result
-    }
-
-    // bm optional residency policy, not a protocol constant or visibility rule.
-    const PROGRAM_CACHE_IDLE_SLOTS: Slot = 8;
-
-    fn retain_program_cache(
-        &self,
-        parent: &FrozenBank,
-        bank: StatusBankId,
-        hash: Hash,
-    ) -> Result<Option<Arc<FrozenProgramCache>>, OverlayError> {
-        use cache_admission_metrics::{AdmissionMetrics, Outcome};
-        use solana_program_runtime::loaded_programs::MAX_LOADED_ENTRY_COUNT;
-        let mut admission = AdmissionMetrics::default();
-        let processor = self.processor.read().unwrap();
-        let cache = processor.global_program_cache.read().unwrap();
-        let native_reloads = cache.stats.reloads.load(Ordering::Relaxed) != 0;
-        // Suppress even if every candidate is excluded or optional metadata is
-        // refused below. A receipt is not needed to recognize ambiguous lineage.
-        if native_reloads && let Some(discovery) = &self.compiled_discovery {
-            discovery.suppress_history();
-        }
-        let graph = cache
-            .fork_graph
-            .as_ref()
-            .expect("private cache graph")
-            .upgrade()
-            .expect("live private graph");
-        let graph = graph.read().unwrap();
-        let mut candidates = cache.get_flattened_entries();
-        let active_reuse = self.active_compiled_reuse.read().unwrap();
-        candidates.sort_unstable_by_key(|(key, _, _)| *key);
-        candidates.dedup_by_key(|(key, _, _)| *key);
-        admission.count(Outcome::Candidate, candidates.len());
-        if candidates.is_empty() || candidates.len() > MAX_LOADED_ENTRY_COUNT {
-            admission.count(Outcome::EntryLimit, candidates.len());
-            return Ok(None);
-        }
-        // Reuse the native tuple's slot field for a captured score, rather than
-        // allocating another candidate array. Charge its full backing capacity.
-        let selection_charge = match self.reserve_program_cache_bytes(
-            crate::overlay::RetainedOwner::ProgramCacheMetadata,
-            (candidates.capacity() * std::mem::size_of_val(&candidates[0])) as u64,
-        ) {
-            Ok(charge) => charge,
-            Err(OverlayError::RetentionExceeded { .. }) => {
-                admission.count(Outcome::SelectionMetadata, candidates.len());
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        candidates.retain_mut(|(key, score, candidate)| {
-            // This accessor is public and UNGATED in pin 39bf2ac despite its
-            // name. Inspect the latest entry, not just the loaded exporter:
-            // a newer close/unloaded/failed-verification entry must not expose
-            // an older compiled version. Incompatible environments cold-load.
-            let Some(entry) = cache.get_slot_versions_for_tests(key).last() else {
-                admission.count(Outcome::LatestNotLoaded, 1);
-                return false;
-            };
-            let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(_) =
-                &entry.program
-            else {
-                admission.count(Outcome::LatestNotLoaded, 1);
-                return false;
-            };
-            let excluded = if entry.program.get_environment()
-                != Some(&processor.program_runtime_environment)
-            {
-                Some(Outcome::Environment)
-            } else if entry.deployment_slot > bank.slot {
-                Some(Outcome::FutureDeployment)
-            } else if
-            // Shared sibling/future stats are policy hints only. Propagation
-            // never updates access: genuine idle code expires after 8 slots.
-            bank
-                .slot
-                .saturating_sub(entry.latest_access_slot.load(Ordering::Relaxed))
-                > Self::PROGRAM_CACHE_IDLE_SLOTS
-                && entry.deployment_slot != bank.slot
-            {
-                Some(Outcome::Idle)
-            } else if entry.deployment_slot > cache.latest_root_slot
-                && !matches!(
-                    graph.relation(entry.deployment_slot, bank.slot),
-                    BlockRelation::Equal | BlockRelation::Ancestor
-                )
-            {
-                Some(Outcome::Ancestry)
-            } else {
-                None
-            };
-            if let Some(outcome) = excluded {
-                admission.count(outcome, 1);
-                return false;
-            }
-            *candidate = entry.clone();
-            *score = entry.retention_score();
-            let history_enabled = true;
-            #[cfg(test)]
-            let history_enabled =
-                history_enabled && !self.disable_cache_ranking_history.load(Ordering::Relaxed);
-            if history_enabled && let Some(discovery) = &self.compiled_discovery {
-                // Inherited entries need not pass through the loader callback in
-                // this private bank. Accept only their exact wrapper receipt;
-                // otherwise use native-issued provenance from the active loader.
-                let receipt = parent
-                    .state
-                    .program_cache
-                    .as_ref()
-                    .and_then(|cache| {
-                        cache
-                            .entries
-                            .binary_search_by_key(key, |(key, _)| *key)
-                            .ok()
-                            .map(|index| &cache.entries[index].1)
-                            .filter(|program| SvmArc::ptr_eq(&program.entry, entry))
-                            .and_then(|program| program.receipt.clone())
-                    })
-                    .or_else(|| active_reuse.as_ref().and_then(|reuse| reuse.receipt(entry)));
-                if let Some(receipt) = receipt {
-                    *score = discovery
-                        .ranking_score(
-                            &receipt,
-                            entry,
-                            &processor.program_runtime_environment,
-                            native_reloads,
-                            &self.store.retention_budget(),
-                        )
-                        .unwrap_or(*score);
-                }
-            }
-            true
-        });
-        if candidates.is_empty() {
-            return Ok(None);
-        }
-        // Experiment only: signed arithmetic preserves ordering even at early
-        // slots. Penalize floor(log2(actual charged payload bytes)), retaining
-        // native recovery/frequency/access and exact-identity history semantics.
-        if self.experimental_byte_cache_ranking.load(Ordering::Relaxed) {
-            let adjusted = |score: u64, entry: &SvmArc<ProgramCacheEntry>| {
-                let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(
-                    executable,
-                ) = &entry.program
-                else {
-                    unreachable!("filtered loaded candidate")
-                };
-                let bytes = executable
-                    .mem_size()
-                    .saturating_add(std::mem::size_of_val(entry.as_ref()))
-                    .saturating_add(std::mem::size_of_val(entry.stats.as_ref()))
-                    .saturating_add(std::mem::size_of::<RetainedCompiledProgram>())
-                    .saturating_add(6 * std::mem::size_of::<usize>());
-                i128::from(score) - i128::from(bytes.max(1).ilog2())
-            };
-            candidates.sort_unstable_by(|(ka, sa, a), (kb, sb, b)| {
-                adjusted(*sb, b)
-                    .cmp(&adjusted(*sa, a))
-                    .then_with(|| ka.cmp(kb))
-            });
-        } else {
-            candidates.sort_unstable_by(|(key_a, score_a, _), (key_b, score_b, _)| {
-                score_b.cmp(score_a).then_with(|| key_a.cmp(key_b))
-            });
-        }
-        let metadata_bytes = (std::mem::size_of::<FrozenProgramCache>()
-            + 2 * std::mem::size_of::<usize>()
-            + candidates.len() * std::mem::size_of::<(Pubkey, Arc<RetainedCompiledProgram>)>())
-            as u64;
-        let metadata_charge = match self.reserve_program_cache_bytes(
-            crate::overlay::RetainedOwner::ProgramCacheMetadata,
-            metadata_bytes,
-        ) {
-            Ok(charge) => charge,
-            Err(OverlayError::RetentionExceeded { .. }) => {
-                admission.count(Outcome::OutputMetadata, candidates.len());
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        let mut entries = Vec::with_capacity(candidates.len());
-        // Rank the desired resident set independently of current lifetime
-        // ownership. A refused higher-ranked payload still consumes its place:
-        // otherwise lower-ranked inherited owners propagate forever and prevent
-        // replacement. Deselection refunds NOTHING; ancestor/private leases
-        // retain their charges until their actual last owner drops.
-        let mut desired_bytes = self
-            .store
-            .retention_budget()
-            .cache_quota(crate::overlay::RetainedOwner::ProgramCache)
-            .expect("payload quota");
-        for (key, _, entry) in candidates {
-            let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(
-                executable,
-            ) = &entry.program
-            else {
-                unreachable!("filtered loaded candidate")
-            };
-            let bytes = executable
-                .mem_size()
-                .saturating_add(std::mem::size_of_val(entry.as_ref()))
-                .saturating_add(std::mem::size_of_val(entry.stats.as_ref()))
-                .saturating_add(std::mem::size_of::<RetainedCompiledProgram>())
-                .saturating_add(6 * std::mem::size_of::<usize>()) as u64;
-            let rank_selection = true;
-            #[cfg(test)]
-            let rank_selection =
-                rank_selection && !self.disable_ranked_cache_selection.load(Ordering::Relaxed);
-            if rank_selection {
-                let Some(remaining) = desired_bytes.checked_sub(bytes) else {
-                    admission.payload(Outcome::RankedOut, bytes);
-                    continue;
-                };
-                desired_bytes = remaining;
-            }
-            let inherited = parent.state.program_cache.as_ref().and_then(|cache| {
-                cache
-                    .entries
-                    .binary_search_by_key(&key, |(key, _)| *key)
-                    .ok()
-                    .map(|index| &cache.entries[index].1)
-                    .filter(|program| SvmArc::ptr_eq(&program.entry, &entry))
-                    .cloned()
-            });
-            let source = if inherited.is_some() {
-                Outcome::Inherited
-            } else {
-                Outcome::Rediscovered
-            };
-            let inherited = inherited.or_else(|| {
-                active_reuse
-                    .as_ref()
-                    .and_then(|reuse| reuse.acquired(&entry))
-            });
-            let retained = if let Some(inherited) = inherited {
-                admission.payload(source, inherited._charge.bytes());
-                inherited.clone()
-            } else {
-                // SBPF mem_size includes ELF/rodata/registry and JIT allocation.
-                // Conservatively include entry/stat/Arc metadata as well.
-                let charge = match self
-                    .reserve_program_cache_bytes(crate::overlay::RetainedOwner::ProgramCache, bytes)
-                {
-                    Ok(charge) => charge,
-                    Err(OverlayError::RetentionExceeded { .. }) => {
-                        admission.payload(Outcome::PayloadRefused, bytes);
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                admission.payload(Outcome::Admitted, bytes);
-                Arc::new(RetainedCompiledProgram {
-                    entry: entry.clone(),
-                    receipt: active_reuse
-                        .as_ref()
-                        .and_then(|reuse| reuse.receipt(&entry)),
-                    _charge: charge,
-                })
-            };
-            if retained.receipt.is_none() {
-                admission.count(Outcome::MissingReceipt, 1);
-            }
-            if active_reuse.is_some() {
-                self.compiled_discovery
-                    .as_ref()
-                    .expect("active discovery")
-                    .register(&retained, &self.store.retention_budget());
-            }
-            entries.push((key, retained));
-        }
-        if entries.is_empty() {
-            return Ok(None);
-        }
-        drop(selection_charge);
-        entries.sort_unstable_by_key(|(key, _)| *key);
-        Ok(Some(Arc::new(FrozenProgramCache {
-            bank,
-            bank_hash: hash,
-            entries,
-            _charge: metadata_charge,
-        })))
-    }
-
     fn retain_epoch_context(
         &self,
         state: &FrozenBranchState,
@@ -7258,14 +6870,6 @@ impl ReplayDriver {
                     assert_eq!(scratch.birth_slot(), metadata.slot);
                     let accounts = scratch.take_frozen_view()?;
                     self.active_scratch.lock().unwrap().take();
-                    state.program_cache = self.retain_program_cache(
-                        parent,
-                        StatusBankId {
-                            slot: metadata.slot,
-                            block_id: metadata.block_id,
-                        },
-                        hash,
-                    )?;
                     Some(Arc::new(RetainedExecution {
                         metadata,
                         bank: Arc::new(FrozenBank {
@@ -7288,6 +6892,10 @@ impl ReplayDriver {
                 };
             if bank.is_some() {
                 self.finish_bank_attempt();
+                *self.program_cache_bank.lock().unwrap() = Some(StatusBankId {
+                    slot: metadata.slot,
+                    block_id: metadata.block_id,
+                });
             }
             Ok(Some(SpeculativeOutcome {
                 outcome,
@@ -8307,7 +7915,6 @@ mod vote_funnel_diagnostic_tests {
 mod tests {
     include!("reward_integration_tests.rs");
     include!("migration_env.rs");
-    include!("program_cache_retention_tests.rs");
     include!("fee_governor_tests.rs");
     use super::*;
     use std::sync::atomic::AtomicBool;
@@ -9521,7 +9128,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_compiled_cache_reuses_exact_parent_and_isolates_conflicting_upgrades() {
+    fn native_cache_reuses_parent_and_isolates_same_slot_upgrades_and_close() {
         use solana_entry::entry::Entry;
         use solana_keypair::Keypair;
         use solana_loader_v3_interface::{get_program_data_address, instruction};
@@ -9529,8 +9136,7 @@ mod tests {
         use solana_transaction::Transaction;
 
         fn cold(parent: &FrozenBank) -> FrozenBank {
-            let mut state = parent.state.clone();
-            state.program_cache = None;
+            let state = parent.state.clone();
             FrozenBank {
                 account_identity: parent.account_identity.clone(),
                 driver_id: parent.driver_id.clone(),
@@ -9544,21 +9150,6 @@ mod tests {
                 ancestry: parent.ancestry.clone(),
                 _charge: parent._charge.clone(),
             }
-        }
-        fn compiled(bank: &FrozenBank, key: Pubkey) -> Arc<RetainedCompiledProgram> {
-            let cache = bank
-                .state
-                .program_cache
-                .as_ref()
-                .expect("compiled snapshot");
-            assert_eq!((cache.bank, cache.bank_hash), (bank.id, bank.hash));
-            cache
-                .entries
-                .iter()
-                .find(|(id, _)| *id == key)
-                .unwrap()
-                .1
-                .clone()
         }
 
         let (mut driver, stakes, worker, dir) = stake_cache_test_driver();
@@ -9729,6 +9320,16 @@ mod tests {
                 entries.push(Entry::new(&previous, 1, vec![]));
                 driver
                     .with_retained_parent(parent, metadata, || {
+                        let before = driver
+                            .processor
+                            .read()
+                            .unwrap()
+                            .global_program_cache
+                            .read()
+                            .unwrap()
+                            .stats
+                            .misses
+                            .load(Ordering::Relaxed);
                         let _outcome = crate::feed::replay_slot(
                             metadata.slot,
                             metadata.parent_slot,
@@ -9751,7 +9352,7 @@ mod tests {
                             .load(Ordering::Relaxed);
                         Ok::<_, crate::feed::ReplayFeedError>((
                             driver.bank_hash_at(metadata.slot).unwrap(),
-                            misses,
+                            misses - before,
                         ))
                     })
                     .unwrap()
@@ -9760,76 +9361,61 @@ mod tests {
         let warm = execute(&anchor, metadata(&anchor, 3), vec![invoke()]);
         assert!(warm.outcome.1 > 0);
         let warm = warm.bank.unwrap();
-        let original = compiled(&warm, program);
-        let solana_program_runtime::program_cache_entry::ProgramCacheEntryType::Loaded(executable) =
-            &original.entry.program
-        else {
-            unreachable!()
-        };
-        assert!(original._charge.bytes() >= executable.mem_size() as u64);
+        let original = driver.compiled_program_for_test(&program).unwrap();
         let child_metadata = metadata(&warm, 4);
         let reused = execute(&warm, child_metadata, vec![invoke()]);
         assert_eq!(reused.outcome.1, 0, "parent code must not cold-load");
         let reused = reused.bank.unwrap();
-        assert!(
-            Arc::ptr_eq(&original, &compiled(&reused, program)),
-            "same payload AND budget reservation"
-        );
-        driver
-            .disable_compiled_discovery
-            .store(true, Ordering::Relaxed);
+        assert!(SvmArc::ptr_eq(
+            &original,
+            &driver.compiled_program_for_test(&program).unwrap()
+        ));
+        let evict = || {
+            driver
+                .processor
+                .read()
+                .unwrap()
+                .global_program_cache
+                .write()
+                .unwrap()
+                .remove_programs(std::iter::once(program))
+        };
+        evict();
         let control = execute(&cold(&warm), child_metadata, vec![invoke()]);
-        driver
-            .disable_compiled_discovery
-            .store(false, Ordering::Relaxed);
         assert!(control.outcome.1 > 0);
         assert_eq!(reused.hash, control.outcome.0);
         assert!(!SvmArc::ptr_eq(
-            &original.entry,
-            &compiled(control.bank.as_ref().unwrap(), program).entry
+            &original,
+            &driver.compiled_program_for_test(&program).unwrap()
         ));
         drop(control);
-        let idle = execute(&reused, metadata(&reused, 5), vec![]);
-        assert!(Arc::ptr_eq(
-            &original,
-            &compiled(idle.bank.as_ref().unwrap(), program)
-        ));
-        let mut idle_bank = idle.bank.as_ref().unwrap().frozen_bank();
-        for slot in 6..=4 + ReplayDriver::PROGRAM_CACHE_IDLE_SLOTS {
-            let next = execute(&idle_bank, metadata(&idle_bank, slot), vec![]);
-            idle_bank = next.bank.unwrap().frozen_bank();
-            assert!(Arc::ptr_eq(&original, &compiled(&idle_bank, program)));
-            assert_eq!(original.entry.latest_access_slot.load(Ordering::Relaxed), 4);
+        // Exercise the SVM's own count-based eviction through a real load, not
+        // a BM-selected resident set. The filler keys share a genuine native
+        // executable; this tests index count, not an artificial byte ceiling.
+        let count = solana_program_runtime::loaded_programs::MAX_LOADED_ENTRY_COUNT;
+        let filler: Vec<_> = (0..count).map(|_| Pubkey::new_unique()).collect();
+        {
+            let processor = driver.processor.read().unwrap();
+            let mut cache = processor.global_program_cache.write().unwrap();
+            for key in &filler {
+                assert!(!cache.assign_program(
+                    &processor.program_runtime_environment,
+                    *key,
+                    0,
+                    original.clone()
+                ));
+            }
         }
-        let expired = execute(&idle_bank, metadata(&idle_bank, 13), vec![])
-            .bank
-            .unwrap();
-        assert!(expired.state.program_cache.is_none());
-        let late_metadata = metadata(&expired, 14);
-        let late = execute(&expired, late_metadata, vec![invoke()]);
-        driver
-            .disable_compiled_discovery
-            .store(true, Ordering::Relaxed);
-        let late_cold = execute(&cold(&expired), late_metadata, vec![invoke()]);
-        driver
-            .disable_compiled_discovery
-            .store(false, Ordering::Relaxed);
-        assert!(late.outcome.1 > 0);
-        assert_eq!(late.outcome.0, late_cold.outcome.0);
-        assert!(Arc::ptr_eq(
-            &original,
-            &compiled(late.bank.as_ref().unwrap(), program)
-        ));
-        assert!(!SvmArc::ptr_eq(
-            &original.entry,
-            &compiled(late_cold.bank.as_ref().unwrap(), program).entry
-        ));
-        drop(late_cold);
-        drop(late);
-        drop(expired);
-        drop(idle_bank);
-        drop(idle);
-
+        evict();
+        let counted = execute(&warm, child_metadata, vec![invoke()]);
+        assert_eq!(counted.outcome.0, reused.hash);
+        {
+            let processor = driver.processor.read().unwrap();
+            let mut cache = processor.global_program_cache.write().unwrap();
+            assert_eq!(cache.get_flattened_entries().len(), count * 90 / 100);
+            cache.remove_programs(filler.into_iter());
+        }
+        drop(counted);
         let mut siblings = Vec::new();
         for (action, buffer) in [Some(buffers[0]), Some(buffers[1]), None]
             .into_iter()
@@ -9853,17 +9439,12 @@ mod tests {
             )
             .bank
             .unwrap();
-            driver
-                .disable_compiled_discovery
-                .store(true, Ordering::Relaxed);
+            evict();
             let fresh = execute(
                 &cold(&warm),
                 changed_metadata,
                 vec![vec![instruction], invoke()],
             );
-            driver
-                .disable_compiled_discovery
-                .store(false, Ordering::Relaxed);
             assert_eq!(changed.hash, fresh.outcome.0);
             assert_eq!(
                 changed
@@ -9877,24 +9458,19 @@ mod tests {
                 "same-slot upgrade/close cannot invoke old code"
             );
             if action < 2 {
-                let new = compiled(&changed, program);
-                assert_eq!(new.entry.deployment_slot, 4);
-                assert!(!SvmArc::ptr_eq(&new.entry, &original.entry));
+                let new = driver.compiled_program_for_test(&program).unwrap();
+                assert_eq!(new.deployment_slot, 4);
+                assert!(!SvmArc::ptr_eq(&new, &original));
             } else {
                 assert!(
-                    changed.state.program_cache.is_none(),
-                    "new close must hide old loaded entry"
+                    driver
+                        .compiled_program_for_test(&program)
+                        .unwrap()
+                        .is_tombstone()
                 );
             }
             siblings.push((action, changed));
         }
-        assert!(
-            !SvmArc::ptr_eq(
-                &compiled(&siblings[0].1, program).entry,
-                &compiled(&siblings[1].1, program).entry
-            ),
-            "same-slot conflicting compiled code must stay distinct"
-        );
         for (action, changed) in siblings.iter().rev() {
             let next_metadata = metadata(changed, 5);
             let instructions = if *action == 2 {
@@ -9912,13 +9488,8 @@ mod tests {
                 vec![invoke()]
             };
             let next = execute(changed, next_metadata, instructions.clone());
-            driver
-                .disable_compiled_discovery
-                .store(true, Ordering::Relaxed);
+            evict();
             let fresh_next = execute(&cold(changed), next_metadata, instructions);
-            driver
-                .disable_compiled_discovery
-                .store(false, Ordering::Relaxed);
             assert_eq!(next.outcome.0, fresh_next.outcome.0);
             let next = next.bank.unwrap();
             assert_eq!(
@@ -9931,16 +9502,9 @@ mod tests {
                 if *action == 0 { 2_000_000 } else { 1_000_000 },
                 "conflicting ELF and closed program retain exact behavior"
             );
-            if *action < 2 {
-                assert!(Arc::ptr_eq(
-                    &compiled(changed, program),
-                    &compiled(&next, program)
-                ));
-            }
         }
         // Exact environment identity, not equal-looking configuration, controls reuse.
         let mut other_environment = cold(&warm);
-        other_environment.state.program_cache = warm.state.program_cache.clone();
         other_environment.state.runtime_environment =
             build_runtime(&warm.state.epoch.svm_feature_set).0;
         let other = execute(&other_environment, child_metadata, vec![invoke()]);
@@ -9948,86 +9512,23 @@ mod tests {
         assert_eq!(other.outcome.0, reused.hash);
         drop(other);
         drop(other_environment);
-        let mut forged = cold(&reused);
-        forged.state.program_cache = siblings[0].1.state.program_cache.clone();
-        let forged_metadata = metadata(&forged, 5);
-        assert!(driver.frozen_parent_eligible(&forged, &forged_metadata));
-        let wrong_bank = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(&forged, forged_metadata, vec![invoke()])
-        }));
-        assert!(
-            wrong_bank.is_err(),
-            "same-slot sibling cache must fail exact block/hash ownership"
-        );
-        drop(forged);
-        let exhaustion = driver
-            .store
-            .reserve_retained_bytes(
-                driver.store.retained_limit() - driver.store.retained_bytes() - (4 << 20),
-            )
-            .unwrap();
-        let pressured = execute(&warm, metadata(&warm, 4), vec![invoke()]);
-        assert_eq!(
-            pressured.outcome.0, reused.hash,
-            "optional cache pressure cannot reject an otherwise valid bank"
-        );
-        assert!(
-            pressured.outcome.1 > 0,
-            "private map pressure falls back to cold loading"
-        );
-        assert!(
-            pressured
-                .bank
-                .as_ref()
-                .unwrap()
-                .state
-                .program_cache
-                .is_none()
-        );
-        drop(pressured);
-        drop(exhaustion);
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             driver.with_retained_parent(
                 &warm,
                 metadata(&warm, 4),
                 || -> Result<(), OverlayError> {
-                    assert!(SvmArc::ptr_eq(
-                        driver
-                            .processor
-                            .read()
-                            .unwrap()
-                            .global_program_cache
-                            .read()
-                            .unwrap()
-                            .get_slot_versions_for_tests(&program)
-                            .last()
-                            .unwrap(),
-                        &original.entry
-                    ));
-                    panic!("private cache rollback");
+                    panic!("shared cache execution rollback");
                 },
             )
         }));
         assert!(failed.is_err());
         assert_eq!(driver.shutdown_checkpoint(2).sections, checkpoint.sections);
         assert_eq!(driver.shutdown_checkpoint(2).lt_hash, checkpoint.lt_hash);
-        assert!(driver.branch.program_cache.lock().unwrap().is_none());
+        assert!(driver.program_cache_bank.lock().unwrap().is_none());
         drop(siblings);
-        let weak = Arc::downgrade(&original);
-        let compiled_bytes = original._charge.bytes();
         drop(original);
         drop(warm);
-        assert!(
-            weak.upgrade().is_some(),
-            "descendant holds the charged executable"
-        );
-        let used = driver.store.retained_bytes();
         drop(reused);
-        assert!(
-            weak.upgrade().is_none(),
-            "last bank releases the compiled reservation"
-        );
-        assert!(used - driver.store.retained_bytes() >= compiled_bytes);
         drop(anchor);
         drop(driver);
         drop(stakes);
@@ -10117,7 +9618,7 @@ mod tests {
                         candidate,
                         || -> Result<(), OverlayError> {
                             driver.prepare_slot(3, 2)?;
-                            assert!(!Arc::ptr_eq(
+                            assert!(Arc::ptr_eq(
                                 &program_cache,
                                 &driver.processor.read().unwrap().global_program_cache
                             ));

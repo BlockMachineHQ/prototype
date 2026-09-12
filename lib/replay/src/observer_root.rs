@@ -2051,8 +2051,7 @@ mod tests {
     }
 
     #[test]
-    fn compiled_cache_subquota_preserves_first_root_runway_and_hot_seed() {
-        use crate::overlay::RetainedOwner;
+    fn native_cache_preserves_hot_code_across_real_root_advancement() {
         use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
         let mut fixture = Fixture::new(1024);
         let loader = solana_sdk_ids::bpf_loader::id();
@@ -2063,11 +2062,7 @@ mod tests {
             fixture.sink,
             AccountSharedData::new(1_000_000, 0, &solana_sdk_ids::system_program::id()),
         );
-        // Genuine executable ELF allocations, not fabricated cache charges.
-        // ELF trailing padding makes the payload quota bind deterministically
-        // on both interpreter and JIT hosts without expensive instruction loops.
-        let mut elf = include_bytes!("../../../bin/bm/tests/fixtures/noop_aligned.so").to_vec();
-        elf.resize(2 << 20, 0);
+        let elf = include_bytes!("../../../bin/bm/tests/fixtures/noop_aligned.so").to_vec();
         let executable = AccountSharedData::from(Account {
             lamports: solana_rent::Rent::default().minimum_balance(elf.len()),
             data: elf,
@@ -2101,8 +2096,7 @@ mod tests {
         );
         fixture.write_base();
         let (mut driver, worker, _) = fixture.open();
-        // Scaled global contract: ~32 mandatory bank reservations fit, but 32
-        // independent 2-MiB compiled payloads cannot consume remaining high water.
+        // The retained-bank budget remains separate from native program residency.
         let limit = 160 << 20;
         driver.store.set_retained_limit(limit);
         let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
@@ -2246,25 +2240,17 @@ mod tests {
                 1_000_000 + slot - 1,
                 "both real programs must execute before the transfer"
             );
-            let retained_hot = parent
+            let retained_hot = writer
+                .driver()
                 .compiled_program_for_test(&programs[0])
-                .expect("hot seed retained despite full compiled quota");
-            if let Some((entry, _)) = &hot {
+                .expect("hot code remains in native cache");
+            if let Some(entry) = &hot {
                 assert!(
-                    Arc::ptr_eq(entry, &retained_hot.0),
-                    "same environment/payload must not be charged as a new compilation each bank"
+                    Arc::ptr_eq(entry, &retained_hot),
+                    "rooted native code remains shared across banks and root adoption"
                 );
             } else {
                 hot = Some(retained_hot);
-            }
-            for owner in [
-                RetainedOwner::ProgramCache,
-                RetainedOwner::ProgramCacheMetadata,
-            ] {
-                assert!(
-                    writer.driver().store.retained_owner_bytes(owner)
-                        <= owner.cache_quota(limit).unwrap()
-                );
             }
             assert!(
                 writer.driver().store.retained_bytes() < limit - (limit >> 4),
@@ -2301,16 +2287,6 @@ mod tests {
             "durability progressed, not just simulated votes"
         );
         fixture.assert_root_accounts_hash(writer.driver());
-        let text = metrics.render();
-        assert!(
-            text.contains(
-                "bm_replay_program_cache_reservation_refused_total{owner=\"program_cache\"}"
-            ),
-            "payload quota must actually bind: {text}"
-        );
-        assert!(!text.contains(
-            "bm_replay_program_cache_reservation_refused_total{owner=\"program_cache_metadata\"}"
-        ));
         drop(hot);
         drop(parent);
         writer.finish().unwrap();

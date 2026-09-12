@@ -97,20 +97,6 @@ pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
 /// overlap; these are summed handler elapsed times, not disjoint CPU or slot wall.
 pub const REPLAY_SVM_TIMING_NS: &str = "bm_replay_svm_timing_ns_total";
 pub const REPLAY_SVM_TIMING_BATCHES: &str = "bm_replay_svm_timing_batches_total";
-pub const PROGRAM_CACHE_QUOTA: &str = "bm_replay_program_cache_quota_bytes";
-/// Optional retained-payload discovery outcomes, not native private-cache misses
-/// or JIT counts. Fixed result labels: hit, miss, on_load, refused.
-pub const PROGRAM_CACHE_DISCOVERY: &str = "bm_replay_program_cache_discovery_total";
-/// One outcome per ranking_score call, not all freeze candidates. Fixed result
-/// labels: used, suppressed, invalid_entry, budget_refused, cursor_limit,
-/// counter_regression. Used may equal the native score; it is not a cache hit.
-pub const PROGRAM_CACHE_HISTORY: &str = "bm_replay_program_cache_history_total";
-/// Unlabeled first permanent suppression transition per Discovery lifetime.
-pub const PROGRAM_CACHE_HISTORY_SUPPRESSED: &str =
-    "bm_replay_program_cache_history_suppressed_total";
-pub const PROGRAM_CACHE_ADMISSION: &str = "bm_replay_program_cache_admission_total";
-pub const PROGRAM_CACHE_ADMISSION_BYTES: &str = "bm_replay_program_cache_admission_bytes_total";
-pub const PROGRAM_CACHE_REFUSED: &str = "bm_replay_program_cache_reservation_refused_total";
 // Selected operation timings, not an exhaustive or additive wall partition.
 // Lifecycle wall metrics account separately for failed/deferred work.
 pub const REPLAY_TRANSACTION_LOCKS_NS: &str = "bm_replay_transaction_locks_ns_total";
@@ -432,7 +418,7 @@ pub fn describe() {
     );
     describe_counter!(
         "bm_replay_native_cache_events_total",
-        "Native scalar cache counter deltas across slot execution and verification join, including failed work; excludes seeding, retention propagation and poisoned samples; hits/misses are native extraction counts, not transaction counts"
+        "Native scalar shared-cache counter deltas across slot execution and verification join, including failed work; excludes between-bank pruning and poisoned samples; hits/misses are native extraction counts, not transaction counts"
     );
     describe_counter!(
         "bm_replay_native_cache_samples_total",
@@ -445,34 +431,6 @@ pub fn describe() {
     describe_counter!(
         "bm_replay_rebase_detail_total",
         "Rebase work per execution attempt reaching detail emission: descendant attempts, inherited stake undo entries and stake/vote/exception override keys; not unique published descendants, since retries including those after snapshot reservation failure may count again"
-    );
-    describe_gauge!(
-        PROGRAM_CACHE_QUOTA,
-        "Optional cache lifetime subquota by owner: compiled payload 7/64, metadata 1/64 of the unchanged global retained limit; usage is in retained_bytes_owner"
-    );
-    describe_counter!(
-        PROGRAM_CACHE_DISCOVERY,
-        "Optional retained compiled-payload discovery events by result (hit, miss, on_load, refused); refused can overlap miss or on_load; not native private-cache misses, JIT compilations or transaction counts"
-    );
-    describe_counter!(
-        PROGRAM_CACHE_HISTORY,
-        "Optional ranking history calls by result: used supplies a score (possibly equal to native); suppressed, invalid_entry, budget_refused, cursor_limit and counter_regression fall back to native ranking; excludes candidates without a discovery or receipt and earlier exclusions; not cache hits, admissions or speedup"
-    );
-    describe_counter!(
-        PROGRAM_CACHE_HISTORY_SUPPRESSED,
-        "First permanent ranking-history suppression on native counter reload/merge ambiguity per Discovery lifetime, including boundaries with no ranking calls; repeated suppression and pruning do not increment; restart creates a new lifetime"
-    );
-    describe_counter!(
-        PROGRAM_CACHE_ADMISSION,
-        "Freeze retention candidates (unique pubkeys with loaded versions), first exclusion or final admission outcome; missing_receipt overlaps retained outcomes; bank-boundary counts, not loads or transactions"
-    );
-    describe_counter!(
-        PROGRAM_CACHE_ADMISSION_BYTES,
-        "Freeze payload bytes admitted/refused/ranked_out or shared by inherited/rediscovered outcome; ranked_out is deselection, not a refund; shared bytes repeat across banks and are not live ownership or freed bytes"
-    );
-    describe_counter!(
-        PROGRAM_CACHE_REFUSED,
-        "Optional cache reservations refused by lifetime subquota or global high water, by owner; cold fallback, not dead-bank rejection"
     );
     describe_counter!(
         REPLAY_SVM_TIMING_NS,
@@ -628,11 +586,11 @@ pub fn describe() {
     );
     describe_gauge!(
         RETAINED_BYTES,
-        "Global conservative retained-byte reservations, including confirmation, gossip, account and execution owners; not RSS"
+        "Global conservative retained-byte reservations, including confirmation, gossip, account and execution owners; excludes native count-managed program cache; not RSS"
     );
     describe_gauge!(
         RETAINED_BYTES_OWNER,
-        "Retained-byte reservations by diagnostic owner (anchor_meta, anchor_preimage, pending_write, scratch_write, frozen_view, bank_state, program_cache, program_cache_metadata, selection, status_bank, registry, commitment, evidence, gossip, other); sums approximately to bm_replay_retained_bytes"
+        "Retained-byte reservations by diagnostic owner (anchor_meta, anchor_preimage, pending_write, scratch_write, frozen_view, bank_state, selection, status_bank, registry, commitment, evidence, gossip, other); excludes native program cache; sums approximately to bm_replay_retained_bytes"
     );
     describe_gauge!(
         UNROOTED_SPAN_SLOTS,

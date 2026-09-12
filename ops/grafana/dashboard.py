@@ -90,7 +90,7 @@ GUIDES = [
     "not latency percentiles. Worker elapsed includes waits and is not CPU time.",
     "**Success is less execute wall cost and more forward progress.** Realized concurrency is elapsed "
     "overlap, not CPU utilization. The DAG ceiling covers SVM lock dependencies only. Native extraction "
-    "events, discovery notifications, ranking history and retained ownership are different populations. "
+    "events are not transactions or JIT counts. Program residency uses native count-based eviction, not BM byte quotas. "
     "Compare churn per replayed work, not raw event rates alone. The account/base read cache lives in row 06.",
     "**Read as a funnel:** missing target → request → response → hand-off → completion → replay progress. "
     "Rates are not a joined request cohort; a response/request ratio can exceed 100%. Repair completions "
@@ -118,7 +118,6 @@ GUIDES = [
 def supplemental():
     out = {i: [] for i in range(len(ROWS))}
     feed_filter = 'scope="feed"'
-    cache_owners = 'owner=~"program_cache|program_cache_metadata"'
     flush_barrier = 'scope="root_write",stage="flush_barrier"'
     def add(row, *args, **kwargs):
         out[row].append(panel(*args, **kwargs))
@@ -188,7 +187,7 @@ def supplemental():
             ], "suffix:ms/slot")
     add(3, 2009, "Native cache churn per replayed work",
         "Native scalar event deltas divided by replay-work count. Extraction hits/misses are not transactions, unique programs, "
-        "or actual JIT counts. Interval includes execution and verification join; retention propagation is outside it.", [
+        "or actual JIT counts. Interval includes execution and verification join; between-bank pruning is outside it.", [
             ("{{stat}} / slot", f"{rate('bm_replay_native_cache_events_total', by='stat')} / scalar({rate('bm_replay_slots_total')} > 0)"),
         ], "suffix:events/slot")
     add(3, 2010, "SVM internal elapsed — overlapping stages (thread-ms/s)",
@@ -196,26 +195,6 @@ def supplemental():
         "Includes handler waits, not CPU time. mode preserves the emitting population.", [
             ("{{mode}} / {{stage}}", f"{rate('bm_replay_svm_timing_ns_total', by='mode, stage')} / 1e6"),
         ], "suffix:thread-ms/s")
-    add(3, 2011, "Compiled-cache ownership and configured quotas",
-        "Lifetime-accounted retained owners and actual budget-specific quotas; ownership is not RSS or desired-set size. "
-        "Quotas can change with the opt-in allocation tier. All matching owner labels remain visible.", [
-            ("owned {{owner}}", f"max by(owner)({metric('bm_replay_retained_bytes_owner', cache_owners)})"),
-            ("quota {{owner}}", f"max by(owner)({metric('bm_replay_program_cache_quota_bytes')})"),
-        ], "bytes")
-    add(3, 2012, "Cache discovery, ranking and admission outcomes (/s)",
-        "Separate populations: discovery hit/miss/on_load/refused, ranking-score calls, admission decisions and reservation refusals. "
-        "History used is not a cache hit; on_load is not an actual JIT count. Compare each family with its own baseline.", [
-            ("discovery {{result}}", rate("bm_replay_program_cache_discovery_total", by="result")),
-            ("history {{result}}", rate("bm_replay_program_cache_history_total", by="result")),
-            ("admission {{outcome}}", rate("bm_replay_program_cache_admission_total", by="outcome")),
-            ("reservation refused {{owner}}", rate("bm_replay_program_cache_reservation_refused_total", by="owner")),
-            ("history permanently suppressed", rate("bm_replay_program_cache_history_suppressed_total")),
-        ], "ops")
-    add(3, 2013, "Cache admission bytes by outcome (/s)",
-        "Bytes attached to admission outcomes; not allocation rate, disk I/O or net retained growth. "
-        "Read beside lifetime ownership and quota, since private/ancestor leases can retain old owners.", [
-            ("{{outcome}}", rate("bm_replay_program_cache_admission_bytes_total", by="outcome")),
-        ], "Bps")
     add(4, 2014, "Gap-closing output vs replay work (/s)",
         "Completions and replay work are distinct populations, not a conversion ratio. Repair completion does not identify "
         "which dependency was unblocked. Correlate target range, parent stall and processed advancement.", [

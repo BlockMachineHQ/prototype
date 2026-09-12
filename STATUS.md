@@ -1,5 +1,17 @@
 # bm v0.1 project tracker
 
+**Native program-cache replacement (2026-09-12, local):** operator selected
+Agave's count-based eviction and removal of BM cache policy, rather than moving
+that policy into the fork. Processors now share the native cache; exact-parent
+continuation stays warm, while bank switches/rejected execution discard unrooted
+entries through native pruning. Upcoming-epoch selection remains bank-local.
+Removed cache byte tiers, ranking/discovery/receipt machinery and freeze-time
+retained-code sets. Program memory is outside BM's retained-account/bank byte
+budget; native count eviction is not an RSS ceiling. Full local gate passed
+(447 replay passed,2 ignored), including real-SBF sibling/rollback and native
+eviction/root tests. Agave remains39fe69b; live performance/RSS acceptance open.
+[Replacement, validation and tradeoff](docs/reports/2026-09-12-native-program-cache-replacement.md).
+
 **Shared-read integration (2026-09-11, local):** merged committed base4e122fd
 into88c794a, including the previously deferred stake-rebase candidate and cold-run
 evidence. Extended the pressure regression to execute/rebase/execute on one
