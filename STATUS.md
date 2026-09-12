@@ -1,5 +1,26 @@
 # bm v0.1 project tracker
 
+**D1 soak degraded (2026-09-12, 19:47 UTC):** same clean f9bb453/PID408418
+survives, but processed gap12464/reported lag12492. Bounded degraded profile
+measured1.915/s versus earlier3.971/s; execution139→368ms and flush-barrier
+40→62ms per advanced slot. Identified JIT remains0.329% of sampled CPU. Anonymous
+RSS15.5–15.6GiB replaces file residency; available host memory~9GiB, BM-cgroup
+OOM kills0. Memory ownership and increased unresolved futex waits are unattributed.
+59558 computed=59458 matched+82 age-outs+18 pending; mismatch/prefetch/flush0.
+Recording/export complete; no profiler remains. Sustained catch-up and oracle
+coverage fail this observation; no imminent OOM established.
+[Degraded stacks, memory evidence and comparison](docs/reports/2026-09-12-d1-degraded-profile/README.md).
+
+**D1 native-cache profile (2026-09-12, 14:31 UTC):** attached CPU/scheduler
+profiling completed on clean f9bb453/PID408418. Unprofiled windows4.127/4.391/s;
+identified JIT0.486% of sampled CPU weight, verification threads33.735%.
+Root flush-barrier40–56ms/advanced slot remains exposed; pool parking/futex time
+does not identify dispatch readiness. Unresolved CPU leaves16.498%; matched
+sample/process ratios91.945%/94.310%. Last processed gap15 slots, reported lag51;
+12402 computed=12388 matched+4 age-outs+10 pending, mismatch/prefetch/flush0.
+No perf process remains. Oracle coverage/sustained acceptance remain open.
+[Flamegraphs, provenance and limits](docs/reports/2026-09-12-d1-native-cache-profile/README.md).
+
 **Native program-cache replacement (2026-09-12, local):** operator selected
 Agave's count-based eviction and removal of BM cache policy, rather than moving
 that policy into the fork. Processors now share the native cache; exact-parent

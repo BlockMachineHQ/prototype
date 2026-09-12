@@ -1,5 +1,31 @@
 # bm — changelog
 
+## 2026-09-12 (degraded D1 capture and memory evidence)
+
+- At operator request, trimmed both local D1 reports to READMEs, numeric summaries,
+  self-contained HTML and the existing PDF. Removed30 intermediate/auxiliary files,
+  updated links and recovery instructions, and added final-only rendering support.
+  Raw captures on D1 remain available for regeneration.
+- Captured bounded CPU/scheduler/switch stacks from the unchanged f9bb453 soak
+  after tip loss; saved process/host memory and cgroup OOM counters. No BM signal
+  or restart. Compared slow execution/flush work with the earlier good profile.
+- Recovered an interrupted SSH export after confirming the first decoder exited;
+  added keepalives and durable filtered export before transfer. Analyzer/collector
+  self-tests and rendered accounting checks passed. Runtime cause and anonymous
+  allocation ownership remain open; D1 was alive with~9GiB available host memory.
+  [Evidence](docs/reports/2026-09-12-d1-degraded-profile/README.md).
+
+## 2026-09-12 (D1 attached native-cache profiling)
+
+- Imported standalone profiler tools from3e7931a plus reviewed adjacent profiling
+  fixes; generalized D1 host/report identity and persistent execution-pool roles.
+  Added exact executable/revision checks and recorder exception cleanup.
+- Completed bounded CPU and scheduler/switch-stack captures on running f9bb453,
+  exported BM-only evidence and generated SVG/Speedscope/Perfetto views. Analyzer
+  self-tests and output accounting checks passed; no runtime/host configuration
+  changed. D1 reached a15-slot processed gap at handoff; age-outs4 remain open.
+  [Results and limitations](docs/reports/2026-09-12-d1-native-cache-profile/README.md).
+
 ## 2026-09-12 (native count-based program cache)
 
 - Replaced BM's freeze-time retention, discovery, ranking history and byte quotas

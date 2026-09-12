@@ -1,0 +1,978 @@
+{
+  "cpu_samples": 3650,
+  "cpu_sample_span_s": 29.968020154,
+  "cpu_period_weight_s": 74.48979495,
+  "unresolved_cpu_leaf_pct": 18.63013698630137,
+  "scheduler_span_s": 10.010699318,
+  "scheduler_threads": 126,
+  "stack_matched_blocked_pct": 97.85009664484457,
+  "scheduler_quality": {
+    "switch_out_without_observed_running": 39,
+    "switch_out_previous_runnable": 37,
+    "redundant_or_racing_wakeup": 188,
+    "switch_out_previous_sleeping": 2,
+    "unmatched_or_ambiguous_blocked_intervals": 26861
+  },
+  "worker_role": "Exec pool / rebase / helpers",
+  "worker_blocked_categories_ns": {
+    "Unattributed blocked time": 474609583,
+    "Rayon pool parking": 30895218809,
+    "File-backed paging stack": 1965879832,
+    "Futex wait (lock/channel/parking unresolved)": 45379850322,
+    "Other blocked stack": 17744568
+  },
+  "cpu_census_check": {
+    "start_ns": 143718294960445,
+    "end_ns": 143747032390871,
+    "proc_cpu_ns": 79590000000.0,
+    "sample_period_ns": 71142856218,
+    "sample_to_proc_ratio": 0.8938667699208444,
+    "uncertainty": "proc CPU ticks are quantized; read/timestamp skew and sampling boundaries remain"
+  },
+  "repeat_leaf_only_census_check": {
+    "start_ns": 143834826147887,
+    "end_ns": 143852890680125,
+    "proc_cpu_ns": 54220000000.0,
+    "sample_period_ns": 50633159500,
+    "sample_to_proc_ratio": 0.93384654186647,
+    "uncertainty": "proc CPU ticks are quantized; read/timestamp skew and sampling boundaries remain"
+  },
+  "env": {},
+  "cpu_role_sample_percent": {
+    "Exec pool / rebase / helpers": 30.876712328767123,
+    "Transaction handlers (stack-inferred)": 18.958904109589042,
+    "Feed / coordinator (shared name)": 6.328767123287672,
+    "Flush": 2.136986301369863,
+    "Verification": 22.73972602739726,
+    "Other bm / solBlockMShredD": 2.684931506849315,
+    "Other bm / bmVoteListener": 1.917808219178082,
+    "Other bm / bmRepair": 1.2876712328767124,
+    "Other bm / solRspndrGossip": 0.958904109589041,
+    "Other bm / solGossipRun00": 0.4931506849315068,
+    "Other bm / solGossipRun03": 0.273972602739726,
+    "Other bm / solGossipCons00": 0.8493150684931506,
+    "Other bm / solBlockMShredR": 1.1232876712328768,
+    "Other bm / solGossipListen": 0.4657534246575342,
+    "Other bm / solGossip": 0.6027397260273972,
+    "Other replay": 0.2465753424657534,
+    "Other bm / solGossipCons01": 0.6027397260273972,
+    "Other bm / solBlockMShredS": 3.3698630136986303,
+    "Other bm / solGossipCons03": 0.5205479452054794,
+    "Other bm / solGossipCons02": 0.547945205479452,
+    "Other bm / solBlockMShredP": 0.4383561643835616,
+    "Other bm / solGossipCons04": 0.6027397260273972,
+    "Other bm / solGossipCons05": 0.4657534246575342,
+    "Other bm / solGossipRun02": 0.2465753424657534,
+    "Other bm / solGossipRun01": 0.2465753424657534,
+    "Other bm / bmTipGossip": 0.0821917808219178,
+    "Other bm / solGossipRun05": 0.3287671232876712,
+    "Other bm / solGossipRun04": 0.2191780821917808,
+    "Other bm / solRcvrGossip": 0.1095890410958904,
+    "Other bm / solGossipWork01": 0.0273972602739726,
+    "Other bm / solGossipWork00": 0.0547945205479452,
+    "Other bm / solGossipWork02": 0.0273972602739726,
+    "Other bm / solGossipWork04": 0.0273972602739726,
+    "Other bm / bmRepairSv00": 0.0273972602739726,
+    "Other bm / bmRepairSv01": 0.0273972602739726,
+    "Other bm / solMetricsAgent": 0.0273972602739726,
+    "Other bm / solGossipWork03": 0.0273972602739726,
+    "Other bm / solGossipWork05": 0.0273972602739726
+  },
+  "worker_state_percent": {
+    "unknown": 0.3309648761543194,
+    "runnable": 9.117843140676378,
+    "running": 11.90203809995205,
+    "sleeping": 76.66306219986699,
+    "uninterruptible": 1.986091683350268
+  },
+  "worker_job_wait_percent_of_lifetime": 0.0,
+  "worker_paging_wait_percent_of_lifetime": 1.9637787226964236,
+  "cpu_categories_percent": {
+    "Exec pool CPU": 18.054794520547944,
+    "Account resolution/loading path": 8.246575342465754,
+    "Other / unclassified CPU": 30.301369863013697,
+    "Flush thread CPU": 1.8904109589041096,
+    "Unresolved leaf / generated code": 18.63013698630137,
+    "Verification thread CPU": 21.45205479452055,
+    "JIT compilation path": 0.3287671232876712,
+    "Other program loading path": 1.095890410958904
+  },
+  "cpu_leaf_top": [
+    [
+      "sha2[fbe25c8521120182]::sha256::x86::digest_blocks (bm)",
+      9918367218
+    ],
+    [
+      "[unknown] (libc.so.6)",
+      6734693790
+    ],
+    [
+      "[unknown] (perf-408418.map)",
+      6632652975
+    ],
+    [
+      "solana_sha256_hasher[b024b499b60735cc]::hashv (bm)",
+      2959183635
+    ],
+    [
+      "<&curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::field::FieldElement2625x4 as <&curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::field::FieldElement2625x4 as core[c0acaeba6ab4c2e0]::ops::arith::Mul>::mul::__Impl_mul__>::_impl_mul (bm)",
+      2938775472
+    ],
+    [
+      "<curve25519_dalek[b8d3704477619d69]::backend::serial::u64::field::FieldElement51>::pow2k (bm)",
+      2387755071
+    ],
+    [
+      "<bm_replay[cee7c951c4540965]::observer::FrozenAccountView>::get_with_location (bm)",
+      2142857115
+    ],
+    [
+      "<solana_sbpf[f07d49c49fe2295e]::memory_region::MemoryMapping>::load::<u64> (bm)",
+      2122448952
+    ],
+    [
+      "finish_task_switch.isra.0 ([kernel.kallsyms])",
+      1877550996
+    ],
+    [
+      "<solana_sbpf[f07d49c49fe2295e]::memory_region::MemoryMapping>::store::<u64> (bm)",
+      1693877529
+    ],
+    [
+      "<curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::field::FieldElement2625x4 as <curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::field::FieldElement2625x4>::square_and_negate_D::__Impl_square_and_negate_D__>::_impl_square_and_negate_D (bm)",
+      1530612225
+    ],
+    [
+      "_raw_spin_unlock_irqrestore ([kernel.kallsyms])",
+      1081632639
+    ],
+    [
+      "core[c0acaeba6ab4c2e0]::ptr::drop_glue::<solana_sbpf[f07d49c49fe2295e]::error::StableResult<u64, solana_sbpf[f07d49c49fe2295e]::error::EbpfError>> (bm)",
+      857142846
+    ],
+    [
+      "<bm_replay[cee7c951c4540965]::read_cache::ReadCache>::load (bm)",
+      795918357
+    ],
+    [
+      "<hashbrown[7935eaef6992b3b8]::raw::RawTable<usize>>::find::<indexmap[138ab4e10c88d539]::inner::equivalent<solana_gossip[de54062b09be4d50]::crds_value::CrdsValueLabel, solana_gossip[de54062b09be4d50]::crds::VersionedCrdsValue, solana_gossip[de54062b09be4d50]::crds_value::CrdsValueLabel>::{closure#0}> (bm)",
+      795918357
+    ],
+    [
+      "<std[6c98fd8553dbae28]::hash::random::DefaultHasher as core[c0acaeba6ab4c2e0]::hash::Hasher>::write (bm)",
+      734693868
+    ],
+    [
+      "do_sched_yield ([kernel.kallsyms])",
+      693877542
+    ],
+    [
+      "<&curve25519_dalek[b8d3704477619d69]::backend::serial::u64::field::FieldElement51 as core[c0acaeba6ab4c2e0]::ops::arith::Mul>::mul (bm)",
+      591836727
+    ],
+    [
+      "_blake3_compress_in_place_avx512 (bm)",
+      571428564
+    ],
+    [
+      "<curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::edwards::ExtendedPoint as <curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::edwards::ExtendedPoint>::double::__Impl_double__>::_impl_double (bm)",
+      571428564
+    ],
+    [
+      "__schedule ([kernel.kallsyms])",
+      530612238
+    ],
+    [
+      "[unknown] ([vdso])",
+      510204075
+    ],
+    [
+      "<std[6c98fd8553dbae28]::hash::random::RandomState as core[c0acaeba6ab4c2e0]::hash::BuildHasher>::hash_one::<&solana_address[8f226f88c7c375b1]::Address> (bm)",
+      510204075
+    ],
+    [
+      "solana_program_runtime[5a223173f1b52345]::serialization::serialize_parameters (bm)",
+      469387749
+    ],
+    [
+      "malloc (bm)",
+      448979586
+    ],
+    [
+      "<solana_sbpf[f07d49c49fe2295e]::memory_region::MemoryMapping>::load::<u8> (bm)",
+      448979586
+    ],
+    [
+      "<rayon_core[db8cc6e80d9ab9ab]::scope::ScopeBase>::execute_job_closure::<<rayon_core[db8cc6e80d9ab9ab]::scope::Scope>::spawn<bm_replay[cee7c951c4540965]::feed::execute_slot_dataflow::{closure#1}::{closure#1}::{closure#0}>::{closure#0}::{closure#0}, ()> (bm)",
+      408163260
+    ],
+    [
+      "_rjem_je_edata_heap_remove_first (bm)",
+      367346934
+    ],
+    [
+      "<solana_vote[e49f6293f67c567]::vote_account::VoteAccountInner as core[c0acaeba6ab4c2e0]::cmp::PartialEq>::eq (bm)",
+      367346934
+    ],
+    [
+      "<bm_replay[cee7c951c4540965]::stakes::ReplayStakesCache>::try_check_and_store (bm)",
+      346938771
+    ]
+  ],
+  "cpu_inclusive_top": [
+    {
+      "frame": "[unknown] (libc.so.6)",
+      "sample_percent": 46.57534246575342
+    },
+    {
+      "frame": "<std[6c98fd8553dbae28]::sys::thread::unix::Thread>::new::thread_start (bm)",
+      "sample_percent": 37.04109589041096
+    },
+    {
+      "frame": "<rayon_core[db8cc6e80d9ab9ab]::registry::WorkerThread>::wait_until_cold (bm)",
+      "sample_percent": 32.52054794520548
+    },
+    {
+      "frame": "<rayon_core[db8cc6e80d9ab9ab]::registry::ThreadBuilder>::run (bm)",
+      "sample_percent": 31.013698630136986
+    },
+    {
+      "frame": "std[6c98fd8553dbae28]::sys::backtrace::__rust_begin_short_backtrace::<<rayon_core[db8cc6e80d9ab9ab]::registry::DefaultSpawn as rayon_core[db8cc6e80d9ab9ab]::registry::ThreadSpawn>::spawn::{closure#0}, ()> (bm)",
+      "sample_percent": 30.21917808219178
+    },
+    {
+      "frame": "<std[6c98fd8553dbae28]::thread::lifecycle::spawn_unchecked<<rayon_core[db8cc6e80d9ab9ab]::registry::DefaultSpawn as rayon_core[db8cc6e80d9ab9ab]::registry::ThreadSpawn>::spawn::{closure#0}, ()>::{closure#1} as core[c0acaeba6ab4c2e0]::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} (bm)",
+      "sample_percent": 30.0
+    },
+    {
+      "frame": "[unknown] (perf-408418.map)",
+      "sample_percent": 24.136986301369863
+    },
+    {
+      "frame": "solana_sha256_hasher[b024b499b60735cc]::hashv (bm)",
+      "sample_percent": 19.013698630136986
+    },
+    {
+      "frame": "rayon[3aae588aa12ffb43]::iter::plumbing::bridge_producer_consumer::helper::<rayon[3aae588aa12ffb43]::iter::zip::ZipProducer<rayon[3aae588aa12ffb43]::iter::chain::ChainProducer<rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>, rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>>, rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>>, rayon[3aae588aa12ffb43]::iter::map::MapConsumer<rayon[3aae588aa12ffb43]::iter::find::FindConsumer<rayon[3aae588aa12ffb43]::iter::ParallelIterator::all::is_false>, solana_entry[2c0455215bf98907]::entry::verify_entries_cpu_generic::{closure#0}>> (bm)",
+      "sample_percent": 16.84931506849315
+    },
+    {
+      "frame": "rayon_core[db8cc6e80d9ab9ab]::join::join_context::<rayon[3aae588aa12ffb43]::iter::plumbing::bridge_producer_consumer::helper<rayon[3aae588aa12ffb43]::iter::zip::ZipProducer<rayon[3aae588aa12ffb43]::iter::chain::ChainProducer<rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>, rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>>, rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>>, rayon[3aae588aa12ffb43]::iter::map::MapConsumer<rayon[3aae588aa12ffb43]::iter::find::FindConsumer<rayon[3aae588aa12ffb43]::iter::ParallelIterator::all::is_false>, solana_entry[2c0455215bf98907]::entry::verify_entries_cpu_generic::{closure#0}>>::{closure#0}, rayon[3aae588aa12ffb43]::iter::plumbing::bridge_producer_consumer::helper<rayon[3aae588aa12ffb43]::iter::zip::ZipProducer<rayon[3aae588aa12ffb43]::iter::chain::ChainProducer<rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>, rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>>, rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>>, rayon[3aae588aa12ffb43]::iter::map::MapConsumer<rayon[3aae588aa12ffb43]::iter::find::FindConsumer<rayon[3aae588aa12ffb43]::iter::ParallelIterator::all::is_false>, solana_entry[2c0455215bf98907]::entry::verify_entries_cpu_generic::{closure#0}>>::{closure#1}, core[c0acaeba6ab4c2e0]::option::Option<bool>, core[c0acaeba6ab4c2e0]::option::Option<bool>>::{closure#0} (bm)",
+      "sample_percent": 16.84931506849315
+    },
+    {
+      "frame": "solana_entry[2c0455215bf98907]::entry::next_hash_with_signatures (bm)",
+      "sample_percent": 16.82191780821918
+    },
+    {
+      "frame": "<&solana_entry[2c0455215bf98907]::entry::verify_entries_cpu_generic::{closure#0} as core[c0acaeba6ab4c2e0]::ops::function::FnMut<((&solana_entry[2c0455215bf98907]::entry::EntryVerificationData, &solana_entry[2c0455215bf98907]::entry::EntryVerificationData),)>>::call_mut (bm)",
+      "sample_percent": 16.82191780821918
+    },
+    {
+      "frame": "solana_sha256_hasher[b024b499b60735cc]::hash (bm)",
+      "sample_percent": 16.52054794520548
+    },
+    {
+      "frame": "<solana_svm[33c5e1ed4dd2b925]::transaction_processor::TransactionBatchProcessor<bm_replay[cee7c951c4540965]::driver::ForkAncestry>>::load_and_execute_sanitized_transactions::<bm_replay[cee7c951c4540965]::callback::StoreCallback, solana_runtime_transaction[f45250982ce22c42]::runtime_transaction::RuntimeTransaction<solana_transaction[eced4b17fdf92076]::sanitized::SanitizedTransaction>> (bm)",
+      "sample_percent": 15.58904109589041
+    },
+    {
+      "frame": "sha2[fbe25c8521120182]::sha256::x86::digest_blocks (bm)",
+      "sample_percent": 13.452054794520548
+    },
+    {
+      "frame": "<rayon_core[db8cc6e80d9ab9ab]::job::StackJob<rayon_core[db8cc6e80d9ab9ab]::latch::SpinLatch, rayon_core[db8cc6e80d9ab9ab]::join::join_context::call_b<core[c0acaeba6ab4c2e0]::option::Option<bool>, rayon[3aae588aa12ffb43]::iter::plumbing::bridge_producer_consumer::helper<rayon[3aae588aa12ffb43]::iter::zip::ZipProducer<rayon[3aae588aa12ffb43]::iter::chain::ChainProducer<rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>, rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>>, rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>>, rayon[3aae588aa12ffb43]::iter::map::MapConsumer<rayon[3aae588aa12ffb43]::iter::find::FindConsumer<rayon[3aae588aa12ffb43]::iter::ParallelIterator::all::is_false>, solana_entry[2c0455215bf98907]::entry::verify_entries_cpu_generic::{closure#0}>>::{closure#1}>::{closure#0}, core[c0acaeba6ab4c2e0]::option::Option<bool>> as rayon_core[db8cc6e80d9ab9ab]::job::Job>::execute (bm)",
+      "sample_percent": 13.150684931506849
+    },
+    {
+      "frame": "<rayon_core[db8cc6e80d9ab9ab]::job::StackJob<rayon_core[db8cc6e80d9ab9ab]::latch::SpinLatch, rayon_core[db8cc6e80d9ab9ab]::join::join_context::call_b<core[c0acaeba6ab4c2e0]::option::Option<bool>, rayon[3aae588aa12ffb43]::iter::plumbing::bridge_producer_consumer::helper<rayon[3aae588aa12ffb43]::iter::zip::ZipProducer<rayon[3aae588aa12ffb43]::iter::chain::ChainProducer<rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>, rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>>, rayon[3aae588aa12ffb43]::slice::IterProducer<solana_entry[2c0455215bf98907]::entry::EntryVerificationData>>, rayon[3aae588aa12ffb43]::iter::map::MapConsumer<rayon[3aae588aa12ffb43]::iter::find::FindConsumer<rayon[3aae588aa12ffb43]::iter::ParallelIterator::all::is_false>, solana_entry[2c0455215bf98907]::entry::verify_entries_cpu_generic::{closure#0}>>::{closure#1}>::{closure#0}, core[c0acaeba6ab4c2e0]::option::Option<bool>>>::run_inline (bm)",
+      "sample_percent": 12.657534246575343
+    },
+    {
+      "frame": "<ed25519_dalek[affdfb98d82ca07b]::verifying::VerifyingKey>::verify_strict (bm)",
+      "sample_percent": 9.917808219178083
+    },
+    {
+      "frame": "<solana_program_runtime[5a223173f1b52345]::invoke_context::InvokeContext>::process_instruction (bm)",
+      "sample_percent": 8.794520547945206
+    },
+    {
+      "frame": "<ed25519_dalek[affdfb98d82ca07b]::verifying::RCompute<digest[b18553c34fb792d1]::core_api::wrapper::CoreWrapper<digest[b18553c34fb792d1]::core_api::ct_variable::CtVariableCoreWrapper<sha2[fbe25c8521120182]::core_api::Sha512VarCore, typenum[5e0b13767ea7f8ec]::uint::UInt<typenum[5e0b13767ea7f8ec]::uint::UInt<typenum[5e0b13767ea7f8ec]::uint::UInt<typenum[5e0b13767ea7f8ec]::uint::UInt<typenum[5e0b13767ea7f8ec]::uint::UInt<typenum[5e0b13767ea7f8ec]::uint::UInt<typenum[5e0b13767ea7f8ec]::uint::UInt<typenum[5e0b13767ea7f8ec]::uint::UTerm, typenum[5e0b13767ea7f8ec]::bit::B1>, typenum[5e0b13767ea7f8ec]::bit::B0>, typenum[5e0b13767ea7f8ec]::bit::B0>, typenum[5e0b13767ea7f8ec]::bit::B0>, typenum[5e0b13767ea7f8ec]::bit::B0>, typenum[5e0b13767ea7f8ec]::bit::B0>, typenum[5e0b13767ea7f8ec]::bit::B0>, sha2[fbe25c8521120182]::OidSha512>>>>::compute (bm)",
+      "sample_percent": 8.657534246575343
+    },
+    {
+      "frame": "entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])",
+      "sample_percent": 8.383561643835616
+    },
+    {
+      "frame": "do_syscall_64 ([kernel.kallsyms])",
+      "sample_percent": 8.383561643835616
+    },
+    {
+      "frame": "curve25519_dalek[b8d3704477619d69]::backend::vector::scalar_mul::vartime_double_base::spec_avx2::mul::_impl_mul (bm)",
+      "sample_percent": 7.698630136986301
+    },
+    {
+      "frame": "curve25519_dalek[b8d3704477619d69]::backend::vartime_double_base_mul (bm)",
+      "sample_percent": 7.698630136986301
+    },
+    {
+      "frame": "<solana_bpf_loader_program[659aa6f14f47d979]::Entrypoint as solana_sbpf[f07d49c49fe2295e]::program::BuiltinFunctionDefinition<solana_program_runtime[5a223173f1b52345]::invoke_context::InvokeContext>>::vm (bm)",
+      "sample_percent": 7.6438356164383565
+    },
+    {
+      "frame": "<solana_bpf_loader_program[659aa6f14f47d979]::Entrypoint as solana_sbpf[f07d49c49fe2295e]::program::BuiltinFunctionDefinition<solana_program_runtime[5a223173f1b52345]::invoke_context::InvokeContext>>::rust (bm)",
+      "sample_percent": 7.616438356164384
+    },
+    {
+      "frame": "solana_program_runtime[5a223173f1b52345]::vm::execute (bm)",
+      "sample_percent": 7.589041095890411
+    },
+    {
+      "frame": "solana_svm[33c5e1ed4dd2b925]::account_loader::load_transaction::<bm_replay[cee7c951c4540965]::callback::StoreCallback, solana_runtime_transaction[f45250982ce22c42]::runtime_transaction::RuntimeTransaction<solana_transaction[eced4b17fdf92076]::sanitized::SanitizedTransaction>> (bm)",
+      "sample_percent": 7.013698630136986
+    },
+    {
+      "frame": "<bm_replay[cee7c951c4540965]::observer::SpeculativeScratch>::get_with_location (bm)",
+      "sample_percent": 6.602739726027397
+    },
+    {
+      "frame": "<solana_svm[33c5e1ed4dd2b925]::account_loader::AccountLoader<bm_replay[cee7c951c4540965]::callback::StoreCallback>>::load_account (bm)",
+      "sample_percent": 6.438356164383562
+    }
+  ],
+  "capture_envelopes": {
+    "cpu-193341": {
+      "start": "2026-09-12T19:33:41.451378+00:00",
+      "end": "2026-09-12T19:34:23.229909+00:00",
+      "seconds": 41.77852036600234,
+      "advanced": 80.0,
+      "rate": 1.9148595809319457,
+      "cpu_cores": 2.7121592389424847,
+      "gap_start": 11495.0,
+      "gap_end": 11547.0,
+      "major_faults": 23742,
+      "wall_ms_per_advanced_slot": {
+        "feed": {
+          "idle": 0.0,
+          "votes": 0.00043464999999999997,
+          "supervision": 0.0008134125000000001,
+          "maintenance": 1.2510098375,
+          "selection": 0.0087637625,
+          "root": 98.108113075,
+          "telemetry": 0.0195811625,
+          "candidate": 420.264584075,
+          "completion": 0.008227025
+        },
+        "root": {
+          "resolve": 3.6220860625,
+          "finish": 0.0437619875,
+          "apply": 82.9839484625,
+          "publish": 0.06809301250000001,
+          "rebase": 13.411961074999999,
+          "retire": 0.12110026250000001
+        },
+        "slot": {
+          "freeze": 13.132076387500002,
+          "admission": 4.0278572125,
+          "verify_join_tail": 0.00146465,
+          "execute": 367.5285179875,
+          "post_execute": 0.0097660625,
+          "sanitize": 9.423141512499999,
+          "prepare": 1.45622805
+        },
+        "verify": {
+          "signatures": 20.6217952,
+          "ticks": 0.007736212500000001,
+          "poh": 62.1041288
+        },
+        "candidate": {
+          "integration": 2.0189279375,
+          "parent": 400.171419125,
+          "selection": 18.0899846
+        },
+        "root_write": {
+          "submit": 9.600918862499999,
+          "pin": 0.057142075,
+          "finish": 0.0509053,
+          "flush_barrier": 62.2997494125,
+          "oracle": 0.374557275,
+          "validate": 0.1238707125,
+          "adopt": 8.8178677875,
+          "oracle_proof": 1.6500430874999998
+        },
+        "parent": {
+          "capture": 2.4891945875,
+          "install": 0.09743155,
+          "restore": 0.167708525,
+          "finish": 0.00168385,
+          "replay": 396.3015490875,
+          "eligibility": 0.0054206125,
+          "save": 1.0978591500000001
+        }
+      },
+      "mismatch_delta": 0.0,
+      "unreconciled_delta": 0.0
+    },
+    "baseline-193325": {
+      "start": "2026-09-12T19:33:15.618223+00:00",
+      "end": "2026-09-12T19:33:25.629861+00:00",
+      "seconds": 10.011632471025223,
+      "advanced": 27.0,
+      "rate": 2.696862882066536,
+      "cpu_cores": 3.014493399287706,
+      "gap_start": 11474.0,
+      "gap_end": 11479.0,
+      "major_faults": 8336,
+      "wall_ms_per_advanced_slot": {
+        "feed": {
+          "idle": 0.0,
+          "votes": 0.0005752962962962963,
+          "supervision": 0.0009581481481481482,
+          "maintenance": 1.2508271111111111,
+          "selection": 0.010031296296296297,
+          "root": 94.6961378888889,
+          "telemetry": 0.01734125925925926,
+          "candidate": 298.5642658888889,
+          "completion": 0.008817925925925925
+        },
+        "root": {
+          "resolve": 3.128135925925926,
+          "finish": 0.037636666666666665,
+          "apply": 72.48780511111111,
+          "publish": 0.0804394074074074,
+          "rebase": 11.687844962962963,
+          "retire": 0.10727781481481483
+        },
+        "slot": {
+          "freeze": 12.520580333333335,
+          "admission": 2.7965986666666662,
+          "verify_join_tail": 0.0013984814814814815,
+          "execute": 241.46965770370372,
+          "post_execute": 0.02071811111111111,
+          "sanitize": 7.144582777777778,
+          "prepare": 1.3826148148148147
+        },
+        "verify": {
+          "signatures": 18.16402337037037,
+          "ticks": 0.006970185185185185,
+          "poh": 56.42086688888889
+        },
+        "candidate": {
+          "integration": 1.7356404814814814,
+          "parent": 269.4529134814815,
+          "selection": 16.201476777777778
+        },
+        "root_write": {
+          "submit": 8.131519333333333,
+          "pin": 0.05194262962962962,
+          "finish": 0.05065225925925926,
+          "flush_barrier": 53.92869696296297,
+          "oracle": 0.35633751851851847,
+          "validate": 0.10115381481481481,
+          "adopt": 8.235671925925926,
+          "oracle_proof": 1.6234814074074075
+        },
+        "parent": {
+          "capture": 2.3460507037037037,
+          "install": 0.08081462962962964,
+          "restore": 0.15643333333333334,
+          "finish": 0.0020262222222222222,
+          "replay": 265.89462051851854,
+          "eligibility": 0.0046632962962962965,
+          "save": 0.9600571481481481
+        }
+      },
+      "mismatch_delta": 0.0,
+      "unreconciled_delta": 0.0
+    },
+    "cpu-193438": {
+      "start": "2026-09-12T19:34:38.650539+00:00",
+      "end": "2026-09-12T19:35:00.535730+00:00",
+      "seconds": 21.885173104994465,
+      "advanced": 43.0,
+      "rate": 1.9648005429843676,
+      "cpu_cores": 2.689035161735582,
+      "gap_start": 11560.0,
+      "gap_end": 11586.0,
+      "major_faults": 12353,
+      "wall_ms_per_advanced_slot": {
+        "feed": {
+          "idle": 0.0,
+          "votes": 0.00046483720930232553,
+          "supervision": 0.0008483255813953488,
+          "maintenance": 1.2285256511627907,
+          "selection": 0.022390348837209303,
+          "root": 110.5298428139535,
+          "telemetry": 0.018733302325581395,
+          "candidate": 403.52895037209305,
+          "completion": 0.01068846511627907
+        },
+        "root": {
+          "resolve": 3.723462953488372,
+          "finish": 0.06760455813953488,
+          "apply": 88.32166418604652,
+          "publish": 0.08468048837209302,
+          "rebase": 14.44002223255814,
+          "retire": 0.11422451162790699
+        },
+        "slot": {
+          "freeze": 13.505538674418604,
+          "admission": 3.454529511627907,
+          "verify_join_tail": 0.0014022558139534884,
+          "execute": 351.7223934883721,
+          "post_execute": 0.010803906976744186,
+          "sanitize": 8.545030046511627,
+          "prepare": 1.4996268604651162
+        },
+        "verify": {
+          "signatures": 19.49205611627907,
+          "ticks": 0.006631046511627907,
+          "poh": 63.25078758139535
+        },
+        "candidate": {
+          "integration": 1.833482441860465,
+          "parent": 383.16889213953493,
+          "selection": 17.238448906976743
+        },
+        "root_write": {
+          "submit": 9.356974604651164,
+          "pin": 0.0595296511627907,
+          "finish": 0.052612511627906984,
+          "flush_barrier": 68.85482430232558,
+          "oracle": 0.3702626279069767,
+          "validate": 0.11385167441860466,
+          "adopt": 7.846381232558139,
+          "oracle_proof": 1.6584216744186049
+        },
+        "parent": {
+          "capture": 2.4674248837209305,
+          "install": 0.09039255813953488,
+          "restore": 0.15829718604651163,
+          "finish": 0.001691906976744186,
+          "replay": 379.34271497674416,
+          "eligibility": 0.005115813953488372,
+          "save": 1.0937058372093023
+        }
+      },
+      "mismatch_delta": 0.0,
+      "unreconciled_delta": 0.0
+    },
+    "baseline-193655": {
+      "start": "2026-09-12T19:36:25.097747+00:00",
+      "end": "2026-09-12T19:36:55.145323+00:00",
+      "seconds": 30.047561310988385,
+      "advanced": 64.0,
+      "rate": 2.129956549139155,
+      "cpu_cores": 2.844823215943984,
+      "gap_start": 11675.0,
+      "gap_end": 11705.0,
+      "major_faults": 19818,
+      "wall_ms_per_advanced_slot": {
+        "feed": {
+          "idle": 0.0,
+          "votes": 0.000439109375,
+          "supervision": 0.000784078125,
+          "maintenance": 1.188026046875,
+          "selection": 0.00832465625,
+          "root": 103.54165671875,
+          "telemetry": 0.01009596875,
+          "candidate": 365.33082496875,
+          "completion": 0.006301109375
+        },
+        "root": {
+          "resolve": 3.36618603125,
+          "finish": 0.04403871875,
+          "apply": 88.603722484375,
+          "publish": 0.055674265625,
+          "rebase": 12.139989109375,
+          "retire": 0.13071271875
+        },
+        "slot": {
+          "freeze": 12.898044328125,
+          "admission": 3.4138606875,
+          "verify_join_tail": 0.0014570625,
+          "execute": 306.908296921875,
+          "post_execute": 0.008963765625,
+          "sanitize": 8.8735780625,
+          "prepare": 1.457742234375
+        },
+        "verify": {
+          "signatures": 19.566672609375,
+          "ticks": 0.006548515625,
+          "poh": 61.759238171875
+        },
+        "candidate": {
+          "integration": 1.7350704375,
+          "parent": 337.92633634375,
+          "selection": 17.002174828125
+        },
+        "root_write": {
+          "submit": 9.8063115,
+          "pin": 0.064110875,
+          "finish": 0.056009546875,
+          "flush_barrier": 68.248924671875,
+          "oracle": 0.371104265625,
+          "validate": 0.105538,
+          "adopt": 8.322784921875,
+          "oracle_proof": 1.619889953125
+        },
+        "parent": {
+          "capture": 2.417173,
+          "install": 0.087349734375,
+          "restore": 0.15406428125,
+          "finish": 0.001645359375,
+          "replay": 334.205846328125,
+          "eligibility": 0.005522703125,
+          "save": 1.045370015625
+        }
+      },
+      "mismatch_delta": 0.0,
+      "unreconciled_delta": 0.0
+    },
+    "scheduler-193438": {
+      "start": "2026-09-12T19:34:38.651829+00:00",
+      "end": "2026-09-12T19:34:51.707550+00:00",
+      "seconds": 13.055738836003002,
+      "advanced": 25.0,
+      "rate": 1.9148667351601005,
+      "cpu_cores": 2.758174045324609,
+      "gap_start": 11560.0,
+      "gap_end": 11577.0,
+      "major_faults": 7386,
+      "wall_ms_per_advanced_slot": {
+        "feed": {
+          "idle": 0.0,
+          "votes": 0.00048392,
+          "supervision": 0.00095304,
+          "maintenance": 1.36057568,
+          "selection": 0.03321616,
+          "root": 128.06955712,
+          "telemetry": 0.01774464,
+          "candidate": 434.1894362,
+          "completion": 0.0068296
+        },
+        "root": {
+          "resolve": 3.9466902800000003,
+          "finish": 0.08794180000000001,
+          "apply": 98.18517968,
+          "publish": 0.07841712,
+          "rebase": 15.380809240000001,
+          "retire": 0.12070092
+        },
+        "slot": {
+          "freeze": 13.936008999999999,
+          "admission": 3.42868984,
+          "verify_join_tail": 0.0014361999999999999,
+          "execute": 343.77931004,
+          "post_execute": 0.0123688,
+          "sanitize": 8.19748948,
+          "prepare": 1.5198138
+        },
+        "verify": {
+          "signatures": 21.02445724,
+          "ticks": 0.0067694,
+          "poh": 66.28635967999999
+        },
+        "candidate": {
+          "integration": 1.8411798400000001,
+          "parent": 375.40850156,
+          "selection": 17.31855244
+        },
+        "root_write": {
+          "submit": 9.87817184,
+          "pin": 0.061177640000000005,
+          "finish": 0.05637404,
+          "flush_barrier": 78.967974,
+          "oracle": 0.39617824,
+          "validate": 0.11189728,
+          "adopt": 6.97131716,
+          "oracle_proof": 1.73274336
+        },
+        "parent": {
+          "capture": 2.5178581600000003,
+          "install": 0.08962448,
+          "restore": 0.16594588000000002,
+          "finish": 0.00169948,
+          "replay": 371.47143956,
+          "eligibility": 0.0046958,
+          "save": 1.14677248
+        }
+      },
+      "mismatch_delta": 0.0,
+      "unreconciled_delta": 0.0
+    },
+    "switch-fp-193438": {
+      "start": "2026-09-12T19:34:38.652575+00:00",
+      "end": "2026-09-12T19:34:51.304743+00:00",
+      "seconds": 12.652189770014957,
+      "advanced": 24.0,
+      "rate": 1.8969048391037238,
+      "cpu_cores": 2.7536735247655724,
+      "gap_start": 11560.0,
+      "gap_end": 11576.0,
+      "major_faults": 7240,
+      "wall_ms_per_advanced_slot": {
+        "feed": {
+          "idle": 0.0,
+          "votes": 0.00043145833333333334,
+          "supervision": 0.0008424999999999999,
+          "maintenance": 1.2248032083333333,
+          "selection": 0.033383249999999996,
+          "root": 118.03893016666666,
+          "telemetry": 0.017464458333333332,
+          "candidate": 381.6922735,
+          "completion": 0.006123916666666666
+        },
+        "root": {
+          "resolve": 4.002049958333333,
+          "finish": 0.04392829166666667,
+          "apply": 99.02737541666666,
+          "publish": 0.07927275,
+          "rebase": 15.49486575,
+          "retire": 0.12111708333333333
+        },
+        "slot": {
+          "freeze": 14.026710791666666,
+          "admission": 3.4166130416666665,
+          "verify_join_tail": 0.0014392916666666666,
+          "execute": 342.3342821666667,
+          "post_execute": 0.012597458333333334,
+          "sanitize": 8.186307791666666,
+          "prepare": 1.524212375
+        },
+        "verify": {
+          "signatures": 21.142577791666668,
+          "ticks": 0.0066470416666666665,
+          "poh": 65.85178541666666
+        },
+        "candidate": {
+          "integration": 1.8475190416666667,
+          "parent": 374.04533104166666,
+          "selection": 17.262526916666665
+        },
+        "root_write": {
+          "submit": 9.985033875000001,
+          "pin": 0.06147195833333333,
+          "finish": 0.05683708333333334,
+          "flush_barrier": 79.677098875,
+          "oracle": 0.39746716666666665,
+          "validate": 0.11235137499999999,
+          "adopt": 7.013332708333333,
+          "oracle_proof": 1.7148518333333334
+        },
+        "parent": {
+          "capture": 2.5233066666666666,
+          "install": 0.08846195833333333,
+          "restore": 0.16472208333333332,
+          "finish": 0.0017148333333333332,
+          "replay": 370.095518875,
+          "eligibility": 0.004552625,
+          "save": 1.1564778333333334
+        }
+      },
+      "mismatch_delta": 0.0,
+      "unreconciled_delta": 0.0
+    },
+    "cpu-193536": {
+      "start": "2026-09-12T19:35:36.780699+00:00",
+      "end": "2026-09-12T19:36:09.076370+00:00",
+      "seconds": 32.295671092986595,
+      "advanced": 70.0,
+      "rate": 2.1674731513847183,
+      "cpu_cores": 2.976559914894471,
+      "gap_start": 11623.0,
+      "gap_end": 11654.0,
+      "major_faults": 22654,
+      "wall_ms_per_advanced_slot": {
+        "feed": {
+          "idle": 0.0,
+          "votes": 0.0004230857142857143,
+          "supervision": 0.0008620571428571428,
+          "maintenance": 1.2066995714285713,
+          "selection": 0.0126445,
+          "root": 99.7383942,
+          "telemetry": 0.012605214285714286,
+          "candidate": 355.4815583,
+          "completion": 0.006161914285714286
+        },
+        "root": {
+          "resolve": 3.3293154,
+          "finish": 0.040023699999999995,
+          "apply": 84.67575702857143,
+          "publish": 0.07130485714285714,
+          "rebase": 12.972024628571429,
+          "retire": 0.12624835714285712
+        },
+        "slot": {
+          "freeze": 12.869732671428572,
+          "admission": 3.5317885,
+          "verify_join_tail": 0.0016163571428571427,
+          "execute": 310.73324254285717,
+          "post_execute": 0.009904985714285714,
+          "sanitize": 8.504393657142856,
+          "prepare": 1.4781331142857144
+        },
+        "verify": {
+          "signatures": 18.75359268571429,
+          "ticks": 0.008735385714285716,
+          "poh": 58.430542857142854
+        },
+        "candidate": {
+          "integration": 1.8116491714285714,
+          "parent": 341.55744615714286,
+          "selection": 16.939409257142856
+        },
+        "root_write": {
+          "submit": 9.788598142857143,
+          "pin": 0.05684468571428572,
+          "finish": 0.052665442857142857,
+          "flush_barrier": 60.78741095714285,
+          "oracle": 0.3757608714285714,
+          "validate": 0.10984265714285714,
+          "adopt": 11.840192842857142,
+          "oracle_proof": 1.6557961571428572
+        },
+        "parent": {
+          "capture": 2.4367194285714286,
+          "install": 0.09032725714285714,
+          "restore": 0.15535671428571426,
+          "finish": 0.002413814285714286,
+          "replay": 337.7977247714286,
+          "eligibility": 0.005314771428571429,
+          "save": 1.0604217285714286
+        }
+      },
+      "mismatch_delta": 0.0,
+      "unreconciled_delta": 0.0
+    }
+  },
+  "memory_endpoints": {
+    "cpu-193341": {
+      "start": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 9.075263977050781,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 21.046859741210938,
+        "RssAnon_GiB": 15.498592376708984,
+        "RssFile_GiB": 5.548267364501953
+      },
+      "end": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 9.035816192626953,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 20.680931091308594,
+        "RssAnon_GiB": 15.492000579833984,
+        "RssFile_GiB": 5.188930511474609
+      }
+    },
+    "baseline-193325": {
+      "start": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 9.101604461669922,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 21.026466369628906,
+        "RssAnon_GiB": 15.4813232421875,
+        "RssFile_GiB": 5.545143127441406
+      },
+      "end": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 9.06680679321289,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 21.000778198242188,
+        "RssAnon_GiB": 15.496559143066406,
+        "RssFile_GiB": 5.504219055175781
+      }
+    },
+    "cpu-193438": {
+      "start": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 9.012855529785156,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 20.95022964477539,
+        "RssAnon_GiB": 15.5712890625,
+        "RssFile_GiB": 5.378940582275391
+      },
+      "end": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 9.060554504394531,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 20.630474090576172,
+        "RssAnon_GiB": 15.483711242675781,
+        "RssFile_GiB": 5.146762847900391
+      }
+    },
+    "baseline-193655": {
+      "start": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 9.097419738769531,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 20.742469787597656,
+        "RssAnon_GiB": 15.475494384765625,
+        "RssFile_GiB": 5.266975402832031
+      },
+      "end": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 8.939743041992188,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 20.83072280883789,
+        "RssAnon_GiB": 15.627933502197266,
+        "RssFile_GiB": 5.202789306640625
+      }
+    },
+    "scheduler-193438": {
+      "start": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 9.012855529785156,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 20.95022964477539,
+        "RssAnon_GiB": 15.5712890625,
+        "RssFile_GiB": 5.378940582275391
+      },
+      "end": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 8.877525329589844,
+        "Shmem_GiB": 4.270267486572266,
+        "VmRSS_GiB": 20.720394134521484,
+        "RssAnon_GiB": 15.501670837402344,
+        "RssFile_GiB": 5.218723297119141
+      }
+    },
+    "switch-fp-193438": {
+      "start": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 9.013031005859375,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 20.950241088867188,
+        "RssAnon_GiB": 15.5712890625,
+        "RssFile_GiB": 5.3789520263671875
+      },
+      "end": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 8.943317413330078,
+        "Shmem_GiB": 4.270267486572266,
+        "VmRSS_GiB": 20.71935272216797,
+        "RssAnon_GiB": 15.507190704345703,
+        "RssFile_GiB": 5.212162017822266
+      }
+    },
+    "cpu-193536": {
+      "start": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 8.989875793457031,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 20.95058822631836,
+        "RssAnon_GiB": 15.588687896728516,
+        "RssFile_GiB": 5.361900329589844
+      },
+      "end": {
+        "MemTotal_GiB": 31.34243392944336,
+        "MemAvailable_GiB": 9.072265625,
+        "Shmem_GiB": 4.270259857177734,
+        "VmRSS_GiB": 20.454551696777344,
+        "RssAnon_GiB": 15.518562316894531,
+        "RssFile_GiB": 4.9359893798828125
+      }
+    }
+  }
+}
