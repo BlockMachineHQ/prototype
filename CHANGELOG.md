@@ -1,5 +1,13 @@
 # bm — changelog
 
+## 2026-09-11 (durable read-ahead Linux validation and P1 comparison)
+
+- `8f09ea1` passed Linux gate. Cold-file benchmark rejected RAM-backed `/tmp`;
+  rerunning with disk-backed `TMPDIR` passed, with ~7% lower fixture wall.
+- P1 on windows2.359/2.293 slots/s and subsequent off control2.107/s all lost
+  ground. No causal live speedup or tip acceptance claimed; A1 promotion withheld.
+- [Run identity, flags, measurements and caveats](docs/reports/2026-09-11-durable-readahead-linux-canary.md).
+
 ## 2026-09-11 (bounded durable read-ahead candidate)
 
 - Added exact opt-in `BM_DURABLE_READAHEAD=1`: existing-pool helpers fill current

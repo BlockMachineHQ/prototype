@@ -1,5 +1,15 @@
 # bm v0.1 project tracker
 
+**Read-ahead Linux canary / off comparison (2026-09-11, 20:27 UTC):** P1
+8f09ea1 passed Linux gate and disk-backed cold-file benchmark (~7% fixture wall
+reduction). Read-ahead-on live windows achieved2.359/2.293 slots/s; subsequent
+same-version off window2.107/s. Different slots and restart/cache histories prevent
+a causal speedup claim; all windows lost ground. P1 now runs the off control,
+PID3374917, tmux`bm-p1-readahead-control`, log`bm-20260911T201223Z.log`.
+A1 remains84ee9ba reference; promotion withheld. Zero observed mismatch/flush
+errors do not close oracle coverage (P1 unreconciled18). Tip acceptance remains
+open. [Validation and comparison](docs/reports/2026-09-11-durable-readahead-linux-canary.md).
+
 **Idle-CPU cause narrowed; bounded read-ahead selected (2026-09-11):** finite
 P1 CPU/rusage capture validates20,144 tasks across16 banks. Mean execution span
 457ms, handler-wall dependency path438ms, CPU-weighted path188ms; many paths have
