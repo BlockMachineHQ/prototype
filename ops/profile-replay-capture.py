@@ -7,7 +7,6 @@ collector on a bound violation. Data lives in the normal bm logs directory.
 """
 import argparse
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -83,6 +82,8 @@ def size(directory):
 
 
 def capture(directory, pid, identity, name, seconds, options):
+    if any((directory/(name+suffix)).exists() for suffix in ('.data','.log','.json')):
+        raise RuntimeError('Refusing to overwrite an existing capture')
     start = snapshot(pid)
     args = ['sudo','-n','perf','record','--proc-map-timeout','60000',
             '--clockid','mono','--no-buildid-cache','-m','256',*options,
@@ -121,12 +122,16 @@ def capture(directory, pid, identity, name, seconds, options):
                 perf_stop(process)
                 process.wait(timeout=15)
                 break
-    record.update(returncode=process.returncode, bound_stop=reason, end=snapshot(pid),thread_observations=list(observed.values()),proc_checkpoints=checkpoints)
+    log_text=(directory/(name+'.log')).read_text()
+    record.update(returncode=process.returncode, bound_stop=reason, end=snapshot(pid),thread_observations=list(observed.values()),proc_checkpoints=checkpoints,
+                  unsupported_option='is being ignored because' in log_text)
     (directory/(name+'.json')).write_text(json.dumps(record,indent=2)+'\n')
     print(json.dumps({'capture':name,'returncode':process.returncode,'bound_stop':reason,
                       'bytes':size(directory),'start':record['start']['utc'],'end':record['end']['utc']}),flush=True)
     if reason:
         raise RuntimeError(reason)
+    if record['unsupported_option']:
+        raise RuntimeError('perf ignored a requested option; the capture cannot validate that feature')
     return record
 
 
@@ -186,7 +191,7 @@ def main():
         return
     name=args.mode+'-'+datetime.now(timezone.utc).strftime('%H%M%S')
     if args.mode=='joint':
-        # Scheduler state has no callchains; sampled process-local switch stacks
+        # Scheduler state has no callchains; process-local switch stacks
         # use frame-pointer mode for kernel callchains. User unwind is explicitly
         # incomplete on binaries without guaranteed frame pointers.
         jobs=[('cpu',args.seconds,['-e','cpu-clock','-F',str(args.frequency),'--sample-cpu','--call-graph','dwarf,8192','-p',str(pid)]),

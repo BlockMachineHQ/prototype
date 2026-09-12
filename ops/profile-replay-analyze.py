@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import bisect
+import gzip
 import xml.etree.ElementTree as ET
 
 CPU_NAME = 'cpu-124748'
@@ -43,12 +44,21 @@ def role(name):
     return 'Other bm / '+name
 
 
-def perf_script(path, stacks=True):
+def perf_script(path, stacks=True, max_stack=None):
     print('Decoding '+path.name,file=sys.stderr,flush=True)
+    cache=path.with_suffix(f'.decoded-{int(stacks)}-{max_stack or 0}.json.gz')
+    fingerprint=[path.stat().st_size,path.stat().st_mtime_ns,3]
+    if cache.exists():
+        with gzip.open(cache,'rt') as stream:
+            saved=json.load(stream)
+        if saved['fingerprint']==fingerprint:
+            print('Reused decoded cache '+cache.name,file=sys.stderr,flush=True)
+            return saved['events'],saved['warnings']
     fields = 'comm,pid,tid,time,event' if path.name.startswith(('cpu-','pilot-')) else 'comm,pid,tid,cpu,time,event,trace'
     if stacks:
         fields += ',period,ip,sym,dso'
-    proc = subprocess.run(['sudo','-n','perf','script','--ns','-i',str(path),'-F',fields],
+    opts=['--max-stack',str(max_stack)] if max_stack else []
+    proc = subprocess.run(['sudo','-n','perf','script','--ns',*opts,'-i',str(path),'-F',fields],
                           capture_output=True,text=True,timeout=180)
     if proc.returncode:
         raise RuntimeError(proc.stderr)
@@ -72,8 +82,14 @@ def perf_script(path, stacks=True):
             current['stack'].append(sym+' ('+Path(dso).name+')')
     if not events:
         raise RuntimeError('No decoded events: '+proc.stderr[:1000])
+    events.sort(key=lambda e:e['t'])
+    if sum(p.stat().st_size for p in path.parent.iterdir() if p.is_file()) < 1800 << 20:
+        partial=cache.with_suffix('.partial')
+        with gzip.open(partial,'wt',compresslevel=1) as stream:
+            json.dump({'fingerprint':fingerprint,'events':events,'warnings':proc.stderr},stream,separators=(',',':'))
+        partial.replace(cache)
     print('Decoded '+path.name+': '+str(len(events))+' events',file=sys.stderr,flush=True)
-    return sorted(events,key=lambda e:e['t']),proc.stderr
+    return events,proc.stderr
 
 
 def demangle(events):
@@ -369,25 +385,29 @@ def speedscope(stacks,name,filename):
         'activeProfileIndex':0,'exporter':'bm perf evidence analyzer'},separators=(',',':'))+'\n')
 
 
-def render(directory):
+def render(directory, static_only=False):
     data=compact(json.loads((directory/'profile.json').read_text()))
-    (directory/'profile.json').write_text(json.dumps(data,separators=(',',':'))+'\n')
-    cpu,sched=data.get('cpu_repeat',data['cpu']),data['scheduler']
+    if not static_only:
+        (directory/'profile.json').write_text(json.dumps(data,separators=(',',':'))+'\n')
+    cpu,sched=data['cpu'],data['scheduler']
     allcpu=expanded(data,cpu,'stacks')
     blocked=expanded(data,sched,'blocked_stacks')
-    is_replay=lambda s: not s[0].startswith('Other bm /')
+    is_replay=lambda s: s[0] in ('Transaction handlers','Transaction handlers (stack-inferred)',
+        'Feed / coordinator (shared name)','Verification','Flush','Exec pool / rebase / helpers','Other replay')
     groups=[('cpu-all','All bm CPU',allcpu,'sampled CPU-clock period weight'),
             ('cpu-replay','Replay CPU',[x for x in allcpu if is_replay(x[0])],'sampled CPU-clock period weight'),
             ('cpu-handlers','Transaction-handler CPU',[x for x in allcpu if x[0][0].startswith('Transaction handlers')],'sampled CPU-clock period weight'),
             ('blocked-replay','Replay blocked time · includes idle parking',[x for x in blocked if is_replay(x[0])],'measured blocked duration, excluding runnable delay'),
-            ('blocked-handlers','Handler blocked time · assigned versus idle unresolved',[x for x in blocked if x[0][0].startswith('Transaction handlers')],'measured blocked duration, excluding runnable delay')]
-    if 'cpu_repeat' in data:
-        groups.insert(3,('cpu-49hz-reference','Earlier 49 Hz CPU reference · different workload',expanded(data,data['cpu'],'stacks'),'sampled CPU-clock period weight'))
+            ('blocked-handlers','Handler blocked time · job-channel waits separated',[x for x in blocked if x[0][0].startswith('Transaction handlers')],'measured blocked duration, excluding runnable delay'),
+            ('blocked-handlers-other','Other handler blocking · identified job-channel waits removed',
+             [x for x in blocked if x[0][0].startswith('Transaction handlers') and x[0][1]!='Handler waiting for next job (dispatch cause unknown)'],
+             'remaining measured blocked duration; not proven assigned-work time')]
     flame_sections=[]
     for name,title,stacks,units in groups:
         svg=flamegraph(stacks,title,units)
         (directory/(name+'.svg')).write_text(svg+'\n')
-        speedscope(stacks,title,directory/(name+'.speedscope.json'))
+        if not static_only:
+            speedscope(stacks,title,directory/(name+'.speedscope.json'))
         flame_sections.append(f'<section id="{name}"><h2>{title}</h2><p><a href="{name}.svg">Standalone SVG</a> · <a href="{name}.speedscope.json">Speedscope file</a> (use Left Heavy / Sandwich for aggregate samples)</p><div class="scroll">{svg}</div></section>')
     # Chrome trace-event export uses exact TID lanes; no merged handler lifetimes.
     origin=sched['first_ns']; thread_by_id={r['tid']:r for r in sched['threads']}
@@ -399,7 +419,8 @@ def render(directory):
         if b>a:
             events.append({'ph':'X','name':state,'cat':'scheduler','pid':data['manifest']['pid'],'tid':tid,
                            'ts':(a-origin)/1000,'dur':(b-a)/1000,'args':{'cpu':cpu_id}})
-    (directory/'threads.perfetto.json').write_text(json.dumps({'traceEvents':events,'displayTimeUnit':'ms'},separators=(',',':'))+'\n')
+    if not static_only:
+        (directory/'threads.perfetto.json').write_text(json.dumps({'traceEvents':events,'displayTimeUnit':'ms'},separators=(',',':'))+'\n')
     states=('running','runnable','sleeping','uninterruptible','unknown')
     colors={'running':'#168977','runnable':'#df9418','sleeping':'#7e8fa8','uninterruptible':'#ca5365','unknown':'#cdd5dd'}
     rolerows=[]
@@ -438,14 +459,20 @@ def render(directory):
     baselines=[]
     for name,r in sorted(data['envelopes'].items(),key=lambda x:x[1]['start']):
         baselines.append(f'<tr><th>{name}</th><td>{r["start"][11:19]}–{r["end"][11:19]}</td><td>{r["rate"]:.3f}</td><td>{r["cpu_cores"]:.3f}</td><td>{r["gap_end"]-r["gap_start"]:+.0f}</td></tr>')
+    handler_states=sched['roles']['Transaction handlers']; handler_total=sum(handler_states.values())
     quality=dict(cpu_samples=cpu['samples'],cpu_sample_span_s=(cpu['last_ns']-cpu['first_ns'])/1e9,
                  cpu_period_weight_s=cpu['period_weight_ns']/1e9,
                  unresolved_cpu_leaf_pct=100*cpu['quality'].get('unresolved_leaf_weight_ns',0)/cpu['period_weight_ns'],
                  scheduler_span_s=span/1e9,scheduler_threads=sched['thread_count'],
                  stack_matched_blocked_pct=100*sched['stack_matched_blocked_ns']/sched['blocked_ns'],
                  scheduler_quality=sched['quality'],handler_blocked_categories_ns=dict(handler_wait),
-                 cpu_census_check=cpu.get('census_check'),env=data['manifest']['env'])
-    (directory/'summary.json').write_text(json.dumps(quality,indent=2)+'\n')
+                 repeat_leaf_only_census_check=data.get('cpu_repeat',{}).get('census_check'),env=data['manifest']['env'])
+    quality['cpu_role_sample_percent']={r:100*w/cpu['period_weight_ns'] for r,w in cpu['roles'].items()}
+    quality['handler_state_percent']={s:100*v/handler_total for s,v in handler_states.items()}
+    quality['handler_job_wait_percent_of_lifetime']=100*handler_wait['Handler waiting for next job (dispatch cause unknown)']/handler_total
+    quality['handler_paging_wait_percent_of_lifetime']=100*handler_wait['File-backed paging stack']/handler_total
+    if not static_only:
+        (directory/'summary.json').write_text(json.dumps(quality,indent=2)+'\n')
     page='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>P1 flamegraph profile · 12 September 2026</title><style>
 body{font:15px system-ui,sans-serif;background:#f3f6f8;color:#203746;margin:0;padding:28px}main{max-width:1800px;margin:auto}h1{font-size:34px;letter-spacing:-1px}p,li{line-height:1.65}section{margin:22px 0;padding:22px;border:1px solid #dce4e8;background:white;border-radius:7px}.scroll{overflow:auto}svg{width:100%;height:auto;min-width:1200px}a{color:#087887}table{border-collapse:collapse;width:100%;font-size:13px}th,td{padding:8px 12px;border-bottom:1px solid #dce4e8;text-align:right}th:first-child{text-align:left}.note{border-left:4px solid #ca8b24;padding:8px 16px;background:#fff7e8}nav{position:sticky;top:0;padding:14px 0;background:#f3f6f8;z-index:2}.badge{color:#087887;font-weight:700;letter-spacing:2px;font-size:12px}@page{size:A3 landscape;margin:12mm}@media print{body{padding:0;background:white;print-color-adjust:exact}nav{display:none}section{break-before:page;border:0;padding:0}svg{min-width:0}.scroll{overflow:visible}tr{break-inside:avoid}}
 </style><main><div class="badge">BLOCKMACHINE / P1 / 2026-09-12</div><h1>CPU work, blocked stacks and thread scheduling</h1>
@@ -454,7 +481,28 @@ body{font:15px system-ui,sans-serif;background:#f3f6f8;color:#203746;margin:0;pa
 <p class="note"><strong>Different denominators.</strong> CPU widths are sampled CPU-clock period weights. Blocked widths are joined scheduler durations, excluding runnable delay but including idle parking. Neither is a partition of bank wall time. Missing task markers prevent separating every handler's idle parking from assigned-work waits.</p>
 <p class="note"><strong>Configuration differs from the old canaries.</strong> None of the allowlisted BM cache/read-ahead/timeline options was set in this process. This is the source-default configuration, not the earlier tier-3 / byte-ranking / absence-cache treatment.</p>
 '''+''.join(flame_sections)+'<section id="threading"><h2>Thread states</h2><p>Percentages use each role’s summed observed thread lifetimes. Sleeping may be expected parking; uninterruptible is not synonymous with storage. Unknown includes censored boundaries and inconsistent transitions. Thread names can be shared by the feed and scoped coordinator.</p><div class="scroll">'+timeline+'</div><p><a href="threads.perfetto.json">Complete replay-thread Perfetto trace</a> · <a href="thread-timeline.svg">Timeline SVG</a></p><table><tr><th>Role</th><th>Thread-seconds</th>'+''.join('<th>'+s+'</th>' for s in states)+'</tr>'+''.join(rolerows)+'</table></section><section><h2>CPU sample distribution</h2><p>Period-weighted samples, not an exact CPU census. The profile includes ephemeral handlers; user stacks can truncate and JIT code can remain unresolved.</p><table><tr><th>Role</th><th>Sample weight, seconds</th><th>Share</th></tr>'+''.join(cpu_table)+'</table></section><section id="quality"><h2>Evidence quality and capture envelopes</h2><p>The direct --off-cpu backend ignored the option (BPF skeletons absent). The system-wide DWARF switch pilot lost one chunk and is rejected. Selected captures have no recorder loss warning. Frame-pointer switch stacks provide kernel wait context but incomplete user ancestry. Only unique matches within 50 µs and blocked intervals ≥100 µs are attributed; the rest remain unattributed.</p><p>CPU samples cover '+f'{quality["cpu_sample_span_s"]:.3f}s; unresolved leaf weight is {quality["unresolved_cpu_leaf_pct"]:.2f}%. Scheduler stream covers {quality["scheduler_span_s"]:.3f}s across {quality["scheduler_threads"]} thread lifetimes; {quality["stack_matched_blocked_pct"]:.2f}% of classified blocked duration has a matched stack.'+'</p><p>The table below uses the complete collector envelope, including perf startup/finalization. It is not the exact CPU sampling interval. Different replayed slots and short windows prevent a causal overhead percentage.</p><table><tr><th>Capture</th><th>UTC envelope</th><th>Advanced slots/s</th><th>Process CPU cores</th><th>Gap change</th></tr>'+''.join(baselines)+'</table></section></main></html>'
+    census=quality['repeat_leaf_only_census_check']
+    if census:
+        note=f'<p class="note"><strong>CPU sampling coverage remains imperfect.</strong> A separate 199 Hz leaf-only repeat recovered {100*census["sample_to_proc_ratio"]:.2f}% of process CPU ticks over a matched inner interval. The missing weight is not assigned to any function. The primary 49 Hz callgraph has no exact matched CPU census. Treat sample percentages as sampled-stack shares, not an exact CPU-time distribution; profiler overhead is not isolated.</p>'
+        page=page.replace('<section id="quality"><h2>Evidence quality and capture envelopes</h2>', '<section id="quality"><h2>Evidence quality and capture envelopes</h2>'+note)
+    revision=data['manifest']['revision']['stdout'].strip()[:7]
+    page=page.replace('8f09ea1 · PID 295233',f'{html.escape(revision)} · PID {data["manifest"]["pid"]}')
+    if data['manifest']['env']:
+        page=page.replace('None of the allowlisted BM cache/read-ahead/timeline options was set in this process. This is the source-default configuration, not the earlier tier-3 / byte-ranking / absence-cache treatment.',
+                          'Allowlisted startup options: '+html.escape(json.dumps(data['manifest']['env'])))
+    if static_only:
+        page=re.sub(r' · <a href="[^"]+\.speedscope\.json">Speedscope file</a> \(use Left Heavy / Sandwich for aggregate samples\)', '', page)
+        page=page.replace('<a href="threads.perfetto.json">Complete replay-thread Perfetto trace</a> · ', '')
     (directory/'index.html').write_text(page+'\n')
+    for file in directory.glob('*.speedscope.json'):
+        spec=json.loads(file.read_text()); frames=spec['shared']['frames']
+        for p in spec['profiles']:
+            assert len(p['samples'])==len(p['weights'])
+            assert sum(p['weights'])==p['endValue']-p['startValue']
+            assert all(0<=i<len(frames) for s in p['samples'] for i in s)
+    assert sum(cpu['roles'].values())==cpu['period_weight_ns']
+    assert sum(sched['wait_categories'].values())==sched['blocked_ns']
+    assert all(sum(t['states'].values())==t['lifetime_ns'] for t in sched['threads'])
     print(json.dumps(quality,indent=2))
     for frames,weight in sorted(blocked,key=lambda x:-x[1]):
         if frames[0]=='Transaction handlers' and weight>=200_000_000:
@@ -479,6 +527,14 @@ def self_test():
     assert next(x for x in missing['threads'] if x['tid']==1)['states']['unknown']>=6*scale
     ambiguous=scheduler_profile(raw,[stack,dict(stack,t=stack['t']+1)],{'1':{'comm':'bmReplayFlow00'}},10)
     assert ambiguous['stack_matched_blocked_ns']==0
+    parking=dict(stack,stack=['futex_wait ([kernel.kallsyms])','crossbeam_channel::flavors::list::Channel<ExecJob>::recv (bm)'])
+    pr=scheduler_profile(raw,[parking],{'1':{'comm':'bmReplayFlow00'}},10)
+    assert pr['wait_categories']['Handler waiting for next job (dispatch cause unknown)']==5*scale
+    # Counter census is compared over the same interior timestamps, not over
+    # perf setup/teardown or a different profiling window.
+    census_events=[dict(t=t,period=1_000_000,tid=1,comm='bmReplayFlow00',stack=['f (bm)']) for t in (1,2,3,4)]
+    cr=cpu_profile(census_events,[],[{'monotonic_ns':2,'proc':{'utime':0,'stime':0}}, {'monotonic_ns':4,'proc':{'utime':1,'stime':0}}],100)
+    assert cr['census_check']['sample_to_proc_ratio']==.2
     c=cpu_profile([dict(t=1,period=5,tid=1,comm='bmReplayFlow00',stack=['f (bm)'])],[])
     assert c['period_weight_ns']==5 and sum(c['roles'].values())==5
     svg=flamegraph([[['a','b'],3],[['a','c'],2]],'Fixture','test weight')
@@ -489,6 +545,8 @@ def self_test():
 
 
 def export(directory):
+    if directory.parent!=Path('/home/bm/.blockmachine/logs') or not directory.name.startswith('profile-'):
+        raise ValueError('Export only from the normal P1 profiling directory')
     manifest=json.loads((directory/'manifest.json').read_text())
     files={p.stem:json.loads(p.read_text()) for p in directory.glob('*.json') if p.name!='manifest.json'}
     required=[CPU_NAME,JOINT_CPU,SCHED_NAME,STACK_NAME,REPEAT_CPU]
@@ -502,7 +560,10 @@ def export(directory):
     joint,_=perf_script(directory/(JOINT_CPU+'.data'))
     scheduler,_=perf_script(directory/(SCHED_NAME+'.data'),False)
     stacks,_=perf_script(directory/(STACK_NAME+'.data'))
-    repeat,_=perf_script(directory/(REPEAT_CPU+'.data'))
+    # High-frequency repeat is used for leaf/census validation. Full DWARF
+    # decoding exceeded its processing bound; do not treat leaf-only ancestry
+    # as a complete call graph.
+    repeat,_=perf_script(directory/(REPEAT_CPU+'.data'),max_stack=1)
     print('Demangling',file=sys.stderr,flush=True)
     demangle(cpu+joint+stacks+repeat)
     observations=[]
@@ -524,15 +585,27 @@ def export(directory):
 
 
 def main():
+    global CPU_NAME,JOINT_CPU,SCHED_NAME,STACK_NAME,REPEAT_CPU
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode',choices=('export','fetch','render','self-test'))
     parser.add_argument('directory',nargs='?')
     parser.add_argument('--remote-directory')
+    parser.add_argument('--static-only',action='store_true',help='Render retained HTML/SVGs without JSON exports or export links')
+    parser.add_argument('--cpu-name',default=CPU_NAME)
+    parser.add_argument('--joint-cpu-name',default=JOINT_CPU)
+    parser.add_argument('--scheduler-name',default=SCHED_NAME)
+    parser.add_argument('--stacks-name',default=STACK_NAME)
+    parser.add_argument('--repeat-cpu-name',default=REPEAT_CPU)
     args=parser.parse_args()
+    CPU_NAME,JOINT_CPU,SCHED_NAME,STACK_NAME,REPEAT_CPU=(args.cpu_name,args.joint_cpu_name,args.scheduler_name,args.stacks_name,args.repeat_cpu_name)
+    if not all(re.fullmatch(r'(?:cpu|scheduler|switch-fp)-\d{6}',n) for n in (CPU_NAME,JOINT_CPU,SCHED_NAME,STACK_NAME,REPEAT_CPU)):
+        raise ValueError('Invalid capture basenames')
     if args.mode=='export': export(Path(args.directory))
     elif args.mode=='fetch':
         out=Path(args.directory); out.mkdir(exist_ok=True)
-        r=subprocess.run(['ssh','-o','BatchMode=yes','bm-eu-p1','python3','-','export',args.remote_directory],
+        r=subprocess.run(['ssh','-o','BatchMode=yes','bm-eu-p1','python3','-','export',args.remote_directory,
+                          '--cpu-name',CPU_NAME,'--joint-cpu-name',JOINT_CPU,'--scheduler-name',SCHED_NAME,
+                          '--stacks-name',STACK_NAME,'--repeat-cpu-name',REPEAT_CPU],
                          input=Path(__file__).read_text(),capture_output=True,text=True,timeout=480)
         if r.returncode:
             raise RuntimeError(r.stderr)
@@ -541,7 +614,7 @@ def main():
         print('Exported',len(r.stdout),'bytes; CPU samples',data['cpu']['samples'],
               'scheduler threads',data['scheduler']['thread_count'])
     elif args.mode=='render':
-        render(Path(args.directory))
+        render(Path(args.directory),static_only=args.static_only)
     else:
         self_test()
 

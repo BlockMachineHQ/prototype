@@ -1,5 +1,15 @@
 # bm v0.1 project tracker
 
+**P1 flamegraph profiling (2026-09-12, 13:48 UTC):** attached profiling completed
+on clean8f09ea1/PID295233 without a stop or bootstrap. This run has none of the
+earlier opt-in cache/read-ahead settings. Handler lifetime:28.31% running,
+12.96% runnable,53.51% sleeping,5.12% uninterruptible;51.89% was matched to
+job-channel waiting and3.28% to file-backed paging waits. Dispatch readiness and
+bank-critical-path attribution remain open. CPU sampling is imperfect:12.48%
+unresolved leaf weight;199Hz repeat recovered91.36% of matched process CPU ticks.
+No profiler remained at handoff; mismatch0, unreconciled69, gap16,000 slots.
+[Profiles, failed pilots and evidence limits](docs/reports/2026-09-12-p1-flamegraph-profile/README.md).
+
 **Upstream Agave 64 GB reference observed to OOM (2026-09-11, sahil):** the
 operator's fresh minimal upstream agave-validator 4.2.1 (`src:c4b48df9`, the
 pin's upstream base) on sahil-server (EPYC 9645 16 vCPU, 62 GiB, no swap; A1

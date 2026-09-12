@@ -1,5 +1,21 @@
 # bm — changelog
 
+## 2026-09-12 (P1 flamegraphs and scheduler-state profiling)
+
+- Added bounded attachment collection and offline CPU/blocked flamegraph,
+  Speedscope and Perfetto analysis. Captured existing P1 run without lifecycle
+  changes; source/default-setting identity and capture bounds are explicit.
+- Rejected ignored off-CPU backend and lossy DWARF switch pilot. Process-local
+  switch stacks plus scheduler events separate measured job-channel parking,
+  runnable delay and paging-associated blocking; ambiguous intervals remain
+  unattributed. CPU census/stack coverage limits prevent exact-CPU claims.
+- Attribution fixtures and generated format/accounting checks passed; browser
+  rendering inspected. [Results and reuse](docs/reports/2026-09-12-p1-flamegraph-profile/README.md).
+- Operator-selected cleanup retained the written/HTML/SVG reports and reusable
+  scripts, removed local intermediate exports/screenshots and15 P1 raw/cache
+  files (~1.01GB). Small P1 capture metadata/logs remain; raw reanalysis is no
+  longer available. Added static-only rendering to avoid dangling export links.
+
 ## 2026-09-11 (upstream Agave 64 GB reference observed to OOM on sahil)
 
 - Read-only end-to-end observation of the operator's fresh upstream
