@@ -1,0 +1,6 @@
+# Preserve local evidence without committing raw or regenerable intermediates.
+/night-*/
+/sparse-*/
+/canary-compare-finite.json
+/baseline-compare-finite.json
+/prelaunch-*.txt

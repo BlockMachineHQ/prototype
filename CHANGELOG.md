@@ -27,6 +27,45 @@
   and branch costs remain; no measured overhead or degradation cause is claimed.
   [Boundaries, caveats and validation](docs/development/replay-wait-attribution.md).
 
+## 2026-09-13 (finite metric comparison and P1/A1 sparse evidence)
+
+- Preserve valid nonfinite Prometheus series without invalidating unrelated
+  finite measurements; expose per-series availability. Regression and19-test
+  suite plus capture/analyzer self-tests pass. Generated canary/baseline reports.
+- Exact old-run CPU recordings failed perf255; separate10s scheduler recordings
+  completed and decoded after capture, with state/role accounting and explicit
+  unknown/wait-cause limits. At the historical2026-09-12 22:35UTC observation,
+  no perf remained and BM/telemetry were unchanged. Subsequent operator-directed
+  stops/fresh bootstrap belong to separate lifecycle agents; this is not a
+  current running-state or completed-stop assertion.
+  [Evidence and blockers](docs/reports/2026-09-13-p1-a1-night-profiling/COMPARE-AND-SPARSE.md).
+
+## 2026-09-13 (P1/A1 independent profiling review and launch)
+
+- Original17 profiling tests and both self-tests passed. Live canaries exposed
+  Linux proc sysctl ENOMEM on a4-MiB read; bounded4-KiB chunks plus a regression
+  passed18 tests and both self-tests. Corrected60s canaries completed on both hosts.
+- Launched independent exact-PID eight-hour telemetry in tmux on clean P1/A1
+  checkouts; verified growing raw samples. Strict comparison rejects infinite
+  catch-up ETA; missing cgroup files remain explicit. No perf or BM changes.
+  [Review, evidence and handoff](docs/reports/2026-09-13-p1-a1-night-profiling/README.md).
+
+## 2026-09-13 (local overnight profiling-tool validation)
+
+- Added standalone stdlib P1/A1 telemetry with PID/start/executable identity,
+  per-source raw read windows and missing evidence, finite time/output budgets,
+  numeric environment whitelist and finalized failure/interruption metadata.
+  Optional sparse perf uses only a directly owned unprivileged child and hard
+  per-file limits; the collector never signals or restarts BM.
+- Added interval-aware offline comparison and arbitrary-name CPU decoding using
+  the existing analyzer; wall scopes retain independent coverage denominators.
+  Reused the existing capture stat parser and environment-name allowlist.
+- Local synthetic tests cover identity/reuse, resets, missing/partial evidence,
+  interval/proc timing, scope coverage, redaction, budgets, capture failures and
+  owned-child cleanup. Existing capture/analyzer self-tests passed. No host
+  access, commit, deployment, or performance claim.
+  [Usage and limitations](ops/profile-replay-night.md).
+
 ## 2026-09-12 (degraded D1 capture and memory evidence)
 
 - At operator request, trimmed both local D1 reports to READMEs, numeric summaries,

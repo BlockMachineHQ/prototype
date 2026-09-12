@@ -44,20 +44,21 @@ def role(name):
     return 'Other bm / '+name
 
 
-def perf_script(path, stacks=True, max_stack=None):
+def perf_script(path, stacks=True, max_stack=None, cpu=None, privileged=True):
     print('Decoding '+path.name,file=sys.stderr,flush=True)
     cache=path.with_suffix(f'.decoded-{int(stacks)}-{max_stack or 0}.json.gz')
-    fingerprint=[path.stat().st_size,path.stat().st_mtime_ns,3]
+    fingerprint=[path.stat().st_size,path.stat().st_mtime_ns,4,cpu]
     if cache.exists():
         with gzip.open(cache,'rt') as stream:
             saved=json.load(stream)
         if saved['fingerprint']==fingerprint:
             return saved['events'],saved['warnings']
-    fields = 'comm,pid,tid,time,event' if path.name.startswith(('cpu-','pilot-')) else 'comm,pid,tid,cpu,time,event,trace'
+    is_cpu = path.name.startswith(('cpu-','pilot-')) if cpu is None else cpu
+    fields = 'comm,pid,tid,time,event' if is_cpu else 'comm,pid,tid,cpu,time,event,trace'
     if stacks:
         fields += ',period,ip,sym,dso'
     opts=['--max-stack',str(max_stack)] if max_stack else []
-    proc = subprocess.run(['sudo','-n','perf','script','--ns',*opts,'-i',str(path),'-F',fields],
+    proc = subprocess.run([*(['sudo','-n'] if privileged else []),'perf','script','--ns',*opts,'-i',str(path),'-F',fields],
                           capture_output=True,text=True,timeout=180)
     if proc.returncode:
         raise RuntimeError(proc.stderr)
