@@ -424,8 +424,8 @@ struct SlotProfile {
     commit_collect_ns: u64,
     apply_writes_ns: u64,
     /// S5: wall time the feed thread spends in the dataflow dispatch loop
-    /// *excluding* the blocking `done_rx.recv()` (which is genuine parallel
-    /// handler time) — i.e. profile accumulation + `Scheduler::finish` +
+    /// *excluding* the blocking `done_rx.recv()` (waiting for a returned result,
+    /// not proof of handler activity) — profile accumulation + `Scheduler::finish` +
     /// `dispatch_runnable`. This is the residual feed-thread-serial cost after S2
     /// moved commit onto the handlers; `feed_dispatch_ns / execute_ns` is the
     /// fraction of the slot wall the single feed thread still serializes.
@@ -3193,6 +3193,7 @@ fn final_entry_hash(slot: Slot, entries: &[Entry]) -> Result<Hash, ReplayFeedErr
 
 /// One native transaction task handed to a handler.
 struct ExecJob {
+    dispatched: Option<Instant>,
     /// Dense transaction index, separate from original raw-entry coordinates.
     id: usize,
     task: Task,
@@ -3219,6 +3220,8 @@ struct TransactionDone {
 
 /// A handler's result and the identical native task handle.
 struct ExecDone {
+    dispatch_ns: u64,
+    completed: Option<Instant>,
     id: usize,
     task: Task,
     outcome: Result<TransactionDone, ExecFail>,
@@ -3318,6 +3321,7 @@ fn execute_slot_dataflow(
     let lifetime_hook = TEST_HANDLER_LIFETIME_HOOK.with(|hook| hook.borrow().clone());
     let execute_start = Instant::now();
     let result = with_scheduler(exec_threads, charge, |sched| {
+        let mut waits = crate::wait_metrics::ExecutionWaits::default();
         for tx in entry_txs.into_iter().flatten() {
             sched.buffer(tx);
         }
@@ -3370,7 +3374,8 @@ fn execute_slot_dataflow(
                         let _lifetime = HandlerLifetimeGuard::new(lifetime_hook);
                         let _dispatch = tracing::dispatcher::set_default(&dispatch);
                         let _svm_timings = crate::svm_metrics::WorkerTimings::new();
-                    while let Ok(ExecJob { id, task, entry_index, transaction_index }) = job_rx.recv() {
+                    while let Ok(ExecJob { id, task, entry_index, transaction_index, dispatched }) = job_rx.recv() {
+                        let dispatch_ns = crate::wait_metrics::elapsed(dispatched);
                         // A handler runs on its own thread, outside the feed's
                         // outer catch_unwind, so catch SVM panics here and report
                         // them as fatal (never a silent skip). The handler both
@@ -3412,11 +3417,14 @@ fn execute_slot_dataflow(
                                 }
                             }
                         };
+                        // Reuse dispatch's opt-in decision: no second cached
+                        // environment flag load on each worker completion.
+                        let completed = dispatched.map(|_| Instant::now());
                         #[cfg(test)]
                         if let Some(hook) = &completion_hook {
                             hook(id, false);
                         }
-                        if done_tx.send(ExecDone { id, task, outcome }).is_err() {
+                        if done_tx.send(ExecDone { id, task, outcome, dispatch_ns, completed }).is_err() {
                             break;
                         }
                         #[cfg(test)]
@@ -3436,13 +3444,14 @@ fn execute_slot_dataflow(
             dispatch_runnable(sched, positions, &job_tx);
 
             while !sched.is_done() {
-                let ExecDone { id, task, outcome } =
+                let ExecDone { id, task, outcome, dispatch_ns, completed } =
                     done_rx.recv().expect("replay handler result channel");
                 // Everything from here to the next `recv` is feed-thread-serial work
                 // (S5): profile accumulation + finish + dispatch. The `recv` block
-                // itself is parallel handler time and is deliberately excluded.
+                // itself waits for a result; handler activity/readiness is unknown.
                 let dispatch_start = Instant::now();
                 sched.finish(task);
+                waits.record(dispatch_ns, completed);
                 let done = match outcome {
                     Ok(done) => done,
                     Err(ExecFail::Replay(error)) => {
@@ -3496,6 +3505,7 @@ fn execute_slot_dataflow(
         // reduction. bm-only precedence: shared faults > proven invalidity > pressure.
         for done in done_rx.try_iter() {
             sched.finish(done.task);
+            waits.record(done.dispatch_ns, done.completed);
             if let Err(ExecFail::Replay(error)) = done.outcome {
                 match error {
                     error @ ReplayFeedError::Transaction(_) => {
@@ -3603,6 +3613,7 @@ fn dispatch_runnable(
         let (entry_index, transaction_index) = positions[id];
         job_tx
             .send(ExecJob {
+                dispatched: crate::wait_metrics::start(),
                 id,
                 task,
                 entry_index,

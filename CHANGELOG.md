@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-13 (local wait-attribution validation)
+
+- Optional execution/flush boundary aggregates and shared-overlay read sampling
+  candidate passed focused tests (3), enabled debug replay (450 passed,2 ignored)
+  and full local `make gate` (default-off release replay450 passed,2 ignored),
+  using explicit Clang compilers and four Cargo jobs. Earlier120s focused and
+  600s gate cold-build timeouts were followed by successful bounded reruns.
+- Default-off propagation review removed the repeated completion flag lookup;
+  hot-lock metric emission now occurs after lock release. Private channel payload
+  and branch costs remain; no measured overhead or degradation cause is claimed.
+  [Boundaries, caveats and validation](docs/development/replay-wait-attribution.md).
+
 ## 2026-09-12 (degraded D1 capture and memory evidence)
 
 - At operator request, trimmed both local D1 reports to READMEs, numeric summaries,

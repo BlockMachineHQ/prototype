@@ -1,5 +1,16 @@
 # bm v0.1 project tracker
 
+**Wait-attribution candidate (2026-09-13, local):** opt-in fixed-stage
+boundary sums cover execution dispatch/returned completion, flush service versus
+handoff/cleanup/ack, and sampled shared-overlay account sources. Exact readiness,
+historical degradation cause and RSS ownership remain unknown. Focused tests3
+passed; enabled replay suite450 passed,2 ignored; full local gate passed with
+default-off release replay450 passed,2 ignored. Default-off propagation costs were
+reviewed and hot-lock metric emission moved after lock release. Cold-build
+timeouts were followed by successful bounded reruns. Live overhead and runtime
+attribution remain unmeasured.
+[Metric boundaries and validation](docs/development/replay-wait-attribution.md).
+
 **D1 soak degraded (2026-09-12, 19:47 UTC):** same clean f9bb453/PID408418
 survives, but processed gap12464/reported lag12492. Bounded degraded profile
 measured1.915/s versus earlier3.971/s; execution139→368ms and flush-barrier
