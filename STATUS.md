@@ -5,8 +5,12 @@ requested fresh bootstrap and reclamation of old runtime data; neither was
 performed because SSH/network access is unavailable. No host work is being
 performed by this integration; current remote process/store state is unverified.
 Native account selection, wait attribution and profiling tools are integrated on
-`night/replay-integration`; combined validation is pending. Product Agave remains
-`930d26a`. Historical observations below are dated evidence, not current liveness.
+`night/replay-integration`; combined local gate passed on `5860bed` (replay452
+passed,2 ignored), wait-enabled focused tests3 and profiler tests19 plus both
+self-tests passed. Product Agave remains `930d26a`. Live correctness, overhead,
+catch-up and RSS acceptance remain open. Historical observations below are dated
+evidence, not current liveness.
+[Combined validation and source review](docs/reports/2026-09-13-night-integration.md).
 
 **Native account-selection integration (2026-09-13, local):** BM imports Bank's
 existing selector from published Agave `930d26a`; all75 Cargo patches/lock entries

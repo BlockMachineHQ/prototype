@@ -1,5 +1,18 @@
 # bm — changelog
 
+## 2026-09-13 (combined night integration, local)
+
+- Merged wait attribution28808c4 into native selection2bad2ca as93f235f, then
+  profilerfe78ba3 as5860bed. Resolved only STATUS/CHANGELOG conflicts, preserving
+  dated entries and marking the profiling lifecycle handoff historical.
+- Combined locked `make gate` passed with explicit Clang and four Cargo jobs,
+  including replay452 passed,2 ignored. Wait-enabled focused tests3, profiler
+  tests19 and both profiler self-tests passed. Source review found no integration
+  correction needed; Cargo manifests/lock remain identical to2bad2ca (Agave930d26a).
+- Fresh bootstrap and old-runtime reclamation remain unperformed because of the
+  reported SSH/network outage; this integration performed no host work.
+  [Commands, logs and review](docs/reports/2026-09-13-night-integration.md).
+
 ## 2026-09-13 (shared native account selection)
 
 - Imported Agave's existing Bank write selector, replacing duplicated selection.
