@@ -1,5 +1,13 @@
 # bm v0.1 project tracker
 
+**Night integration blocked from live validation (2026-09-13, local):** operator
+requested fresh bootstrap and reclamation of old runtime data; neither was
+performed because SSH/network access is unavailable. No host work is being
+performed by this integration; current remote process/store state is unverified.
+Native account selection and wait attribution are being integrated locally on
+`night/replay-integration`; combined validation is pending. Product Agave remains
+`930d26a`. Historical observations below are dated evidence, not current liveness.
+
 **Native account-selection integration (2026-09-13, local):** BM imports Bank's
 existing selector from published Agave `930d26a`; all75 Cargo patches/lock entries
 and source provenance now track that immutable revision. No-override focused
@@ -8,6 +16,17 @@ write/real-SVM/rejection/stake9 and provenance5 tests passed. Full locked
 Existing native loader suite passed; targeted cooperative panic reproduction
 not attempted. Performance acceptance remains open.
 [Evidence and commands](docs/reports/2026-09-13-native-account-selection.md).
+
+**Wait-attribution candidate (2026-09-13, local):** opt-in fixed-stage
+boundary sums cover execution dispatch/returned completion, flush service versus
+handoff/cleanup/ack, and sampled shared-overlay account sources. Exact readiness,
+historical degradation cause and RSS ownership remain unknown. Focused tests3
+passed; enabled replay suite450 passed,2 ignored; full local gate passed with
+default-off release replay450 passed,2 ignored. Default-off propagation costs were
+reviewed and hot-lock metric emission moved after lock release. Cold-build
+timeouts were followed by successful bounded reruns. Live overhead and runtime
+attribution remain unmeasured.
+[Metric boundaries and validation](docs/development/replay-wait-attribution.md).
 
 **D1 soak degraded (2026-09-12, 19:47 UTC):** same clean f9bb453/PID408418
 survives, but processed gap12464/reported lag12492. Bounded degraded profile

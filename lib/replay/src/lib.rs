@@ -67,6 +67,7 @@ pub mod shadow;
 mod svm_metrics;
 mod sysvars;
 mod timestamp;
+mod wait_metrics;
 mod wall_metrics;
 
 pub use driver::{
