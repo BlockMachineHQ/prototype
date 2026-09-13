@@ -1,5 +1,24 @@
 # bm v0.1 project tracker
 
+**Frontier integrated for P1 deployment (2026-09-13, local):** merged candidate
+`ddfc803` after separate compact-evidence commit `001daee`. Only tracker/changelog
+conflicts required resolution, preserving both histories. All runtime/build/pin
+files equal the frontier candidate, whose full gate passed. Integration release
+frontier tests3 and wait tests3 passed in both default-off and enabled modes;
+formatting and source-identity checks passed. Full gate repetition was unnecessary
+for this documentation-only divergence. Deployment and restored-admission live
+cost/coverage remain pending. [Validation and handoff](docs/reports/2026-09-13-frontier-integration.md).
+
+**Applied-root vote frontier fixed (2026-09-13, local):** production-path
+regression advances real feed/SVM roots beyond the bootstrap+8192 ceiling and
+reproduces rejection of an unfrozen future vote. Applied-root notification now
+advances the committed frontier monotonically after successful root application;
+the bounded horizon and evidence retirement rules remain. Negative control
+failed, corrected tests and full local gate passed (replay454 passed,2 ignored).
+Agave remains930d26a. Sustained admission cost, live catch-up and oracle coverage
+remain unmeasured; no historical performance cause is claimed.
+[Proof, sequencing and risks](docs/reports/2026-09-13-replay-frontier-fix.md).
+
 **Fresh P1/A1 actual state (2026-09-13, agent evidence + operator handoff):**
 both old runs clean-stopped; reclaimed P1 **595.07 GiB**, A1 **579.01 GiB**
 (operator-reported lifecycle completion). Fresh clean `7e0679d` runs are now

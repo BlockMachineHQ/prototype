@@ -1,5 +1,26 @@
 # bm — changelog
 
+## 2026-09-13 (frontier integration validation)
+
+- Integrated ddfc803 onto evidence commit001daee; resolved only STATUS/CHANGELOG,
+  preserving frontier proof and fresh/P1/A1 observations. Source identity against
+  the already-full-gated candidate passed outside documentation.
+- Fresh integration-local release build completed in5m46s; frontier3 and wait3
+  tests passed both default-off and enabled (12 successful test executions).
+  Formatting and diff checks passed. Prior frontier full gate suffices for the
+  identical runtime/build/pins; no repeated combined gate or host work.
+  [Commands, evidence scope and deploy handoff](docs/reports/2026-09-13-frontier-integration.md).
+
+## 2026-09-13 (applied-root vote frontier)
+
+- Fixed the bootstrap-stuck commitment admission frontier by advancing it
+  monotonically at the existing successful applied-root notification.
+- Added a negative-control-proven production feed/root regression crossing
+  8192 slots and boundary/lifetime tests; corrected the listener's stale gate
+  comment. Full local gate passed (replay454 passed,2 ignored) after an initial
+  tool timeout. Live performance acceptance remains open.
+  [Evidence](docs/reports/2026-09-13-replay-frontier-fix.md).
+
 ## 2026-09-13 (fresh bootstrap and compact evidence integration)
 
 - Preserved the P1 transition report and added compact fresh-bootstrap/A1
