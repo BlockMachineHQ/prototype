@@ -2,7 +2,8 @@
 
 **Combined replay/storage candidate (2026-09-13):** storage work is committed as
 `b1f5c9d`; branch `bm-replay-storage-integration` integrates night replay `fa1620f`
-with Agave `63bca54`. Combined local/Linux validation is in progress. Historical
+with Agave `63bca54` and oracle expiry diagnostics `2688966`. Combined local/Linux
+validation is in progress. Historical
 host results below describe their named revisions, not this combined candidate.
 D1's existing PID782212/executable identity was rechecked before integration;
 Linux validation is selected for a separate checkout, not the live executable.
@@ -165,6 +166,16 @@ two sources,8h total/1h legs/16 attempts/256MiB cap. Inspected event prefix has
 no leg_end or run_end; launch is established, current health, completed coverage
 and bankhash comparison are not. Secret inputs and raw leg contents were not read.
 This supersedes the earlier report's launch-pending status.
+
+**Post-fix oracle age-outs established; expiry diagnostic candidate (2026-09-13):**
+operator's A1 `32329a2` samples show age-outs79 at05:59:40 →86 at06:20:59,
+establishing7 additional post-fix expirations despite zero in the initial2000-slot
+post-fix cohort. Latest computed69946=matched69848+age-outs86+pending12,
+floor446624757, oldest pending446625674, mismatch0. Cause remains unclassified.
+Local candidate adds actual-expiry slot/hash and bounded tally summaries, capped
+at8 details plus suppression accounting per retention advance. Full gate passed
+(857 tests,4 ignored); diagnostic deployment is for the primary operator to decide.
+[Operator evidence, fields, parser/source limits and validation](docs/reports/2026-09-13-oracle-expiration-diagnostics.md).
 
 **Late executed oracle evidence fixed (2026-09-13, local):** deterministic
 production-root-writer negative control on521cdab reproduced retained computed
