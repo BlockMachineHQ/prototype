@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-13 (combined native tick and retirement integration gate)
+
+- Preserved monitor evidence first at2fafbb8, then merged immutable tick consumer
+  9150ab5 and resolved retirementcad7eccb729492b5b0cdeafb7e8a61acaa98754b.
+  Only tracker/changelog conflicts; candidate runtime/tests preserved exactly.
+- Full combined gate on395ba27c13db6a69592baf6a469d3580cd8df188 passed with Apple
+  clang, jobs4 and the finished native target:853 top-level passed,4 ignored.
+  Focused tick9, exact retirement1 and ignored RAM-only benchmark1 passed.
+  All75 patches/lock sources pin63bca54; provenance5 passed within the gate.
+- Recorded operator's fixed-a5769c7 A1/P1 session source. Live deployment and
+  speed acceptance remain open. [Validation and raw hashes](docs/reports/2026-09-13-native-retirement-integration.md).
+
 ## 2026-09-13 (compact monitor evidence and session handoff)
 
 - Preserved the earlier paired frontier monitor report, bounded endpoint evidence

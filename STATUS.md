@@ -1,5 +1,15 @@
 # bm v0.1 project tracker
 
+**Native sharing + bounded retirement integrated (2026-09-13, local):** combined
+`395ba27c13db6a69592baf6a469d3580cd8df188` merges9150ab5 andcad7ecc with
+unchanged candidate runtime/tests and75 immutable Agave63bca54 pins. Actual-parent
+tick state and native validation are shared; ordered retirement retains every
+root-slot sibling and final-owner charge semantics. Full combined gate passed:
+853 top-level tests,4 ignored (replay456/3, binary60/1). Focused tick9,
+retirement1 and explicit RAM-only benchmark1 passed. Deployment, sustained
+catch-up, RSS and oracle coverage remain open; no live speedup claimed.
+[Exact identity, source review and gate hashes](docs/reports/2026-09-13-native-retirement-integration.md).
+
 **Current session source (2026-09-13, operator handoff):** A1 is now on fixed
 `a5769c786ac289a782082e81ac42f92b3ebc80c8`, PID2755473, resumed02:48 UTC.
 First five minutes:3.945 processed slots/s, gain234 slots against tip, parked
