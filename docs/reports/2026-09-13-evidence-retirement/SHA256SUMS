@@ -1,0 +1,11 @@
+25a296cbe32743276bf58fac538d7345e77bd712098a42703a3f420b111292a7  lib/replay/src/frozen_banks.rs
+a76546c192488d0ed22b3415093183d2f2dd4c5ad1abf68cb4798249f8a9647c  lib/replay/src/gossip_retirement_tests.rs
+2ce95bf93a9c4080f538df7e9f09ee8d1ab2cfc1ed69f58ec9d84b2319ae0395  Cargo.toml
+7d68f380a2b14298eecdb6b4286a7d2e273b64ca932c3ad15059d286dd3b97bb  Cargo.lock
+df5e2e454fd512354eaf9d2b78df60758d0ef61bd08bab683ba373023f7d1f29  docs/reports/2026-09-13-evidence-retirement/candidate-raw.log
+39682b1e55edd774425cf180faf3a381dd9e22bddb11342c815a20b49e158fa6  docs/reports/2026-09-13-evidence-retirement/gate-final.log
+7c7f9c3499db441e22fae7993df4f787237dfdd4fec156005b92f70bf6909d90  docs/reports/2026-09-13-evidence-retirement/gate-range.log
+9445f90139989213a7b90b73e172636fff48eae9f78de56c318d4402a514f242  docs/reports/2026-09-13-evidence-retirement/gate-rerun.log
+aab3179fdd8384231a52605d306b955ef75a46b64c9acab5fba5ecd7896b8e76  docs/reports/2026-09-13-evidence-retirement/gate.log
+e749a990af6eb310b1bd2fc13c587ce673dc00584e542851a0f8ca2c777b5c31  docs/reports/2026-09-13-evidence-retirement/range-raw.log
+e8700c55797482ae4b255dfb6b4dcce5970d545c832abdd83ded7d72ad247ae9  docs/reports/2026-09-13-evidence-retirement/raw.log

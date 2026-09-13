@@ -1,5 +1,17 @@
 # bm v0.1 project tracker
 
+**RAM-only gossip retirement candidate (2026-09-13, local):** on parent a5769c,
+replaced FrozenBanks' gossip full scan with bounded ordered range extraction,
+preserving root-inclusive exact-hash/voter keys and RAII charge leases. Four-method
+alternating benchmark at 0/50k/200k/393216 entries passed; largest no/partial-expiry
+medians retain5.204/5.359ms versus range0.000333/0.154ms per root, zero range
+allocations. Empty costs negligible; full expiry roughly unchanged. Native already
+splits its separate cache; no useful helper extraction or budget migration.
+Range avoids split's possible retained-tree recount. Full local gate passed
+(replay455 passed,3 ignored). P1 vote-profile~2.2% CPU is not dominant-lock or
+root-cause evidence; live performance/catch-up acceptance remains open.
+[Absolute timings, allocation constraints, tradeoffs and validation](docs/reports/2026-09-13-evidence-retirement/README.md).
+
 **Frontier integrated for P1 deployment (2026-09-13, local):** merged candidate
 `ddfc803` after separate compact-evidence commit `001daee`. Only tracker/changelog
 conflicts required resolution, preserving both histories. All runtime/build/pin
