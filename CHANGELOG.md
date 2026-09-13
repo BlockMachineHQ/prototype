@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-13 (selective delta reuse and cache accounting integration)
+
+- Ported same-placement delta reuse from `84ee9ba` onto the combined storage/replay
+  code, preserving current deferred segment sync and required-root preparation.
+- Extracted shard-locked read-cache accounting from `c640bf4`. Strengthened the
+  regression to check intermediate publication; restoring the old unlock ordering
+  reproduced accounted0 versus expected117 bytes.
+- Full local `make gate` passed868 tests/5 ignored (replay463/3, store50/1).
+  Paired workspace-backed benchmark passed; median slab write time235.411→200.247ms
+  against current deferred sync. Linux/live benefit remains unmeasured for this
+  integration. [Selection rationale and complete measurements](docs/reports/2026-09-13-delta-reuse-integration.md).
+
 ## 2026-09-13 (combined replay/storage local and Linux gates)
 
 - Committed storage as `b1f5c9d`, then merged night integration `fa1620f` and

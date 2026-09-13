@@ -1,5 +1,15 @@
 # bm v0.1 project tracker
 
+**Selective catch-up performance integration validated locally (2026-09-13):**
+patch on `52b171f` in `bm-replay-storage-integration` imports same-placement delta
+reuse from `84ee9ba` and shard-locked cache accounting from `c640bf4`. Current
+storage preparation/checkpoint sync and native cache remain in place. Full local
+gate868 passed/5 ignored; paired disk-backed benchmark improves slab write median
+14.94% against this branch's deferred-sync baseline. Cache negative control
+reproduced unpublished accounting. Linux/live validation of this patch and
+sustained catch-up/coverage remain open.
+[Scope decisions, contracts, validation and paired measurements](docs/reports/2026-09-13-delta-reuse-integration.md).
+
 **Combined replay/storage build validated (2026-09-13,12:01 UTC):** committed
 storage `b1f5c9d`, night replay `fa1620f` and oracle diagnostics `2688966` are
 combined at `10d03a5` on `bm-replay-storage-integration`, Agave `63bca54`.

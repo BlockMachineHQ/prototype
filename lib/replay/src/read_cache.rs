@@ -195,8 +195,7 @@ impl ReadCache {
                 last_update_time: AtomicU64::new(ts),
             },
         );
-        drop(shard);
-        let old_size = old.map(|e| account_size(&e.account));
+        let old_size = old.as_ref().map(|e| account_size(&e.account));
         match old_size {
             Some(old) => {
                 // Net delta; avoids underflow on the AtomicUsize.
@@ -214,16 +213,20 @@ impl ReadCache {
                 self.inner.data_size.fetch_add(new_size, Ordering::Relaxed);
             }
         }
+        // Publish under the shard lock: removal/replacement must not subtract
+        // an insertion charge before it exists. Destroy displaced data outside.
+        drop(shard);
+        drop(old);
     }
 
     /// Invalidate `pubkey` (called when an account is written). Idempotent.
     pub fn remove(&self, pubkey: &Pubkey) {
         let mut shard = self.inner.shard(pubkey).lock().unwrap();
         if let Some(entry) = shard.remove(pubkey) {
-            drop(shard);
             self.inner
                 .data_size
                 .fetch_sub(account_size(&entry.account), Ordering::Relaxed);
+            drop(shard);
         }
     }
 
@@ -298,11 +301,11 @@ fn evict(inner: &Inner, rng: &mut SmallRng) {
         if let Some((shard_idx, key)) = victim {
             let mut shard = inner.shards[shard_idx].lock().unwrap();
             if let Some(entry) = shard.remove(&key) {
-                drop(shard);
                 inner
                     .data_size
                     .fetch_sub(account_size(&entry.account), Ordering::Relaxed);
                 inner.evicts.fetch_add(1, Ordering::Relaxed);
+                drop(shard);
             }
         }
     }
@@ -311,6 +314,69 @@ fn evict(inner: &Inner, rng: &mut SmallRng) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_replacement_and_removal_publish_accounting_under_shard_lock() {
+        let mut cache = ReadCache::new(1 << 20);
+        cache.exit.store(true, Ordering::Relaxed);
+        cache.evictor.take().unwrap().join().unwrap();
+        let key = Pubkey::new_unique();
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let cache = &cache;
+                scope.spawn(move || {
+                    for i in 0..2000 {
+                        match (i + worker) % 3 {
+                            0 => cache.store(key, account(7, b"short"), 77),
+                            1 => cache.store(key, account(7, b"longer payload"), 77),
+                            _ => cache.remove(&key),
+                        }
+                        // All mutations in this fixture use this one shard.
+                        // Check intermediate publication, not just the final sum:
+                        // unsigned add/sub can wrap and still end at zero.
+                        let shard = cache.inner.shard(&key).lock().unwrap();
+                        let expected = shard.get(&key).map_or(0, |e| account_size(&e.account));
+                        assert_eq!(cache.inner.data_size.load(Ordering::Relaxed), expected);
+                    }
+                });
+            }
+        });
+        cache.remove(&key);
+        assert_eq!(cache.take_stats().data_size, 0);
+    }
+
+    #[test]
+    fn positive_entries_evict_with_exact_accounting() {
+        let mut cache = ReadCache::new(ENTRY_OVERHEAD * 32);
+        cache.exit.store(true, Ordering::Relaxed);
+        cache.evictor.take().unwrap().join().unwrap();
+        // Populate every shard so the sampled evictor finds candidates.
+        for i in 0..NUM_SHARDS {
+            let mut bytes = [0; 32];
+            bytes[..2].copy_from_slice(&(i as u16).to_be_bytes());
+            cache.store(Pubkey::new_from_array(bytes), account(7, b"payload"), 77);
+        }
+        let mut rng = SmallRng::seed_from_u64(123);
+        for _ in 0..1000 {
+            evict(&cache.inner, &mut rng);
+        }
+        let stats = cache.take_stats();
+        assert!(stats.evicts > 0);
+        assert!(stats.data_size <= cache.inner.max_data_size_lo as u64);
+        let expected: usize = cache
+            .inner
+            .shards
+            .iter()
+            .map(|s| {
+                s.lock()
+                    .unwrap()
+                    .values()
+                    .map(|e| account_size(&e.account))
+                    .sum::<usize>()
+            })
+            .sum();
+        assert_eq!(stats.data_size, expected as u64);
+    }
 
     fn account(lamports: u64, data: &[u8]) -> AccountSharedData {
         let mut a = AccountSharedData::new(lamports, data.len(), &Pubkey::new_unique());

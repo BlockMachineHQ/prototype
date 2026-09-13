@@ -1872,6 +1872,56 @@ mod tests {
     }
 
     #[test]
+    fn same_allocation_overwrite_clean_reopen_and_dirty_refusal() {
+        for len in [100, 2 * 1024 * 1024] {
+            let dir = tempdir().unwrap();
+            let key = Pubkey::new_unique();
+            let owner = Pubkey::new_unique();
+            let write = |store: &AccountsStore, slot, byte| {
+                store
+                    .commit_slot(
+                        slot,
+                        &[AccountWrite {
+                            pubkey: key,
+                            lamports: slot,
+                            rent_epoch: slot,
+                            owner,
+                            executable: byte == 2,
+                            data: &vec![byte; len],
+                        }],
+                        &[],
+                        None,
+                    )
+                    .unwrap();
+            };
+            let store = AccountsStore::open(dir.path()).unwrap();
+            write(&store, 1, 1);
+            persist(&store);
+            drop(store);
+            let store = AccountsStore::open(dir.path()).unwrap();
+            write(&store, 2, 2);
+            assert_eq!(store.delta_stats().allocations, 0);
+            assert_eq!(store.len(), 1);
+            persist(&store);
+            drop(store);
+            let store = AccountsStore::open(dir.path()).unwrap();
+            let view = store.get(&key).unwrap().unwrap();
+            assert_eq!(view.data, vec![2; len]);
+            assert_eq!(view.modification_slot, 2);
+            assert_eq!(view.lamports, 2);
+            assert_eq!(view.rent_epoch, 2);
+            assert!(view.executable);
+            assert_eq!(view.owner, owner);
+            assert_eq!(store.len(), 1);
+            write(&store, 3, 3);
+            assert_eq!(store.delta_stats().allocations, 0);
+            assert_eq!(inspect_dirty(dir.path()).unwrap(), DirtyState::Unclean);
+            drop(store);
+            assert!(AccountsStore::open(dir.path()).is_err());
+        }
+    }
+
+    #[test]
     fn many_writes_round_trip_after_reopen() {
         let dir = tempdir().unwrap();
         let owner = Pubkey::new_unique();
