@@ -146,7 +146,34 @@ pub struct VoteOutcome {
     pub newly_optimistic_crossed: Option<Hash>,
 }
 
+/// Read-only diagnostic projection; not part of the checkpoint wire layout.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct VoteTallySummary {
+    pub highest_hash: Option<Hash>,
+    pub highest_stake: u64,
+    /// Distinct vote accounts for the highest-stake candidate (including zero stake).
+    pub highest_distinct_voters: usize,
+    /// Distinct admitted vote accounts across all candidates, not a sum per hash.
+    pub distinct_voters: usize,
+    pub hash_count: usize,
+}
+
 impl SlotConfirm {
+    /// Inspect existing fields without rebuilding voter sets or changing admission.
+    /// Equal-stake candidates choose the smallest hash for reproducible diagnostics.
+    pub fn diagnostic_summary(&self) -> VoteTallySummary {
+        let highest = self.tallies.iter().max_by(|(a_hash, a), (b_hash, b)| {
+            a.stake.cmp(&b.stake).then_with(|| b_hash.cmp(a_hash))
+        });
+        VoteTallySummary {
+            highest_hash: highest.map(|(hash, _)| *hash),
+            highest_stake: highest.map_or(0, |(_, tally)| tally.stake),
+            highest_distinct_voters: highest.map_or(0, |(_, tally)| tally.voted.len()),
+            distinct_voters: self.hashes_per_voter.len(),
+            hash_count: self.tallies.len(),
+        }
+    }
+
     /// The duplicate-confirmed (52%) hash for this slot, once one crosses.
     pub fn confirmed(&self) -> Option<Hash> {
         self.confirmed
@@ -238,6 +265,32 @@ impl SlotConfirm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_summary_counts_admitted_voters_without_mutation() {
+        let mut votes = SlotConfirm::default();
+        assert_eq!(votes.diagnostic_summary(), VoteTallySummary::default());
+        let a = Hash::new_from_array([1; 32]);
+        let b = Hash::new_from_array([2; 32]);
+        let c = Hash::new_from_array([3; 32]);
+        votes.add(pk(1), b, 20, 52, 66);
+        votes.add(pk(1), b, 20, 52, 66); // repeat does not add stake/voter
+        votes.add(pk(1), a, 20, 52, 66); // same voter, second admitted hash
+        assert!(votes.add(pk(1), c, 20, 52, 66).hash_capped);
+        votes.add(pk(2), a, 0, 52, 66); // counted voter, no stake
+        let before = bincode::serialize(&votes).unwrap();
+        assert_eq!(
+            votes.diagnostic_summary(),
+            VoteTallySummary {
+                highest_hash: Some(a),
+                highest_stake: 20,
+                highest_distinct_voters: 2,
+                distinct_voters: 2,
+                hash_count: 2,
+            }
+        );
+        assert_eq!(bincode::serialize(&votes).unwrap(), before);
+    }
 
     fn pk(b: u8) -> Pubkey {
         Pubkey::new_from_array([b; 32])

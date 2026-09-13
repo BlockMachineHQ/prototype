@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-13 (bounded actual oracle-expiration diagnostics)
+
+- Added actual-expiry WARN events with computed slot/hash, old/new floor,
+  highest candidate hash/stake, candidate/global distinct-voter counts, hash
+  count and voted-epoch denominator/threshold. Eight oldest details per advance;
+  larger jumps log explicit suppressed counts. No voter-key dump or new metric
+  labels; existing unreconciled accounting remains authoritative.
+- Read-only tally summaries and fixed-size sampling preserve checkpoint layout,
+  intake, retention, reconciliation and failure semantics. Local trace tests
+  cover low stake, absent evidence, reconciled exclusion, strict floor boundary,
+  no-op advances and21 expirations with8 details/13 suppressed.
+- Focused tests and full `make gate` passed:857 top-level tests,4 ignored
+  (replay459/3, shred101/0). Candidate remains undeployed by this task.
+  [Evidence and inspection](docs/reports/2026-09-13-oracle-expiration-diagnostics.md).
+
 ## 2026-09-13 (selected-lineage late oracle evidence)
 
 - Reproduced the production `observer_root` prior-root cutoff dropping a real

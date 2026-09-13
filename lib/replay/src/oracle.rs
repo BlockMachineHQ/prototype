@@ -63,6 +63,18 @@ const LEGACY_CHECKPOINT_VERSION_1: u32 = 1;
 /// executed slots. On overflow the computed hash is dropped EXPLICITLY and
 /// counted — never silently as the old replay-root prune did (audit P0-1).
 const RETENTION_SLOTS: Slot = 8192;
+/// Bound detailed diagnostics even when a root jump expires the whole window.
+const MAX_EXPIRATION_DETAILS: usize = 8;
+
+struct ExpiringComputed {
+    old_floor: Slot,
+    new_floor: Slot,
+    count: u64,
+    // The oldest expired computed slots, in ascending order. Fixed stack scratch;
+    // neither this projection nor tally summaries enter persistent Oracle state.
+    oldest: [(Slot, Hash); MAX_EXPIRATION_DETAILS],
+    len: usize,
+}
 
 /// The `(vote_account, last_voted_slot, attested_bank_hash)` a vote transaction
 /// carries, or `None` for a non-vote transaction (or a vote-program accounting
@@ -570,11 +582,46 @@ impl Oracle {
         if new_floor <= self.floor {
             return;
         }
-        self.stats.computed_unreconciled += self
-            .computed
-            .keys()
-            .filter(|slot| **slot < new_floor)
-            .count() as u64;
+        let expired = self.expiring_computed(new_floor);
+        self.stats.computed_unreconciled += expired.count;
+        for &(slot, computed_hash) in &expired.oldest[..expired.len] {
+            let tally = self
+                .cluster
+                .get(&slot)
+                .map(SlotConfirm::diagnostic_summary)
+                .unwrap_or_default();
+            let total_stake = self
+                .stake_catalog
+                .for_slot(slot)
+                .map(|context| context.total_stake().get());
+            tracing::warn!(
+                event = "oracle_computed_expired",
+                slot, %computed_hash, executed_slot = executed,
+                old_floor = expired.old_floor, new_floor = expired.new_floor,
+                highest_candidate_hash = ?tally.highest_hash,
+                highest_candidate_stake = tally.highest_stake,
+                highest_candidate_distinct_voters = tally.highest_distinct_voters,
+                distinct_voters = tally.distinct_voters, hash_count = tally.hash_count,
+                total_stake = ?total_stake,
+                duplicate_threshold_stake = ?total_stake.map(threshold_stake),
+                computed_unreconciled_total = self.stats.computed_unreconciled,
+                "retained computed bank hash expired without exact oracle reconciliation"
+            );
+        }
+        let suppressed = expired.count - expired.len as u64;
+        if suppressed != 0 {
+            tracing::warn!(
+                event = "oracle_computed_expiry_suppressed",
+                executed_slot = executed,
+                old_floor = expired.old_floor,
+                new_floor = expired.new_floor,
+                expired_count = expired.count,
+                emitted_count = expired.len,
+                suppressed_count = suppressed,
+                computed_unreconciled_total = self.stats.computed_unreconciled,
+                "additional computed expiry details suppressed for this retention advance"
+            );
+        }
         for (slot, votes) in self.cluster.iter() {
             if *slot < new_floor && votes.confirmed().is_some() && !self.reconciled.contains(slot) {
                 self.stats.cluster_only += 1;
@@ -584,6 +631,33 @@ impl Oracle {
         self.computed.retain(|slot, _| *slot >= new_floor);
         self.reconciled.retain(|slot| *slot >= new_floor);
         self.floor = new_floor;
+    }
+
+    /// Shares the existing expiry-count scan; no history or voter-set copies.
+    /// Only the capped oldest samples will have their candidate tallies inspected.
+    fn expiring_computed(&self, new_floor: Slot) -> ExpiringComputed {
+        let mut expired = ExpiringComputed {
+            old_floor: self.floor,
+            new_floor,
+            count: 0,
+            oldest: [(0, Hash::default()); MAX_EXPIRATION_DETAILS],
+            len: 0,
+        };
+        for (&slot, &hash) in &self.computed {
+            if slot >= new_floor {
+                continue;
+            }
+            expired.count += 1;
+            let index = expired.oldest[..expired.len].partition_point(|(prior, _)| *prior < slot);
+            if index < MAX_EXPIRATION_DETAILS {
+                expired.len = (expired.len + 1).min(MAX_EXPIRATION_DETAILS);
+                expired
+                    .oldest
+                    .copy_within(index..expired.len - 1, index + 1);
+                expired.oldest[index] = (slot, hash);
+            }
+        }
+        expired
     }
 
     pub fn stats(&self) -> &OracleStats {
@@ -1102,6 +1176,113 @@ mod tests {
         assert_eq!(oracle.stats().matched, 1);
         assert!(oracle.reconciled.contains(&9));
         assert!(!oracle.cluster.contains_key(&3));
+    }
+
+    #[test]
+    fn expiration_diagnostics_only_report_actual_expiry_and_cap_large_jumps() {
+        use std::sync::{Arc, Mutex};
+        struct LogWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let output = bytes.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || LogWriter(output.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let (stakes, total) = stakes_10();
+            let mut oracle = Oracle::new(1, stakes, total);
+            for slot in 1..=24 {
+                oracle.observe_computed(slot, h(slot as u8));
+            }
+            // S1: 30% for a different hash, 10% for the computed hash.
+            for voter in 0..3 {
+                oracle.observe_cluster_vote(pk(voter), 1, h(99));
+            }
+            oracle.observe_cluster_vote(pk(0), 1, h(99)); // duplicate
+            oracle.observe_cluster_vote(pk(3), 1, h(1));
+            // S2: no evidence. S3: reconciled, never an expiry diagnostic.
+            for voter in 0..6 {
+                oracle.observe_cluster_vote(pk(voter), 3, h(3));
+            }
+            assert_eq!(oracle.stats().matched, 1);
+            assert!(bytes.lock().unwrap().is_empty());
+            let before = oracle.checkpoint_blob();
+            let expired = oracle.expiring_computed(4);
+            assert_eq!(
+                (
+                    expired.old_floor,
+                    expired.new_floor,
+                    expired.count,
+                    expired.len
+                ),
+                (1, 4, 2, 2)
+            );
+            assert_eq!(&expired.oldest[..expired.len], &[(1, h(1)), (2, h(2))]);
+            assert_eq!(
+                oracle.checkpoint_blob(),
+                before,
+                "diagnostic projection is read-only"
+            );
+            oracle.observe_computed(RETENTION_SLOTS + 3, h(90)); // actual floor4
+            assert_eq!(oracle.stats().computed_unreconciled, 2);
+            assert_eq!(oracle.floor(), 4);
+            assert_eq!(oracle.oldest_unreconciled(), Some(4));
+            let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+            let lines: Vec<_> = log
+                .lines()
+                .filter(|line| line.contains("event=\"oracle_computed_expired\""))
+                .collect();
+            assert_eq!(lines.len(), 2, "{log}");
+            for (line, slot) in lines.iter().zip([1, 2]) {
+                assert!(line.contains(&format!("slot={slot} ")));
+                assert!(line.contains(&format!("computed_hash={}", h(slot))));
+                assert!(line.contains("old_floor=1 new_floor=4"));
+                assert!(line.contains("total_stake=Some(100)"));
+                assert!(line.contains("duplicate_threshold_stake=Some(52)"));
+            }
+            assert!(lines[0].contains(&format!("highest_candidate_hash=Some({})", h(99))));
+            assert!(lines[0].contains("highest_candidate_stake=30"));
+            assert!(lines[0].contains("highest_candidate_distinct_voters=3"));
+            assert!(lines[0].contains("distinct_voters=4 hash_count=2"));
+            assert!(lines[1].contains("highest_candidate_hash=None"));
+            assert!(lines[1].contains("highest_candidate_stake=0"));
+            assert!(lines[1].contains("distinct_voters=0 hash_count=0"));
+            bytes.lock().unwrap().clear();
+            let expired = oracle.expiring_computed(30);
+            assert_eq!((expired.count, expired.len), (21, MAX_EXPIRATION_DETAILS));
+            assert_eq!(
+                expired.oldest.map(|(slot, _)| slot),
+                [4, 5, 6, 7, 8, 9, 10, 11]
+            );
+            oracle.observe_computed(RETENTION_SLOTS + 29, h(91));
+            assert_eq!(oracle.stats().computed_unreconciled, 23);
+            assert_eq!(oracle.oldest_unreconciled(), Some(RETENTION_SLOTS + 3));
+            let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+            assert_eq!(
+                log.matches("event=\"oracle_computed_expired\"").count(),
+                MAX_EXPIRATION_DETAILS
+            );
+            assert_eq!(
+                log.matches("event=\"oracle_computed_expiry_suppressed\"")
+                    .count(),
+                1
+            );
+            assert!(log.contains("expired_count=21 emitted_count=8 suppressed_count=13"));
+            bytes.lock().unwrap().clear();
+            oracle.observe_computed(RETENTION_SLOTS + 29, h(91)); // no floor advance
+            oracle.observe_computed(RETENTION_SLOTS + 30, h(92)); // no computed expiry
+            assert!(bytes.lock().unwrap().is_empty());
+        });
     }
 
     #[test]

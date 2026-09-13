@@ -1,5 +1,15 @@
 # bm v0.1 project tracker
 
+**Post-fix oracle age-outs established; expiry diagnostic candidate (2026-09-13):**
+operator's A1 `32329a2` samples show age-outs79 at05:59:40 →86 at06:20:59,
+establishing7 additional post-fix expirations despite zero in the initial2000-slot
+post-fix cohort. Latest computed69946=matched69848+age-outs86+pending12,
+floor446624757, oldest pending446625674, mismatch0. Cause remains unclassified.
+Local candidate adds actual-expiry slot/hash and bounded tally summaries, capped
+at8 details plus suppression accounting per retention advance. Full gate passed
+(857 tests,4 ignored); diagnostic deployment is for the primary operator to decide.
+[Operator evidence, fields, parser/source limits and validation](docs/reports/2026-09-13-oracle-expiration-diagnostics.md).
+
 **Late executed oracle evidence fixed (2026-09-13, local):** deterministic
 production-root-writer negative control on521cdab reproduced retained computed
 slot2 staying pending after root3 despite a successfully executed completing
