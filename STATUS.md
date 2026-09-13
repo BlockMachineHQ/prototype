@@ -15,6 +15,7 @@ stability, RSS, pending reconciliation and independent bankhash fidelity remain 
 [Oracle accounting and source](docs/reports/2026-09-13-corrected-cohort/README.md);
 [independent tip comparison](docs/reports/2026-09-13-yellowstone-post-restart-thirty-minute.md);
 [earlier valid-tip evidence](docs/reports/2026-09-13-valid-tip-hold/README.md).
+[Final night report and exact handoff](docs/reports/2026-09-13-replay-night-summary.md).
 
 The dated entries below preserve earlier integration and observation state;
 their launch/deployment-pending language is superseded by the current entry.
@@ -37,16 +38,17 @@ A1a5769c; no host revalidation. Root/oracle age-out coverage remains unmeasured
 in that provider report; no bankhash proof.
 [Measured evidence](docs/reports/2026-09-13-yellowstone-supervised-ten-minute.md).
 
-**Oracle + supervisor integration candidate (2026-09-13, local):** verified
+**Historical local integration validation (2026-09-13; deployment superseded above):** verified
 base521cdab; integrated published acea77b and local Yellowstone branch tip
 d1e3b34f574dfeeb969406fb9222e32ca12e07e6. Runtime/tests/build/pins equal
 acea77b, whose full gate passed855 tests/4 ignored. Integration oracle28 and
 wait3 passed in each default-off/enabled mode, provenance5, profiler19 and
 supervisor10 passed; formatting passed. Full gate was not repeated for unchanged
-runtime. A1 deployment and live oracle coverage remain pending.
+runtime. At that local validation, A1 deployment and live oracle coverage were
+pending; the supplied deployment update is above, with final coverage still open.
 [Integration scope and evidence](docs/reports/2026-09-13-oracle-supervisor-integration.md).
 
-**Latest supplied host observations (2026-09-13, bounded handoff):** P1
+**Earlier supplied host observations (2026-09-13, pre-deployment handoff):** P1
 PID1830635 on521cdab, reuse04:22 UTC, gap11187 and still below tip. A1
 PID2755473 ona5769c7 was near tip, validated only through04:10 UTC; current
 liveness is not inferred. These supersede the earlier session identities below.
