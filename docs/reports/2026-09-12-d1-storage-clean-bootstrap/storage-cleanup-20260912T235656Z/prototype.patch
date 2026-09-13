@@ -1,0 +1,306 @@
+diff --git a/lib/store/src/delta.rs b/lib/store/src/delta.rs
+index a7c0901..03b8242 100644
+--- a/lib/store/src/delta.rs
++++ b/lib/store/src/delta.rs
+@@ -16,7 +16,7 @@
+ //! class-homogeneous segment's slot grid against occupied slots.
+ 
+ use std::collections::{HashMap, HashSet};
+-use std::fs::{self, OpenOptions};
++use std::fs::{self, File, OpenOptions};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicI64, Ordering};
+ use std::sync::{Arc, Mutex, RwLock};
+@@ -155,11 +155,10 @@ impl Segment {
+             .open(&path)?;
+         file.set_len(capacity as u64)?;
+         reserve_blocks(&file, capacity as u64)?;
+-        // A clean shutdown checkpoint may reference this segment. Sync the inode
+-        // and directory entry at creation; shutdown msyncs record bytes before
+-        // publishing state.bin.
+-        file.sync_all()?;
+-        std::fs::File::open(dir)?.sync_all()?;
++        // The store is durably dirty before any canonical mutation. Persist
++        // surviving segment inodes and directory entries at clean shutdown,
++        // before publishing state.bin, rather than forcing journal commits for
++        // transient segments on the replay/root critical path.
+         // SAFETY: we own this freshly-created file exclusively.
+         let mut mmap = unsafe { MmapOptions::new().map_mut(&file)? };
+         let ptr = mmap.as_mut_ptr();
+@@ -878,9 +877,15 @@ impl Delta {
+ 
+     pub(crate) fn flush_segments(&self) -> Result<()> {
+         let segs = self.segments.read().unwrap();
+-        for seg in segs.values() {
++        for (id, seg) in segs.iter() {
+             seg.flush()?;
++            // msync covers mapped bytes; explicitly persist inode metadata too.
++            // Open only for this sync so normal replay retains no extra fds.
++            File::open(self.dir.join(Segment::filename(*id)))?.sync_all()?;
+         }
++        // Persist segment creation/removal before the caller publishes a clean
++        // checkpoint that references this exact segment set.
++        File::open(&self.dir)?.sync_all()?;
+         Ok(())
+     }
+ 
+diff --git a/lib/store/src/lib.rs b/lib/store/src/lib.rs
+index 7bf652d..25b4460 100644
+--- a/lib/store/src/lib.rs
++++ b/lib/store/src/lib.rs
+@@ -21,6 +21,7 @@ mod delta;
+ mod encode;
+ mod error;
+ mod store;
++mod write_trace;
+ 
+ pub use base::{BaseRecord, IndexEntry};
+ pub use error::{Result, StoreError};
+diff --git a/lib/store/src/store.rs b/lib/store/src/store.rs
+index 666002a..464e897 100644
+--- a/lib/store/src/store.rs
++++ b/lib/store/src/store.rs
+@@ -12,7 +12,7 @@
+ //! is rejected so the caller replaces the derived store from a fresh snapshot.
+ 
+ use std::fs::{self, File};
+-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
++use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+ use std::path::{Path, PathBuf};
+ use std::sync::Mutex;
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+@@ -307,6 +307,7 @@ pub struct AccountsStore {
+     /// Exclusive advisory flock on `meta/lock`, held for the store's lifetime
+     /// (released on drop). Never read — existence IS the mechanism.
+     _lock: File,
++    write_trace: Option<Mutex<Option<crate::write_trace::WriteTrace>>>,
+ }
+ 
+ impl AccountsStore {
+@@ -411,6 +412,8 @@ impl AccountsStore {
+             persistence_gate: Mutex::new(()),
+             checkpoint: Mutex::new(checkpoint),
+             _lock: lock,
++            write_trace: crate::write_trace::WriteTrace::from_env()?
++                .map(|trace| Mutex::new(Some(trace))),
+         })
+     }
+ 
+@@ -707,6 +710,26 @@ impl AccountsStore {
+             *self.checkpoint.lock().unwrap() = Some(StoredCheckpoint::from(cp));
+             self.lifecycle.store(1, Ordering::Release);
+         }
++        if let Some(trace) = &self.write_trace {
++            let mut trace = trace.lock().unwrap();
++            if let Some(active) = trace.as_mut() {
++                let result = if checkpoint.is_some() {
++                    active.finish().map(|()| true)
++                } else {
++                    active.record(bank_slot, writes, deletes)
++                };
++                match result {
++                    Ok(false) => {}
++                    Ok(true) => {
++                        *trace = None;
++                    }
++                    Err(error) => {
++                        tracing::warn!(%error, "rooted write capture failed; discard incomplete trace");
++                        *trace = None;
++                    }
++                }
++            }
++        }
+         Ok(())
+     }
+ 
+@@ -957,8 +980,11 @@ fn state_header(bank_slot: Slot, payload_len: u64, checksum: [u8; 32]) -> [u8; S
+ 
+ /// Validate the fixed header and payload checksum before decoding state.
+ fn read_validated_state(path: &Path) -> Result<StoredState> {
+-    let mut file = File::open(path)?;
++    let file = File::open(path)?;
+     let file_len = file.metadata()?.len();
++    // Bincode decodes fixed arrays a byte at a time. Keep the streamed length
++    // and checksum contract while avoiding a read syscall for every key byte.
++    let mut file = BufReader::with_capacity(64 * 1024, file);
+     if file_len < STATE_HEADER_LEN as u64 {
+         return Err(StoreError::Corrupt(format!(
+             "state.bin truncated header: {file_len} < {STATE_HEADER_LEN}"
+@@ -1752,6 +1778,43 @@ mod tests {
+         assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
+     }
+ 
++    #[test]
++    fn segment_persistence_failure_keeps_checkpoint_unpublished_and_dirty() {
++        let dir = tempdir().unwrap();
++        let store = AccountsStore::open(dir.path()).unwrap();
++        store
++            .commit_slot(
++                1,
++                &[AccountWrite {
++                    pubkey: Pubkey::new_unique(),
++                    lamports: 100,
++                    rent_epoch: 0,
++                    owner: Pubkey::new_unique(),
++                    executable: false,
++                    data: b"must survive clean publication",
++                }],
++                &[],
++                Some(&checkpoint()),
++            )
++            .unwrap();
++        // An mmap remains usable after unlink. Shutdown must nevertheless fail
++        // before publishing state that references the missing segment inode.
++        let segment = fs::read_dir(delta_dir(dir.path()))
++            .unwrap()
++            .map(|entry| entry.unwrap().path())
++            .find(|path| path.extension().is_some_and(|ext| ext == "dat"))
++            .unwrap();
++        fs::remove_file(segment).unwrap();
++        assert!(store.persist_on_shutdown().is_err());
++        assert!(!dir.path().join(STATE_FILE).exists());
++        assert!(delta_dir(dir.path()).join(DIRTY_FILE).exists());
++        drop(store);
++        assert!(matches!(
++            AccountsStore::open(dir.path()),
++            Err(StoreError::FreshSnapshotRequired { .. })
++        ));
++    }
++
+     #[test]
+     fn read_only_clean_reopen_remains_reusable() {
+         let dir = tempdir().unwrap();
+diff --git a/lib/store/src/write_trace.rs b/lib/store/src/write_trace.rs
+new file mode 100644
+index 0000000..45c16d2
+--- /dev/null
++++ b/lib/store/src/write_trace.rs
+@@ -0,0 +1,128 @@
++//! Opt-in bounded rooted-write shape capture, not account contents or replay input.
++//! Binary format: BMWRITE1; frames tagged 1 (slot:u64, writes:u32, deletes:u32,
++//! writes=[pubkey:32,data_len:u64,live:u8], deletes=[pubkey:32]); terminal tag 0
++//! followed by completed frame count:u32. Integers are little-endian. A missing
++//! terminal record means interrupted/failed capture and must be rejected.
++
++use std::fs::{File, OpenOptions};
++use std::io::{self, BufWriter, Write};
++use std::path::Path;
++
++use solana_pubkey::Pubkey;
++
++use crate::store::AccountWrite;
++
++const MAX_BYTES: usize = 16 * 1024 * 1024;
++const MAX_SLOTS: u32 = 256;
++
++pub(crate) struct WriteTrace {
++    writer: BufWriter<File>,
++    bytes: usize,
++    slots: u32,
++}
++
++impl WriteTrace {
++    pub(crate) fn from_env() -> io::Result<Option<Self>> {
++        std::env::var_os("BM_STORAGE_WRITE_TRACE")
++            .map(|path| Self::create(Path::new(&path)))
++            .transpose()
++    }
++
++    fn create(path: &Path) -> io::Result<Self> {
++        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
++        let mut writer = BufWriter::with_capacity(64 * 1024, file);
++        writer.write_all(b"BMWRITE1")?;
++        Ok(Self {
++            writer,
++            bytes: 8,
++            slots: 0,
++        })
++    }
++
++    /// Returns true after writing a terminal record. Never partially admits a
++    /// frame due to the configured byte bound. I/O failure leaves no valid footer.
++    pub(crate) fn record(
++        &mut self,
++        slot: u64,
++        writes: &[AccountWrite<'_>],
++        deletes: &[Pubkey],
++    ) -> io::Result<bool> {
++        let size = writes
++            .len()
++            .checked_mul(41)
++            .and_then(|n| deletes.len().checked_mul(32).and_then(|d| n.checked_add(d)))
++            .and_then(|n| n.checked_add(17));
++        if self.slots == MAX_SLOTS || size.is_none_or(|n| n > MAX_BYTES - self.bytes - 5) {
++            self.finish()?;
++            return Ok(true);
++        }
++        let size = size.expect("bounded frame size checked");
++        self.writer.write_all(&[1])?;
++        self.writer.write_all(&slot.to_le_bytes())?;
++        self.writer
++            .write_all(&(writes.len() as u32).to_le_bytes())?;
++        self.writer
++            .write_all(&(deletes.len() as u32).to_le_bytes())?;
++        for write in writes {
++            self.writer.write_all(write.pubkey.as_array())?;
++            self.writer
++                .write_all(&(write.data.len() as u64).to_le_bytes())?;
++            self.writer.write_all(&[u8::from(write.lamports != 0)])?;
++        }
++        for key in deletes {
++            self.writer.write_all(key.as_array())?;
++        }
++        self.bytes += size;
++        self.slots += 1;
++        if self.slots == MAX_SLOTS {
++            self.finish()?;
++            return Ok(true);
++        }
++        Ok(false)
++    }
++
++    pub(crate) fn finish(&mut self) -> io::Result<()> {
++        self.writer.write_all(&[0])?;
++        self.writer.write_all(&self.slots.to_le_bytes())?;
++        self.writer.flush()?;
++        tracing::info!(
++            slots = self.slots,
++            bytes = self.bytes + 5,
++            "rooted write shape capture complete"
++        );
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn capture_is_bounded_and_refuses_overwrite() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("writes.bin");
++        let mut trace = WriteTrace::create(&path).unwrap();
++        assert!(WriteTrace::create(&path).is_err());
++        for slot in 0..u64::from(MAX_SLOTS) {
++            assert_eq!(
++                trace.record(slot, &[], &[]).unwrap(),
++                slot + 1 == u64::from(MAX_SLOTS)
++            );
++        }
++        let bytes = std::fs::read(path).unwrap();
++        assert_eq!(&bytes[..8], b"BMWRITE1");
++        assert_eq!(bytes.len(), 8 + 17 * MAX_SLOTS as usize + 5);
++        assert_eq!(&bytes[bytes.len() - 5..], &[0, 0, 1, 0, 0]);
++    }
++
++    #[test]
++    fn oversized_frame_is_not_partially_written() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("writes.bin");
++        let mut trace = WriteTrace::create(&path).unwrap();
++        let deletes = vec![Pubkey::default(); MAX_BYTES / 32];
++        assert!(trace.record(7, &[], &deletes).unwrap());
++        assert_eq!(std::fs::read(path).unwrap(), b"BMWRITE1\0\0\0\0\0");
++    }
++}

@@ -1,5 +1,74 @@
 # bm v0.1 project tracker
 
+**Latest D1 storage state (2026-09-13,05:51 UTC):** explicit index and immutable
+payload preparation is deployed opt-in on d2a4fd4+source diff4b070556 (not a commit
+ID), PID782212/tmux `bm-base-io-4`. Combined configured budgets remain4GiB:
+128MiB index,128MiB payload staging/metadata, remainder account cache. Latest
+completed five-minute sample3.032/s, gap15303→15340, zero new mismatches and two
+unreconciled age-outs: catch-up/coverage still fail. The subsequent profile has
+execution paging wait0.009s/10s versus4.223s before; flush paging wait0, with
+remaining explicit-I/O and CPU/root costs. Main paging stall is reduced, but
+storage/full-engine acceptance remains open. Latest Linux gate passed449 replay
+(2 ignored),55 store. No perf recorder remains; the next long sample was
+interrupted. Fresh store is live, `/tmp`4KiB, root disk available442.3GB.
+[Exact identity, measurements, limitations and handoff](docs/reports/2026-09-13-d1-base-prefetch/root-required/README.md).
+
+**D1 explicit read preparation under validation (2026-09-13):** after the fresh
+bootstrap, address-qualified profiling attributed3448/4110 major faults to the
+snapshot index. Bounded io_uring/O_DIRECT preparation reduced execution index
+faults3337→3 in short captures, but index-only throughput later fell to1.306/s;
+account-data faults then dominated. Payload preparation plus guarded cache refill
+removed execution account-data faults in a later capture, but root-index faults
+remained. An initial root-cap adjustment was wired to the wrong caller; corrected
+`commit_slot` routing now has a72MiB required-index regression. Full D1 gate passed
+(replay449/2 ignored, store55). Candidate `4b0705` diff on d2a4fd4 is launched in
+`bm-base-io-3`, using32MiB index +128MiB payload budgets taken from the original
+4GiB cache allowance. All prior transitions clean-stopped/checkpoint-verified.
+Storage-performance, coverage and full-engine acceptance remain open.
+[Index results](docs/reports/2026-09-13-d1-index-prefetch/README.md),
+[payload results](docs/reports/2026-09-13-d1-base-prefetch/README.md),
+[corrected root path and exact identity](docs/reports/2026-09-13-d1-base-prefetch/root-required/README.md).
+
+**D1 cleaned and bootstrapping fresh (2026-09-13,00:22 UTC):** operator retired the
+large-gap run and requested maximum cleanup. PID598458 clean-stopped/checkpointed
+at446527555. Removed old ledger/base/spool, raw profiling/debug/benchmark artifacts
+and build caches:612.4GB disk reclaimed,1.025TB available before bootstrap.
+Found and removed6.85GB of stale test stores on RAM-backed `/tmp`; MemAvailable
+then32.56GB. Local fixture cleanup fixes and full gate pass (replay448/2 ignored,
+store46); no runtime behavior change from those fixes. Fresh PID616245 in
+`bm-storage-fresh-1` runs the already-gated d2a4fd4+identified storage patch with
+`--fresh-snapshot`, tracing off. Streaming/extraction advanced normally; verification
+and fresh replay baseline remain open. Only compact D1 evidence remains; earlier
+raw-profile paths were deliberately removed. [Cleanup receipt, memory attribution,
+validation and fresh identity](docs/reports/2026-09-12-d1-storage-clean-bootstrap/README.md).
+
+**Explicit-I/O transport measured (2026-09-12,22:40–22:43 UTC):** real rooted-write
+shapes with synthetic contents passed current-store and io_uring/O_DIRECT readback.
+Current-store commit1.44–1.50s/120 roots; direct depth1 12.08s, depth32 2.21–2.62s,
+depth64 2.08s. Empty initial state and hot cache do not reproduce live paging;
+direct control has no persistent index/reclamation. Batching is supported by this
+measurement; replacement/replay speedup is not. Next: representative account reads,
+cache pressure and write coalescing. Existing package pins unchanged.
+[Experiment and limits](docs/reports/2026-09-12-d1-storage-io-experiment/README.md).
+
+**Storage investigation in progress (2026-09-12,22:05 D1 UTC):** operator selected
+a staged full io_uring/O_DIRECT engine, required evidence-backed decisions, and
+delegated D1 operation. Branch `bm-storage-uring` starts atd2a4fd4. Measured
+segment-create fsync waits disappeared after moving syncs before clean checkpoint
+publication; populated-store clean shutdown verified. Byte-at-a-time checkpoint
+reads were profiled and buffered; successive reopen246.402→15.674/15.455s is a
+startup observation, not a replay speedup. Latest full D1 gate passed (store46,
+replay447/2 ignored). A bounded real-write capture completed:389,872 writes/120
+roots,70% repeated keys; naive4KiB record padding models2.002x bytes. At22:05,
+PID584566 in `bm-storage-shape-1` remains live on identified d2a4fd4+patch,
+default ledger, capture finished. Post-capture2.096/s, gap23,640→23,674,
+flush-barrier46.44ms/advanced slot; storage and catch-up acceptance remain open.
+Full explicit-I/O implementation and same-input mechanism comparisons are pending.
+[Baseline/authorization](docs/reports/2026-09-12-d1-storage-baseline/README.md),
+[candidate validation](docs/reports/2026-09-12-d1-storage-sync-candidate/README.md),
+[write shapes and live identity](docs/reports/2026-09-12-d1-storage-write-shape/README.md),
+[next-slice constraints](docs/design/storage-explicit-io.md).
+
 **D1 soak degraded (2026-09-12, 19:47 UTC):** same clean f9bb453/PID408418
 survives, but processed gap12464/reported lag12492. Bounded degraded profile
 measured1.915/s versus earlier3.971/s; execution139→368ms and flush-barrier

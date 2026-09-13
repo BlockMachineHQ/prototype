@@ -1,5 +1,82 @@
 # bm — changelog
 
+## 2026-09-13 (storage candidate committed for replay integration)
+
+- Preserved the opt-in index/payload preparation, required-root preparation,
+  checkpoint buffering/sync fixes, fixture cleanup and bounded profiling tools
+  on `bm-storage-uring` before combining with the independent night replay work.
+- Rechecked local release store tests; historical Linux validation and exact
+  deployed source identities remain in the dated storage reports below.
+- Preserved compact evidence and write-shape input; nested raw run logs remain
+  local under the existing report-log exclusion policy.
+
+## 2026-09-13 (storage preparation validation and handoff)
+
+- Corrected root membership preparation at the actual commit call site and added
+  a72MiB integration regression. Full Linux gate passed (replay449/2 ignored,
+  store55). Required root windows now stream through bounded io_uring buffers;
+  optional preparation keeps its per-call limits.
+- Measured128MiB index +128MiB payload preparation within the prior4GiB combined
+  budget. Execution paging waits fell to0.009s/10s in the latest capture, with no
+  matched flush paging wait. The completed five-minute pace3.032/s still lost
+  ground and had two age-outs, so acceptance remains open.
+- D1 remains live in `bm-base-io-4`; no recorder remains. A subsequent long sample
+  was interrupted. All source changes remain uncommitted.
+  [Measurements and exact handoff](docs/reports/2026-09-13-d1-base-prefetch/root-required/README.md).
+
+## 2026-09-13 (explicit index/payload preparation and required-root correction)
+
+- Added opt-in bounded io_uring/O_DIRECT index and immutable account-payload
+  preparation. Reuses fixed aligned buffers, validates completion/EOF bounds,
+  and publishes base values only while hot/delta/tombstone checks remain valid.
+  Existing persisted layouts and dependency versions remain unchanged.
+- Real Linux tests cover cancellation on unwind, buffer reuse, chunked EOF data,
+  equality with mmap, and late-prefetch write/delete races. Latest full D1 gate
+  passed (replay449 passed/2 ignored, store55).
+- Short captures confirmed removal of targeted execution paging, but longer
+  index-only throughput failed acceptance. An incorrectly wired root-cap change
+  was corrected and covered through the actual commit path with72MiB of required
+  index windows. Current candidate validation remains open.
+  [Evidence and exact run identities](docs/reports/2026-09-13-d1-base-prefetch/README.md).
+
+## 2026-09-13 (D1 cleanup, test-fixture memory and fresh bootstrap)
+
+- Operator-selected old run clean-stopped and its ledger/base plus profiling,
+  benchmark and debug intermediates were removed. Reclaimed612.4GB root disk and
+  6.85GB RAM-backed test leftovers; compact evidence and exact source diffs retained.
+- Fixed four driver fixture cleanup omissions and replaced the observer helper's
+  forgotten worker/directory with owned cleanup. Observer16/driver69 checks and
+  full local gate passed (replay448 passed/2 ignored, store46). Account-store fixture
+  leftovers no longer remain after those checks; package versions unchanged.
+- Fresh D1 bootstrap launched on the prior gated runtime, tracing off; extraction
+  progressing, snapshot verification and replay acceptance pending.
+  [Receipt, validation and current run](docs/reports/2026-09-12-d1-storage-clean-bootstrap/README.md).
+
+## 2026-09-12 (measured io_uring write-shape experiment)
+
+- Added an isolated Linux release example using the existing io-uring0.7.14 pin.
+  Seven fresh-directory cases passed current-store or direct packed-byte readback.
+  Direct batching outperformed depth1 but did not beat the current store's warm
+  commit phase. Indexing/reclamation and representative read/cache pressure remain
+  outside the experiment; no replay speedup claimed.
+  [Inputs, exact cases and limitations](docs/reports/2026-09-12-d1-storage-io-experiment/README.md).
+
+## 2026-09-12 (D1 storage profiling and first improvements)
+
+- Created `bm-storage-uring` from d2a4fd4 and profiled the unchanged D1 process.
+  Matched stacks exposed segment-creation fsync waits. Deferring those syncs to
+  before clean-checkpoint publication removed matched fsync waits in the candidate
+  capture; paging/root-barrier costs remain material. Candidate clean shutdown
+  and checkpoint verification passed.
+- Startup profiling identified byte-at-a-time checkpoint reads. A bounded64KiB
+  reader retains envelope/checksum validation; observed store reopen fell from
+  246.402s to15.674s on successive checkpoints. This is a startup observation,
+  not a same-input replay throughput claim.
+- Local store checks and full D1 gates passed for each candidate. The latest
+  diagnostic build includes bounded opt-in rooted-write shape capture (store46
+  passed; replay447 passed/2 ignored) for repeatable explicit-I/O experiments.
+  [Baseline and first candidate provenance](docs/reports/2026-09-12-d1-storage-baseline/README.md).
+
 ## 2026-09-12 (degraded D1 capture and memory evidence)
 
 - At operator request, trimmed both local D1 reports to READMEs, numeric summaries,

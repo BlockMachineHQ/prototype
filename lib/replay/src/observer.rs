@@ -57,6 +57,18 @@ impl Drop for FrozenAccountView {
 }
 
 impl FrozenAccountView {
+    fn has_private_account(&self, pubkey: &Pubkey) -> bool {
+        let mut view = self;
+        loop {
+            if view.delta.writes.contains_key(pubkey) {
+                return true;
+            }
+            match &view.parent {
+                Some(parent) => view = parent,
+                None => return view.anchor.has_preimage(pubkey),
+            }
+        }
+    }
     pub(crate) fn parent_view(&self) -> Option<&Arc<Self>> {
         self.parent.as_ref()
     }
@@ -349,6 +361,17 @@ impl SpeculativeScratch {
     pub fn get(&self, pubkey: &Pubkey, bank_slot: Slot) -> StoreResult<Option<OverlayAccount>> {
         self.get_with_location(pubkey, bank_slot)
             .map(|(account, _)| account)
+    }
+
+    /// Presence includes deletes: private absence must not trigger base work.
+    /// This hint never loads/selects a value or holds a lock during later I/O.
+    pub(crate) fn has_private_account(&self, pubkey: &Pubkey) -> bool {
+        if self.state.lock().unwrap().writes.contains_key(pubkey) {
+            return true;
+        }
+        self.parent
+            .as_ref()
+            .is_some_and(|parent| parent.has_private_account(pubkey))
     }
 
     pub(crate) fn get_with_location(
@@ -1753,7 +1776,7 @@ mod tests {
         // last-write-wins telescoping, byte recomputation across
         // overwrites, deletes, and re-writes.
         let shared = test_overlay();
-        let scratch = SpeculativeScratch::new(shared);
+        let scratch = SpeculativeScratch::new(shared.clone());
         let key = Pubkey::new_unique();
         scratch.stage_write(key, AccountSharedData::new(1, 10, &Pubkey::default()));
         assert_eq!(scratch.len(), 1);
@@ -1774,7 +1797,7 @@ mod tests {
         // handler threads while other threads' load callbacks read through
         // the same scratch — the &self staging contract.
         let shared = test_overlay();
-        let scratch = std::sync::Arc::new(SpeculativeScratch::new(shared));
+        let scratch = std::sync::Arc::new(SpeculativeScratch::new(shared.clone()));
         let threads = 8;
         let per_thread = 512;
         std::thread::scope(|scope| {
@@ -1927,27 +1950,57 @@ mod tests {
         );
     }
 
-    fn test_overlay() -> Arc<OverlayStore> {
+    struct TestOverlay {
+        shared: Option<Arc<OverlayStore>>,
+        worker: Option<crate::overlay::OverlayFlushWorker>,
+        dir: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for TestOverlay {
+        type Target = Arc<OverlayStore>;
+
+        fn deref(&self) -> &Self::Target {
+            self.shared.as_ref().unwrap()
+        }
+    }
+
+    impl Drop for TestOverlay {
+        fn drop(&mut self) {
+            // Test-local scratches/readers are dropped before this owner. Close
+            // the sender and join the real writer before removing its directory.
+            drop(self.shared.take());
+            let result = self.worker.take().unwrap().join();
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+            // TempDir drops after the writer and its store mappings are gone.
+        }
+    }
+
+    fn test_overlay() -> TestOverlay {
         use bm_store::AccountsStore;
         static SWEPT: std::sync::Once = std::sync::Once::new();
         SWEPT.call_once(|| crate::sweep_stale_test_dirs("bm-observer-test-"));
-        // Unique per call: parallel tests can observe the same nanosecond
-        // clock, so a monotonic counter avoids two tests flocking one dir.
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "bm-observer-test-{}-{}-{seq}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let base = Arc::new(AccountsStore::open(&dir).unwrap());
+        let dir = tempfile::Builder::new()
+            .prefix("bm-observer-test-")
+            .tempdir()
+            .unwrap();
+        let base = Arc::new(AccountsStore::open(dir.path()).unwrap());
         let (overlay, worker) = OverlayStore::spawn(base, 0);
-        std::mem::forget(worker); // keep the flush worker alive for the test
-        Arc::new(overlay)
+        TestOverlay {
+            shared: Some(Arc::new(overlay)),
+            worker: Some(worker),
+            dir,
+        }
+    }
+
+    #[test]
+    fn observer_fixture_releases_store_directory() {
+        let shared = test_overlay();
+        let path = shared.dir.path().to_path_buf();
+        assert!(path.exists());
+        drop(shared);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -1961,8 +2014,10 @@ mod tests {
         let scratch = SpeculativeScratch::new(shared.clone());
         // Below the scratch: absent in both.
         assert!(scratch.get(&key, 7).unwrap().is_none());
+        assert!(!scratch.has_private_account(&key));
         // Private write shadows.
         scratch.stage_write(key, AccountSharedData::new(42, 8, &Pubkey::default()));
+        assert!(scratch.has_private_account(&key));
         let got = scratch
             .get(&key, 7)
             .unwrap()
@@ -1974,6 +2029,7 @@ mod tests {
         assert!(shared.get(&key).unwrap().is_none());
         // Private delete shadows back to absent.
         scratch.stage_delete(key);
+        assert!(scratch.has_private_account(&key));
         assert!(scratch.get(&key, 7).unwrap().is_none());
         assert!(shared.get(&key).unwrap().is_none());
         // take_writes yields the full net delta — writes AND deletes: a

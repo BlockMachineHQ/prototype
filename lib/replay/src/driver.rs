@@ -8250,7 +8250,7 @@ mod tests {
         // SNAPSHOT slot for the process lifetime — every later deployment
         // rides the fallback path (and spins assign_program when the graph
         // cannot see it).
-        let (driver, _cache, _worker, _dir) = stake_cache_test_driver();
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
         let start = {
             let processor = driver.processor.read().unwrap();
             processor
@@ -8328,6 +8328,10 @@ mod tests {
         assert!(resolves(&committed, committed_slot + 10));
         // The pruned orphan is gone from the index entirely.
         assert!(!resolves(&orphan, committed_slot + 10));
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8337,7 +8341,7 @@ mod tests {
         // overlay ONLY at promote — after oracle reconciliation, before the
         // seal — so the durable request stream is identical to the
         // pre-scratch path.
-        let (driver, _cache, worker, dir) = stake_cache_test_driver();
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
         let key = Pubkey::new_unique();
         let value = AccountSharedData::new(42, 6, &Pubkey::new_unique());
 
@@ -8375,8 +8379,10 @@ mod tests {
         // from no live scratch.
         assert!(driver.active_scratch().is_none());
         // Pre-feed paths (no scratch) stage straight to the overlay.
-        drop(worker);
-        let _ = dir;
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     use crate::stakes::ReplayStakesSeed;
@@ -9017,7 +9023,7 @@ mod tests {
         // canonical branch state — everything it mutates is snapshotted by
         // begin_speculative and restored by end_speculative, its writes die
         // with the scratch, and the next canonical prepare starts clean.
-        let (driver, _cache, _worker, _dir) = stake_cache_test_driver();
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
@@ -9125,6 +9131,11 @@ mod tests {
             driver.take_slot_write_delta(3).is_none(),
             "skipped speculative slot must have no root-publication stash"
         );
+        drop(discarded);
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -12512,7 +12523,7 @@ mod tests {
 
     #[test]
     fn finalize_stashes_net_changed_write_set_for_the_bridge() {
-        let (driver, _cache, _worker, _dir) = stake_cache_test_driver();
+        let (driver, cache, worker, dir) = stake_cache_test_driver();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
@@ -12587,6 +12598,10 @@ mod tests {
             driver.store.get(&a).unwrap().unwrap().account.lamports(),
             42
         );
+        drop(driver);
+        drop(cache);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

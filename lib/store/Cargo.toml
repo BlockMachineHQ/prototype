@@ -19,3 +19,7 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Reuse the workspace lockfile's existing Agave transitive pin.
+io-uring = "=0.7.14"

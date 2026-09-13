@@ -1,0 +1,3115 @@
+{
+  "name": "switch-fp-141928",
+  "argv": [
+    "sudo",
+    "-n",
+    "perf",
+    "record",
+    "--proc-map-timeout",
+    "60000",
+    "--clockid",
+    "mono",
+    "--no-buildid-cache",
+    "-m",
+    "256",
+    "-e",
+    "sched:sched_switch",
+    "-c",
+    "32",
+    "--call-graph",
+    "fp",
+    "-p",
+    "408418",
+    "-o",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/switch-fp-141928.data",
+    "--",
+    "sleep",
+    "10"
+  ],
+  "start": {
+    "utc": "2026-09-12T14:19:28.667877+00:00",
+    "monotonic": 124862.88224184,
+    "pid": 408418,
+    "proc": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 408416,
+      "minflt": 143085234,
+      "majflt": 4185969,
+      "utime": 957861,
+      "stime": 318011,
+      "starttime": 12089622
+    },
+    "threads": {
+      "408418": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 541027,
+        "majflt": 10396,
+        "utime": 425,
+        "stime": 422,
+        "starttime": 12089622
+      },
+      "408420": {
+        "comm": "bm-signals",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 3,
+        "majflt": 0,
+        "utime": 0,
+        "stime": 0,
+        "starttime": 12089623
+      },
+      "408421": {
+        "comm": "bm-metrics-http",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 225,
+        "majflt": 397,
+        "utime": 47,
+        "stime": 131,
+        "starttime": 12089632
+      },
+      "408422": {
+        "comm": "solRcvrGossip",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 64315,
+        "majflt": 1,
+        "utime": 655,
+        "stime": 1613,
+        "starttime": 12089663
+      },
+      "408423": {
+        "comm": "solGossipCons00",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 104949,
+        "majflt": 21,
+        "utime": 8523,
+        "stime": 1994,
+        "starttime": 12089663
+      },
+      "408424": {
+        "comm": "solGossipCons01",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 51102,
+        "majflt": 9,
+        "utime": 6503,
+        "stime": 1594,
+        "starttime": 12089663
+      },
+      "408425": {
+        "comm": "solGossipCons02",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 48477,
+        "majflt": 5,
+        "utime": 6441,
+        "stime": 1527,
+        "starttime": 12089663
+      },
+      "408426": {
+        "comm": "solGossipCons03",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 49850,
+        "majflt": 7,
+        "utime": 6271,
+        "stime": 1400,
+        "starttime": 12089663
+      },
+      "408427": {
+        "comm": "solGossipCons04",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 48505,
+        "majflt": 13,
+        "utime": 6225,
+        "stime": 1304,
+        "starttime": 12089663
+      },
+      "408428": {
+        "comm": "solGossipCons05",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 46440,
+        "majflt": 9,
+        "utime": 5900,
+        "stime": 1224,
+        "starttime": 12089663
+      },
+      "408429": {
+        "comm": "solGossipConsum",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 6,
+        "majflt": 0,
+        "utime": 468,
+        "stime": 567,
+        "starttime": 12089663
+      },
+      "408430": {
+        "comm": "solGossipWork00",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 20,
+        "majflt": 1,
+        "utime": 552,
+        "stime": 951,
+        "starttime": 12089664
+      },
+      "408431": {
+        "comm": "solGossipWork01",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 17,
+        "majflt": 1,
+        "utime": 373,
+        "stime": 694,
+        "starttime": 12089664
+      },
+      "408432": {
+        "comm": "solGossipWork02",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 19,
+        "majflt": 0,
+        "utime": 355,
+        "stime": 669,
+        "starttime": 12089664
+      },
+      "408433": {
+        "comm": "solGossipWork03",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 17,
+        "majflt": 1,
+        "utime": 355,
+        "stime": 632,
+        "starttime": 12089664
+      },
+      "408434": {
+        "comm": "solGossipWork04",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 16,
+        "majflt": 1,
+        "utime": 321,
+        "stime": 629,
+        "starttime": 12089664
+      },
+      "408435": {
+        "comm": "solGossipWork05",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 17,
+        "majflt": 1,
+        "utime": 260,
+        "stime": 617,
+        "starttime": 12089664
+      },
+      "408436": {
+        "comm": "solGossipListen",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 84865,
+        "majflt": 26,
+        "utime": 5432,
+        "stime": 588,
+        "starttime": 12089664
+      },
+      "408437": {
+        "comm": "solGossipRun00",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 1179,
+        "majflt": 0,
+        "utime": 4047,
+        "stime": 568,
+        "starttime": 12089664
+      },
+      "408438": {
+        "comm": "solGossipRun01",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 93,
+        "majflt": 0,
+        "utime": 2868,
+        "stime": 461,
+        "starttime": 12089664
+      },
+      "408439": {
+        "comm": "solGossipRun02",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 79,
+        "majflt": 0,
+        "utime": 2838,
+        "stime": 446,
+        "starttime": 12089664
+      },
+      "408440": {
+        "comm": "solGossipRun03",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 10,
+        "majflt": 0,
+        "utime": 2958,
+        "stime": 397,
+        "starttime": 12089664
+      },
+      "408441": {
+        "comm": "solGossipRun04",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 581,
+        "majflt": 0,
+        "utime": 2887,
+        "stime": 397,
+        "starttime": 12089664
+      },
+      "408442": {
+        "comm": "solGossipRun05",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 159,
+        "majflt": 0,
+        "utime": 2774,
+        "stime": 386,
+        "starttime": 12089664
+      },
+      "408443": {
+        "comm": "solGossip",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 586912,
+        "majflt": 293,
+        "utime": 6203,
+        "stime": 393,
+        "starttime": 12089664
+      },
+      "408444": {
+        "comm": "solRspndrGossip",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 1486,
+        "majflt": 3,
+        "utime": 293,
+        "stime": 10007,
+        "starttime": 12089664
+      },
+      "408445": {
+        "comm": "solGossipMetr",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 21,
+        "majflt": 1,
+        "utime": 7,
+        "stime": 2,
+        "starttime": 12089664
+      },
+      "408446": {
+        "comm": "solMetricsAgent",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 18,
+        "majflt": 39,
+        "utime": 563,
+        "stime": 1045,
+        "starttime": 12089764
+      },
+      "408447": {
+        "comm": "reqwest-interna",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 0,
+        "stime": 0,
+        "starttime": 12089764
+      },
+      "408482": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 38,
+        "majflt": 0,
+        "utime": 9,
+        "stime": 9,
+        "starttime": 12098383
+      },
+      "408483": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 22,
+        "majflt": 0,
+        "utime": 9,
+        "stime": 9,
+        "starttime": 12098383
+      },
+      "408484": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 30,
+        "majflt": 0,
+        "utime": 8,
+        "stime": 10,
+        "starttime": 12098383
+      },
+      "408485": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 33,
+        "majflt": 0,
+        "utime": 10,
+        "stime": 8,
+        "starttime": 12098383
+      },
+      "408486": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 17,
+        "majflt": 0,
+        "utime": 10,
+        "stime": 8,
+        "starttime": 12098383
+      },
+      "408487": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 6899,
+        "majflt": 1,
+        "utime": 2086,
+        "stime": 7754,
+        "starttime": 12098383
+      },
+      "408488": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 22,
+        "majflt": 0,
+        "utime": 12,
+        "stime": 6,
+        "starttime": 12098383
+      },
+      "408489": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 31,
+        "majflt": 0,
+        "utime": 10,
+        "stime": 8,
+        "starttime": 12098383
+      },
+      "408490": {
+        "comm": "solBlockMShredP",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 159,
+        "majflt": 103,
+        "utime": 4026,
+        "stime": 991,
+        "starttime": 12098383
+      },
+      "408491": {
+        "comm": "solBlockMShredS",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 9533,
+        "majflt": 5,
+        "utime": 5842,
+        "stime": 3311,
+        "starttime": 12098383
+      },
+      "408492": {
+        "comm": "solBlockMShredS",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 4651,
+        "majflt": 1,
+        "utime": 3718,
+        "stime": 2486,
+        "starttime": 12098383
+      },
+      "408493": {
+        "comm": "solBlockMShredS",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 562,
+        "majflt": 1,
+        "utime": 3393,
+        "stime": 2441,
+        "starttime": 12098383
+      },
+      "408494": {
+        "comm": "solBlockMShredS",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 497,
+        "majflt": 0,
+        "utime": 3142,
+        "stime": 2075,
+        "starttime": 12098383
+      },
+      "408495": {
+        "comm": "solBlockMShredS",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 207,
+        "majflt": 99,
+        "utime": 825,
+        "stime": 1364,
+        "starttime": 12098383
+      },
+      "408496": {
+        "comm": "solBlockMShredD",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 836620,
+        "majflt": 152,
+        "utime": 17094,
+        "stime": 2200,
+        "starttime": 12098383
+      },
+      "408497": {
+        "comm": "bmTipGossip",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 22894,
+        "majflt": 5,
+        "utime": 1410,
+        "stime": 89,
+        "starttime": 12098390
+      },
+      "408657": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 760754,
+        "majflt": 139972,
+        "utime": 8937,
+        "stime": 7975,
+        "starttime": 12182085
+      },
+      "408658": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 769782,
+        "majflt": 124068,
+        "utime": 9492,
+        "stime": 8105,
+        "starttime": 12182085
+      },
+      "408659": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 765466,
+        "majflt": 126454,
+        "utime": 9372,
+        "stime": 7992,
+        "starttime": 12182085
+      },
+      "408660": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 766902,
+        "majflt": 125101,
+        "utime": 9433,
+        "stime": 8023,
+        "starttime": 12182085
+      },
+      "408661": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 770118,
+        "majflt": 130262,
+        "utime": 9330,
+        "stime": 8061,
+        "starttime": 12182085
+      },
+      "408662": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 775864,
+        "majflt": 125851,
+        "utime": 9352,
+        "stime": 8013,
+        "starttime": 12182085
+      },
+      "408663": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 766365,
+        "majflt": 136220,
+        "utime": 9147,
+        "stime": 7903,
+        "starttime": 12182085
+      },
+      "408664": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 769282,
+        "majflt": 130053,
+        "utime": 9347,
+        "stime": 7953,
+        "starttime": 12182085
+      },
+      "408665": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 779535,
+        "majflt": 122277,
+        "utime": 9453,
+        "stime": 8106,
+        "starttime": 12182085
+      },
+      "408666": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 778923,
+        "majflt": 126031,
+        "utime": 9423,
+        "stime": 8119,
+        "starttime": 12182085
+      },
+      "408667": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 769101,
+        "majflt": 122060,
+        "utime": 9543,
+        "stime": 8078,
+        "starttime": 12182085
+      },
+      "408668": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 774071,
+        "majflt": 123566,
+        "utime": 9422,
+        "stime": 8118,
+        "starttime": 12182085
+      },
+      "408766": {
+        "comm": "bmReadCacheEvic",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 12,
+        "majflt": 2,
+        "utime": 16,
+        "stime": 35,
+        "starttime": 12250521
+      },
+      "408767": {
+        "comm": "bmReplayFlush",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 23399953,
+        "majflt": 274441,
+        "utime": 10482,
+        "stime": 14411,
+        "starttime": 12250521
+      },
+      "408768": {
+        "comm": "bm-plugin-rpc",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 21,
+        "majflt": 11,
+        "utime": 27,
+        "stime": 15,
+        "starttime": 12250573
+      },
+      "408769": {
+        "comm": "tokio-rt-worker",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 26,
+        "majflt": 10,
+        "utime": 32,
+        "stime": 65,
+        "starttime": 12250573
+      },
+      "408770": {
+        "comm": "bm-stream",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 18,
+        "majflt": 8,
+        "utime": 24,
+        "stime": 19,
+        "starttime": 12250573
+      },
+      "408771": {
+        "comm": "tokio-rt-worker",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 6,
+        "majflt": 0,
+        "utime": 40,
+        "stime": 54,
+        "starttime": 12250573
+      },
+      "408772": {
+        "comm": "bmVoteListener",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 73911,
+        "majflt": 1,
+        "utime": 14345,
+        "stime": 155,
+        "starttime": 12250642
+      },
+      "408773": {
+        "comm": "bmRepair",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 1463935,
+        "majflt": 3,
+        "utime": 5964,
+        "stime": 1859,
+        "starttime": 12250642
+      },
+      "408774": {
+        "comm": "bmReplayFeed",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 851831,
+        "majflt": 43827,
+        "utime": 60081,
+        "stime": 2322,
+        "starttime": 12250642
+      },
+      "408775": {
+        "comm": "bmReplayVerify0",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 22,
+        "majflt": 0,
+        "utime": 71475,
+        "stime": 413,
+        "starttime": 12250642
+      },
+      "408776": {
+        "comm": "bmReplayVerify0",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 26,
+        "majflt": 0,
+        "utime": 64714,
+        "stime": 355,
+        "starttime": 12250642
+      },
+      "408777": {
+        "comm": "bmReplayVerify0",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 64613,
+        "stime": 355,
+        "starttime": 12250642
+      },
+      "408778": {
+        "comm": "bmReplayVerify0",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 22,
+        "majflt": 0,
+        "utime": 64529,
+        "stime": 355,
+        "starttime": 12250642
+      },
+      "408779": {
+        "comm": "bmRepairSv00",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 27,
+        "majflt": 0,
+        "utime": 132,
+        "stime": 199,
+        "starttime": 12250642
+      },
+      "408780": {
+        "comm": "bmRepairSv01",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 13,
+        "majflt": 0,
+        "utime": 45,
+        "stime": 148,
+        "starttime": 12250642
+      },
+      "408781": {
+        "comm": "bmRepairSv02",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 13,
+        "majflt": 0,
+        "utime": 53,
+        "stime": 134,
+        "starttime": 12250642
+      },
+      "408782": {
+        "comm": "bmRepairSv03",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 16,
+        "majflt": 0,
+        "utime": 34,
+        "stime": 96,
+        "starttime": 12250642
+      },
+      "408783": {
+        "comm": "bmReplayExec00",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 3205242,
+        "majflt": 232019,
+        "utime": 31960,
+        "stime": 4741,
+        "starttime": 12250642
+      },
+      "408784": {
+        "comm": "bmReplayExec01",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3229313,
+        "majflt": 233024,
+        "utime": 31051,
+        "stime": 4730,
+        "starttime": 12250642
+      },
+      "408785": {
+        "comm": "bmReplayExec02",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3191901,
+        "majflt": 234459,
+        "utime": 31101,
+        "stime": 4654,
+        "starttime": 12250642
+      },
+      "408786": {
+        "comm": "bmReplayExec03",
+        "state": "D",
+        "ppid": 408416,
+        "minflt": 3133849,
+        "majflt": 232539,
+        "utime": 31001,
+        "stime": 4627,
+        "starttime": 12250642
+      },
+      "408787": {
+        "comm": "bmReplayExec04",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3184342,
+        "majflt": 232895,
+        "utime": 31048,
+        "stime": 4600,
+        "starttime": 12250642
+      },
+      "408788": {
+        "comm": "bmReplayExec05",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3106109,
+        "majflt": 230981,
+        "utime": 30682,
+        "stime": 4532,
+        "starttime": 12250642
+      },
+      "408789": {
+        "comm": "bmReplayExec06",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3456623,
+        "majflt": 231272,
+        "utime": 30694,
+        "stime": 4554,
+        "starttime": 12250642
+      },
+      "408790": {
+        "comm": "bmReplayExec07",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3270851,
+        "majflt": 230707,
+        "utime": 30535,
+        "stime": 4560,
+        "starttime": 12250642
+      },
+      "408791": {
+        "comm": "bmReplayExec08",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3342698,
+        "majflt": 232662,
+        "utime": 30347,
+        "stime": 4601,
+        "starttime": 12250642
+      },
+      "408792": {
+        "comm": "bmReplayExec09",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3209666,
+        "majflt": 231539,
+        "utime": 30056,
+        "stime": 4428,
+        "starttime": 12250642
+      },
+      "408793": {
+        "comm": "bmReplayStats",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 16216,
+        "majflt": 0,
+        "utime": 1498,
+        "stime": 31,
+        "starttime": 12250642
+      },
+      "429390": {
+        "comm": "bmReplayFeed",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 8,
+        "majflt": 0,
+        "utime": 0,
+        "stime": 0,
+        "starttime": 12486287
+      },
+      "429391": {
+        "comm": "bmReplayFeed",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 11,
+        "majflt": 0,
+        "utime": 0,
+        "stime": 0,
+        "starttime": 12486287
+      }
+    },
+    "metrics": {
+      "bm_bankhash_cluster_disagreements_total": 0.0,
+      "bm_bankhash_cluster_only_total": 0.0,
+      "bm_bankhash_computed_total": 9906.0,
+      "bm_bankhash_computed_unreconciled_total": 1.0,
+      "bm_bankhash_matched_total": 9896.0,
+      "bm_bankhash_mismatched_total": 0.0,
+      "bm_bankhash_oracle_intake_total{outcome=\"zero_stake\"}": 3052.0,
+      "bm_bankhash_oracle_intake_total{outcome=\"already_reconciled\"}": 11528415.0,
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_voter_hash\"}": 1176.0,
+      "bm_bankhash_oracle_intake_total{outcome=\"weighted_addition\"}": 1715097.0,
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_threshold_crossing\"}": 9919.0,
+      "bm_bankhash_reconciled_total": 9896.0,
+      "bm_overlay_accounts_written_total": 24688772.0,
+      "bm_overlay_base_cache_evicts_total": 0.0,
+      "bm_overlay_base_cache_hit_total": 93935100.0,
+      "bm_overlay_base_cache_miss_total": 12459653.0,
+      "bm_overlay_base_cache_seed_total": 24628877.0,
+      "bm_overlay_delta_allocations_total": 24628877.0,
+      "bm_overlay_delta_reused_allocations_total": 23489767.0,
+      "bm_overlay_flush_commit_ns_total": 344414681478.0,
+      "bm_overlay_get_base_total": 106394753.0,
+      "bm_overlay_get_hot_total": 0.0,
+      "bm_overlay_get_scratch_total": 46818972.0,
+      "bm_overlay_slots_committed_total": 9928.0,
+      "bm_replay_apply_writes_calls_total": 10850247.0,
+      "bm_replay_apply_writes_ns_total": 92266296619.0,
+      "bm_replay_buffered_dropped_total": 0.0,
+      "bm_replay_cluster_confirmed_total": 9943.0,
+      "bm_replay_commit_collect_ns_total": 48893373419.0,
+      "bm_replay_commitment_capacity_rejected_total{reason=\"optional_intake_headroom\",required=\"false\",ceiling=\"entries\"}": 264854.0,
+      "bm_replay_completed_seen_total": 7409.0,
+      "bm_replay_confirmed_cross_epoch_total": 0.0,
+      "bm_replay_cost_admission_rejected_total": 9960.0,
+      "bm_replay_entries_total": 11211254.0,
+      "bm_replay_exec_groups_total": 10850247.0,
+      "bm_replay_execute_batches_total": 10850247.0,
+      "bm_replay_execute_check_ns_total": 67698469357.0,
+      "bm_replay_execute_commit_ns_total": 245349173242.0,
+      "bm_replay_execute_ns_total": 1203470526862.0,
+      "bm_replay_execute_svm_ns_total": 4149773188209.0,
+      "bm_replay_feed_dispatch_ns_total": 98594381051.0,
+      "bm_replay_finalize_slot_ns_total": 119206218923.0,
+      "bm_replay_gossip_capacity_dropped_total": 0.0,
+      "bm_replay_heartbeat_total": 2490.0,
+      "bm_replay_identity_canonical_total": 1.0,
+      "bm_replay_identity_computed_total": 9957.0,
+      "bm_replay_identity_duplicate_dumped_total": 0.0,
+      "bm_replay_identity_orphaned_total": 0.0,
+      "bm_replay_identity_overcost_total": 0.0,
+      "bm_replay_identity_rooted_total": 9926.0,
+      "bm_replay_native_cache_events_total{stat=\"replacements\"}": 0.0,
+      "bm_replay_native_cache_events_total{stat=\"one_hit_wonders\"}": 653.0,
+      "bm_replay_native_cache_events_total{stat=\"lost_insertions\"}": 0.0,
+      "bm_replay_native_cache_events_total{stat=\"reloads\"}": 21095.0,
+      "bm_replay_native_cache_events_total{stat=\"hits\"}": 91023876.0,
+      "bm_replay_native_cache_events_total{stat=\"insertions\"}": 2888.0,
+      "bm_replay_native_cache_events_total{stat=\"misses\"}": 24009.0,
+      "bm_replay_native_cache_events_total{stat=\"prunes_orphan\"}": 0.0,
+      "bm_replay_native_cache_events_total{stat=\"prunes_environment\"}": 0.0,
+      "bm_replay_native_cache_samples_total{outcome=\"ok\"}": 9959.0,
+      "bm_replay_observer_evicted_total": 0.0,
+      "bm_replay_observer_superseded_total": 0.0,
+      "bm_replay_prepare_slot_ns_total": 12412373224.0,
+      "bm_replay_rebase_detail_ns_total{stage=\"charge\"}": 5850695244.0,
+      "bm_replay_rebase_detail_ns_total{stage=\"accounts\"}": 175351359.0,
+      "bm_replay_rebase_detail_ns_total{stage=\"stakes\"}": 296929734651.0,
+      "bm_replay_rebase_detail_total{stage=\"stakes_override_keys\"}": 208293850.0,
+      "bm_replay_rebase_detail_total{stage=\"descendants\"}": 307768.0,
+      "bm_replay_rebase_detail_total{stage=\"stakes_undo_entries\"}": 201988591.0,
+      "bm_replay_root_applied_tower_total": 9928.0,
+      "bm_replay_sanitize_verify_ns_total": 68078300089.0,
+      "bm_replay_shadow_hsf_transitions_total": 9959.0,
+      "bm_replay_shadow_processed_selected_total": 9959.0,
+      "bm_replay_shadow_switch_proof_total": 0.0,
+      "bm_replay_shadow_switch_refused_total": 0.0,
+      "bm_replay_shadow_veto_lockout_total": 0.0,
+      "bm_replay_shadow_veto_recent_total": 2489.0,
+      "bm_replay_shadow_veto_threshold_total": 1.0,
+      "bm_replay_shadow_veto_voted_total": 0.0,
+      "bm_replay_sibling_completions_total": 0.0,
+      "bm_replay_slots_total": 9936.0,
+      "bm_replay_speculative_executed_total": 9959.0,
+      "bm_replay_staged_writes_total": 33223279.0,
+      "bm_replay_stale_sets_total": 0.0,
+      "bm_replay_svm_load_count_total": 120708929.0,
+      "bm_replay_svm_load_ns_total": 1933416574264.0,
+      "bm_replay_svm_timing_batches_total{mode=\"speculative\"}": 10879918.0,
+      "bm_replay_svm_timing_ns_total{stage=\"vm_execute_inner\",mode=\"speculative\"}": 1570705032000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"execute\",mode=\"speculative\"}": 2116562780000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"program_register_syscalls\",mode=\"speculative\"}": 7697000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"process_message\",mode=\"speculative\"}": 1918090681000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"vm_create\",mode=\"speculative\"}": 11348215000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"load\",mode=\"speculative\"}": 1831294509000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"program_verify_code\",mode=\"speculative\"}": 8218471000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"call\",mode=\"speculative\"}": 4160320714066.0,
+      "bm_replay_svm_timing_ns_total{stage=\"serialize\",mode=\"speculative\"}": 186559837000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"get_or_create_executor\",mode=\"speculative\"}": 361171000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"program_load_elf\",mode=\"speculative\"}": 28437281000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"program_jit_compile\",mode=\"speculative\"}": 47010867000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"deserialize\",mode=\"speculative\"}": 65403101000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"account_lookup\",mode=\"speculative\"}": 1937947107488.0,
+      "bm_replay_svm_timing_ns_total{stage=\"program_cache\",mode=\"speculative\"}": 114519497000.0,
+      "bm_replay_take_slot_ns_total": 51079951270.0,
+      "bm_replay_transaction_critical_path_dag_ns_total": 958510396335.0,
+      "bm_replay_transaction_dag_calc_ns_total": 14380562076.0,
+      "bm_replay_transaction_locks_ns_total": 11678785157.0,
+      "bm_replay_transactions_total": 10850247.0,
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"successful\",error=\"none\"}": 6649566.0,
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"executed_failed\",error=\"other\"}": 64075.0,
+      "bm_replay_vote_scan_ns_total": 5369446168.0,
+      "bm_replay_vote_timestamp_ns_total": 0.0,
+      "bm_replay_wall_attempts_total{scope=\"verify\",outcome=\"ok\"}": 9959.0,
+      "bm_replay_wall_attempts_total{scope=\"candidate\",outcome=\"frozen\"}": 9959.0,
+      "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"applied\"}": 9928.0,
+      "bm_replay_wall_attempts_total{scope=\"parent\",outcome=\"ok\"}": 9959.0,
+      "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"no_target\"}": 2521.0,
+      "bm_replay_wall_attempts_total{scope=\"root_write\",outcome=\"applied\"}": 9928.0,
+      "bm_replay_wall_attempts_total{scope=\"slot\",outcome=\"ok\"}": 9959.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"parent\"}": 1483224754407.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"candidate\"}": 1609820876619.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"feed\"}": 2355623702619.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"root_write\"}": 527037572696.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"root\"}": 735427651190.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"slot\"}": 1446961743755.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"verify\"}": 755381338567.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 1105919917.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 26808965859.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 119529482365.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 8671546.0,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 147295922028.0,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 16962811505.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 15177030313.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 71756791059.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 502161519.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 22478976450.0,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 1483319009549.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 469598621.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 804281522.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 9417716401.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 704613880.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 1574581065.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 17443971.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 382857453950.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 527127252907.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 384575716.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 108680873769.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 22599432184.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 1450773897909.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 1207628276013.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 85296711.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 3407970345.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 37758032.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 7537815458.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 69343802768.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 1020532347.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 51195208139.0,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 109539055565.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 111196291.0,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 63750424.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 735320069981.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 15827856716.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 102875391.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 1609530423141.0,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 608021666115.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 71721369059.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 26829951.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 12598423401.0,
+      "bm_bankhash_computed_pending": 9.0,
+      "bm_bankhash_confirmed_cluster_pending": 0.0,
+      "bm_bankhash_oldest_unreconciled_slot": 446443630.0,
+      "bm_bankhash_oracle_floor_slot": 446442121.0,
+      "bm_bankhash_pending": 9.0,
+      "bm_ingest_live_tip_slot": 446450525.0,
+      "bm_overlay_base_cache_bytes": 2098491977.0,
+      "bm_overlay_delta_alive_bytes": 686688904.0,
+      "bm_overlay_delta_capacity_bytes": 3994366036.0,
+      "bm_overlay_delta_occupied_slot_bytes": 822735508.0,
+      "bm_overlay_delta_segments": 162.0,
+      "bm_overlay_flush_backlog": 0.0,
+      "bm_overlay_flush_error": 0.0,
+      "bm_overlay_hot_accounts": 0.0,
+      "bm_phase": 9.0,
+      "bm_replay_applied_root_lead_slots": 1.0,
+      "bm_replay_buffered_slots": 198.0,
+      "bm_replay_cluster_confirmed_lag_slots": 0.0,
+      "bm_replay_cluster_confirmed_pending": 0.0,
+      "bm_replay_cluster_confirmed_tip": 446450365.0,
+      "bm_replay_cluster_finalized_lag_slots": 32.0,
+      "bm_replay_cluster_finalized_tip": 446450334.0,
+      "bm_replay_confirmed_chain_len": 30.0,
+      "bm_replay_confirmed_chain_tip": 446450362.0,
+      "bm_replay_confirmed_pending_root": 30.0,
+      "bm_replay_exec_pool_threads": 10.0,
+      "bm_replay_executed_frontier": 446450312.0,
+      "bm_replay_frontier_stall_seconds": 0.048720076,
+      "bm_replay_frozen_bank_count": 32.0,
+      "bm_replay_gossip_retained_entries": 0.0,
+      "bm_replay_identity_retained": 32.0,
+      "bm_replay_lag_slots": 197.0,
+      "bm_replay_observer_bank_count": 32.0,
+      "bm_replay_observer_dead_ledger": 8192.0,
+      "bm_replay_observer_live_scratches": 0.0,
+      "bm_replay_observer_live_views": 65.0,
+      "bm_replay_observer_max_branch_depth": 31.0,
+      "bm_replay_observer_pending_banks": 0.0,
+      "bm_replay_observer_scratch_bytes": 3840257739.0,
+      "bm_replay_oracle_reconciled_frontier": 446450312.0,
+      "bm_replay_overlay_unsealed_slots": 0.0,
+      "bm_replay_parent_stall": 0.0,
+      "bm_replay_retained_bytes": 3955209512.0,
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": 635605126.0,
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": 0.0,
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": 10808832.0,
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": 22053004.0,
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": 736.0,
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": 5515776.0,
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": 1807884288.0,
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": 25878144.0,
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": 619627670.0,
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": 5671128.0,
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": 822153216.0,
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": 11592.0,
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": 0.0,
+      "bm_replay_retained_limit": 8589934592.0,
+      "bm_replay_shadow_hsf_best_slot": 446450366.0,
+      "bm_replay_shadow_processed_slot": 446450366.0,
+      "bm_replay_slots_per_sec": 3.9472452976078065,
+      "bm_replay_unrooted_span_slots": 0.0,
+      "bm_tip_recent_voters": 679.0,
+      "bm_tip_slot": 446450527.0,
+      "bm_tip_slots_per_sec": 3.116848902515247,
+      "bm_tip_support_stake_fraction": 0.05714121501918815,
+      "bm_tip_support_voters": 6.0
+    },
+    "cpu": "cpu  28480406 0 6702430 108135731 3910814 0 1676027 9260 0 0\ncpu0 2255406 0 516028 8832705 287432 0 735416 1137 0 0\ncpu1 2384255 0 570436 8991229 355666 0 265062 739 0 0\ncpu2 2400236 0 576006 8981292 347150 0 159324 731 0 0\ncpu3 2402324 0 580897 8961343 345047 0 80123 804 0 0\ncpu4 2393421 0 567032 9005209 339286 0 87628 724 0 0\ncpu5 2391523 0 554904 9030577 329271 0 73432 718 0 0\ncpu6 2384198 0 555580 9043708 326043 0 64428 717 0 0\ncpu7 2386714 0 572433 9020831 315596 0 31650 784 0 0\ncpu8 2374411 0 553166 9064822 316493 0 54926 711 0 0\ncpu9 2368824 0 552846 9072194 316981 0 52046 706 0 0\ncpu10 2363716 0 557058 9070638 317224 0 50172 709 0 0\ncpu11 2375373 0 546038 9061177 314620 0 21815 774 0 0\nintr 2591451749 0 9 0 0 0 0 2 0 0 0 7430 34 15 0 123975 0 0 0 0 0 0 0 0 0 0 12 0 47804602 46923851 45389947 0 293716352 4308220 4279018 4873771 4531495 4991619 4431250 4985305 4311656 5021821 4278152 4830570 4270498 4854689 4369643 4902696 4321869 4884566 4161743 4768525 4118619 4638628 3934389 4559431 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\nctxt 3957316751\nbtime 1789097905\nprocesses 429401\nprocs_running 20\nprocs_blocked 0\nsoftirq 712231484 2 22705669 8114894 348153833 105254730 0 240222 91346009 3603 136412522\n",
+    "pressure": {
+      "cpu": "some avg10=10.00 avg60=10.49 avg300=9.33 total=10316987254\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+      "io": "some avg10=3.44 avg60=3.56 avg300=3.86 total=4889091541\nfull avg10=2.28 avg60=2.41 avg300=2.72 total=4227224133\n",
+      "memory": "some avg10=0.40 avg60=0.20 avg300=0.20 total=1075790643\nfull avg10=0.25 avg60=0.13 avg300=0.13 total=1021462876\n"
+    }
+  },
+  "returncode": 0,
+  "bound_stop": null,
+  "end": {
+    "utc": "2026-09-12T14:19:41.501513+00:00",
+    "monotonic": 124875.71589307,
+    "pid": 408418,
+    "proc": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 408416,
+      "minflt": 143347843,
+      "majflt": 4196630,
+      "utime": 961790,
+      "stime": 318800,
+      "starttime": 12089622
+    },
+    "threads": {
+      "408418": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 541027,
+        "majflt": 10396,
+        "utime": 425,
+        "stime": 422,
+        "starttime": 12089622
+      },
+      "408420": {
+        "comm": "bm-signals",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 3,
+        "majflt": 0,
+        "utime": 0,
+        "stime": 0,
+        "starttime": 12089623
+      },
+      "408421": {
+        "comm": "bm-metrics-http",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 234,
+        "majflt": 397,
+        "utime": 48,
+        "stime": 132,
+        "starttime": 12089632
+      },
+      "408422": {
+        "comm": "solRcvrGossip",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 64445,
+        "majflt": 1,
+        "utime": 655,
+        "stime": 1620,
+        "starttime": 12089663
+      },
+      "408423": {
+        "comm": "solGossipCons00",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 105151,
+        "majflt": 21,
+        "utime": 8547,
+        "stime": 2007,
+        "starttime": 12089663
+      },
+      "408424": {
+        "comm": "solGossipCons01",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 51218,
+        "majflt": 9,
+        "utime": 6520,
+        "stime": 1608,
+        "starttime": 12089663
+      },
+      "408425": {
+        "comm": "solGossipCons02",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 48848,
+        "majflt": 5,
+        "utime": 6460,
+        "stime": 1539,
+        "starttime": 12089663
+      },
+      "408426": {
+        "comm": "solGossipCons03",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 49931,
+        "majflt": 7,
+        "utime": 6289,
+        "stime": 1410,
+        "starttime": 12089663
+      },
+      "408427": {
+        "comm": "solGossipCons04",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 48602,
+        "majflt": 13,
+        "utime": 6243,
+        "stime": 1314,
+        "starttime": 12089663
+      },
+      "408428": {
+        "comm": "solGossipCons05",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 46549,
+        "majflt": 9,
+        "utime": 5924,
+        "stime": 1229,
+        "starttime": 12089663
+      },
+      "408429": {
+        "comm": "solGossipConsum",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 6,
+        "majflt": 0,
+        "utime": 469,
+        "stime": 571,
+        "starttime": 12089663
+      },
+      "408430": {
+        "comm": "solGossipWork00",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 20,
+        "majflt": 1,
+        "utime": 555,
+        "stime": 957,
+        "starttime": 12089664
+      },
+      "408431": {
+        "comm": "solGossipWork01",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 17,
+        "majflt": 1,
+        "utime": 375,
+        "stime": 700,
+        "starttime": 12089664
+      },
+      "408432": {
+        "comm": "solGossipWork02",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 19,
+        "majflt": 0,
+        "utime": 357,
+        "stime": 676,
+        "starttime": 12089664
+      },
+      "408433": {
+        "comm": "solGossipWork03",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 17,
+        "majflt": 1,
+        "utime": 357,
+        "stime": 637,
+        "starttime": 12089664
+      },
+      "408434": {
+        "comm": "solGossipWork04",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 16,
+        "majflt": 1,
+        "utime": 322,
+        "stime": 637,
+        "starttime": 12089664
+      },
+      "408435": {
+        "comm": "solGossipWork05",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 17,
+        "majflt": 1,
+        "utime": 262,
+        "stime": 623,
+        "starttime": 12089664
+      },
+      "408436": {
+        "comm": "solGossipListen",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 84902,
+        "majflt": 26,
+        "utime": 5450,
+        "stime": 592,
+        "starttime": 12089664
+      },
+      "408437": {
+        "comm": "solGossipRun00",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 1179,
+        "majflt": 0,
+        "utime": 4066,
+        "stime": 570,
+        "starttime": 12089664
+      },
+      "408438": {
+        "comm": "solGossipRun01",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 93,
+        "majflt": 0,
+        "utime": 2877,
+        "stime": 466,
+        "starttime": 12089664
+      },
+      "408439": {
+        "comm": "solGossipRun02",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 79,
+        "majflt": 0,
+        "utime": 2850,
+        "stime": 450,
+        "starttime": 12089664
+      },
+      "408440": {
+        "comm": "solGossipRun03",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 10,
+        "majflt": 0,
+        "utime": 2968,
+        "stime": 400,
+        "starttime": 12089664
+      },
+      "408441": {
+        "comm": "solGossipRun04",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 581,
+        "majflt": 0,
+        "utime": 2900,
+        "stime": 399,
+        "starttime": 12089664
+      },
+      "408442": {
+        "comm": "solGossipRun05",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 159,
+        "majflt": 0,
+        "utime": 2785,
+        "stime": 389,
+        "starttime": 12089664
+      },
+      "408443": {
+        "comm": "solGossip",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 589449,
+        "majflt": 293,
+        "utime": 6224,
+        "stime": 395,
+        "starttime": 12089664
+      },
+      "408444": {
+        "comm": "solRspndrGossip",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 1511,
+        "majflt": 3,
+        "utime": 294,
+        "stime": 10039,
+        "starttime": 12089664
+      },
+      "408445": {
+        "comm": "solGossipMetr",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 21,
+        "majflt": 1,
+        "utime": 7,
+        "stime": 2,
+        "starttime": 12089664
+      },
+      "408446": {
+        "comm": "solMetricsAgent",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 18,
+        "majflt": 39,
+        "utime": 564,
+        "stime": 1051,
+        "starttime": 12089764
+      },
+      "408447": {
+        "comm": "reqwest-interna",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 0,
+        "stime": 0,
+        "starttime": 12089764
+      },
+      "408482": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 38,
+        "majflt": 0,
+        "utime": 9,
+        "stime": 9,
+        "starttime": 12098383
+      },
+      "408483": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 22,
+        "majflt": 0,
+        "utime": 9,
+        "stime": 9,
+        "starttime": 12098383
+      },
+      "408484": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 30,
+        "majflt": 0,
+        "utime": 8,
+        "stime": 10,
+        "starttime": 12098383
+      },
+      "408485": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 33,
+        "majflt": 0,
+        "utime": 10,
+        "stime": 8,
+        "starttime": 12098383
+      },
+      "408486": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 17,
+        "majflt": 0,
+        "utime": 10,
+        "stime": 8,
+        "starttime": 12098383
+      },
+      "408487": {
+        "comm": "solBlockMShredR",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 6899,
+        "majflt": 1,
+        "utime": 2093,
+        "stime": 7790,
+        "starttime": 12098383
+      },
+      "408488": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 22,
+        "majflt": 0,
+        "utime": 12,
+        "stime": 6,
+        "starttime": 12098383
+      },
+      "408489": {
+        "comm": "solBlockMShredR",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 31,
+        "majflt": 0,
+        "utime": 11,
+        "stime": 8,
+        "starttime": 12098383
+      },
+      "408490": {
+        "comm": "solBlockMShredP",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 159,
+        "majflt": 103,
+        "utime": 4036,
+        "stime": 1003,
+        "starttime": 12098383
+      },
+      "408491": {
+        "comm": "solBlockMShredS",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 9535,
+        "majflt": 5,
+        "utime": 5862,
+        "stime": 3340,
+        "starttime": 12098383
+      },
+      "408492": {
+        "comm": "solBlockMShredS",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 4651,
+        "majflt": 1,
+        "utime": 3730,
+        "stime": 2510,
+        "starttime": 12098383
+      },
+      "408493": {
+        "comm": "solBlockMShredS",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 566,
+        "majflt": 1,
+        "utime": 3405,
+        "stime": 2464,
+        "starttime": 12098383
+      },
+      "408494": {
+        "comm": "solBlockMShredS",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 497,
+        "majflt": 0,
+        "utime": 3153,
+        "stime": 2095,
+        "starttime": 12098383
+      },
+      "408495": {
+        "comm": "solBlockMShredS",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 207,
+        "majflt": 99,
+        "utime": 827,
+        "stime": 1375,
+        "starttime": 12098383
+      },
+      "408496": {
+        "comm": "solBlockMShredD",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 836620,
+        "majflt": 152,
+        "utime": 17158,
+        "stime": 2204,
+        "starttime": 12098383
+      },
+      "408497": {
+        "comm": "bmTipGossip",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 22951,
+        "majflt": 5,
+        "utime": 1415,
+        "stime": 89,
+        "starttime": 12098390
+      },
+      "408657": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 760754,
+        "majflt": 139972,
+        "utime": 8937,
+        "stime": 7975,
+        "starttime": 12182085
+      },
+      "408658": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 769782,
+        "majflt": 124068,
+        "utime": 9492,
+        "stime": 8105,
+        "starttime": 12182085
+      },
+      "408659": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 765466,
+        "majflt": 126454,
+        "utime": 9372,
+        "stime": 7992,
+        "starttime": 12182085
+      },
+      "408660": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 766902,
+        "majflt": 125101,
+        "utime": 9433,
+        "stime": 8023,
+        "starttime": 12182085
+      },
+      "408661": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 770118,
+        "majflt": 130262,
+        "utime": 9330,
+        "stime": 8061,
+        "starttime": 12182085
+      },
+      "408662": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 775864,
+        "majflt": 125851,
+        "utime": 9352,
+        "stime": 8013,
+        "starttime": 12182085
+      },
+      "408663": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 766365,
+        "majflt": 136220,
+        "utime": 9147,
+        "stime": 7903,
+        "starttime": 12182085
+      },
+      "408664": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 769282,
+        "majflt": 130053,
+        "utime": 9347,
+        "stime": 7953,
+        "starttime": 12182085
+      },
+      "408665": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 779535,
+        "majflt": 122277,
+        "utime": 9453,
+        "stime": 8106,
+        "starttime": 12182085
+      },
+      "408666": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 778923,
+        "majflt": 126031,
+        "utime": 9423,
+        "stime": 8119,
+        "starttime": 12182085
+      },
+      "408667": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 769101,
+        "majflt": 122060,
+        "utime": 9543,
+        "stime": 8078,
+        "starttime": 12182085
+      },
+      "408668": {
+        "comm": "bmSnapFetch",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 774071,
+        "majflt": 123566,
+        "utime": 9422,
+        "stime": 8118,
+        "starttime": 12182085
+      },
+      "408766": {
+        "comm": "bmReadCacheEvic",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 12,
+        "majflt": 2,
+        "utime": 16,
+        "stime": 35,
+        "starttime": 12250521
+      },
+      "408767": {
+        "comm": "bmReplayFlush",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 23500194,
+        "majflt": 275877,
+        "utime": 10537,
+        "stime": 14484,
+        "starttime": 12250521
+      },
+      "408768": {
+        "comm": "bm-plugin-rpc",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 21,
+        "majflt": 11,
+        "utime": 28,
+        "stime": 15,
+        "starttime": 12250573
+      },
+      "408769": {
+        "comm": "tokio-rt-worker",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 26,
+        "majflt": 10,
+        "utime": 33,
+        "stime": 66,
+        "starttime": 12250573
+      },
+      "408770": {
+        "comm": "bm-stream",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 18,
+        "majflt": 8,
+        "utime": 24,
+        "stime": 19,
+        "starttime": 12250573
+      },
+      "408771": {
+        "comm": "tokio-rt-worker",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 6,
+        "majflt": 0,
+        "utime": 41,
+        "stime": 54,
+        "starttime": 12250573
+      },
+      "408772": {
+        "comm": "bmVoteListener",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 73999,
+        "majflt": 1,
+        "utime": 14410,
+        "stime": 156,
+        "starttime": 12250642
+      },
+      "408773": {
+        "comm": "bmRepair",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 1471547,
+        "majflt": 3,
+        "utime": 5999,
+        "stime": 1868,
+        "starttime": 12250642
+      },
+      "408774": {
+        "comm": "bmReplayFeed",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 858319,
+        "majflt": 43928,
+        "utime": 60372,
+        "stime": 2336,
+        "starttime": 12250642
+      },
+      "408775": {
+        "comm": "bmReplayVerify0",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 22,
+        "majflt": 0,
+        "utime": 71838,
+        "stime": 414,
+        "starttime": 12250642
+      },
+      "408776": {
+        "comm": "bmReplayVerify0",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 26,
+        "majflt": 0,
+        "utime": 65044,
+        "stime": 358,
+        "starttime": 12250642
+      },
+      "408777": {
+        "comm": "bmReplayVerify0",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 64940,
+        "stime": 356,
+        "starttime": 12250642
+      },
+      "408778": {
+        "comm": "bmReplayVerify0",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 22,
+        "majflt": 0,
+        "utime": 64855,
+        "stime": 358,
+        "starttime": 12250642
+      },
+      "408779": {
+        "comm": "bmRepairSv00",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 27,
+        "majflt": 0,
+        "utime": 133,
+        "stime": 201,
+        "starttime": 12250642
+      },
+      "408780": {
+        "comm": "bmRepairSv01",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 13,
+        "majflt": 0,
+        "utime": 45,
+        "stime": 150,
+        "starttime": 12250642
+      },
+      "408781": {
+        "comm": "bmRepairSv02",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 13,
+        "majflt": 0,
+        "utime": 53,
+        "stime": 136,
+        "starttime": 12250642
+      },
+      "408782": {
+        "comm": "bmRepairSv03",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 16,
+        "majflt": 0,
+        "utime": 34,
+        "stime": 97,
+        "starttime": 12250642
+      },
+      "408783": {
+        "comm": "bmReplayExec00",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3217770,
+        "majflt": 232983,
+        "utime": 32125,
+        "stime": 4775,
+        "starttime": 12250642
+      },
+      "408784": {
+        "comm": "bmReplayExec01",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3246055,
+        "majflt": 233921,
+        "utime": 31215,
+        "stime": 4765,
+        "starttime": 12250642
+      },
+      "408785": {
+        "comm": "bmReplayExec02",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3202503,
+        "majflt": 235340,
+        "utime": 31263,
+        "stime": 4683,
+        "starttime": 12250642
+      },
+      "408786": {
+        "comm": "bmReplayExec03",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3142705,
+        "majflt": 233430,
+        "utime": 31162,
+        "stime": 4662,
+        "starttime": 12250642
+      },
+      "408787": {
+        "comm": "bmReplayExec04",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3200364,
+        "majflt": 233875,
+        "utime": 31220,
+        "stime": 4631,
+        "starttime": 12250642
+      },
+      "408788": {
+        "comm": "bmReplayExec05",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3131495,
+        "majflt": 231875,
+        "utime": 30846,
+        "stime": 4570,
+        "starttime": 12250642
+      },
+      "408789": {
+        "comm": "bmReplayExec06",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3467154,
+        "majflt": 232213,
+        "utime": 30857,
+        "stime": 4587,
+        "starttime": 12250642
+      },
+      "408790": {
+        "comm": "bmReplayExec07",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3286065,
+        "majflt": 231620,
+        "utime": 30706,
+        "stime": 4591,
+        "starttime": 12250642
+      },
+      "408791": {
+        "comm": "bmReplayExec08",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3354476,
+        "majflt": 233599,
+        "utime": 30519,
+        "stime": 4624,
+        "starttime": 12250642
+      },
+      "408792": {
+        "comm": "bmReplayExec09",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 3222661,
+        "majflt": 232369,
+        "utime": 30218,
+        "stime": 4459,
+        "starttime": 12250642
+      },
+      "408793": {
+        "comm": "bmReplayStats",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 16216,
+        "majflt": 0,
+        "utime": 1507,
+        "stime": 32,
+        "starttime": 12250642
+      },
+      "429509": {
+        "comm": "bmReplayFeed",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 8,
+        "majflt": 0,
+        "utime": 0,
+        "stime": 0,
+        "starttime": 12487567
+      },
+      "429510": {
+        "comm": "bmReplayFeed",
+        "state": "R",
+        "ppid": 408416,
+        "minflt": 11,
+        "majflt": 0,
+        "utime": 0,
+        "stime": 0,
+        "starttime": 12487567
+      }
+    },
+    "metrics": {
+      "bm_bankhash_cluster_disagreements_total": 0.0,
+      "bm_bankhash_cluster_only_total": 0.0,
+      "bm_bankhash_computed_total": 9946.0,
+      "bm_bankhash_computed_unreconciled_total": 1.0,
+      "bm_bankhash_matched_total": 9936.0,
+      "bm_bankhash_mismatched_total": 0.0,
+      "bm_bankhash_oracle_intake_total{outcome=\"zero_stake\"}": 3055.0,
+      "bm_bankhash_oracle_intake_total{outcome=\"already_reconciled\"}": 11585767.0,
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_voter_hash\"}": 1176.0,
+      "bm_bankhash_oracle_intake_total{outcome=\"weighted_addition\"}": 1723356.0,
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_threshold_crossing\"}": 9968.0,
+      "bm_bankhash_reconciled_total": 9936.0,
+      "bm_overlay_accounts_written_total": 24813415.0,
+      "bm_overlay_base_cache_evicts_total": 0.0,
+      "bm_overlay_base_cache_hit_total": 94427659.0,
+      "bm_overlay_base_cache_miss_total": 12564647.0,
+      "bm_overlay_base_cache_seed_total": 24731652.0,
+      "bm_overlay_delta_allocations_total": 24731652.0,
+      "bm_overlay_delta_reused_allocations_total": 23589242.0,
+      "bm_overlay_flush_commit_ns_total": 345928790227.0,
+      "bm_overlay_get_base_total": 106992306.0,
+      "bm_overlay_get_hot_total": 0.0,
+      "bm_overlay_get_scratch_total": 47046840.0,
+      "bm_overlay_slots_committed_total": 9977.0,
+      "bm_replay_apply_writes_calls_total": 10900189.0,
+      "bm_replay_apply_writes_ns_total": 92671396842.0,
+      "bm_replay_buffered_dropped_total": 0.0,
+      "bm_replay_cluster_confirmed_total": 9992.0,
+      "bm_replay_commit_collect_ns_total": 49118890230.0,
+      "bm_replay_commitment_capacity_rejected_total{reason=\"optional_intake_headroom\",required=\"false\",ceiling=\"entries\"}": 264854.0,
+      "bm_replay_completed_seen_total": 7444.0,
+      "bm_replay_confirmed_cross_epoch_total": 0.0,
+      "bm_replay_cost_admission_rejected_total": 10009.0,
+      "bm_replay_entries_total": 11262046.0,
+      "bm_replay_exec_groups_total": 10900189.0,
+      "bm_replay_execute_batches_total": 10900189.0,
+      "bm_replay_execute_check_ns_total": 67981578202.0,
+      "bm_replay_execute_commit_ns_total": 246445019798.0,
+      "bm_replay_execute_ns_total": 1209174985097.0,
+      "bm_replay_execute_svm_ns_total": 4168093628728.0,
+      "bm_replay_feed_dispatch_ns_total": 99089477290.0,
+      "bm_replay_finalize_slot_ns_total": 119714468722.0,
+      "bm_replay_gossip_capacity_dropped_total": 0.0,
+      "bm_replay_heartbeat_total": 2503.0,
+      "bm_replay_identity_canonical_total": 1.0,
+      "bm_replay_identity_computed_total": 10009.0,
+      "bm_replay_identity_duplicate_dumped_total": 0.0,
+      "bm_replay_identity_orphaned_total": 0.0,
+      "bm_replay_identity_overcost_total": 0.0,
+      "bm_replay_identity_rooted_total": 9978.0,
+      "bm_replay_native_cache_events_total{stat=\"replacements\"}": 0.0,
+      "bm_replay_native_cache_events_total{stat=\"one_hit_wonders\"}": 654.0,
+      "bm_replay_native_cache_events_total{stat=\"lost_insertions\"}": 0.0,
+      "bm_replay_native_cache_events_total{stat=\"reloads\"}": 21229.0,
+      "bm_replay_native_cache_events_total{stat=\"hits\"}": 91495858.0,
+      "bm_replay_native_cache_events_total{stat=\"insertions\"}": 2913.0,
+      "bm_replay_native_cache_events_total{stat=\"misses\"}": 24167.0,
+      "bm_replay_native_cache_events_total{stat=\"prunes_orphan\"}": 0.0,
+      "bm_replay_native_cache_events_total{stat=\"prunes_environment\"}": 0.0,
+      "bm_replay_native_cache_samples_total{outcome=\"ok\"}": 10008.0,
+      "bm_replay_observer_evicted_total": 0.0,
+      "bm_replay_observer_superseded_total": 0.0,
+      "bm_replay_prepare_slot_ns_total": 12465576923.0,
+      "bm_replay_rebase_detail_ns_total{stage=\"charge\"}": 5885650408.0,
+      "bm_replay_rebase_detail_ns_total{stage=\"accounts\"}": 176276420.0,
+      "bm_replay_rebase_detail_ns_total{stage=\"stakes\"}": 298540152279.0,
+      "bm_replay_rebase_detail_total{stage=\"stakes_override_keys\"}": 209322468.0,
+      "bm_replay_rebase_detail_total{stage=\"descendants\"}": 309287.0,
+      "bm_replay_rebase_detail_total{stage=\"stakes_undo_entries\"}": 202979723.0,
+      "bm_replay_root_applied_tower_total": 9977.0,
+      "bm_replay_sanitize_verify_ns_total": 68332189094.0,
+      "bm_replay_shadow_hsf_transitions_total": 10008.0,
+      "bm_replay_shadow_processed_selected_total": 10008.0,
+      "bm_replay_shadow_switch_proof_total": 0.0,
+      "bm_replay_shadow_switch_refused_total": 0.0,
+      "bm_replay_shadow_veto_lockout_total": 0.0,
+      "bm_replay_shadow_veto_recent_total": 2501.0,
+      "bm_replay_shadow_veto_threshold_total": 1.0,
+      "bm_replay_shadow_veto_voted_total": 0.0,
+      "bm_replay_sibling_completions_total": 0.0,
+      "bm_replay_slots_total": 9976.0,
+      "bm_replay_speculative_executed_total": 10008.0,
+      "bm_replay_staged_writes_total": 33370128.0,
+      "bm_replay_stale_sets_total": 0.0,
+      "bm_replay_svm_load_count_total": 121396484.0,
+      "bm_replay_svm_load_ns_total": 1941185311052.0,
+      "bm_replay_svm_timing_batches_total{mode=\"speculative\"}": 10936007.0,
+      "bm_replay_svm_timing_ns_total{stage=\"vm_execute_inner\",mode=\"speculative\"}": 1579004663000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"execute\",mode=\"speculative\"}": 2128200394000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"program_register_syscalls\",mode=\"speculative\"}": 7714000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"process_message\",mode=\"speculative\"}": 1928278043000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"vm_create\",mode=\"speculative\"}": 11422928000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"load\",mode=\"speculative\"}": 1839939521000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"program_verify_code\",mode=\"speculative\"}": 8270014000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"call\",mode=\"speculative\"}": 4181418940423.0,
+      "bm_replay_svm_timing_ns_total{stage=\"serialize\",mode=\"speculative\"}": 187578012000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"get_or_create_executor\",mode=\"speculative\"}": 362507000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"program_load_elf\",mode=\"speculative\"}": 28636607000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"program_jit_compile\",mode=\"speculative\"}": 47417977000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"deserialize\",mode=\"speculative\"}": 65696099000.0,
+      "bm_replay_svm_timing_ns_total{stage=\"account_lookup\",mode=\"speculative\"}": 1946754346599.0,
+      "bm_replay_svm_timing_ns_total{stage=\"program_cache\",mode=\"speculative\"}": 115482575000.0,
+      "bm_replay_take_slot_ns_total": 51352496188.0,
+      "bm_replay_transaction_critical_path_dag_ns_total": 962740212131.0,
+      "bm_replay_transaction_dag_calc_ns_total": 14459094243.0,
+      "bm_replay_transaction_locks_ns_total": 11747062909.0,
+      "bm_replay_transactions_total": 10900189.0,
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"successful\",error=\"none\"}": 6682460.0,
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"executed_failed\",error=\"other\"}": 64307.0,
+      "bm_replay_vote_scan_ns_total": 5391989973.0,
+      "bm_replay_vote_timestamp_ns_total": 0.0,
+      "bm_replay_wall_attempts_total{scope=\"verify\",outcome=\"ok\"}": 10008.0,
+      "bm_replay_wall_attempts_total{scope=\"candidate\",outcome=\"frozen\"}": 10008.0,
+      "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"applied\"}": 9977.0,
+      "bm_replay_wall_attempts_total{scope=\"parent\",outcome=\"ok\"}": 10008.0,
+      "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"no_target\"}": 2534.0,
+      "bm_replay_wall_attempts_total{scope=\"root_write\",outcome=\"applied\"}": 9977.0,
+      "bm_replay_wall_attempts_total{scope=\"slot\",outcome=\"ok\"}": 10008.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"parent\"}": 1491506679985.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"candidate\"}": 1618809123756.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"feed\"}": 2369227643537.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"root_write\"}": 530026311671.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"root\"}": 739180746255.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"slot\"}": 1455033011168.0,
+      "bm_replay_wall_elapsed_ns_total{scope=\"verify\"}": 759230900251.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 1105942401.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 26944539362.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 120197052962.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 8725488.0,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 148090616462.0,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 17057218970.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 15269279713.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 72158546433.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 504928346.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 22608754020.0,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 1491601414379.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 472033110.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 808630963.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 9476136061.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 710872486.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 1582769018.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 17532917.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 385020054846.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 530116438568.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 386330531.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 109295769525.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 22615852150.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 1458869394543.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 1214547429142.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 85794841.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 3425681535.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 37957010.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 7581641514.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 69651578952.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 1025900885.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 51508865638.0,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 110150490407.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 111617000.0,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 64065370.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 739254533964.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 15910300878.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 103348223.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 1619140371147.0,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 611076218419.0,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 71726795783.0,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 26969253.0,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 12666023408.0,
+      "bm_bankhash_computed_pending": 9.0,
+      "bm_bankhash_confirmed_cluster_pending": 0.0,
+      "bm_bankhash_oldest_unreconciled_slot": 446443630.0,
+      "bm_bankhash_oracle_floor_slot": 446442161.0,
+      "bm_bankhash_pending": 9.0,
+      "bm_ingest_live_tip_slot": 446450558.0,
+      "bm_overlay_base_cache_bytes": 2100200081.0,
+      "bm_overlay_delta_alive_bytes": 687606748.0,
+      "bm_overlay_delta_capacity_bytes": 3994366036.0,
+      "bm_overlay_delta_occupied_slot_bytes": 823851348.0,
+      "bm_overlay_delta_segments": 162.0,
+      "bm_overlay_flush_backlog": 0.0,
+      "bm_overlay_flush_error": 0.0,
+      "bm_overlay_hot_accounts": 0.0,
+      "bm_phase": 9.0,
+      "bm_replay_applied_root_lead_slots": 1.0,
+      "bm_replay_buffered_slots": 193.0,
+      "bm_replay_cluster_confirmed_lag_slots": 0.0,
+      "bm_replay_cluster_confirmed_pending": 0.0,
+      "bm_replay_cluster_confirmed_tip": 446450414.0,
+      "bm_replay_cluster_finalized_lag_slots": 32.0,
+      "bm_replay_cluster_finalized_tip": 446450383.0,
+      "bm_replay_confirmed_chain_len": 30.0,
+      "bm_replay_confirmed_chain_tip": 446450414.0,
+      "bm_replay_confirmed_pending_root": 30.0,
+      "bm_replay_exec_pool_threads": 10.0,
+      "bm_replay_executed_frontier": 446450352.0,
+      "bm_replay_frontier_stall_seconds": 0.054960047,
+      "bm_replay_frozen_bank_count": 32.0,
+      "bm_replay_gossip_retained_entries": 0.0,
+      "bm_replay_identity_retained": 32.0,
+      "bm_replay_lag_slots": 190.0,
+      "bm_replay_observer_bank_count": 32.0,
+      "bm_replay_observer_dead_ledger": 8192.0,
+      "bm_replay_observer_live_scratches": 0.0,
+      "bm_replay_observer_live_views": 65.0,
+      "bm_replay_observer_max_branch_depth": 31.0,
+      "bm_replay_observer_pending_banks": 0.0,
+      "bm_replay_observer_scratch_bytes": 3938135573.0,
+      "bm_replay_oracle_reconciled_frontier": 446450352.0,
+      "bm_replay_overlay_unsealed_slots": 0.0,
+      "bm_replay_parent_stall": 0.0,
+      "bm_replay_retained_bytes": 3894208427.0,
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": 636976148.0,
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": 0.0,
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": 10808832.0,
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": 17814194.0,
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": 736.0,
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": 5535232.0,
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": 1807884288.0,
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": 25878144.0,
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": 581303653.0,
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": 5671128.0,
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": 802324480.0,
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": 11592.0,
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": 0.0,
+      "bm_replay_retained_limit": 8589934592.0,
+      "bm_replay_shadow_hsf_best_slot": 446450415.0,
+      "bm_replay_shadow_processed_slot": 446450415.0,
+      "bm_replay_slots_per_sec": 3.912191993952182,
+      "bm_replay_unrooted_span_slots": 0.0,
+      "bm_tip_recent_voters": 676.0,
+      "bm_tip_slot": 446450569.0,
+      "bm_tip_slots_per_sec": 3.1298184674027145,
+      "bm_tip_support_stake_fraction": 0.042795188611942696,
+      "bm_tip_support_voters": 8.0
+    },
+    "cpu": "cpu  28484375 0 6703924 108144905 3911201 0 1676317 9260 0 0\ncpu0 2255766 0 516107 8833462 287464 0 735523 1137 0 0\ncpu1 2384590 0 570541 8992001 355709 0 265120 739 0 0\ncpu2 2400585 0 576099 8982070 347182 0 159356 731 0 0\ncpu3 2402714 0 580994 8962055 345099 0 80132 804 0 0\ncpu4 2393770 0 567106 9006030 339304 0 87645 724 0 0\ncpu5 2391851 0 555088 9031305 329294 0 73442 718 0 0\ncpu6 2384489 0 555784 9044437 326069 0 64440 717 0 0\ncpu7 2387012 0 572658 9021530 315628 0 31656 784 0 0\ncpu8 2374716 0 553276 9065626 316535 0 54941 711 0 0\ncpu9 2369123 0 552961 9072983 317015 0 52053 706 0 0\ncpu10 2364021 0 557214 9071396 317256 0 50186 709 0 0\ncpu11 2375734 0 546091 9062006 314639 0 21817 774 0 0\nintr 2591825247 0 9 0 0 0 0 2 0 0 0 7432 34 15 0 123987 0 0 0 0 0 0 0 0 0 0 12 0 47811720 46927459 45395146 0 293743556 4308259 4279173 4874042 4531575 4991700 4431349 4985369 4311914 5022056 4278528 4830864 4270633 4854937 4369898 4902986 4322175 4884744 4161908 4768845 4119024 4638994 3934525 4559575 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\nctxt 3957904421\nbtime 1789097905\nprocesses 429520\nprocs_running 20\nprocs_blocked 0\nsoftirq 712302414 2 22708257 8115768 348181431 105266488 0 240253 91358060 3603 136428552\n",
+    "pressure": {
+      "cpu": "some avg10=11.83 avg60=10.87 avg300=9.47 total=10318659911\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+      "io": "some avg10=3.44 avg60=3.56 avg300=3.85 total=4889582525\nfull avg10=2.28 avg60=2.41 avg300=2.70 total=4227573574\n",
+      "memory": "some avg10=0.16 avg60=0.18 avg300=0.20 total=1075871468\nfull avg10=0.12 avg60=0.13 avg300=0.13 total=1021536215\n"
+    }
+  },
+  "thread_observations": [
+    {
+      "tid": 408418,
+      "starttime": 12089622,
+      "comm": "bm",
+      "monotonic": 124863.30440957
+    },
+    {
+      "tid": 408420,
+      "starttime": 12089623,
+      "comm": "bm-signals",
+      "monotonic": 124863.304412475
+    },
+    {
+      "tid": 408421,
+      "starttime": 12089632,
+      "comm": "bm-metrics-http",
+      "monotonic": 124863.304413727
+    },
+    {
+      "tid": 408422,
+      "starttime": 12089663,
+      "comm": "solRcvrGossip",
+      "monotonic": 124863.304414428
+    },
+    {
+      "tid": 408423,
+      "starttime": 12089663,
+      "comm": "solGossipCons00",
+      "monotonic": 124863.304415079
+    },
+    {
+      "tid": 408424,
+      "starttime": 12089663,
+      "comm": "solGossipCons01",
+      "monotonic": 124863.30441547
+    },
+    {
+      "tid": 408425,
+      "starttime": 12089663,
+      "comm": "solGossipCons02",
+      "monotonic": 124863.304416011
+    },
+    {
+      "tid": 408426,
+      "starttime": 12089663,
+      "comm": "solGossipCons03",
+      "monotonic": 124863.304416592
+    },
+    {
+      "tid": 408427,
+      "starttime": 12089663,
+      "comm": "solGossipCons04",
+      "monotonic": 124863.304417002
+    },
+    {
+      "tid": 408428,
+      "starttime": 12089663,
+      "comm": "solGossipCons05",
+      "monotonic": 124863.304417373
+    },
+    {
+      "tid": 408429,
+      "starttime": 12089663,
+      "comm": "solGossipConsum",
+      "monotonic": 124863.304417813
+    },
+    {
+      "tid": 408430,
+      "starttime": 12089664,
+      "comm": "solGossipWork00",
+      "monotonic": 124863.304418394
+    },
+    {
+      "tid": 408431,
+      "starttime": 12089664,
+      "comm": "solGossipWork01",
+      "monotonic": 124863.304418784
+    },
+    {
+      "tid": 408432,
+      "starttime": 12089664,
+      "comm": "solGossipWork02",
+      "monotonic": 124863.304419155
+    },
+    {
+      "tid": 408433,
+      "starttime": 12089664,
+      "comm": "solGossipWork03",
+      "monotonic": 124863.304419646
+    },
+    {
+      "tid": 408434,
+      "starttime": 12089664,
+      "comm": "solGossipWork04",
+      "monotonic": 124863.304420086
+    },
+    {
+      "tid": 408435,
+      "starttime": 12089664,
+      "comm": "solGossipWork05",
+      "monotonic": 124863.304420527
+    },
+    {
+      "tid": 408436,
+      "starttime": 12089664,
+      "comm": "solGossipListen",
+      "monotonic": 124863.304421008
+    },
+    {
+      "tid": 408437,
+      "starttime": 12089664,
+      "comm": "solGossipRun00",
+      "monotonic": 124863.304421479
+    },
+    {
+      "tid": 408438,
+      "starttime": 12089664,
+      "comm": "solGossipRun01",
+      "monotonic": 124863.304422009
+    },
+    {
+      "tid": 408439,
+      "starttime": 12089664,
+      "comm": "solGossipRun02",
+      "monotonic": 124863.30442238
+    },
+    {
+      "tid": 408440,
+      "starttime": 12089664,
+      "comm": "solGossipRun03",
+      "monotonic": 124863.304422721
+    },
+    {
+      "tid": 408441,
+      "starttime": 12089664,
+      "comm": "solGossipRun04",
+      "monotonic": 124863.304423662
+    },
+    {
+      "tid": 408442,
+      "starttime": 12089664,
+      "comm": "solGossipRun05",
+      "monotonic": 124863.304424032
+    },
+    {
+      "tid": 408443,
+      "starttime": 12089664,
+      "comm": "solGossip",
+      "monotonic": 124863.304424403
+    },
+    {
+      "tid": 408444,
+      "starttime": 12089664,
+      "comm": "solRspndrGossip",
+      "monotonic": 124863.304424764
+    },
+    {
+      "tid": 408445,
+      "starttime": 12089664,
+      "comm": "solGossipMetr",
+      "monotonic": 124863.304425385
+    },
+    {
+      "tid": 408446,
+      "starttime": 12089764,
+      "comm": "solMetricsAgent",
+      "monotonic": 124863.304425865
+    },
+    {
+      "tid": 408447,
+      "starttime": 12089764,
+      "comm": "reqwest-interna",
+      "monotonic": 124863.304426376
+    },
+    {
+      "tid": 408482,
+      "starttime": 12098383,
+      "comm": "solBlockMShredR",
+      "monotonic": 124863.304426756
+    },
+    {
+      "tid": 408483,
+      "starttime": 12098383,
+      "comm": "solBlockMShredR",
+      "monotonic": 124863.304427107
+    },
+    {
+      "tid": 408484,
+      "starttime": 12098383,
+      "comm": "solBlockMShredR",
+      "monotonic": 124863.304427518
+    },
+    {
+      "tid": 408485,
+      "starttime": 12098383,
+      "comm": "solBlockMShredR",
+      "monotonic": 124863.30442807
+    },
+    {
+      "tid": 408486,
+      "starttime": 12098383,
+      "comm": "solBlockMShredR",
+      "monotonic": 124863.30442842
+    },
+    {
+      "tid": 408487,
+      "starttime": 12098383,
+      "comm": "solBlockMShredR",
+      "monotonic": 124863.304428811
+    },
+    {
+      "tid": 408488,
+      "starttime": 12098383,
+      "comm": "solBlockMShredR",
+      "monotonic": 124863.304429161
+    },
+    {
+      "tid": 408489,
+      "starttime": 12098383,
+      "comm": "solBlockMShredR",
+      "monotonic": 124863.304429662
+    },
+    {
+      "tid": 408490,
+      "starttime": 12098383,
+      "comm": "solBlockMShredP",
+      "monotonic": 124863.304430013
+    },
+    {
+      "tid": 408491,
+      "starttime": 12098383,
+      "comm": "solBlockMShredS",
+      "monotonic": 124863.304430553
+    },
+    {
+      "tid": 408492,
+      "starttime": 12098383,
+      "comm": "solBlockMShredS",
+      "monotonic": 124863.304431004
+    },
+    {
+      "tid": 408493,
+      "starttime": 12098383,
+      "comm": "solBlockMShredS",
+      "monotonic": 124863.304431455
+    },
+    {
+      "tid": 408494,
+      "starttime": 12098383,
+      "comm": "solBlockMShredS",
+      "monotonic": 124863.304431805
+    },
+    {
+      "tid": 408495,
+      "starttime": 12098383,
+      "comm": "solBlockMShredS",
+      "monotonic": 124863.304432426
+    },
+    {
+      "tid": 408496,
+      "starttime": 12098383,
+      "comm": "solBlockMShredD",
+      "monotonic": 124863.304433458
+    },
+    {
+      "tid": 408497,
+      "starttime": 12098390,
+      "comm": "bmTipGossip",
+      "monotonic": 124863.304433828
+    },
+    {
+      "tid": 408657,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.304434439
+    },
+    {
+      "tid": 408658,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.304434769
+    },
+    {
+      "tid": 408659,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.30443511
+    },
+    {
+      "tid": 408660,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.304435461
+    },
+    {
+      "tid": 408661,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.304435811
+    },
+    {
+      "tid": 408662,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.304436332
+    },
+    {
+      "tid": 408663,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.304436643
+    },
+    {
+      "tid": 408664,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.304437043
+    },
+    {
+      "tid": 408665,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.304437473
+    },
+    {
+      "tid": 408666,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.304437844
+    },
+    {
+      "tid": 408667,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.304438174
+    },
+    {
+      "tid": 408668,
+      "starttime": 12182085,
+      "comm": "bmSnapFetch",
+      "monotonic": 124863.304438525
+    },
+    {
+      "tid": 408766,
+      "starttime": 12250521,
+      "comm": "bmReadCacheEvic",
+      "monotonic": 124863.304438886
+    },
+    {
+      "tid": 408767,
+      "starttime": 12250521,
+      "comm": "bmReplayFlush",
+      "monotonic": 124863.304439256
+    },
+    {
+      "tid": 408768,
+      "starttime": 12250573,
+      "comm": "bm-plugin-rpc",
+      "monotonic": 124863.304439577
+    },
+    {
+      "tid": 408769,
+      "starttime": 12250573,
+      "comm": "tokio-rt-worker",
+      "monotonic": 124863.304439937
+    },
+    {
+      "tid": 408770,
+      "starttime": 12250573,
+      "comm": "bm-stream",
+      "monotonic": 124863.304440338
+    },
+    {
+      "tid": 408771,
+      "starttime": 12250573,
+      "comm": "tokio-rt-worker",
+      "monotonic": 124863.304440718
+    },
+    {
+      "tid": 408772,
+      "starttime": 12250642,
+      "comm": "bmVoteListener",
+      "monotonic": 124863.304441089
+    },
+    {
+      "tid": 408773,
+      "starttime": 12250642,
+      "comm": "bmRepair",
+      "monotonic": 124863.30444156
+    },
+    {
+      "tid": 408774,
+      "starttime": 12250642,
+      "comm": "bmReplayFeed",
+      "monotonic": 124863.304442011
+    },
+    {
+      "tid": 408775,
+      "starttime": 12250642,
+      "comm": "bmReplayVerify0",
+      "monotonic": 124863.304442411
+    },
+    {
+      "tid": 408776,
+      "starttime": 12250642,
+      "comm": "bmReplayVerify0",
+      "monotonic": 124863.304442741
+    },
+    {
+      "tid": 408777,
+      "starttime": 12250642,
+      "comm": "bmReplayVerify0",
+      "monotonic": 124863.304443083
+    },
+    {
+      "tid": 408778,
+      "starttime": 12250642,
+      "comm": "bmReplayVerify0",
+      "monotonic": 124863.304443414
+    },
+    {
+      "tid": 408779,
+      "starttime": 12250642,
+      "comm": "bmRepairSv00",
+      "monotonic": 124863.304443764
+    },
+    {
+      "tid": 408780,
+      "starttime": 12250642,
+      "comm": "bmRepairSv01",
+      "monotonic": 124863.304444064
+    },
+    {
+      "tid": 408781,
+      "starttime": 12250642,
+      "comm": "bmRepairSv02",
+      "monotonic": 124863.304444455
+    },
+    {
+      "tid": 408782,
+      "starttime": 12250642,
+      "comm": "bmRepairSv03",
+      "monotonic": 124863.304444976
+    },
+    {
+      "tid": 408783,
+      "starttime": 12250642,
+      "comm": "bmReplayExec00",
+      "monotonic": 124863.304445417
+    },
+    {
+      "tid": 408784,
+      "starttime": 12250642,
+      "comm": "bmReplayExec01",
+      "monotonic": 124863.304445857
+    },
+    {
+      "tid": 408785,
+      "starttime": 12250642,
+      "comm": "bmReplayExec02",
+      "monotonic": 124863.304446208
+    },
+    {
+      "tid": 408786,
+      "starttime": 12250642,
+      "comm": "bmReplayExec03",
+      "monotonic": 124863.304446558
+    },
+    {
+      "tid": 408787,
+      "starttime": 12250642,
+      "comm": "bmReplayExec04",
+      "monotonic": 124863.304446889
+    },
+    {
+      "tid": 408788,
+      "starttime": 12250642,
+      "comm": "bmReplayExec05",
+      "monotonic": 124863.30444734
+    },
+    {
+      "tid": 408789,
+      "starttime": 12250642,
+      "comm": "bmReplayExec06",
+      "monotonic": 124863.30444772
+    },
+    {
+      "tid": 408790,
+      "starttime": 12250642,
+      "comm": "bmReplayExec07",
+      "monotonic": 124863.304448121
+    },
+    {
+      "tid": 408791,
+      "starttime": 12250642,
+      "comm": "bmReplayExec08",
+      "monotonic": 124863.304448441
+    },
+    {
+      "tid": 408792,
+      "starttime": 12250642,
+      "comm": "bmReplayExec09",
+      "monotonic": 124863.304448762
+    },
+    {
+      "tid": 408793,
+      "starttime": 12250642,
+      "comm": "bmReplayStats",
+      "monotonic": 124863.304449132
+    },
+    {
+      "tid": 429412,
+      "starttime": 12486358,
+      "comm": "bmReplayFeed",
+      "monotonic": 124863.723392739
+    },
+    {
+      "tid": 429416,
+      "starttime": 12486395,
+      "comm": "bmReplayFeed",
+      "monotonic": 124864.133755955
+    },
+    {
+      "tid": 429418,
+      "starttime": 12486436,
+      "comm": "bmReplayFeed",
+      "monotonic": 124864.510790448
+    },
+    {
+      "tid": 429420,
+      "starttime": 12486478,
+      "comm": "bmReplayFeed",
+      "monotonic": 124864.94100866
+    },
+    {
+      "tid": 429422,
+      "starttime": 12486504,
+      "comm": "bmReplayFeed",
+      "monotonic": 124865.15137647
+    },
+    {
+      "tid": 429427,
+      "starttime": 12486568,
+      "comm": "bmReplayFeed",
+      "monotonic": 124865.708671031
+    },
+    {
+      "tid": 429428,
+      "starttime": 12486568,
+      "comm": "bmReplayFeed",
+      "monotonic": 124865.708673334
+    },
+    {
+      "tid": 429446,
+      "starttime": 12486760,
+      "comm": "bmReplayFeed",
+      "monotonic": 124867.756619921
+    },
+    {
+      "tid": 429462,
+      "starttime": 12486942,
+      "comm": "bmReplayFeed",
+      "monotonic": 124869.533601084
+    },
+    {
+      "tid": 429463,
+      "starttime": 12486967,
+      "comm": "bmReplayFeed",
+      "monotonic": 124869.740199899
+    },
+    {
+      "tid": 429464,
+      "starttime": 12486967,
+      "comm": "bmReplayFeed",
+      "monotonic": 124869.740201291
+    },
+    {
+      "tid": 429465,
+      "starttime": 12486989,
+      "comm": "bmReplayFeed",
+      "monotonic": 124869.948907562
+    },
+    {
+      "tid": 429466,
+      "starttime": 12486989,
+      "comm": "bmReplayFeed",
+      "monotonic": 124869.948909655
+    },
+    {
+      "tid": 429467,
+      "starttime": 12487012,
+      "comm": "bmReplayFeed",
+      "monotonic": 124870.152222821
+    },
+    {
+      "tid": 429468,
+      "starttime": 12487012,
+      "comm": "bmReplayFeed",
+      "monotonic": 124870.152225415
+    },
+    {
+      "tid": 429470,
+      "starttime": 12487034,
+      "comm": "bmReplayFeed",
+      "monotonic": 124870.526668897
+    },
+    {
+      "tid": 429475,
+      "starttime": 12487104,
+      "comm": "bmReplayFeed",
+      "monotonic": 124871.158518434
+    },
+    {
+      "tid": 429476,
+      "starttime": 12487104,
+      "comm": "bmReplayFeed",
+      "monotonic": 124871.158520387
+    },
+    {
+      "tid": 429478,
+      "starttime": 12487128,
+      "comm": "bmReplayFeed",
+      "monotonic": 124871.365985137
+    },
+    {
+      "tid": 429482,
+      "starttime": 12487186,
+      "comm": "bmReplayFeed",
+      "monotonic": 124871.997340151
+    },
+    {
+      "tid": 429483,
+      "starttime": 12487219,
+      "comm": "bmReplayFeed",
+      "monotonic": 124872.211225183
+    },
+    {
+      "tid": 429484,
+      "starttime": 12487219,
+      "comm": "bmReplayFeed",
+      "monotonic": 124872.211227807
+    },
+    {
+      "tid": 429499,
+      "starttime": 12487412,
+      "comm": "bmReplayFeed",
+      "monotonic": 124874.155808757
+    },
+    {
+      "tid": 429500,
+      "starttime": 12487412,
+      "comm": "bmReplayFeed",
+      "monotonic": 124874.155811431
+    },
+    {
+      "tid": 429501,
+      "starttime": 12487451,
+      "comm": "bmReplayFeed",
+      "monotonic": 124874.57834865
+    },
+    {
+      "tid": 429502,
+      "starttime": 12487451,
+      "comm": "bmReplayFeed",
+      "monotonic": 124874.578350593
+    },
+    {
+      "tid": 429503,
+      "starttime": 12487477,
+      "comm": "bmReplayFeed",
+      "monotonic": 124874.787305844
+    },
+    {
+      "tid": 429504,
+      "starttime": 12487477,
+      "comm": "bmReplayFeed",
+      "monotonic": 124874.787307927
+    }
+  ],
+  "proc_checkpoints": [
+    {
+      "monotonic_ns": 124863099041310,
+      "proc": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 143093460,
+        "majflt": 4186087,
+        "utime": 957931,
+        "stime": 318024,
+        "starttime": 12089622
+      }
+    },
+    {
+      "monotonic_ns": 124864334636654,
+      "proc": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 143114360,
+        "majflt": 4186948,
+        "utime": 958263,
+        "stime": 318075,
+        "starttime": 12089622
+      }
+    },
+    {
+      "monotonic_ns": 124865559947542,
+      "proc": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 143141784,
+        "majflt": 4187708,
+        "utime": 958623,
+        "stime": 318139,
+        "starttime": 12089622
+      }
+    },
+    {
+      "monotonic_ns": 124866736883995,
+      "proc": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 143163280,
+        "majflt": 4188676,
+        "utime": 958979,
+        "stime": 318215,
+        "starttime": 12089622
+      }
+    },
+    {
+      "monotonic_ns": 124867957334351,
+      "proc": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 143181920,
+        "majflt": 4189689,
+        "utime": 959339,
+        "stime": 318299,
+        "starttime": 12089622
+      }
+    },
+    {
+      "monotonic_ns": 124869188443200,
+      "proc": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 143211524,
+        "majflt": 4190608,
+        "utime": 959721,
+        "stime": 318374,
+        "starttime": 12089622
+      }
+    },
+    {
+      "monotonic_ns": 124870352924722,
+      "proc": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 143229085,
+        "majflt": 4191852,
+        "utime": 960083,
+        "stime": 318454,
+        "starttime": 12089622
+      }
+    },
+    {
+      "monotonic_ns": 124871567795984,
+      "proc": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 143258148,
+        "majflt": 4193207,
+        "utime": 960515,
+        "stime": 318542,
+        "starttime": 12089622
+      }
+    },
+    {
+      "monotonic_ns": 124872829039158,
+      "proc": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 143281493,
+        "majflt": 4194345,
+        "utime": 960900,
+        "stime": 318634,
+        "starttime": 12089622
+      }
+    },
+    {
+      "monotonic_ns": 124873960796095,
+      "proc": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 143307559,
+        "majflt": 4195485,
+        "utime": 961292,
+        "stime": 318714,
+        "starttime": 12089622
+      }
+    },
+    {
+      "monotonic_ns": 124875191423682,
+      "proc": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 408416,
+        "minflt": 143333749,
+        "majflt": 4196361,
+        "utime": 961657,
+        "stime": 318778,
+        "starttime": 12089622
+      }
+    }
+  ],
+  "unsupported_option": false
+}

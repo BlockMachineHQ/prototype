@@ -1,0 +1,680 @@
+{
+  "name": "pilot-213339",
+  "argv": [
+    "sudo",
+    "-n",
+    "perf",
+    "record",
+    "--proc-map-timeout",
+    "60000",
+    "--clockid",
+    "mono",
+    "--no-buildid-cache",
+    "-m",
+    "256",
+    "-e",
+    "cpu-clock",
+    "-F",
+    "49",
+    "--sample-cpu",
+    "--call-graph",
+    "dwarf,8192",
+    "-p",
+    "565871",
+    "-o",
+    "/home/bm/.blockmachine/logs/profile-20260912T213339Z-bm-eu-d1/pilot-213339.data",
+    "--",
+    "sleep",
+    "5"
+  ],
+  "start": {
+    "utc": "2026-09-12T21:33:39.925700+00:00",
+    "monotonic": 150914.140083447,
+    "pid": 565871,
+    "proc": {
+      "comm": "bm",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 2922,
+      "majflt": 483,
+      "utime": 4155,
+      "stime": 15015,
+      "starttime": 15073850
+    },
+    "threads": {
+      "565871": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2670,
+        "majflt": 483,
+        "utime": 4170,
+        "stime": 13098,
+        "starttime": 15073850
+      },
+      "565873": {
+        "comm": "bm-signals",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 3,
+        "majflt": 0,
+        "utime": 0,
+        "stime": 0,
+        "starttime": 15073850
+      },
+      "565874": {
+        "comm": "bm-metrics-http",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 14,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 5,
+        "starttime": 15073854
+      },
+      "565875": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 5,
+        "stime": 150,
+        "starttime": 15073862
+      },
+      "565876": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 155,
+        "starttime": 15073862
+      },
+      "565877": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 19,
+        "majflt": 0,
+        "utime": 5,
+        "stime": 154,
+        "starttime": 15073862
+      },
+      "565878": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 153,
+        "starttime": 15073862
+      },
+      "565879": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 18,
+        "majflt": 0,
+        "utime": 6,
+        "stime": 152,
+        "starttime": 15073862
+      },
+      "565880": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 154,
+        "starttime": 15073862
+      },
+      "565881": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 19,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 157,
+        "starttime": 15073862
+      },
+      "565882": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 17,
+        "majflt": 0,
+        "utime": 4,
+        "stime": 154,
+        "starttime": 15073862
+      },
+      "565883": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 21,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 152,
+        "starttime": 15073862
+      },
+      "565884": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 21,
+        "majflt": 0,
+        "utime": 4,
+        "stime": 150,
+        "starttime": 15073863
+      },
+      "565885": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 19,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 152,
+        "starttime": 15073863
+      },
+      "565886": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 21,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 153,
+        "starttime": 15073864
+      }
+    },
+    "metrics": {
+      "bm_phase": 6.0
+    },
+    "memory": "MemTotal:       32864924 kB\nMemFree:        17269812 kB\nMemAvailable:   28738824 kB\nBuffers:           50968 kB\nCached:         12746736 kB\nSwapCached:            0 kB\nActive:          9455176 kB\nInactive:        4225548 kB\nActive(anon):    2924120 kB\nInactive(anon):   208332 kB\nActive(file):    6531056 kB\nInactive(file):  4017216 kB\nUnevictable:           0 kB\nMlocked:               0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nZswap:                 0 kB\nZswapped:              0 kB\nDirty:                44 kB\nWriteback:             0 kB\nAnonPages:        879184 kB\nMapped:           104700 kB\nShmem:           2249384 kB\nKReclaimable:    1386572 kB\nSlab:            1781304 kB\nSReclaimable:    1386572 kB\nSUnreclaim:       394732 kB\nKernelStack:        4496 kB\nPageTables:         7260 kB\nSecPageTables:         0 kB\nNFS_Unstable:          0 kB\nBounce:                0 kB\nWritebackTmp:          0 kB\nCommitLimit:    16432460 kB\nCommitted_AS:    3088244 kB\nVmallocTotal:   13743895347199 kB\nVmallocUsed:       18880 kB\nVmallocChunk:          0 kB\nPercpu:             5424 kB\nHardwareCorrupted:     0 kB\nAnonHugePages:    784384 kB\nShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\nFileHugePages:         0 kB\nFilePmdMapped:         0 kB\nUnaccepted:            0 kB\nHugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:       2048 kB\nHugetlb:               0 kB\nDirectMap4k:      175780 kB\nDirectMap2M:     6111232 kB\nDirectMap1G:    29360128 kB\n",
+    "process_status": "Name:\tbm\nUmask:\t0002\nState:\tR (running)\nTgid:\t565871\nNgid:\t0\nPid:\t565871\nPPid:\t565869\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nFDSize:\t64\nGroups:\t27 100 1000 \nNStgid:\t565871\nNSpid:\t565871\nNSpgid:\t565855\nNSsid:\t565855\nKthread:\t0\nVmPeak:\t558921580 kB\nVmSize:\t558921580 kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t  737068 kB\nVmRSS:\t  485636 kB\nRssAnon:\t  445952 kB\nRssFile:\t   39684 kB\nRssShmem:\t       0 kB\nVmData:\t 1564976 kB\nVmStk:\t     132 kB\nVmExe:\t   22164 kB\nVmLib:\t    3416 kB\nVmPTE:\t    3328 kB\nVmSwap:\t       0 kB\nHugetlbPages:\t       0 kB\nCoreDumping:\t0\nTHP_enabled:\t1\nuntag_mask:\t0xffffffffffffffff\nThreads:\t15\nSigQ:\t1/127990\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000301000\nSigCgt:\t0000000100004443\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\nSpeculation_Store_Bypass:\tthread vulnerable\nSpeculationIndirectBranch:\tconditional enabled\nCpus_allowed:\tfff\nCpus_allowed_list:\t0-11\nMems_allowed:\t00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000001\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t1107\nnonvoluntary_ctxt_switches:\t2968\nx86_Thread_features:\t\nx86_Thread_features_locked:\t\n",
+    "process_io": "rchar: 348133348\nwchar: 569\nsyscr: 248706471\nsyscw: 4\nread_bytes: 73170944\nwrite_bytes: 0\ncancelled_write_bytes: 0\n",
+    "cpu": "cpu  34658210 0 8874198 129610471 4835740 0 2152123 10161 0 0\ncpu0 2743668 0 666862 10605168 360212 0 954764 1252 0 0\ncpu1 2904950 0 749640 10779106 436564 0 349776 809 0 0\ncpu2 2920546 0 770904 10755181 427407 0 205732 802 0 0\ncpu3 2921400 0 771858 10738111 424969 0 103356 883 0 0\ncpu4 2915854 0 744338 10796949 417989 0 109758 793 0 0\ncpu5 2908284 0 725661 10833683 408457 0 91701 788 0 0\ncpu6 2897230 0 738617 10841746 402784 0 79438 785 0 0\ncpu7 2896593 0 772495 10801845 392628 0 39419 861 0 0\ncpu8 2888851 0 731046 10869853 390591 0 67180 779 0 0\ncpu9 2888945 0 738210 10862823 392058 0 63427 774 0 0\ncpu10 2880473 0 733074 10873758 391909 0 61038 777 0 0\ncpu11 2891409 0 731488 10852243 390168 0 26531 852 0 0\nintr 3147166701 0 9 0 0 0 0 2 0 0 0 9962 34 15 0 149819 0 0 0 0 0 0 0 0 0 0 12 0 58529861 57510863 55569087 0 360957740 4856700 4798074 5475395 5038115 5597136 4944017 5591368 4812368 5624522 4774200 5417180 4777733 5469296 4887326 5494137 4840049 5476448 4676008 5341813 4644888 5235639 4422021 5147927 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\nctxt 5080692599\nbtime 1789097905\nprocesses 565954\nprocs_running 3\nprocs_blocked 0\nsoftirq 851552812 2 27198033 9965691 417022594 128661311 0 515766 111483542 3603 156702270\n",
+    "pressure": {
+      "cpu": "some avg10=0.14 avg60=0.12 avg300=2.47 total=12579461649\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+      "io": "some avg10=0.00 avg60=0.03 avg300=1.56 total=5969156466\nfull avg10=0.00 avg60=0.03 avg300=1.34 total=5115524734\n",
+      "memory": "some avg10=0.00 avg60=0.00 avg300=0.04 total=1248159424\nfull avg10=0.00 avg60=0.00 avg300=0.04 total=1179352851\n"
+    }
+  },
+  "returncode": 0,
+  "bound_stop": null,
+  "end": {
+    "utc": "2026-09-12T21:33:57.748427+00:00",
+    "monotonic": 150931.962806364,
+    "pid": 565871,
+    "proc": {
+      "comm": "bm",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 2939,
+      "majflt": 483,
+      "utime": 4593,
+      "stime": 16359,
+      "starttime": 15073850
+    },
+    "threads": {
+      "565871": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2687,
+        "majflt": 483,
+        "utime": 4608,
+        "stime": 14439,
+        "starttime": 15073850
+      },
+      "565873": {
+        "comm": "bm-signals",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 3,
+        "majflt": 0,
+        "utime": 0,
+        "stime": 0,
+        "starttime": 15073850
+      },
+      "565874": {
+        "comm": "bm-metrics-http",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 14,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 7,
+        "starttime": 15073854
+      },
+      "565875": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 5,
+        "stime": 150,
+        "starttime": 15073862
+      },
+      "565876": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 155,
+        "starttime": 15073862
+      },
+      "565877": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 19,
+        "majflt": 0,
+        "utime": 5,
+        "stime": 154,
+        "starttime": 15073862
+      },
+      "565878": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 153,
+        "starttime": 15073862
+      },
+      "565879": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 18,
+        "majflt": 0,
+        "utime": 6,
+        "stime": 152,
+        "starttime": 15073862
+      },
+      "565880": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 20,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 154,
+        "starttime": 15073862
+      },
+      "565881": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 19,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 157,
+        "starttime": 15073862
+      },
+      "565882": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 17,
+        "majflt": 0,
+        "utime": 4,
+        "stime": 154,
+        "starttime": 15073862
+      },
+      "565883": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 21,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 152,
+        "starttime": 15073862
+      },
+      "565884": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 21,
+        "majflt": 0,
+        "utime": 4,
+        "stime": 150,
+        "starttime": 15073863
+      },
+      "565885": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 19,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 152,
+        "starttime": 15073863
+      },
+      "565886": {
+        "comm": "bm",
+        "state": "S",
+        "ppid": 565869,
+        "minflt": 21,
+        "majflt": 0,
+        "utime": 3,
+        "stime": 153,
+        "starttime": 15073864
+      }
+    },
+    "metrics": {
+      "bm_phase": 6.0
+    },
+    "memory": "MemTotal:       32864924 kB\nMemFree:        17022504 kB\nMemAvailable:   28591148 kB\nBuffers:           56388 kB\nCached:         12834764 kB\nSwapCached:            0 kB\nActive:          9493152 kB\nInactive:        4316140 kB\nActive(anon):    2959132 kB\nInactive(anon):   208332 kB\nActive(file):    6534020 kB\nInactive(file):  4107808 kB\nUnevictable:           0 kB\nMlocked:               0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nZswap:                 0 kB\nZswapped:              0 kB\nDirty:               160 kB\nWriteback:             0 kB\nAnonPages:        914068 kB\nMapped:           105152 kB\nShmem:           2249384 kB\nKReclaimable:    1392648 kB\nSlab:            1788268 kB\nSReclaimable:    1392648 kB\nSUnreclaim:       395620 kB\nKernelStack:        4464 kB\nPageTables:         7324 kB\nSecPageTables:         0 kB\nNFS_Unstable:          0 kB\nBounce:                0 kB\nWritebackTmp:          0 kB\nCommitLimit:    16432460 kB\nCommitted_AS:    3088244 kB\nVmallocTotal:   13743895347199 kB\nVmallocUsed:       18880 kB\nVmallocChunk:          0 kB\nPercpu:             5424 kB\nHardwareCorrupted:     0 kB\nAnonHugePages:    819200 kB\nShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\nFileHugePages:         0 kB\nFilePmdMapped:         0 kB\nUnaccepted:            0 kB\nHugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:       2048 kB\nHugetlb:               0 kB\nDirectMap4k:      175780 kB\nDirectMap2M:     6111232 kB\nDirectMap1G:    29360128 kB\n",
+    "process_status": "Name:\tbm\nUmask:\t0002\nState:\tR (running)\nTgid:\t565871\nNgid:\t0\nPid:\t565871\nPPid:\t565869\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nFDSize:\t64\nGroups:\t27 100 1000 \nNStgid:\t565871\nNSpid:\t565871\nNSpgid:\t565855\nNSsid:\t565855\nKthread:\t0\nVmPeak:\t558921580 kB\nVmSize:\t558921580 kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t  737068 kB\nVmRSS:\t  520452 kB\nRssAnon:\t  480768 kB\nRssFile:\t   39684 kB\nRssShmem:\t       0 kB\nVmData:\t 1564976 kB\nVmStk:\t     132 kB\nVmExe:\t   22164 kB\nVmLib:\t    3416 kB\nVmPTE:\t    3396 kB\nVmSwap:\t       0 kB\nHugetlbPages:\t       0 kB\nCoreDumping:\t0\nTHP_enabled:\t1\nuntag_mask:\t0xffffffffffffffff\nThreads:\t15\nSigQ:\t1/127990\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000301000\nSigCgt:\t0000000100004443\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\nSpeculation_Store_Bypass:\tthread vulnerable\nSpeculationIndirectBranch:\tconditional enabled\nCpus_allowed:\tfff\nCpus_allowed_list:\t0-11\nMems_allowed:\t00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000001\nMems_allowed_list:\t0\nvoluntary_ctxt_switches:\t1107\nnonvoluntary_ctxt_switches:\t3208\nx86_Thread_features:\t\nx86_Thread_features_locked:\t\n",
+    "process_io": "rchar: 383724225\nwchar: 569\nsyscr: 274411157\nsyscw: 4\nread_bytes: 73170944\nwrite_bytes: 0\ncancelled_write_bytes: 0\n",
+    "cpu": "cpu  34659643 0 8876588 129627939 4835766 0 2152149 10161 0 0\ncpu0 2743680 0 666872 10606869 360212 0 954786 1252 0 0\ncpu1 2904951 0 749641 10780886 436564 0 349776 809 0 0\ncpu2 2920554 0 770912 10756944 427407 0 205732 802 0 0\ncpu3 2921839 0 773201 10738111 424969 0 103356 883 0 0\ncpu4 2915880 0 744533 10798495 418003 0 109761 793 0 0\ncpu5 2908284 0 725661 10835464 408457 0 91701 788 0 0\ncpu6 2897231 0 738618 10843524 402784 0 79438 785 0 0\ncpu7 2896594 0 772495 10803625 392628 0 39419 861 0 0\ncpu8 2888856 0 731051 10871625 390591 0 67180 779 0 0\ncpu9 2888971 0 738993 10863796 392058 0 63427 774 0 0\ncpu10 2880475 0 733076 10875532 391913 0 61038 777 0 0\ncpu11 2892323 0 731530 10853062 390175 0 26531 852 0 0\nintr 3147233932 0 9 0 0 0 0 2 0 0 0 9963 34 15 0 149837 0 0 0 0 0 0 0 0 0 0 12 0 58529930 57511841 55569166 0 361003005 4856729 4798077 5475398 5038115 5597136 4944020 5591372 4812376 5624528 4774210 5417182 4777745 5469298 4887333 5494141 4840072 5476479 4676015 5341815 4644891 5235640 4422024 5147930 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\nctxt 5080710015\nbtime 1789097905\nprocesses 565964\nprocs_running 2\nprocs_blocked 0\nsoftirq 851597784 2 27199030 9965691 417061139 128662354 0 515789 111485384 3603 156704792\n",
+    "pressure": {
+      "cpu": "some avg10=0.02 avg60=0.09 avg300=2.32 total=12579502458\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+      "io": "some avg10=0.07 avg60=0.07 avg300=1.48 total=5969218217\nfull avg10=0.07 avg60=0.07 avg300=1.27 total=5115577311\n",
+      "memory": "some avg10=0.00 avg60=0.00 avg300=0.04 total=1248159437\nfull avg10=0.00 avg60=0.00 avg300=0.03 total=1179352864\n"
+    }
+  },
+  "thread_observations": [
+    {
+      "tid": 565871,
+      "starttime": 15073850,
+      "comm": "bm",
+      "monotonic": 150914.541730599
+    },
+    {
+      "tid": 565873,
+      "starttime": 15073850,
+      "comm": "bm-signals",
+      "monotonic": 150914.541733024
+    },
+    {
+      "tid": 565874,
+      "starttime": 15073854,
+      "comm": "bm-metrics-http",
+      "monotonic": 150914.541734066
+    },
+    {
+      "tid": 565875,
+      "starttime": 15073862,
+      "comm": "bm",
+      "monotonic": 150914.541734707
+    },
+    {
+      "tid": 565876,
+      "starttime": 15073862,
+      "comm": "bm",
+      "monotonic": 150914.541735238
+    },
+    {
+      "tid": 565877,
+      "starttime": 15073862,
+      "comm": "bm",
+      "monotonic": 150914.541735799
+    },
+    {
+      "tid": 565878,
+      "starttime": 15073862,
+      "comm": "bm",
+      "monotonic": 150914.541736389
+    },
+    {
+      "tid": 565879,
+      "starttime": 15073862,
+      "comm": "bm",
+      "monotonic": 150914.54173672
+    },
+    {
+      "tid": 565880,
+      "starttime": 15073862,
+      "comm": "bm",
+      "monotonic": 150914.541737261
+    },
+    {
+      "tid": 565881,
+      "starttime": 15073862,
+      "comm": "bm",
+      "monotonic": 150914.541737641
+    },
+    {
+      "tid": 565882,
+      "starttime": 15073862,
+      "comm": "bm",
+      "monotonic": 150914.541738072
+    },
+    {
+      "tid": 565883,
+      "starttime": 15073862,
+      "comm": "bm",
+      "monotonic": 150914.541738673
+    },
+    {
+      "tid": 565884,
+      "starttime": 15073863,
+      "comm": "bm",
+      "monotonic": 150914.541738983
+    },
+    {
+      "tid": 565885,
+      "starttime": 15073863,
+      "comm": "bm",
+      "monotonic": 150914.541739434
+    },
+    {
+      "tid": 565886,
+      "starttime": 15073864,
+      "comm": "bm",
+      "monotonic": 150914.541739894
+    }
+  ],
+  "proc_checkpoints": [
+    {
+      "monotonic_ns": 150914343483778,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2922,
+        "majflt": 483,
+        "utime": 4160,
+        "stime": 15030,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150915547854234,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2923,
+        "majflt": 483,
+        "utime": 4192,
+        "stime": 15118,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150916749414084,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2925,
+        "majflt": 483,
+        "utime": 4229,
+        "stime": 15202,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150917951227469,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2926,
+        "majflt": 483,
+        "utime": 4259,
+        "stime": 15292,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150919151852116,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2927,
+        "majflt": 483,
+        "utime": 4283,
+        "stime": 15388,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150920353662948,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2928,
+        "majflt": 483,
+        "utime": 4312,
+        "stime": 15479,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150921554982411,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2929,
+        "majflt": 483,
+        "utime": 4341,
+        "stime": 15570,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150922756991152,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2930,
+        "majflt": 483,
+        "utime": 4369,
+        "stime": 15662,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150923958532743,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2932,
+        "majflt": 483,
+        "utime": 4394,
+        "stime": 15758,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150925160821612,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2933,
+        "majflt": 483,
+        "utime": 4418,
+        "stime": 15854,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150926361753039,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2934,
+        "majflt": 483,
+        "utime": 4445,
+        "stime": 15946,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150927563538119,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2935,
+        "majflt": 483,
+        "utime": 4475,
+        "stime": 16037,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150928765630431,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2936,
+        "majflt": 483,
+        "utime": 4509,
+        "stime": 16123,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150929966958026,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2937,
+        "majflt": 483,
+        "utime": 4539,
+        "stime": 16213,
+        "starttime": 15073850
+      }
+    },
+    {
+      "monotonic_ns": 150931167560528,
+      "proc": {
+        "comm": "bm",
+        "state": "R",
+        "ppid": 565869,
+        "minflt": 2938,
+        "majflt": 483,
+        "utime": 4567,
+        "stime": 16305,
+        "starttime": 15073850
+      }
+    }
+  ],
+  "unsupported_option": false
+}

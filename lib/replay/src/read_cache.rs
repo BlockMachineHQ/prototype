@@ -170,6 +170,15 @@ impl ReadCache {
         }
     }
 
+    /// A preparation hint only: does not refresh LRU state or report a demand hit.
+    pub(crate) fn contains(&self, pubkey: &Pubkey) -> bool {
+        self.inner
+            .shard(pubkey)
+            .lock()
+            .unwrap()
+            .contains_key(pubkey)
+    }
+
     /// Populate (or refresh) `pubkey`'s cached value, updating the byte budget.
     pub fn store(&self, pubkey: Pubkey, account: AccountSharedData, modification_slot: Slot) {
         let new_size = account_size(&account);

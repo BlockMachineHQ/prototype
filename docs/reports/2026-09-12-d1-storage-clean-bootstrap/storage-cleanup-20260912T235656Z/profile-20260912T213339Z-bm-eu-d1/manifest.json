@@ -1,0 +1,248 @@
+{
+  "pid": 565871,
+  "proc": {
+    "comm": "bm",
+    "state": "R",
+    "ppid": 565869,
+    "minflt": 2922,
+    "majflt": 483,
+    "utime": 4152,
+    "stime": 15003,
+    "starttime": 15073850
+  },
+  "threads": {
+    "565871": {
+      "comm": "bm",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 2670,
+      "majflt": 483,
+      "utime": 4166,
+      "stime": 13086,
+      "starttime": 15073850
+    },
+    "565873": {
+      "comm": "bm-signals",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 3,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15073850
+    },
+    "565874": {
+      "comm": "bm-metrics-http",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 14,
+      "majflt": 0,
+      "utime": 3,
+      "stime": 5,
+      "starttime": 15073854
+    },
+    "565875": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 5,
+      "stime": 150,
+      "starttime": 15073862
+    },
+    "565876": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 3,
+      "stime": 155,
+      "starttime": 15073862
+    },
+    "565877": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 5,
+      "stime": 154,
+      "starttime": 15073862
+    },
+    "565878": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 3,
+      "stime": 153,
+      "starttime": 15073862
+    },
+    "565879": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 18,
+      "majflt": 0,
+      "utime": 6,
+      "stime": 152,
+      "starttime": 15073862
+    },
+    "565880": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 3,
+      "stime": 154,
+      "starttime": 15073862
+    },
+    "565881": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 3,
+      "stime": 157,
+      "starttime": 15073862
+    },
+    "565882": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 4,
+      "stime": 154,
+      "starttime": 15073862
+    },
+    "565883": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 21,
+      "majflt": 0,
+      "utime": 3,
+      "stime": 152,
+      "starttime": 15073862
+    },
+    "565884": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 21,
+      "majflt": 0,
+      "utime": 4,
+      "stime": 150,
+      "starttime": 15073863
+    },
+    "565885": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 3,
+      "stime": 152,
+      "starttime": 15073863
+    },
+    "565886": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 21,
+      "majflt": 0,
+      "utime": 3,
+      "stime": 153,
+      "starttime": 15073864
+    }
+  },
+  "host": "bm-eu-d1",
+  "utc": "2026-09-12T21:33:39.776764+00:00",
+  "directory": "/home/bm/.blockmachine/logs/profile-20260912T213339Z-bm-eu-d1",
+  "executable": "/home/bm/prototype/target/release/bm",
+  "command": "./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4294967296 ",
+  "build_id": {
+    "argv": [
+      "readelf",
+      "-n",
+      "/proc/565871/exe"
+    ],
+    "returncode": 0,
+    "stdout": "\nDisplaying notes found in: .note.ABI-tag\n  Owner                Data size \tDescription\n  GNU                  0x00000010\tNT_GNU_ABI_TAG (ABI version tag)\n    OS: Linux, ABI: 3.2.0\n\nDisplaying notes found in: .note.gnu.build-id\n  Owner                Data size \tDescription\n  GNU                  0x00000014\tNT_GNU_BUILD_ID (unique build ID bitstring)\n    Build ID: 1c44ef22310e42e57c01a209bd2ba9e01306d8a1\n",
+    "stderr": ""
+  },
+  "revision": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "rev-parse",
+      "HEAD"
+    ],
+    "returncode": 0,
+    "stdout": "d2a4fd4e80ead0a8206fe75e245c3f989b8c819b\n",
+    "stderr": ""
+  },
+  "source_diff_sha256": "2d0cc40c9a3f5453138c00e6f1790e179705455ec8d0b77ad1004ebc0ef1fd6f",
+  "source_diff": "diff --git a/lib/store/src/delta.rs b/lib/store/src/delta.rs\nindex a7c0901..03b8242 100644\n--- a/lib/store/src/delta.rs\n+++ b/lib/store/src/delta.rs\n@@ -16,7 +16,7 @@\n //! class-homogeneous segment's slot grid against occupied slots.\n \n use std::collections::{HashMap, HashSet};\n-use std::fs::{self, OpenOptions};\n+use std::fs::{self, File, OpenOptions};\n use std::path::{Path, PathBuf};\n use std::sync::atomic::{AtomicI64, Ordering};\n use std::sync::{Arc, Mutex, RwLock};\n@@ -155,11 +155,10 @@ impl Segment {\n             .open(&path)?;\n         file.set_len(capacity as u64)?;\n         reserve_blocks(&file, capacity as u64)?;\n-        // A clean shutdown checkpoint may reference this segment. Sync the inode\n-        // and directory entry at creation; shutdown msyncs record bytes before\n-        // publishing state.bin.\n-        file.sync_all()?;\n-        std::fs::File::open(dir)?.sync_all()?;\n+        // The store is durably dirty before any canonical mutation. Persist\n+        // surviving segment inodes and directory entries at clean shutdown,\n+        // before publishing state.bin, rather than forcing journal commits for\n+        // transient segments on the replay/root critical path.\n         // SAFETY: we own this freshly-created file exclusively.\n         let mut mmap = unsafe { MmapOptions::new().map_mut(&file)? };\n         let ptr = mmap.as_mut_ptr();\n@@ -878,9 +877,15 @@ impl Delta {\n \n     pub(crate) fn flush_segments(&self) -> Result<()> {\n         let segs = self.segments.read().unwrap();\n-        for seg in segs.values() {\n+        for (id, seg) in segs.iter() {\n             seg.flush()?;\n+            // msync covers mapped bytes; explicitly persist inode metadata too.\n+            // Open only for this sync so normal replay retains no extra fds.\n+            File::open(self.dir.join(Segment::filename(*id)))?.sync_all()?;\n         }\n+        // Persist segment creation/removal before the caller publishes a clean\n+        // checkpoint that references this exact segment set.\n+        File::open(&self.dir)?.sync_all()?;\n         Ok(())\n     }\n \ndiff --git a/lib/store/src/store.rs b/lib/store/src/store.rs\nindex 666002a..3e2203a 100644\n--- a/lib/store/src/store.rs\n+++ b/lib/store/src/store.rs\n@@ -1752,6 +1752,43 @@ mod tests {\n         assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());\n     }\n \n+    #[test]\n+    fn segment_persistence_failure_keeps_checkpoint_unpublished_and_dirty() {\n+        let dir = tempdir().unwrap();\n+        let store = AccountsStore::open(dir.path()).unwrap();\n+        store\n+            .commit_slot(\n+                1,\n+                &[AccountWrite {\n+                    pubkey: Pubkey::new_unique(),\n+                    lamports: 100,\n+                    rent_epoch: 0,\n+                    owner: Pubkey::new_unique(),\n+                    executable: false,\n+                    data: b\"must survive clean publication\",\n+                }],\n+                &[],\n+                Some(&checkpoint()),\n+            )\n+            .unwrap();\n+        // An mmap remains usable after unlink. Shutdown must nevertheless fail\n+        // before publishing state that references the missing segment inode.\n+        let segment = fs::read_dir(delta_dir(dir.path()))\n+            .unwrap()\n+            .map(|entry| entry.unwrap().path())\n+            .find(|path| path.extension().is_some_and(|ext| ext == \"dat\"))\n+            .unwrap();\n+        fs::remove_file(segment).unwrap();\n+        assert!(store.persist_on_shutdown().is_err());\n+        assert!(!dir.path().join(STATE_FILE).exists());\n+        assert!(delta_dir(dir.path()).join(DIRTY_FILE).exists());\n+        drop(store);\n+        assert!(matches!(\n+            AccountsStore::open(dir.path()),\n+            Err(StoreError::FreshSnapshotRequired { .. })\n+        ));\n+    }\n+\n     #[test]\n     fn read_only_clean_reopen_remains_reusable() {\n         let dir = tempdir().unwrap();\n",
+  "worktree": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "status",
+      "--short",
+      "--branch"
+    ],
+    "returncode": 0,
+    "stdout": "## bm-storage-uring\n M lib/store/src/delta.rs\n M lib/store/src/store.rs\n",
+    "stderr": ""
+  },
+  "perf": {
+    "argv": [
+      "perf",
+      "version",
+      "--build-options"
+    ],
+    "returncode": 0,
+    "stdout": "perf version 6.12.107\n                   aio: [ on  ]  # HAVE_AIO_SUPPORT\n                   bpf: [ on  ]  # HAVE_LIBBPF_SUPPORT\n         bpf_skeletons: [ OFF ]  # HAVE_BPF_SKEL\n            debuginfod: [ on  ]  # HAVE_DEBUGINFOD_SUPPORT\n                 dwarf: [ on  ]  # HAVE_DWARF_SUPPORT\n    dwarf_getlocations: [ on  ]  # HAVE_DWARF_GETLOCATIONS_SUPPORT\n          dwarf-unwind: [ on  ]  # HAVE_DWARF_UNWIND_SUPPORT\n              auxtrace: [ on  ]  # HAVE_AUXTRACE_SUPPORT\n              libaudit: [ OFF ]  # HAVE_LIBAUDIT_SUPPORT\n                libbfd: [ OFF ]  # HAVE_LIBBFD_SUPPORT\n           libcapstone: [ OFF ]  # HAVE_LIBCAPSTONE_SUPPORT\n             libcrypto: [ OFF ]  # HAVE_LIBCRYPTO_SUPPORT\n    libdw-dwarf-unwind: [ on  ]  # HAVE_DWARF_SUPPORT\n                libelf: [ on  ]  # HAVE_LIBELF_SUPPORT\n               libnuma: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n            libopencsd: [ on  ]  # HAVE_CSTRACE_SUPPORT\n               libperl: [ on  ]  # HAVE_LIBPERL_SUPPORT\n               libpfm4: [ OFF ]  # HAVE_LIBPFM\n             libpython: [ on  ]  # HAVE_LIBPYTHON_SUPPORT\n              libslang: [ on  ]  # HAVE_SLANG_SUPPORT\n         libtraceevent: [ on  ]  # HAVE_LIBTRACEEVENT\n             libunwind: [ on  ]  # HAVE_LIBUNWIND_SUPPORT\n                  lzma: [ on  ]  # HAVE_LZMA_SUPPORT\nnuma_num_possible_cpus: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n         syscall_table: [ on  ]  # HAVE_SYSCALL_TABLE_SUPPORT\n                  zlib: [ on  ]  # HAVE_ZLIB_SUPPORT\n                  zstd: [ on  ]  # HAVE_ZSTD_SUPPORT\n",
+    "stderr": ""
+  },
+  "env": {},
+  "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/tmux-spawn-4c44c13a-40e1-4536-85a2-7a389d4227db.scope\n",
+  "hz": 100,
+  "clock": "CLOCK_MONOTONIC",
+  "kernel": "6.12.107+deb13-amd64",
+  "cgroup_limits": {
+    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tmux-spawn-4c44c13a-40e1-4536-85a2-7a389d4227db.scope": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 191637312\nuser_usec 41543763\nsystem_usec 150093549\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 435039669839\nuser_usec 354824921980\nsystem_usec 80214747859\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice/user-1000.slice": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 436936319686\nuser_usec 356107387627\nsystem_usec 80828932058\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 436936319686\nuser_usec 356107387627\nsystem_usec 80828932058\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup": {
+      "cpu.stat": "usage_usec 456845140791\nuser_usec 346582072357\nsystem_usec 110263068433\nnice_usec 7993\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cpuset.cpus.effective": "0-11"
+    }
+  }
+}

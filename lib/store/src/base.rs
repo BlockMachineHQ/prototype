@@ -31,6 +31,10 @@ use crate::appendvec;
 use crate::error::{Result, StoreError};
 use crate::store::AccountView;
 
+#[cfg(target_os = "linux")]
+#[path = "base_prefetch.rs"]
+mod prefetched;
+
 pub(crate) const SHARD_COUNT: usize = 256;
 
 /// One jump-table sample per this many index entries. ~1 KiB of samples per
@@ -278,6 +282,10 @@ pub(crate) struct Base {
     append_vecs: Vec<BaseAppendVec>,
     shards: Vec<ShardIndex>,
     count: u64,
+    #[cfg(target_os = "linux")]
+    index_io: Option<crate::index_io::IndexIo>,
+    #[cfg(target_os = "linux")]
+    account_prefetch: Option<prefetched::AccountPrefetch>,
 }
 
 struct BaseAppendVec {
@@ -312,7 +320,9 @@ fn append_vec_slot(filename: &str) -> Result<u64> {
 impl Base {
     /// Load the base if one was built (`base/av_registry` present). Returns
     /// `None` for a not-yet-bootstrapped store (callers treat that as empty).
-    pub(crate) fn load(db: &Path) -> Result<Option<Base>> {
+    pub(crate) fn load(db: &Path, keep_registry: bool) -> Result<Option<Base>> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = keep_registry;
         let base = base_dir(db);
         let registry_path = base.join(REGISTRY_FILE);
         if !registry_path.exists() {
@@ -407,7 +417,177 @@ impl Base {
             append_vecs,
             shards,
             count,
+            #[cfg(target_os = "linux")]
+            index_io: None,
+            #[cfg(target_os = "linux")]
+            account_prefetch: keep_registry
+                .then(|| prefetched::AccountPrefetch::new(filenames, accounts_dir(db))),
         }))
+    }
+
+    pub(crate) fn configure_account_io(&mut self, budget: usize) -> Result<()> {
+        if budget == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.index_io.is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "BM_BASE_PREFETCH_BYTES requires BM_INDEX_PREFETCH_BYTES",
+                )
+                .into());
+            }
+            self.account_prefetch
+                .as_mut()
+                .ok_or_else(|| StoreError::Corrupt("base registry was not retained".into()))?
+                .enable(budget)?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "base prefetch requires Linux",
+            )
+            .into())
+        }
+    }
+
+    pub(crate) fn account_prefetch_enabled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.account_prefetch
+                .as_ref()
+                .is_some_and(|state| state.enabled)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn index_read_count(&self) -> u64 {
+        self.index_io.as_ref().unwrap().read_count()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn prefetch_accounts<'a>(
+        &self,
+        _keys: impl IntoIterator<Item = &'a Pubkey>,
+        _consume: impl FnMut(AccountView),
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn configure_index_io(&mut self, db: &Path, budget: usize) -> Result<()> {
+        if budget == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.index_io = Some(crate::index_io::IndexIo::new(&base_dir(db), budget)?);
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = db;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "BM_INDEX_PREFETCH_BYTES requires Linux io_uring/O_DIRECT",
+            )
+            .into())
+        }
+    }
+
+    pub(crate) fn index_prefetch_enabled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.index_io.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn lookup(&self, key: &[u8; 32]) -> Option<IndexEntry> {
+        #[cfg(target_os = "linux")]
+        if let Some(io) = &self.index_io
+            && let Some(value) = io.cache.get(key)
+        {
+            return value;
+        }
+        let value = self.shards[key[0] as usize].get(key);
+        #[cfg(target_os = "linux")]
+        if let Some(io) = &self.index_io {
+            io.cache.insert(*key, value);
+        }
+        value
+    }
+
+    /// Prefetch immutable index results only. No account values or modification
+    /// slots are selected here. Oversized prefix runs retain the ordinary lookup
+    /// path rather than allocating an unbounded index window.
+    pub(crate) fn prefetch_indices<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a Pubkey>,
+    ) -> Result<()> {
+        self.prefetch_indices_budget(keys, &mut (64 * 1024 * 1024))
+    }
+
+    /// Every root membership check is required. Stream the complete set through
+    /// bounded buffers rather than exhausting the optional lookahead allowance.
+    pub(crate) fn prefetch_required_indices<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a Pubkey>,
+    ) -> Result<()> {
+        let mut remaining = usize::MAX;
+        self.prefetch_indices_budget(keys, &mut remaining)
+    }
+
+    fn prefetch_indices_budget<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a Pubkey>,
+        remaining: &mut usize,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(io) = &self.index_io {
+            use crate::index_io::{Plan, WIDTH};
+            io.check_health()?;
+            let mut plans: Vec<Plan> = Vec::with_capacity(WIDTH);
+            // Preparation is optional work. Bound bytes per call as well as
+            // in-flight memory; later keys retain the ordinary demand path.
+            for key in keys {
+                let key = key.as_array();
+                if io.cache.get(key).is_some() || plans.iter().any(|plan| plan.key == *key) {
+                    continue;
+                }
+                let shard = &self.shards[key[0] as usize];
+                let (lo, hi) = shard.jump.narrow(key, shard.entries().len());
+                if lo == hi {
+                    io.cache.insert(*key, None);
+                    continue;
+                }
+                if let Some(plan) = Plan::new(*key, lo, hi) {
+                    if plan.read_len() > *remaining {
+                        break;
+                    }
+                    *remaining -= plan.read_len();
+                    plans.push(plan);
+                    if plans.len() == WIDTH {
+                        io.read_batch(&plans)?;
+                        plans.clear();
+                    }
+                }
+            }
+            io.read_batch(&plans)?;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (keys, remaining);
+        Ok(())
     }
 
     pub(crate) fn count(&self) -> u64 {
@@ -416,15 +596,13 @@ impl Base {
 
     pub(crate) fn contains(&self, pubkey: &Pubkey) -> bool {
         let arr = pubkey.as_array();
-        self.shards[arr[0] as usize].get(arr).is_some()
+        self.lookup(arr).is_some()
     }
 
     /// Return the immutable base index location without touching appendvec data.
     pub(crate) fn locate(&self, pubkey: &Pubkey) -> Option<(u32, u64)> {
         let arr = pubkey.as_array();
-        self.shards[arr[0] as usize]
-            .get(arr)
-            .map(|entry| (entry.av_index, entry.offset))
+        self.lookup(arr).map(|entry| (entry.av_index, entry.offset))
     }
 
     /// Append every base account whose owner is in `owners` and whose pubkey is
@@ -619,7 +797,7 @@ impl Base {
 
     pub(crate) fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {
         let arr = pubkey.as_array();
-        let Some(entry) = self.shards[arr[0] as usize].get(arr) else {
+        let Some(entry) = self.lookup(arr) else {
             return Ok(None);
         };
         let append_vec = self
@@ -747,5 +925,48 @@ mod tests {
             Jump::load(dir.path(), 7, &entries),
             Err(StoreError::Corrupt(message)) if message.contains("checksum")
         ));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn required_index_preparation_is_not_limited_by_lookahead_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(base_dir(dir.path())).unwrap();
+        write_registry(&base_dir(dir.path()), &[]).unwrap();
+        let key = [1; 32];
+        write_shard_index(
+            &base_dir(dir.path()),
+            1,
+            &[IndexEntry {
+                pubkey: key,
+                av_index: 0,
+                _pad: 0,
+                offset: 123,
+            }],
+        )
+        .unwrap();
+        let mut base = Base::load(dir.path(), false).unwrap().unwrap();
+        base.configure_index_io(dir.path(), 8 << 20).unwrap();
+        let key = Pubkey::new_from_array(key);
+        base.prefetch_indices_budget([&key], &mut 0).unwrap();
+        assert!(
+            base.index_io
+                .as_ref()
+                .unwrap()
+                .cache
+                .get(key.as_array())
+                .is_none()
+        );
+        base.prefetch_required_indices([&key]).unwrap();
+        assert_eq!(
+            base.index_io
+                .as_ref()
+                .unwrap()
+                .cache
+                .get(key.as_array())
+                .unwrap()
+                .unwrap()
+                .offset,
+            123
+        );
     }
 }

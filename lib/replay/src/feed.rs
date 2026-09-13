@@ -3317,6 +3317,23 @@ fn execute_slot_dataflow(
     #[cfg(test)]
     let lifetime_hook = TEST_HANDLER_LIFETIME_HOOK.with(|hook| hook.borrow().clone());
     let execute_start = Instant::now();
+    // Admission has completed. Prepare immutable index locations for known
+    // message keys without selecting account versions or changing native FIFO
+    // dependencies. The ordinary scratch/parent/delta/value-cache path remains.
+    if driver.store.index_prefetch_enabled() {
+        let scratch = driver.active_scratch();
+        driver.store.prefetch_read_indices(
+            entry_txs
+                .iter()
+                .flatten()
+                .flat_map(|tx| tx.account_keys().iter())
+                .filter(|key| {
+                    !scratch
+                        .as_ref()
+                        .is_some_and(|scratch| scratch.has_private_account(key))
+                }),
+        )?;
+    }
     let result = with_scheduler(exec_threads, charge, |sched| {
         for tx in entry_txs.into_iter().flatten() {
             sched.buffer(tx);

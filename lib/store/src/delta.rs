@@ -16,7 +16,7 @@
 //! class-homogeneous segment's slot grid against occupied slots.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -155,11 +155,10 @@ impl Segment {
             .open(&path)?;
         file.set_len(capacity as u64)?;
         reserve_blocks(&file, capacity as u64)?;
-        // A clean shutdown checkpoint may reference this segment. Sync the inode
-        // and directory entry at creation; shutdown msyncs record bytes before
-        // publishing state.bin.
-        file.sync_all()?;
-        std::fs::File::open(dir)?.sync_all()?;
+        // The store is durably dirty before any canonical mutation. Persist
+        // surviving segment inodes and directory entries at clean shutdown,
+        // before publishing state.bin, rather than forcing journal commits for
+        // transient segments on the replay/root critical path.
         // SAFETY: we own this freshly-created file exclusively.
         let mut mmap = unsafe { MmapOptions::new().map_mut(&file)? };
         let ptr = mmap.as_mut_ptr();
@@ -860,6 +859,13 @@ impl Delta {
         }))
     }
 
+    pub(crate) fn contains_index_entry(&self, pubkey: &Pubkey) -> bool {
+        self.index[pubkey.as_array()[0] as usize]
+            .read()
+            .unwrap()
+            .contains_key(pubkey.as_array())
+    }
+
     pub(crate) fn stats(&self) -> DeltaStats {
         let state = self.alloc.lock().unwrap();
         DeltaStats {
@@ -878,9 +884,15 @@ impl Delta {
 
     pub(crate) fn flush_segments(&self) -> Result<()> {
         let segs = self.segments.read().unwrap();
-        for seg in segs.values() {
+        for (id, seg) in segs.iter() {
             seg.flush()?;
+            // msync covers mapped bytes; explicitly persist inode metadata too.
+            // Open only for this sync so normal replay retains no extra fds.
+            File::open(self.dir.join(Segment::filename(*id)))?.sync_all()?;
         }
+        // Persist segment creation/removal before the caller publishes a clean
+        // checkpoint that references this exact segment set.
+        File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
 

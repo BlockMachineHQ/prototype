@@ -19,7 +19,7 @@
 //! ```
 
 /// 48 (StoredMeta) + 56 (AccountMeta, u64-padded) + 32 (legacy AccountHash).
-const STORE_META_OVERHEAD: usize = 136;
+pub(crate) const STORE_META_OVERHEAD: usize = 136;
 /// `AccountMeta` starts immediately after the 48B `StoredMeta`.
 const ACCOUNT_META_OFFSET: usize = 48;
 
@@ -47,6 +47,32 @@ fn read_pubkey(buf: &[u8], off: usize) -> [u8; 32] {
     buf[off..off + 32]
         .try_into()
         .expect("bounds-checked by caller")
+}
+
+/// Discover the encoded size from a complete header before bounded payload I/O.
+#[cfg(target_os = "linux")]
+pub(crate) fn record_size(buf: &[u8], off: usize) -> Result<usize, &'static str> {
+    if off
+        .checked_add(STORE_META_OVERHEAD)
+        .is_none_or(|end| end > buf.len())
+    {
+        return Err("record header out of bounds");
+    }
+    let len = usize::try_from(read_u64(buf, off + 8)).map_err(|_| "data_len overflow")?;
+    STORE_META_OVERHEAD
+        .checked_add(len)
+        .ok_or("data_len overflow")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn header_size_discovery_rejects_truncation_and_overflow() {
+    let mut header = vec![0; STORE_META_OVERHEAD];
+    assert_eq!(record_size(&header, 0).unwrap(), STORE_META_OVERHEAD);
+    assert!(record_size(&header[..STORE_META_OVERHEAD - 1], 0).is_err());
+    assert!(record_size(&header, usize::MAX).is_err());
+    header[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(record_size(&header, 0).is_err());
 }
 
 /// Decode the record whose `StoredMeta` starts at `off`. Errors carry a

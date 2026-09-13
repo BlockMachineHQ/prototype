@@ -1,0 +1,951 @@
+{
+  "pid": 584566,
+  "proc": {
+    "comm": "bm",
+    "state": "S",
+    "ppid": 584564,
+    "minflt": 8626241,
+    "majflt": 1352204,
+    "utime": 113315,
+    "stime": 36399,
+    "starttime": 15225011
+  },
+  "threads": {
+    "584566": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 1871062,
+      "majflt": 47743,
+      "utime": 2244,
+      "stime": 1224,
+      "starttime": 15225011
+    },
+    "584568": {
+      "comm": "bm-signals",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 3,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15225012
+    },
+    "584569": {
+      "comm": "bm-metrics-http",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 161,
+      "majflt": 13,
+      "utime": 8,
+      "stime": 17,
+      "starttime": 15225012
+    },
+    "584570": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 53673,
+      "majflt": 79540,
+      "utime": 88,
+      "stime": 1206,
+      "starttime": 15225016
+    },
+    "584571": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 53404,
+      "majflt": 80555,
+      "utime": 90,
+      "stime": 1201,
+      "starttime": 15225016
+    },
+    "584572": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 53512,
+      "majflt": 78526,
+      "utime": 86,
+      "stime": 1231,
+      "starttime": 15225016
+    },
+    "584573": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 51648,
+      "majflt": 77919,
+      "utime": 86,
+      "stime": 1216,
+      "starttime": 15225016
+    },
+    "584574": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 52535,
+      "majflt": 78940,
+      "utime": 78,
+      "stime": 1149,
+      "starttime": 15225016
+    },
+    "584575": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 53522,
+      "majflt": 79801,
+      "utime": 88,
+      "stime": 1169,
+      "starttime": 15225016
+    },
+    "584576": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 53173,
+      "majflt": 79013,
+      "utime": 76,
+      "stime": 1144,
+      "starttime": 15225016
+    },
+    "584577": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 52448,
+      "majflt": 78129,
+      "utime": 77,
+      "stime": 1180,
+      "starttime": 15225016
+    },
+    "584578": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 50873,
+      "majflt": 76294,
+      "utime": 92,
+      "stime": 1167,
+      "starttime": 15225016
+    },
+    "584579": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 51707,
+      "majflt": 77998,
+      "utime": 86,
+      "stime": 1212,
+      "starttime": 15225016
+    },
+    "584580": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 52171,
+      "majflt": 77861,
+      "utime": 79,
+      "stime": 1186,
+      "starttime": 15225016
+    },
+    "584581": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 52692,
+      "majflt": 79737,
+      "utime": 85,
+      "stime": 1133,
+      "starttime": 15225016
+    },
+    "584590": {
+      "comm": "bmReadCacheEvic",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 14,
+      "majflt": 1,
+      "utime": 3,
+      "stime": 7,
+      "starttime": 15236184
+    },
+    "584591": {
+      "comm": "bmReplayFlush",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 1368079,
+      "majflt": 27886,
+      "utime": 884,
+      "stime": 1045,
+      "starttime": 15236184
+    },
+    "584592": {
+      "comm": "bm-plugin-rpc",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 29,
+      "majflt": 4,
+      "utime": 5,
+      "stime": 3,
+      "starttime": 15236443
+    },
+    "584593": {
+      "comm": "bm-stream",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 30,
+      "majflt": 10,
+      "utime": 4,
+      "stime": 4,
+      "starttime": 15236444
+    },
+    "584594": {
+      "comm": "tokio-rt-worker",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 10,
+      "majflt": 0,
+      "utime": 5,
+      "stime": 14,
+      "starttime": 15236445
+    },
+    "584595": {
+      "comm": "tokio-rt-worker",
+      "state": "R",
+      "ppid": 584564,
+      "minflt": 12,
+      "majflt": 0,
+      "utime": 8,
+      "stime": 11,
+      "starttime": 15236445
+    },
+    "584596": {
+      "comm": "solRcvrGossip",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 15111,
+      "majflt": 1,
+      "utime": 98,
+      "stime": 285,
+      "starttime": 15236476
+    },
+    "584597": {
+      "comm": "solGossipCons00",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 41070,
+      "majflt": 0,
+      "utime": 1457,
+      "stime": 244,
+      "starttime": 15236477
+    },
+    "584598": {
+      "comm": "solGossipCons01",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 20061,
+      "majflt": 0,
+      "utime": 1209,
+      "stime": 192,
+      "starttime": 15236477
+    },
+    "584599": {
+      "comm": "solGossipCons02",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 18539,
+      "majflt": 0,
+      "utime": 1219,
+      "stime": 186,
+      "starttime": 15236477
+    },
+    "584600": {
+      "comm": "solGossipCons03",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 9140,
+      "majflt": 0,
+      "utime": 1204,
+      "stime": 168,
+      "starttime": 15236478
+    },
+    "584601": {
+      "comm": "solGossipCons04",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 7191,
+      "majflt": 0,
+      "utime": 1155,
+      "stime": 186,
+      "starttime": 15236478
+    },
+    "584602": {
+      "comm": "solGossipCons05",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 5450,
+      "majflt": 0,
+      "utime": 1142,
+      "stime": 156,
+      "starttime": 15236479
+    },
+    "584603": {
+      "comm": "solGossipConsum",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 16,
+      "majflt": 0,
+      "utime": 58,
+      "stime": 66,
+      "starttime": 15236479
+    },
+    "584604": {
+      "comm": "solGossipWork00",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 25,
+      "majflt": 0,
+      "utime": 97,
+      "stime": 125,
+      "starttime": 15236479
+    },
+    "584605": {
+      "comm": "solGossipWork01",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 65,
+      "stime": 87,
+      "starttime": 15236479
+    },
+    "584606": {
+      "comm": "solGossipWork02",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 56,
+      "stime": 87,
+      "starttime": 15236479
+    },
+    "584607": {
+      "comm": "solGossipWork03",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 53,
+      "stime": 87,
+      "starttime": 15236480
+    },
+    "584608": {
+      "comm": "solGossipWork04",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 54,
+      "stime": 83,
+      "starttime": 15236480
+    },
+    "584609": {
+      "comm": "solGossipWork05",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 22,
+      "majflt": 0,
+      "utime": 48,
+      "stime": 77,
+      "starttime": 15236480
+    },
+    "584610": {
+      "comm": "solGossipListen",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 96744,
+      "majflt": 4,
+      "utime": 767,
+      "stime": 112,
+      "starttime": 15236480
+    },
+    "584611": {
+      "comm": "solGossipRun00",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 72,
+      "majflt": 0,
+      "utime": 489,
+      "stime": 72,
+      "starttime": 15236480
+    },
+    "584612": {
+      "comm": "solGossipRun01",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 42,
+      "majflt": 0,
+      "utime": 327,
+      "stime": 63,
+      "starttime": 15236480
+    },
+    "584613": {
+      "comm": "solGossipRun02",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 59,
+      "majflt": 0,
+      "utime": 320,
+      "stime": 55,
+      "starttime": 15236481
+    },
+    "584614": {
+      "comm": "solGossipRun03",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 27,
+      "majflt": 0,
+      "utime": 338,
+      "stime": 56,
+      "starttime": 15236482
+    },
+    "584615": {
+      "comm": "solGossipRun04",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 339,
+      "stime": 46,
+      "starttime": 15236482
+    },
+    "584616": {
+      "comm": "solGossipRun05",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 18,
+      "majflt": 0,
+      "utime": 322,
+      "stime": 45,
+      "starttime": 15236483
+    },
+    "584617": {
+      "comm": "solGossip",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 64337,
+      "majflt": 3,
+      "utime": 725,
+      "stime": 47,
+      "starttime": 15236483
+    },
+    "584618": {
+      "comm": "solRspndrGossip",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 250,
+      "majflt": 0,
+      "utime": 37,
+      "stime": 1150,
+      "starttime": 15236484
+    },
+    "584619": {
+      "comm": "solGossipMetr",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 1,
+      "starttime": 15236484
+    },
+    "584620": {
+      "comm": "solMetricsAgent",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 25,
+      "majflt": 6,
+      "utime": 63,
+      "stime": 128,
+      "starttime": 15236511
+    },
+    "584621": {
+      "comm": "reqwest-interna",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 48,
+      "majflt": 8,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15236512
+    },
+    "584633": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 1,
+      "stime": 1,
+      "starttime": 15237136
+    },
+    "584634": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 1,
+      "stime": 0,
+      "starttime": 15237136
+    },
+    "584635": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 2,
+      "stime": 0,
+      "starttime": 15237136
+    },
+    "584636": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 1,
+      "stime": 0,
+      "starttime": 15237136
+    },
+    "584637": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 1,
+      "starttime": 15237136
+    },
+    "584638": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 75,
+      "majflt": 0,
+      "utime": 335,
+      "stime": 1120,
+      "starttime": 15237136
+    },
+    "584639": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 1,
+      "starttime": 15237136
+    },
+    "584640": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 38,
+      "majflt": 0,
+      "utime": 2,
+      "stime": 0,
+      "starttime": 15237136
+    },
+    "584641": {
+      "comm": "solBlockMShredP",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 24,
+      "majflt": 1,
+      "utime": 565,
+      "stime": 138,
+      "starttime": 15237136
+    },
+    "584642": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 359,
+      "majflt": 0,
+      "utime": 889,
+      "stime": 458,
+      "starttime": 15237136
+    },
+    "584643": {
+      "comm": "solBlockMShredS",
+      "state": "R",
+      "ppid": 584564,
+      "minflt": 110,
+      "majflt": 0,
+      "utime": 549,
+      "stime": 349,
+      "starttime": 15237136
+    },
+    "584644": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 86,
+      "majflt": 0,
+      "utime": 515,
+      "stime": 329,
+      "starttime": 15237136
+    },
+    "584645": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 81,
+      "majflt": 0,
+      "utime": 491,
+      "stime": 280,
+      "starttime": 15237136
+    },
+    "584646": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 125,
+      "stime": 187,
+      "starttime": 15237136
+    },
+    "584647": {
+      "comm": "solBlockMShredD",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 227610,
+      "majflt": 1,
+      "utime": 4746,
+      "stime": 272,
+      "starttime": 15237136
+    },
+    "584648": {
+      "comm": "bmTipGossip",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 2219,
+      "majflt": 0,
+      "utime": 171,
+      "stime": 11,
+      "starttime": 15237148
+    },
+    "584649": {
+      "comm": "bmVoteListener",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 5209,
+      "majflt": 1,
+      "utime": 2287,
+      "stime": 32,
+      "starttime": 15237148
+    },
+    "584650": {
+      "comm": "bmRepair",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 303497,
+      "majflt": 0,
+      "utime": 8034,
+      "stime": 4774,
+      "starttime": 15237148
+    },
+    "584651": {
+      "comm": "bmReplayFeed",
+      "state": "R",
+      "ppid": 584564,
+      "minflt": 146768,
+      "majflt": 25903,
+      "utime": 5447,
+      "stime": 453,
+      "starttime": 15237148
+    },
+    "584652": {
+      "comm": "bmRepairSv00",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 295,
+      "majflt": 1,
+      "utime": 488,
+      "stime": 160,
+      "starttime": 15237148
+    },
+    "584653": {
+      "comm": "bmRepairSv01",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 395,
+      "stime": 130,
+      "starttime": 15237148
+    },
+    "584654": {
+      "comm": "bmRepairSv02",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 567,
+      "majflt": 0,
+      "utime": 403,
+      "stime": 129,
+      "starttime": 15237148
+    },
+    "584655": {
+      "comm": "bmRepairSv03",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 35,
+      "majflt": 0,
+      "utime": 435,
+      "stime": 120,
+      "starttime": 15237148
+    },
+    "584656": {
+      "comm": "bmReplayVerify0",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 6339,
+      "stime": 64,
+      "starttime": 15237149
+    },
+    "584657": {
+      "comm": "bmReplayVerify0",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 5722,
+      "stime": 48,
+      "starttime": 15237149
+    },
+    "584658": {
+      "comm": "bmReplayVerify0",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 5707,
+      "stime": 58,
+      "starttime": 15237149
+    },
+    "584659": {
+      "comm": "bmReplayVerify0",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 18,
+      "majflt": 0,
+      "utime": 5699,
+      "stime": 47,
+      "starttime": 15237149
+    },
+    "584660": {
+      "comm": "bmReplayExec00",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 360950,
+      "majflt": 29539,
+      "utime": 4792,
+      "stime": 634,
+      "starttime": 15237149
+    },
+    "584661": {
+      "comm": "bmReplayExec01",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 383670,
+      "majflt": 30171,
+      "utime": 4656,
+      "stime": 622,
+      "starttime": 15237149
+    },
+    "584662": {
+      "comm": "bmReplayExec02",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 361694,
+      "majflt": 31112,
+      "utime": 4693,
+      "stime": 601,
+      "starttime": 15237149
+    },
+    "584663": {
+      "comm": "bmReplayExec03",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 392091,
+      "majflt": 30693,
+      "utime": 4670,
+      "stime": 602,
+      "starttime": 15237149
+    },
+    "584664": {
+      "comm": "bmReplayExec04",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 392672,
+      "majflt": 29882,
+      "utime": 4597,
+      "stime": 644,
+      "starttime": 15237149
+    },
+    "584665": {
+      "comm": "bmReplayExec05",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 360528,
+      "majflt": 30781,
+      "utime": 4672,
+      "stime": 605,
+      "starttime": 15237149
+    },
+    "584666": {
+      "comm": "bmReplayExec06",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 354988,
+      "majflt": 32167,
+      "utime": 4622,
+      "stime": 642,
+      "starttime": 15237149
+    },
+    "584667": {
+      "comm": "bmReplayExec07",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 356031,
+      "majflt": 29824,
+      "utime": 4512,
+      "stime": 630,
+      "starttime": 15237149
+    },
+    "584668": {
+      "comm": "bmReplayExec08",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 349419,
+      "majflt": 31205,
+      "utime": 4580,
+      "stime": 627,
+      "starttime": 15237149
+    },
+    "584669": {
+      "comm": "bmReplayExec09",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 393813,
+      "majflt": 30931,
+      "utime": 4579,
+      "stime": 625,
+      "starttime": 15237149
+    },
+    "584670": {
+      "comm": "bmReplayStats",
+      "state": "S",
+      "ppid": 584564,
+      "minflt": 2408,
+      "majflt": 0,
+      "utime": 257,
+      "stime": 4,
+      "starttime": 15237150
+    }
+  },
+  "host": "bm-eu-d1",
+  "utc": "2026-09-12T22:05:11.537139+00:00",
+  "directory": "/home/bm/.blockmachine/logs/profile-20260912T220511Z-bm-eu-d1",
+  "executable": "/home/bm/prototype/target/release/bm",
+  "command": "./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4294967296 ",
+  "build_id": {
+    "argv": [
+      "readelf",
+      "-n",
+      "/proc/584566/exe"
+    ],
+    "returncode": 0,
+    "stdout": "\nDisplaying notes found in: .note.ABI-tag\n  Owner                Data size \tDescription\n  GNU                  0x00000010\tNT_GNU_ABI_TAG (ABI version tag)\n    OS: Linux, ABI: 3.2.0\n\nDisplaying notes found in: .note.gnu.build-id\n  Owner                Data size \tDescription\n  GNU                  0x00000014\tNT_GNU_BUILD_ID (unique build ID bitstring)\n    Build ID: 6cd07463af24fea67ec69f5366a2a935c4d42ccb\n",
+    "stderr": ""
+  },
+  "revision": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "rev-parse",
+      "HEAD"
+    ],
+    "returncode": 0,
+    "stdout": "d2a4fd4e80ead0a8206fe75e245c3f989b8c819b\n",
+    "stderr": ""
+  },
+  "source_diff_sha256": "fdd5245e6d872896f6c1763f0c4eae707c37f02bf5f0335af91fc7211e7a4cf0",
+  "source_diff": "diff --git a/lib/store/src/delta.rs b/lib/store/src/delta.rs\nindex a7c0901..03b8242 100644\n--- a/lib/store/src/delta.rs\n+++ b/lib/store/src/delta.rs\n@@ -16,7 +16,7 @@\n //! class-homogeneous segment's slot grid against occupied slots.\n \n use std::collections::{HashMap, HashSet};\n-use std::fs::{self, OpenOptions};\n+use std::fs::{self, File, OpenOptions};\n use std::path::{Path, PathBuf};\n use std::sync::atomic::{AtomicI64, Ordering};\n use std::sync::{Arc, Mutex, RwLock};\n@@ -155,11 +155,10 @@ impl Segment {\n             .open(&path)?;\n         file.set_len(capacity as u64)?;\n         reserve_blocks(&file, capacity as u64)?;\n-        // A clean shutdown checkpoint may reference this segment. Sync the inode\n-        // and directory entry at creation; shutdown msyncs record bytes before\n-        // publishing state.bin.\n-        file.sync_all()?;\n-        std::fs::File::open(dir)?.sync_all()?;\n+        // The store is durably dirty before any canonical mutation. Persist\n+        // surviving segment inodes and directory entries at clean shutdown,\n+        // before publishing state.bin, rather than forcing journal commits for\n+        // transient segments on the replay/root critical path.\n         // SAFETY: we own this freshly-created file exclusively.\n         let mut mmap = unsafe { MmapOptions::new().map_mut(&file)? };\n         let ptr = mmap.as_mut_ptr();\n@@ -878,9 +877,15 @@ impl Delta {\n \n     pub(crate) fn flush_segments(&self) -> Result<()> {\n         let segs = self.segments.read().unwrap();\n-        for seg in segs.values() {\n+        for (id, seg) in segs.iter() {\n             seg.flush()?;\n+            // msync covers mapped bytes; explicitly persist inode metadata too.\n+            // Open only for this sync so normal replay retains no extra fds.\n+            File::open(self.dir.join(Segment::filename(*id)))?.sync_all()?;\n         }\n+        // Persist segment creation/removal before the caller publishes a clean\n+        // checkpoint that references this exact segment set.\n+        File::open(&self.dir)?.sync_all()?;\n         Ok(())\n     }\n \ndiff --git a/lib/store/src/lib.rs b/lib/store/src/lib.rs\nindex 7bf652d..25b4460 100644\n--- a/lib/store/src/lib.rs\n+++ b/lib/store/src/lib.rs\n@@ -21,6 +21,7 @@ mod delta;\n mod encode;\n mod error;\n mod store;\n+mod write_trace;\n \n pub use base::{BaseRecord, IndexEntry};\n pub use error::{Result, StoreError};\ndiff --git a/lib/store/src/store.rs b/lib/store/src/store.rs\nindex 666002a..464e897 100644\n--- a/lib/store/src/store.rs\n+++ b/lib/store/src/store.rs\n@@ -12,7 +12,7 @@\n //! is rejected so the caller replaces the derived store from a fresh snapshot.\n \n use std::fs::{self, File};\n-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};\n+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};\n use std::path::{Path, PathBuf};\n use std::sync::Mutex;\n use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};\n@@ -307,6 +307,7 @@ pub struct AccountsStore {\n     /// Exclusive advisory flock on `meta/lock`, held for the store's lifetime\n     /// (released on drop). Never read \u2014 existence IS the mechanism.\n     _lock: File,\n+    write_trace: Option<Mutex<Option<crate::write_trace::WriteTrace>>>,\n }\n \n impl AccountsStore {\n@@ -411,6 +412,8 @@ impl AccountsStore {\n             persistence_gate: Mutex::new(()),\n             checkpoint: Mutex::new(checkpoint),\n             _lock: lock,\n+            write_trace: crate::write_trace::WriteTrace::from_env()?\n+                .map(|trace| Mutex::new(Some(trace))),\n         })\n     }\n \n@@ -707,6 +710,26 @@ impl AccountsStore {\n             *self.checkpoint.lock().unwrap() = Some(StoredCheckpoint::from(cp));\n             self.lifecycle.store(1, Ordering::Release);\n         }\n+        if let Some(trace) = &self.write_trace {\n+            let mut trace = trace.lock().unwrap();\n+            if let Some(active) = trace.as_mut() {\n+                let result = if checkpoint.is_some() {\n+                    active.finish().map(|()| true)\n+                } else {\n+                    active.record(bank_slot, writes, deletes)\n+                };\n+                match result {\n+                    Ok(false) => {}\n+                    Ok(true) => {\n+                        *trace = None;\n+                    }\n+                    Err(error) => {\n+                        tracing::warn!(%error, \"rooted write capture failed; discard incomplete trace\");\n+                        *trace = None;\n+                    }\n+                }\n+            }\n+        }\n         Ok(())\n     }\n \n@@ -957,8 +980,11 @@ fn state_header(bank_slot: Slot, payload_len: u64, checksum: [u8; 32]) -> [u8; S\n \n /// Validate the fixed header and payload checksum before decoding state.\n fn read_validated_state(path: &Path) -> Result<StoredState> {\n-    let mut file = File::open(path)?;\n+    let file = File::open(path)?;\n     let file_len = file.metadata()?.len();\n+    // Bincode decodes fixed arrays a byte at a time. Keep the streamed length\n+    // and checksum contract while avoiding a read syscall for every key byte.\n+    let mut file = BufReader::with_capacity(64 * 1024, file);\n     if file_len < STATE_HEADER_LEN as u64 {\n         return Err(StoreError::Corrupt(format!(\n             \"state.bin truncated header: {file_len} < {STATE_HEADER_LEN}\"\n@@ -1752,6 +1778,43 @@ mod tests {\n         assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());\n     }\n \n+    #[test]\n+    fn segment_persistence_failure_keeps_checkpoint_unpublished_and_dirty() {\n+        let dir = tempdir().unwrap();\n+        let store = AccountsStore::open(dir.path()).unwrap();\n+        store\n+            .commit_slot(\n+                1,\n+                &[AccountWrite {\n+                    pubkey: Pubkey::new_unique(),\n+                    lamports: 100,\n+                    rent_epoch: 0,\n+                    owner: Pubkey::new_unique(),\n+                    executable: false,\n+                    data: b\"must survive clean publication\",\n+                }],\n+                &[],\n+                Some(&checkpoint()),\n+            )\n+            .unwrap();\n+        // An mmap remains usable after unlink. Shutdown must nevertheless fail\n+        // before publishing state that references the missing segment inode.\n+        let segment = fs::read_dir(delta_dir(dir.path()))\n+            .unwrap()\n+            .map(|entry| entry.unwrap().path())\n+            .find(|path| path.extension().is_some_and(|ext| ext == \"dat\"))\n+            .unwrap();\n+        fs::remove_file(segment).unwrap();\n+        assert!(store.persist_on_shutdown().is_err());\n+        assert!(!dir.path().join(STATE_FILE).exists());\n+        assert!(delta_dir(dir.path()).join(DIRTY_FILE).exists());\n+        drop(store);\n+        assert!(matches!(\n+            AccountsStore::open(dir.path()),\n+            Err(StoreError::FreshSnapshotRequired { .. })\n+        ));\n+    }\n+\n     #[test]\n     fn read_only_clean_reopen_remains_reusable() {\n         let dir = tempdir().unwrap();\ndiff --git a/lib/store/src/write_trace.rs b/lib/store/src/write_trace.rs\nnew file mode 100644\nindex 0000000..45c16d2\n--- /dev/null\n+++ b/lib/store/src/write_trace.rs\n@@ -0,0 +1,128 @@\n+//! Opt-in bounded rooted-write shape capture, not account contents or replay input.\n+//! Binary format: BMWRITE1; frames tagged 1 (slot:u64, writes:u32, deletes:u32,\n+//! writes=[pubkey:32,data_len:u64,live:u8], deletes=[pubkey:32]); terminal tag 0\n+//! followed by completed frame count:u32. Integers are little-endian. A missing\n+//! terminal record means interrupted/failed capture and must be rejected.\n+\n+use std::fs::{File, OpenOptions};\n+use std::io::{self, BufWriter, Write};\n+use std::path::Path;\n+\n+use solana_pubkey::Pubkey;\n+\n+use crate::store::AccountWrite;\n+\n+const MAX_BYTES: usize = 16 * 1024 * 1024;\n+const MAX_SLOTS: u32 = 256;\n+\n+pub(crate) struct WriteTrace {\n+    writer: BufWriter<File>,\n+    bytes: usize,\n+    slots: u32,\n+}\n+\n+impl WriteTrace {\n+    pub(crate) fn from_env() -> io::Result<Option<Self>> {\n+        std::env::var_os(\"BM_STORAGE_WRITE_TRACE\")\n+            .map(|path| Self::create(Path::new(&path)))\n+            .transpose()\n+    }\n+\n+    fn create(path: &Path) -> io::Result<Self> {\n+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;\n+        let mut writer = BufWriter::with_capacity(64 * 1024, file);\n+        writer.write_all(b\"BMWRITE1\")?;\n+        Ok(Self {\n+            writer,\n+            bytes: 8,\n+            slots: 0,\n+        })\n+    }\n+\n+    /// Returns true after writing a terminal record. Never partially admits a\n+    /// frame due to the configured byte bound. I/O failure leaves no valid footer.\n+    pub(crate) fn record(\n+        &mut self,\n+        slot: u64,\n+        writes: &[AccountWrite<'_>],\n+        deletes: &[Pubkey],\n+    ) -> io::Result<bool> {\n+        let size = writes\n+            .len()\n+            .checked_mul(41)\n+            .and_then(|n| deletes.len().checked_mul(32).and_then(|d| n.checked_add(d)))\n+            .and_then(|n| n.checked_add(17));\n+        if self.slots == MAX_SLOTS || size.is_none_or(|n| n > MAX_BYTES - self.bytes - 5) {\n+            self.finish()?;\n+            return Ok(true);\n+        }\n+        let size = size.expect(\"bounded frame size checked\");\n+        self.writer.write_all(&[1])?;\n+        self.writer.write_all(&slot.to_le_bytes())?;\n+        self.writer\n+            .write_all(&(writes.len() as u32).to_le_bytes())?;\n+        self.writer\n+            .write_all(&(deletes.len() as u32).to_le_bytes())?;\n+        for write in writes {\n+            self.writer.write_all(write.pubkey.as_array())?;\n+            self.writer\n+                .write_all(&(write.data.len() as u64).to_le_bytes())?;\n+            self.writer.write_all(&[u8::from(write.lamports != 0)])?;\n+        }\n+        for key in deletes {\n+            self.writer.write_all(key.as_array())?;\n+        }\n+        self.bytes += size;\n+        self.slots += 1;\n+        if self.slots == MAX_SLOTS {\n+            self.finish()?;\n+            return Ok(true);\n+        }\n+        Ok(false)\n+    }\n+\n+    pub(crate) fn finish(&mut self) -> io::Result<()> {\n+        self.writer.write_all(&[0])?;\n+        self.writer.write_all(&self.slots.to_le_bytes())?;\n+        self.writer.flush()?;\n+        tracing::info!(\n+            slots = self.slots,\n+            bytes = self.bytes + 5,\n+            \"rooted write shape capture complete\"\n+        );\n+        Ok(())\n+    }\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+\n+    #[test]\n+    fn capture_is_bounded_and_refuses_overwrite() {\n+        let dir = tempfile::tempdir().unwrap();\n+        let path = dir.path().join(\"writes.bin\");\n+        let mut trace = WriteTrace::create(&path).unwrap();\n+        assert!(WriteTrace::create(&path).is_err());\n+        for slot in 0..u64::from(MAX_SLOTS) {\n+            assert_eq!(\n+                trace.record(slot, &[], &[]).unwrap(),\n+                slot + 1 == u64::from(MAX_SLOTS)\n+            );\n+        }\n+        let bytes = std::fs::read(path).unwrap();\n+        assert_eq!(&bytes[..8], b\"BMWRITE1\");\n+        assert_eq!(bytes.len(), 8 + 17 * MAX_SLOTS as usize + 5);\n+        assert_eq!(&bytes[bytes.len() - 5..], &[0, 0, 1, 0, 0]);\n+    }\n+\n+    #[test]\n+    fn oversized_frame_is_not_partially_written() {\n+        let dir = tempfile::tempdir().unwrap();\n+        let path = dir.path().join(\"writes.bin\");\n+        let mut trace = WriteTrace::create(&path).unwrap();\n+        let deletes = vec![Pubkey::default(); MAX_BYTES / 32];\n+        assert!(trace.record(7, &[], &deletes).unwrap());\n+        assert_eq!(std::fs::read(path).unwrap(), b\"BMWRITE1\\0\\0\\0\\0\\0\");\n+    }\n+}\n",
+  "worktree": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "status",
+      "--short",
+      "--branch"
+    ],
+    "returncode": 0,
+    "stdout": "## bm-storage-uring\n M lib/store/src/delta.rs\n M lib/store/src/lib.rs\n M lib/store/src/store.rs\n A lib/store/src/write_trace.rs\n",
+    "stderr": ""
+  },
+  "perf": {
+    "argv": [
+      "perf",
+      "version",
+      "--build-options"
+    ],
+    "returncode": 0,
+    "stdout": "perf version 6.12.107\n                   aio: [ on  ]  # HAVE_AIO_SUPPORT\n                   bpf: [ on  ]  # HAVE_LIBBPF_SUPPORT\n         bpf_skeletons: [ OFF ]  # HAVE_BPF_SKEL\n            debuginfod: [ on  ]  # HAVE_DEBUGINFOD_SUPPORT\n                 dwarf: [ on  ]  # HAVE_DWARF_SUPPORT\n    dwarf_getlocations: [ on  ]  # HAVE_DWARF_GETLOCATIONS_SUPPORT\n          dwarf-unwind: [ on  ]  # HAVE_DWARF_UNWIND_SUPPORT\n              auxtrace: [ on  ]  # HAVE_AUXTRACE_SUPPORT\n              libaudit: [ OFF ]  # HAVE_LIBAUDIT_SUPPORT\n                libbfd: [ OFF ]  # HAVE_LIBBFD_SUPPORT\n           libcapstone: [ OFF ]  # HAVE_LIBCAPSTONE_SUPPORT\n             libcrypto: [ OFF ]  # HAVE_LIBCRYPTO_SUPPORT\n    libdw-dwarf-unwind: [ on  ]  # HAVE_DWARF_SUPPORT\n                libelf: [ on  ]  # HAVE_LIBELF_SUPPORT\n               libnuma: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n            libopencsd: [ on  ]  # HAVE_CSTRACE_SUPPORT\n               libperl: [ on  ]  # HAVE_LIBPERL_SUPPORT\n               libpfm4: [ OFF ]  # HAVE_LIBPFM\n             libpython: [ on  ]  # HAVE_LIBPYTHON_SUPPORT\n              libslang: [ on  ]  # HAVE_SLANG_SUPPORT\n         libtraceevent: [ on  ]  # HAVE_LIBTRACEEVENT\n             libunwind: [ on  ]  # HAVE_LIBUNWIND_SUPPORT\n                  lzma: [ on  ]  # HAVE_LZMA_SUPPORT\nnuma_num_possible_cpus: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n         syscall_table: [ on  ]  # HAVE_SYSCALL_TABLE_SUPPORT\n                  zlib: [ on  ]  # HAVE_ZLIB_SUPPORT\n                  zstd: [ on  ]  # HAVE_ZSTD_SUPPORT\n",
+    "stderr": ""
+  },
+  "env": {
+    "BM_STORAGE_WRITE_TRACE": "/home/bm/.blockmachine/logs/storage-writes-20260912-1.bin"
+  },
+  "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/tmux-spawn-ab0b0416-cb03-4d20-b795-53ec88bf5c03.scope\n",
+  "hz": 100,
+  "clock": "CLOCK_MONOTONIC",
+  "kernel": "6.12.107+deb13-amd64",
+  "expected_phase": 9,
+  "cgroup_limits": {
+    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tmux-spawn-ab0b0416-cb03-4d20-b795-53ec88bf5c03.scope": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 1497865906\nuser_usec 1133513135\nsystem_usec 364352771\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 440027677582\nuser_usec 358056770623\nsystem_usec 81970906959\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice/user-1000.slice": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 443111618482\nuser_usec 360147705695\nsystem_usec 82963912787\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 443111618510\nuser_usec 360147705717\nsystem_usec 82963912792\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup": {
+      "cpu.stat": "usage_usec 463534831151\nuser_usec 350584087626\nsystem_usec 112950743525\nnice_usec 7993\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cpuset.cpus.effective": "0-11"
+    }
+  }
+}

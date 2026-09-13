@@ -12,7 +12,7 @@
 //! is rejected so the caller replaces the derived store from a fresh snapshot.
 
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -307,6 +307,7 @@ pub struct AccountsStore {
     /// Exclusive advisory flock on `meta/lock`, held for the store's lifetime
     /// (released on drop). Never read — existence IS the mechanism.
     _lock: File,
+    write_trace: Option<Mutex<Option<crate::write_trace::WriteTrace>>>,
 }
 
 impl AccountsStore {
@@ -352,13 +353,20 @@ impl AccountsStore {
             Err(e) => return Err(e.into()),
         }
 
-        let base = Base::load(dir).map_err(|error| {
+        // Configuration failures are not corrupt-snapshot/rebuild diagnoses.
+        let index_budget = prefetch_budget("BM_INDEX_PREFETCH_BYTES")?;
+        let account_budget = prefetch_budget("BM_BASE_PREFETCH_BYTES")?;
+        let mut base = Base::load(dir, account_budget != 0).map_err(|error| {
             tracing::error!(%error, "snapshot base is not reusable");
             StoreError::FreshSnapshotRequired {
                 dir: dir.to_path_buf(),
                 reason: "snapshot base is incomplete or corrupt",
             }
         })?;
+        if let Some(base) = &mut base {
+            base.configure_index_io(dir, index_budget)?;
+            base.configure_account_io(account_budget)?;
+        }
         let base_count = base.as_ref().map_or(0, Base::count);
 
         let state_path = dir.join(STATE_FILE);
@@ -411,6 +419,8 @@ impl AccountsStore {
             persistence_gate: Mutex::new(()),
             checkpoint: Mutex::new(checkpoint),
             _lock: lock,
+            write_trace: crate::write_trace::WriteTrace::from_env()?
+                .map(|trace| Mutex::new(Some(trace))),
         })
     }
 
@@ -512,6 +522,51 @@ impl AccountsStore {
 
     pub fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {
         self.get_with_location(pubkey).map(|(account, _)| account)
+    }
+
+    pub fn index_prefetch_enabled(&self) -> bool {
+        self.base.as_ref().is_some_and(Base::index_prefetch_enabled)
+    }
+
+    pub fn account_prefetch_enabled(&self) -> bool {
+        self.base
+            .as_ref()
+            .is_some_and(Base::account_prefetch_enabled)
+    }
+
+    /// Metadata-only shadow check; callers coordinating cache publication retain
+    /// their hot-view guard so queued/new writes cannot disappear between checks.
+    pub fn has_delta_entry(&self, key: &Pubkey) -> bool {
+        self.delta.contains_index_entry(key)
+    }
+
+    pub fn prefetch_base_accounts<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a Pubkey>,
+        consume: impl FnMut(AccountView),
+    ) -> Result<()> {
+        if let Some(base) = &self.base {
+            base.prefetch_accounts(
+                keys.into_iter().filter(|key| !self.has_delta_entry(key)),
+                consume,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Read-only preparation of immutable base-index locations. Delta presence
+    /// (including tombstones) skips unnecessary base work; no values are cached.
+    pub fn prefetch_read_indices<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a Pubkey>,
+    ) -> Result<()> {
+        if let Some(base) = &self.base {
+            base.prefetch_indices(
+                keys.into_iter()
+                    .filter(|key| !self.delta.contains_index_entry(key)),
+            )?;
+        }
+        Ok(())
     }
 
     /// Resolve an account and report the canonical tier used by the read. This
@@ -674,6 +729,20 @@ impl AccountsStore {
             });
         }
         self.ensure_dirty_before_mutation()?;
+        if let Some(base) = &self.base
+            && base.index_prefetch_enabled()
+        {
+            base.prefetch_required_indices(
+                deletes.iter().chain(
+                    writes
+                        .iter()
+                        .filter(|write| {
+                            write.lamports == 0 || !self.delta.contains_index_entry(&write.pubkey)
+                        })
+                        .map(|write| &write.pubkey),
+                ),
+            )?;
+        }
         for pubkey in deletes {
             self.apply_delete(pubkey);
         }
@@ -706,6 +775,26 @@ impl AccountsStore {
         if let Some(cp) = checkpoint {
             *self.checkpoint.lock().unwrap() = Some(StoredCheckpoint::from(cp));
             self.lifecycle.store(1, Ordering::Release);
+        }
+        if let Some(trace) = &self.write_trace {
+            let mut trace = trace.lock().unwrap();
+            if let Some(active) = trace.as_mut() {
+                let result = if checkpoint.is_some() {
+                    active.finish().map(|()| true)
+                } else {
+                    active.record(bank_slot, writes, deletes)
+                };
+                match result {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        *trace = None;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "rooted write capture failed; discard incomplete trace");
+                        *trace = None;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -855,6 +944,24 @@ impl AccountsStore {
     }
 }
 
+fn prefetch_budget(name: &str) -> Result<usize> {
+    match std::env::var(name) {
+        Ok(value) => value.parse::<usize>().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{name} must be an integer"),
+            )
+            .into()
+        }),
+        Err(std::env::VarError::NotPresent) => Ok(0),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name} is not valid text"),
+        )
+        .into()),
+    }
+}
+
 fn bootstrap_bank_slot(dir: &Path) -> Result<Slot> {
     match fs::read(meta_dir(dir).join("bank_slot")) {
         Ok(bytes) => parse_u64_le(&bytes),
@@ -957,8 +1064,11 @@ fn state_header(bank_slot: Slot, payload_len: u64, checksum: [u8; 32]) -> [u8; S
 
 /// Validate the fixed header and payload checksum before decoding state.
 fn read_validated_state(path: &Path) -> Result<StoredState> {
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let file_len = file.metadata()?.len();
+    // Bincode decodes fixed arrays a byte at a time. Keep the streamed length
+    // and checksum contract while avoiding a read syscall for every key byte.
+    let mut file = BufReader::with_capacity(64 * 1024, file);
     if file_len < STATE_HEADER_LEN as u64 {
         return Err(StoreError::Corrupt(format!(
             "state.bin truncated header: {file_len} < {STATE_HEADER_LEN}"
@@ -1062,6 +1172,60 @@ mod tests {
         assert_eq!(store.bank_slot(), 0);
         assert_eq!(store.len(), 0);
         assert!(store.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_commit_prepares_membership_beyond_optional_io_ceiling() {
+        let dir = tempdir().unwrap();
+        let mut keys = Vec::new();
+        // A metadata-only base: root membership checks do not access AppendVec
+        // payloads. Six distinct 48KiB jump windows per shard total72MiB.
+        for shard in 0..256u16 {
+            let entries: Vec<_> = (0..6144u64)
+                .map(|n| {
+                    let mut key = [0; 32];
+                    key[0] = shard as u8;
+                    key[1..9].copy_from_slice(&n.to_be_bytes());
+                    if n % 1024 == 512 {
+                        keys.push(Pubkey::new_from_array(key));
+                    }
+                    IndexEntry {
+                        pubkey: key,
+                        av_index: 0,
+                        _pad: 0,
+                        offset: n,
+                    }
+                })
+                .collect();
+            write_base_shard_index(dir.path(), shard as u8, &entries).unwrap();
+        }
+        write_base_registry(dir.path(), &[]).unwrap();
+        let mut store = AccountsStore::open(dir.path()).unwrap();
+        store
+            .base
+            .as_mut()
+            .unwrap()
+            .configure_index_io(dir.path(), 32 << 20)
+            .unwrap();
+        let writes: Vec<_> = keys
+            .iter()
+            .map(|key| AccountWrite {
+                pubkey: *key,
+                lamports: 1,
+                rent_epoch: 0,
+                owner: Pubkey::default(),
+                executable: false,
+                data: &[],
+            })
+            .collect();
+        store.commit_slot(1, &writes, &[], None).unwrap();
+        assert_eq!(keys.len(), 1536);
+        assert_eq!(
+            store.base.as_ref().unwrap().index_read_count(),
+            keys.len() as u64,
+            "every required root window must use the batch reader, including the tail beyond64MiB"
+        );
     }
 
     #[test]
@@ -1395,6 +1559,22 @@ mod tests {
 
     #[test]
     fn base_round_trip_through_landed_appendvec() {
+        base_round_trip(false, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefetched_index_preserves_values_absence_delta_and_clean_reopen() {
+        base_round_trip(true, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefetched_accounts_match_mmap_including_chunked_eof_record() {
+        base_round_trip(true, true);
+    }
+
+    fn base_round_trip(prefetch: bool, accounts_prefetch: bool) {
         let dir = tempdir().unwrap();
         let owner = [9u8; 32];
 
@@ -1405,7 +1585,12 @@ mod tests {
             let mut pk = [0u8; 32];
             pk[..4].copy_from_slice(&i.to_le_bytes());
             pk[31] = (i % 11) as u8;
-            let data: Vec<u8> = (0..(i % 23) as usize).map(|j| j as u8).collect();
+            let data_len = if i == 1499 {
+                300_003
+            } else {
+                (i % 23) as usize
+            };
+            let data: Vec<u8> = (0..data_len).map(|j| j as u8).collect();
             let off = push_av_record(
                 &mut av,
                 &pk,
@@ -1439,7 +1624,48 @@ mod tests {
         write_base_registry(dir.path(), &[av_name]).unwrap();
         write_bootstrap_meta(dir.path(), 100).unwrap();
 
-        let store = AccountsStore::open(dir.path()).unwrap();
+        let mut store = AccountsStore::open(dir.path()).unwrap();
+        let missing = Pubkey::new_from_array([255; 32]);
+        if accounts_prefetch {
+            store.base = Base::load(dir.path(), true).unwrap();
+        }
+        if prefetch {
+            store
+                .base
+                .as_mut()
+                .unwrap()
+                .configure_index_io(dir.path(), 8 << 20)
+                .unwrap();
+            let mut keys: Vec<_> = planned
+                .iter()
+                .map(|(key, _, _)| Pubkey::new_from_array(*key))
+                .collect();
+            keys.push(missing);
+            store.prefetch_read_indices(keys.iter()).unwrap();
+            if accounts_prefetch {
+                store
+                    .base
+                    .as_mut()
+                    .unwrap()
+                    .configure_account_io(64 << 20)
+                    .unwrap();
+                let mut count = 0;
+                store
+                    .prefetch_base_accounts(keys.iter(), |view| {
+                        let expected = store.get(&view.pubkey).unwrap().unwrap();
+                        assert_eq!(view.modification_slot, expected.modification_slot);
+                        assert_eq!(view.lamports, expected.lamports);
+                        assert_eq!(view.owner, expected.owner);
+                        assert_eq!(view.rent_epoch, expected.rent_epoch);
+                        assert_eq!(view.executable, expected.executable);
+                        assert_eq!(view.data, expected.data);
+                        count += 1;
+                    })
+                    .unwrap();
+                assert_eq!(count, 1500);
+            }
+        }
+        assert!(store.get(&missing).unwrap().is_none());
         assert_eq!(store.bank_slot(), 100);
         assert_eq!(store.len(), 1500);
         for (pk, lam, _off) in &planned {
@@ -1457,14 +1683,24 @@ mod tests {
         store
             .commit_slot(
                 101,
-                &[AccountWrite {
-                    pubkey: pk0,
-                    lamports: 777,
-                    rent_epoch: 0,
-                    owner: Pubkey::new_from_array(owner),
-                    executable: false,
-                    data: b"shadow",
-                }],
+                &[
+                    AccountWrite {
+                        pubkey: pk0,
+                        lamports: 777,
+                        rent_epoch: 0,
+                        owner: Pubkey::new_from_array(owner),
+                        executable: false,
+                        data: b"shadow",
+                    },
+                    AccountWrite {
+                        pubkey: missing,
+                        lamports: 9,
+                        rent_epoch: 0,
+                        owner: Pubkey::new_from_array(owner),
+                        executable: false,
+                        data: b"cached base absence must not hide a new delta account",
+                    },
+                ],
                 &[],
                 None,
             )
@@ -1472,10 +1708,12 @@ mod tests {
         let view = store.get(&pk0).unwrap().unwrap();
         assert_eq!(view.modification_slot, 101);
         assert_eq!(view.lamports, 777);
-        assert_eq!(store.len(), 1500); // overwrote a base account, no net change
+        assert_eq!(store.len(), 1501);
+        assert_eq!(store.get(&missing).unwrap().unwrap().lamports, 9);
 
-        store.commit_slot(102, &[], &[pk0], None).unwrap();
+        store.commit_slot(102, &[], &[pk0, missing], None).unwrap();
         assert!(store.get(&pk0).unwrap().is_none());
+        assert!(store.get(&missing).unwrap().is_none());
         assert_eq!(store.delta.index_snapshot(), vec![(pk0.to_bytes(), false)]);
         assert_eq!(store.len(), 1499);
         persist(&store);
@@ -1750,6 +1988,43 @@ mod tests {
         assert!(delta_dir(dir.path()).join(DIRTY_FILE).exists());
         persist(&store);
         assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
+    }
+
+    #[test]
+    fn segment_persistence_failure_keeps_checkpoint_unpublished_and_dirty() {
+        let dir = tempdir().unwrap();
+        let store = AccountsStore::open(dir.path()).unwrap();
+        store
+            .commit_slot(
+                1,
+                &[AccountWrite {
+                    pubkey: Pubkey::new_unique(),
+                    lamports: 100,
+                    rent_epoch: 0,
+                    owner: Pubkey::new_unique(),
+                    executable: false,
+                    data: b"must survive clean publication",
+                }],
+                &[],
+                Some(&checkpoint()),
+            )
+            .unwrap();
+        // An mmap remains usable after unlink. Shutdown must nevertheless fail
+        // before publishing state that references the missing segment inode.
+        let segment = fs::read_dir(delta_dir(dir.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "dat"))
+            .unwrap();
+        fs::remove_file(segment).unwrap();
+        assert!(store.persist_on_shutdown().is_err());
+        assert!(!dir.path().join(STATE_FILE).exists());
+        assert!(delta_dir(dir.path()).join(DIRTY_FILE).exists());
+        drop(store);
+        assert!(matches!(
+            AccountsStore::open(dir.path()),
+            Err(StoreError::FreshSnapshotRequired { .. })
+        ));
     }
 
     #[test]

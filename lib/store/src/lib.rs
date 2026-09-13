@@ -20,7 +20,12 @@ mod base;
 mod delta;
 mod encode;
 mod error;
+#[cfg(any(target_os = "linux", test))]
+mod index_cache;
+#[cfg(target_os = "linux")]
+mod index_io;
 mod store;
+mod write_trace;
 
 pub use base::{BaseRecord, IndexEntry};
 pub use error::{Result, StoreError};

@@ -521,6 +521,11 @@ impl OverlayInner {
 }
 
 impl PinnedOverlayReader {
+    /// Metadata-only preparation hint. Saved values/absence remain pinned for
+    /// this reader's lifetime; no account is loaded and no hot guard spans I/O.
+    pub(crate) fn has_preimage(&self, pubkey: &Pubkey) -> bool {
+        self.anchor.preimages.lock().unwrap().contains_key(pubkey)
+    }
     /// Count only the resolving frozen delta, never a pinned preimage/fallback.
     pub(crate) fn record_scratch_hit(&self) {
         self.inner
@@ -1358,6 +1363,51 @@ impl OverlayStore {
         self.flush_tx.len()
     }
 
+    /// Prepare only immutable index locations. Cache/delta checks are hints;
+    /// scratch, exact ancestry, hot writes and account-value resolution remain
+    /// unchanged. Each hint lock is released before any I/O batch is submitted.
+    pub(crate) fn prefetch_read_indices<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a Pubkey>,
+    ) -> Result<()> {
+        if self.inner.base.index_prefetch_enabled() {
+            let keys = keys.into_iter().filter(|key| {
+                !self
+                    .inner
+                    .read_cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.contains(key))
+            });
+            if self.inner.base.account_prefetch_enabled() && self.inner.read_cache.is_some() {
+                self.inner
+                    .base
+                    .prefetch_base_accounts(keys, |view| self.install_prefetched_base(view))?;
+            } else {
+                self.inner.base.prefetch_read_indices(keys)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn install_prefetched_base(&self, view: bm_store::AccountView) {
+        let key = view.pubkey;
+        let hot = self.inner.writes.read().unwrap();
+        // A snapshot-present key, once changed, remains shadowed by a live delta
+        // or tombstone. Pending writes are visible in hot before the sole writer
+        // mutates delta. Holding hot through refill prevents stale resurrection.
+        if hot.entries.contains_key(&key) || self.inner.base.has_delta_entry(&key) {
+            return;
+        }
+        if let Some(cache) = &self.inner.read_cache {
+            let value = account_from_view(view);
+            cache.store(key, value.account, value.slot);
+        }
+    }
+
+    pub(crate) fn index_prefetch_enabled(&self) -> bool {
+        self.inner.base.index_prefetch_enabled()
+    }
+
     /// Slots buffered in the unsealed RAM layer (committed above the
     /// applied root; Phase 5's root-lag window — the design's
     /// liveness-affecting retention surface under a sustained root stall).
@@ -1721,6 +1771,59 @@ mod tests {
             actual.map(|value| (value.account, value.slot)),
             expected.map(|(account, slot)| (account.clone(), slot)),
         );
+    }
+
+    #[test]
+    fn delayed_base_prefetch_cannot_overwrite_hot_delta_or_tombstones() {
+        let written = Pubkey::new_unique();
+        let deleted = Pubkey::new_unique();
+        let unchanged = Pubkey::new_unique();
+        let old = test_account(10, b"snapshot");
+        let new = test_account(20, b"rooted");
+        let (base, dir) = landed_base(
+            &[
+                (written, old.clone()),
+                (deleted, old.clone()),
+                (unchanged, old.clone()),
+            ],
+            None,
+        );
+        let (mut overlay, rx) = overlay_without_worker(base.clone());
+        Arc::get_mut(&mut overlay.inner).unwrap().read_cache = Some(ReadCache::new(1 << 20));
+        let pin = overlay.pin_current().unwrap();
+        overlay.install_prefetched_base(base.base_get(&unchanged).unwrap().unwrap());
+        assert_account(overlay.get(&unchanged).unwrap(), Some((&old, 100)));
+        overlay
+            .stage_commit(
+                101,
+                vec![
+                    (written, new.clone()),
+                    (deleted, AccountSharedData::default()),
+                ],
+            )
+            .unwrap();
+        // Model completions arriving after staging but before flush.
+        for key in [written, deleted] {
+            overlay.install_prefetched_base(base.base_get(&key).unwrap().unwrap());
+        }
+        assert_account(overlay.get(&written).unwrap(), Some((&new, 101)));
+        assert!(overlay.get(&deleted).unwrap().is_none());
+        overlay.seal_slot(101).unwrap();
+        flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+        // Model eviction followed by even later completions, after hot removal.
+        for key in [written, deleted] {
+            overlay.inner.read_cache.as_ref().unwrap().remove(&key);
+            overlay.install_prefetched_base(base.base_get(&key).unwrap().unwrap());
+        }
+        assert_account(overlay.get(&written).unwrap(), Some((&new, 101)));
+        assert!(overlay.get(&deleted).unwrap().is_none());
+        assert_account(pin.get(&written).unwrap(), Some((&old, 100)));
+        assert_account(pin.get(&deleted).unwrap(), Some((&old, 100)));
+        drop(pin);
+        drop(overlay);
+        drop(rx);
+        drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,0 +1,55 @@
+{
+  "trace_sha256": "e710c0b7eb76d56cd87e1ae3565ff5e22e0c16a590ffc644c259400ea38253f7",
+  "models": [
+    {
+      "roots_per_window": 1,
+      "encoded_bytes": 1187061089,
+      "packed_4k_bytes": 1187319808,
+      "index_updates": 412966,
+      "peak_pending_encoded_bytes": 14858990
+    },
+    {
+      "roots_per_window": 2,
+      "encoded_bytes": 858333503,
+      "packed_4k_bytes": 858451968,
+      "index_updates": 313059,
+      "peak_pending_encoded_bytes": 19236561
+    },
+    {
+      "roots_per_window": 4,
+      "encoded_bytes": 641825067,
+      "packed_4k_bytes": 641880064,
+      "index_updates": 251842,
+      "peak_pending_encoded_bytes": 27414909
+    },
+    {
+      "roots_per_window": 8,
+      "encoded_bytes": 490463000,
+      "packed_4k_bytes": 490504192,
+      "index_updates": 210896,
+      "peak_pending_encoded_bytes": 38559839
+    },
+    {
+      "roots_per_window": 16,
+      "encoded_bytes": 393347644,
+      "packed_4k_bytes": 393363456,
+      "index_updates": 184536,
+      "peak_pending_encoded_bytes": 56707908
+    },
+    {
+      "roots_per_window": 32,
+      "encoded_bytes": 308061929,
+      "packed_4k_bytes": 308072448,
+      "index_updates": 163809,
+      "peak_pending_encoded_bytes": 87331581
+    },
+    {
+      "roots_per_window": 120,
+      "encoded_bytes": 190921458,
+      "packed_4k_bytes": 190922752,
+      "index_updates": 133929,
+      "peak_pending_encoded_bytes": 190921458
+    }
+  ],
+  "limits": "Modeled superseded-write elimination only. Excludes index bytes, allocator/cleaning traffic and metadata memory. Changes when backing writes complete; requires authoritative bounded dirty state and per-record modification slots. Not a runtime policy or measured speedup."
+}

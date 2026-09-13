@@ -95,6 +95,8 @@ tracing = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
+# Existing workspace lockfile version; owns fixture directories through cleanup.
+tempfile = "=3.27.0"
 tracing-subscriber = { workspace = true }
 # Local Collector for asserting fatal-path metric emission (Backlog #5) via
 # `metrics::with_local_recorder` — no global recorder, tests stay independent.

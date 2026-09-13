@@ -1,0 +1,962 @@
+{
+  "pid": 782212,
+  "proc": {
+    "comm": "bm",
+    "state": "S",
+    "ppid": 782210,
+    "minflt": 3745244,
+    "majflt": 836676,
+    "utime": 19605,
+    "stime": 16301,
+    "starttime": 17912476
+  },
+  "threads": {
+    "782212": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 1389093,
+      "majflt": 37409,
+      "utime": 1668,
+      "stime": 997,
+      "starttime": 17912476
+    },
+    "782214": {
+      "comm": "bm-signals",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 3,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 17912477
+    },
+    "782215": {
+      "comm": "bm-metrics-http",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 24,
+      "majflt": 12,
+      "utime": 2,
+      "stime": 7,
+      "starttime": 17912488
+    },
+    "782216": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 50458,
+      "majflt": 64184,
+      "utime": 105,
+      "stime": 873,
+      "starttime": 17912491
+    },
+    "782217": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 53969,
+      "majflt": 66916,
+      "utime": 110,
+      "stime": 892,
+      "starttime": 17912491
+    },
+    "782218": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 51411,
+      "majflt": 64307,
+      "utime": 120,
+      "stime": 892,
+      "starttime": 17912491
+    },
+    "782219": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 54117,
+      "majflt": 67068,
+      "utime": 116,
+      "stime": 990,
+      "starttime": 17912491
+    },
+    "782220": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 51589,
+      "majflt": 65083,
+      "utime": 99,
+      "stime": 880,
+      "starttime": 17912491
+    },
+    "782221": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 56459,
+      "majflt": 66485,
+      "utime": 106,
+      "stime": 942,
+      "starttime": 17912491
+    },
+    "782222": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 53519,
+      "majflt": 66155,
+      "utime": 117,
+      "stime": 935,
+      "starttime": 17912491
+    },
+    "782223": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 53728,
+      "majflt": 67689,
+      "utime": 116,
+      "stime": 936,
+      "starttime": 17912491
+    },
+    "782224": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 50428,
+      "majflt": 64084,
+      "utime": 96,
+      "stime": 864,
+      "starttime": 17912491
+    },
+    "782225": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 54840,
+      "majflt": 69184,
+      "utime": 109,
+      "stime": 941,
+      "starttime": 17912491
+    },
+    "782226": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 52805,
+      "majflt": 65620,
+      "utime": 102,
+      "stime": 932,
+      "starttime": 17912491
+    },
+    "782227": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 52300,
+      "majflt": 66201,
+      "utime": 106,
+      "stime": 913,
+      "starttime": 17912491
+    },
+    "782240": {
+      "comm": "bmReadCacheEvic",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 17,
+      "majflt": 3,
+      "utime": 1,
+      "stime": 2,
+      "starttime": 17921596
+    },
+    "782241": {
+      "comm": "bmReplayFlush",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 199746,
+      "majflt": 1329,
+      "utime": 83,
+      "stime": 123,
+      "starttime": 17921596
+    },
+    "782242": {
+      "comm": "bm-plugin-rpc",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 31,
+      "majflt": 4,
+      "utime": 0,
+      "stime": 1,
+      "starttime": 17921823
+    },
+    "782243": {
+      "comm": "bm-stream",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 29,
+      "majflt": 9,
+      "utime": 1,
+      "stime": 0,
+      "starttime": 17921823
+    },
+    "782244": {
+      "comm": "tokio-rt-worker",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 9,
+      "majflt": 0,
+      "utime": 2,
+      "stime": 2,
+      "starttime": 17921823
+    },
+    "782245": {
+      "comm": "tokio-rt-worker",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 9,
+      "majflt": 0,
+      "utime": 2,
+      "stime": 2,
+      "starttime": 17921823
+    },
+    "782246": {
+      "comm": "solRcvrGossip",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 11120,
+      "majflt": 2,
+      "utime": 41,
+      "stime": 173,
+      "starttime": 17921854
+    },
+    "782247": {
+      "comm": "solGossipCons00",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 22416,
+      "majflt": 0,
+      "utime": 710,
+      "stime": 70,
+      "starttime": 17921854
+    },
+    "782248": {
+      "comm": "solGossipCons01",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 7373,
+      "majflt": 0,
+      "utime": 654,
+      "stime": 58,
+      "starttime": 17921854
+    },
+    "782249": {
+      "comm": "solGossipCons02",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 7998,
+      "majflt": 0,
+      "utime": 644,
+      "stime": 57,
+      "starttime": 17921854
+    },
+    "782250": {
+      "comm": "solGossipCons03",
+      "state": "R",
+      "ppid": 782210,
+      "minflt": 6635,
+      "majflt": 0,
+      "utime": 632,
+      "stime": 53,
+      "starttime": 17921854
+    },
+    "782251": {
+      "comm": "solGossipCons04",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 8762,
+      "majflt": 0,
+      "utime": 627,
+      "stime": 52,
+      "starttime": 17921854
+    },
+    "782252": {
+      "comm": "solGossipCons05",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 7281,
+      "majflt": 0,
+      "utime": 637,
+      "stime": 44,
+      "starttime": 17921854
+    },
+    "782253": {
+      "comm": "solGossipConsum",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 17,
+      "stime": 19,
+      "starttime": 17921854
+    },
+    "782254": {
+      "comm": "solGossipWork00",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 21,
+      "majflt": 0,
+      "utime": 36,
+      "stime": 35,
+      "starttime": 17921854
+    },
+    "782255": {
+      "comm": "solGossipWork01",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 22,
+      "majflt": 0,
+      "utime": 24,
+      "stime": 29,
+      "starttime": 17921855
+    },
+    "782256": {
+      "comm": "solGossipWork02",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 21,
+      "majflt": 0,
+      "utime": 24,
+      "stime": 24,
+      "starttime": 17921855
+    },
+    "782257": {
+      "comm": "solGossipWork03",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 20,
+      "stime": 27,
+      "starttime": 17921855
+    },
+    "782258": {
+      "comm": "solGossipWork04",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 20,
+      "stime": 26,
+      "starttime": 17921855
+    },
+    "782259": {
+      "comm": "solGossipWork05",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 24,
+      "majflt": 0,
+      "utime": 17,
+      "stime": 27,
+      "starttime": 17921855
+    },
+    "782260": {
+      "comm": "solGossipListen",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 74191,
+      "majflt": 1,
+      "utime": 215,
+      "stime": 68,
+      "starttime": 17921855
+    },
+    "782261": {
+      "comm": "solGossipRun00",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 33,
+      "majflt": 0,
+      "utime": 101,
+      "stime": 16,
+      "starttime": 17921855
+    },
+    "782262": {
+      "comm": "solGossipRun01",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 21,
+      "majflt": 0,
+      "utime": 73,
+      "stime": 12,
+      "starttime": 17921855
+    },
+    "782263": {
+      "comm": "solGossipRun02",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 79,
+      "stime": 9,
+      "starttime": 17921855
+    },
+    "782264": {
+      "comm": "solGossipRun03",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 69,
+      "stime": 14,
+      "starttime": 17921855
+    },
+    "782265": {
+      "comm": "solGossipRun04",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 76,
+      "stime": 10,
+      "starttime": 17921855
+    },
+    "782266": {
+      "comm": "solGossipRun05",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 70,
+      "stime": 10,
+      "starttime": 17921855
+    },
+    "782267": {
+      "comm": "solGossip",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 15142,
+      "majflt": 1,
+      "utime": 170,
+      "stime": 10,
+      "starttime": 17921855
+    },
+    "782268": {
+      "comm": "solRspndrGossip",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 145,
+      "majflt": 0,
+      "utime": 8,
+      "stime": 270,
+      "starttime": 17921855
+    },
+    "782269": {
+      "comm": "solGossipMetr",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 17921855
+    },
+    "782270": {
+      "comm": "solMetricsAgent",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 65,
+      "majflt": 6,
+      "utime": 14,
+      "stime": 35,
+      "starttime": 17921881
+    },
+    "782271": {
+      "comm": "reqwest-interna",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 66,
+      "majflt": 8,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 17921883
+    },
+    "782276": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 17922434
+    },
+    "782277": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 17922434
+    },
+    "782278": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 17922435
+    },
+    "782279": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 17922435
+    },
+    "782280": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 17922435
+    },
+    "782281": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 76,
+      "majflt": 0,
+      "utime": 58,
+      "stime": 227,
+      "starttime": 17922435
+    },
+    "782282": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 17922435
+    },
+    "782283": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 17922435
+    },
+    "782284": {
+      "comm": "solBlockMShredP",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 16,
+      "majflt": 0,
+      "utime": 108,
+      "stime": 29,
+      "starttime": 17922435
+    },
+    "782285": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 2872,
+      "majflt": 0,
+      "utime": 163,
+      "stime": 95,
+      "starttime": 17922436
+    },
+    "782286": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 845,
+      "majflt": 0,
+      "utime": 107,
+      "stime": 68,
+      "starttime": 17922436
+    },
+    "782287": {
+      "comm": "solBlockMShredS",
+      "state": "R",
+      "ppid": 782210,
+      "minflt": 654,
+      "majflt": 0,
+      "utime": 99,
+      "stime": 66,
+      "starttime": 17922436
+    },
+    "782288": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 540,
+      "majflt": 0,
+      "utime": 86,
+      "stime": 60,
+      "starttime": 17922436
+    },
+    "782289": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 14,
+      "majflt": 0,
+      "utime": 22,
+      "stime": 36,
+      "starttime": 17922437
+    },
+    "782290": {
+      "comm": "solBlockMShredD",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 64534,
+      "majflt": 0,
+      "utime": 931,
+      "stime": 56,
+      "starttime": 17922438
+    },
+    "782291": {
+      "comm": "bmTipGossip",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 597,
+      "majflt": 0,
+      "utime": 40,
+      "stime": 2,
+      "starttime": 17922443
+    },
+    "782292": {
+      "comm": "bmVoteListener",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 1255,
+      "majflt": 0,
+      "utime": 562,
+      "stime": 7,
+      "starttime": 17922443
+    },
+    "782293": {
+      "comm": "bmRepair",
+      "state": "R",
+      "ppid": 782210,
+      "minflt": 84991,
+      "majflt": 0,
+      "utime": 1636,
+      "stime": 1058,
+      "starttime": 17922443
+    },
+    "782294": {
+      "comm": "bmReplayFeed",
+      "state": "R",
+      "ppid": 782210,
+      "minflt": 46438,
+      "majflt": 3559,
+      "utime": 945,
+      "stime": 209,
+      "starttime": 17922443
+    },
+    "782295": {
+      "comm": "bmRepairSv00",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 23,
+      "majflt": 0,
+      "utime": 110,
+      "stime": 32,
+      "starttime": 17922444
+    },
+    "782296": {
+      "comm": "bmReplayVerify0",
+      "state": "R",
+      "ppid": 782210,
+      "minflt": 18,
+      "majflt": 0,
+      "utime": 789,
+      "stime": 5,
+      "starttime": 17922444
+    },
+    "782297": {
+      "comm": "bmRepairSv01",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 18,
+      "majflt": 0,
+      "utime": 88,
+      "stime": 28,
+      "starttime": 17922444
+    },
+    "782298": {
+      "comm": "bmReplayVerify0",
+      "state": "R",
+      "ppid": 782210,
+      "minflt": 18,
+      "majflt": 0,
+      "utime": 688,
+      "stime": 3,
+      "starttime": 17922444
+    },
+    "782299": {
+      "comm": "bmRepairSv02",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 90,
+      "stime": 26,
+      "starttime": 17922444
+    },
+    "782300": {
+      "comm": "bmRepairSv03",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 81,
+      "stime": 32,
+      "starttime": 17922444
+    },
+    "782301": {
+      "comm": "bmReplayVerify0",
+      "state": "R",
+      "ppid": 782210,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 683,
+      "stime": 6,
+      "starttime": 17922444
+    },
+    "782302": {
+      "comm": "bmReplayVerify0",
+      "state": "R",
+      "ppid": 782210,
+      "minflt": 18,
+      "majflt": 0,
+      "utime": 693,
+      "stime": 5,
+      "starttime": 17922444
+    },
+    "782303": {
+      "comm": "bmReplayExec00",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 109916,
+      "majflt": 122,
+      "utime": 373,
+      "stime": 55,
+      "starttime": 17922444
+    },
+    "782304": {
+      "comm": "bmReplayExec01",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 131411,
+      "majflt": 99,
+      "utime": 370,
+      "stime": 55,
+      "starttime": 17922444
+    },
+    "782305": {
+      "comm": "bmReplayExec02",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 113327,
+      "majflt": 175,
+      "utime": 372,
+      "stime": 55,
+      "starttime": 17922444
+    },
+    "782306": {
+      "comm": "bmReplayExec03",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 123799,
+      "majflt": 136,
+      "utime": 392,
+      "stime": 57,
+      "starttime": 17922444
+    },
+    "782307": {
+      "comm": "bmReplayExec04",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 105346,
+      "majflt": 116,
+      "utime": 378,
+      "stime": 49,
+      "starttime": 17922444
+    },
+    "782308": {
+      "comm": "bmReplayExec05",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 102758,
+      "majflt": 136,
+      "utime": 378,
+      "stime": 43,
+      "starttime": 17922445
+    },
+    "782309": {
+      "comm": "bmReplayExec06",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 131749,
+      "majflt": 142,
+      "utime": 380,
+      "stime": 63,
+      "starttime": 17922445
+    },
+    "782310": {
+      "comm": "bmReplayExec07",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 93308,
+      "majflt": 138,
+      "utime": 369,
+      "stime": 46,
+      "starttime": 17922446
+    },
+    "782311": {
+      "comm": "bmReplayExec08",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 98925,
+      "majflt": 85,
+      "utime": 385,
+      "stime": 46,
+      "starttime": 17922447
+    },
+    "782312": {
+      "comm": "bmReplayExec09",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 127967,
+      "majflt": 208,
+      "utime": 368,
+      "stime": 52,
+      "starttime": 17922447
+    },
+    "782313": {
+      "comm": "bmReplayStats",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 703,
+      "majflt": 0,
+      "utime": 21,
+      "stime": 0,
+      "starttime": 17922448
+    },
+    "782549": {
+      "comm": "bmReplayFeed",
+      "state": "S",
+      "ppid": 782210,
+      "minflt": 8,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 17932631
+    }
+  },
+  "host": "bm-eu-d1",
+  "utc": "2026-09-13T05:27:12.143704+00:00",
+  "directory": "/home/bm/.blockmachine/logs/profile-20260913T052712Z-bm-eu-d1",
+  "executable": "/home/bm/prototype/target/release/bm",
+  "command": "./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4026531840 ",
+  "build_id": {
+    "argv": [
+      "readelf",
+      "-n",
+      "/proc/782212/exe"
+    ],
+    "returncode": 0,
+    "stdout": "\nDisplaying notes found in: .note.ABI-tag\n  Owner                Data size \tDescription\n  GNU                  0x00000010\tNT_GNU_ABI_TAG (ABI version tag)\n    OS: Linux, ABI: 3.2.0\n\nDisplaying notes found in: .note.gnu.build-id\n  Owner                Data size \tDescription\n  GNU                  0x00000014\tNT_GNU_BUILD_ID (unique build ID bitstring)\n    Build ID: a5f7465655faa5e27a1380b2cb5c27db1f8041fa\n",
+    "stderr": ""
+  },
+  "revision": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "rev-parse",
+      "HEAD"
+    ],
+    "returncode": 0,
+    "stdout": "d2a4fd4e80ead0a8206fe75e245c3f989b8c819b\n",
+    "stderr": ""
+  },
+  "source_diff_sha256": "4b070556705ae2b0924050baebd44b0916a3947a04633a606450646c635120cc",
+  "source_diff": "diff --git a/Cargo.lock b/Cargo.lock\nindex 18d1884..50659fa 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1290,6 +1290,7 @@ dependencies = [\n  \"solana-vote-program\",\n  \"solana-zk-elgamal-proof-program\",\n  \"solana-zk-token-proof-program\",\n+ \"tempfile\",\n  \"thiserror 2.0.20\",\n  \"tracing\",\n  \"tracing-subscriber\",\n@@ -1374,6 +1375,7 @@ dependencies = [\n  \"bincode\",\n  \"blake3\",\n  \"bytemuck\",\n+ \"io-uring\",\n  \"memmap2 0.9.11\",\n  \"rayon\",\n  \"rustix\",\ndiff --git a/lib/replay/Cargo.toml b/lib/replay/Cargo.toml\nindex cae150f..c867680 100644\n--- a/lib/replay/Cargo.toml\n+++ b/lib/replay/Cargo.toml\n@@ -95,6 +95,8 @@ tracing = { workspace = true }\n wincode = { workspace = true }\n \n [dev-dependencies]\n+# Existing workspace lockfile version; owns fixture directories through cleanup.\n+tempfile = \"=3.27.0\"\n tracing-subscriber = { workspace = true }\n # Local Collector for asserting fatal-path metric emission (Backlog #5) via\n # `metrics::with_local_recorder` \u2014 no global recorder, tests stay independent.\ndiff --git a/lib/replay/src/driver.rs b/lib/replay/src/driver.rs\nindex 9b5cf04..24e7a5b 100644\n--- a/lib/replay/src/driver.rs\n+++ b/lib/replay/src/driver.rs\n@@ -8250,7 +8250,7 @@ mod tests {\n         // SNAPSHOT slot for the process lifetime \u2014 every later deployment\n         // rides the fallback path (and spins assign_program when the graph\n         // cannot see it).\n-        let (driver, _cache, _worker, _dir) = stake_cache_test_driver();\n+        let (driver, cache, worker, dir) = stake_cache_test_driver();\n         let start = {\n             let processor = driver.processor.read().unwrap();\n             processor\n@@ -8328,6 +8328,10 @@ mod tests {\n         assert!(resolves(&committed, committed_slot + 10));\n         // The pruned orphan is gone from the index entirely.\n         assert!(!resolves(&orphan, committed_slot + 10));\n+        drop(driver);\n+        drop(cache);\n+        worker.join().unwrap();\n+        std::fs::remove_dir_all(dir).unwrap();\n     }\n \n     #[test]\n@@ -8337,7 +8341,7 @@ mod tests {\n         // overlay ONLY at promote \u2014 after oracle reconciliation, before the\n         // seal \u2014 so the durable request stream is identical to the\n         // pre-scratch path.\n-        let (driver, _cache, worker, dir) = stake_cache_test_driver();\n+        let (driver, cache, worker, dir) = stake_cache_test_driver();\n         let key = Pubkey::new_unique();\n         let value = AccountSharedData::new(42, 6, &Pubkey::new_unique());\n \n@@ -8375,8 +8379,10 @@ mod tests {\n         // from no live scratch.\n         assert!(driver.active_scratch().is_none());\n         // Pre-feed paths (no scratch) stage straight to the overlay.\n-        drop(worker);\n-        let _ = dir;\n+        drop(driver);\n+        drop(cache);\n+        worker.join().unwrap();\n+        std::fs::remove_dir_all(dir).unwrap();\n     }\n \n     use crate::stakes::ReplayStakesSeed;\n@@ -9017,7 +9023,7 @@ mod tests {\n         // canonical branch state \u2014 everything it mutates is snapshotted by\n         // begin_speculative and restored by end_speculative, its writes die\n         // with the scratch, and the next canonical prepare starts clean.\n-        let (driver, _cache, _worker, _dir) = stake_cache_test_driver();\n+        let (driver, cache, worker, dir) = stake_cache_test_driver();\n         let pool = rayon::ThreadPoolBuilder::new()\n             .num_threads(2)\n             .build()\n@@ -9125,6 +9131,11 @@ mod tests {\n             driver.take_slot_write_delta(3).is_none(),\n             \"skipped speculative slot must have no root-publication stash\"\n         );\n+        drop(discarded);\n+        drop(driver);\n+        drop(cache);\n+        worker.join().unwrap();\n+        std::fs::remove_dir_all(dir).unwrap();\n     }\n \n     #[test]\n@@ -12512,7 +12523,7 @@ mod tests {\n \n     #[test]\n     fn finalize_stashes_net_changed_write_set_for_the_bridge() {\n-        let (driver, _cache, _worker, _dir) = stake_cache_test_driver();\n+        let (driver, cache, worker, dir) = stake_cache_test_driver();\n         let pool = rayon::ThreadPoolBuilder::new()\n             .num_threads(2)\n             .build()\n@@ -12587,6 +12598,10 @@ mod tests {\n             driver.store.get(&a).unwrap().unwrap().account.lamports(),\n             42\n         );\n+        drop(driver);\n+        drop(cache);\n+        worker.join().unwrap();\n+        std::fs::remove_dir_all(dir).unwrap();\n     }\n \n     #[test]\ndiff --git a/lib/replay/src/feed.rs b/lib/replay/src/feed.rs\nindex 7b748cf..a59dcc9 100644\n--- a/lib/replay/src/feed.rs\n+++ b/lib/replay/src/feed.rs\n@@ -3317,6 +3317,23 @@ fn execute_slot_dataflow(\n     #[cfg(test)]\n     let lifetime_hook = TEST_HANDLER_LIFETIME_HOOK.with(|hook| hook.borrow().clone());\n     let execute_start = Instant::now();\n+    // Admission has completed. Prepare immutable index locations for known\n+    // message keys without selecting account versions or changing native FIFO\n+    // dependencies. The ordinary scratch/parent/delta/value-cache path remains.\n+    if driver.store.index_prefetch_enabled() {\n+        let scratch = driver.active_scratch();\n+        driver.store.prefetch_read_indices(\n+            entry_txs\n+                .iter()\n+                .flatten()\n+                .flat_map(|tx| tx.account_keys().iter())\n+                .filter(|key| {\n+                    !scratch\n+                        .as_ref()\n+                        .is_some_and(|scratch| scratch.has_private_account(key))\n+                }),\n+        )?;\n+    }\n     let result = with_scheduler(exec_threads, charge, |sched| {\n         for tx in entry_txs.into_iter().flatten() {\n             sched.buffer(tx);\ndiff --git a/lib/replay/src/observer.rs b/lib/replay/src/observer.rs\nindex 1279a41..98f1798 100644\n--- a/lib/replay/src/observer.rs\n+++ b/lib/replay/src/observer.rs\n@@ -57,6 +57,18 @@ impl Drop for FrozenAccountView {\n }\n \n impl FrozenAccountView {\n+    fn has_private_account(&self, pubkey: &Pubkey) -> bool {\n+        let mut view = self;\n+        loop {\n+            if view.delta.writes.contains_key(pubkey) {\n+                return true;\n+            }\n+            match &view.parent {\n+                Some(parent) => view = parent,\n+                None => return view.anchor.has_preimage(pubkey),\n+            }\n+        }\n+    }\n     pub(crate) fn parent_view(&self) -> Option<&Arc<Self>> {\n         self.parent.as_ref()\n     }\n@@ -351,6 +363,17 @@ impl SpeculativeScratch {\n             .map(|(account, _)| account)\n     }\n \n+    /// Presence includes deletes: private absence must not trigger base work.\n+    /// This hint never loads/selects a value or holds a lock during later I/O.\n+    pub(crate) fn has_private_account(&self, pubkey: &Pubkey) -> bool {\n+        if self.state.lock().unwrap().writes.contains_key(pubkey) {\n+            return true;\n+        }\n+        self.parent\n+            .as_ref()\n+            .is_some_and(|parent| parent.has_private_account(pubkey))\n+    }\n+\n     pub(crate) fn get_with_location(\n         &self,\n         pubkey: &Pubkey,\n@@ -1753,7 +1776,7 @@ mod tests {\n         // last-write-wins telescoping, byte recomputation across\n         // overwrites, deletes, and re-writes.\n         let shared = test_overlay();\n-        let scratch = SpeculativeScratch::new(shared);\n+        let scratch = SpeculativeScratch::new(shared.clone());\n         let key = Pubkey::new_unique();\n         scratch.stage_write(key, AccountSharedData::new(1, 10, &Pubkey::default()));\n         assert_eq!(scratch.len(), 1);\n@@ -1774,7 +1797,7 @@ mod tests {\n         // handler threads while other threads' load callbacks read through\n         // the same scratch \u2014 the &self staging contract.\n         let shared = test_overlay();\n-        let scratch = std::sync::Arc::new(SpeculativeScratch::new(shared));\n+        let scratch = std::sync::Arc::new(SpeculativeScratch::new(shared.clone()));\n         let threads = 8;\n         let per_thread = 512;\n         std::thread::scope(|scope| {\n@@ -1927,27 +1950,57 @@ mod tests {\n         );\n     }\n \n-    fn test_overlay() -> Arc<OverlayStore> {\n+    struct TestOverlay {\n+        shared: Option<Arc<OverlayStore>>,\n+        worker: Option<crate::overlay::OverlayFlushWorker>,\n+        dir: tempfile::TempDir,\n+    }\n+\n+    impl std::ops::Deref for TestOverlay {\n+        type Target = Arc<OverlayStore>;\n+\n+        fn deref(&self) -> &Self::Target {\n+            self.shared.as_ref().unwrap()\n+        }\n+    }\n+\n+    impl Drop for TestOverlay {\n+        fn drop(&mut self) {\n+            // Test-local scratches/readers are dropped before this owner. Close\n+            // the sender and join the real writer before removing its directory.\n+            drop(self.shared.take());\n+            let result = self.worker.take().unwrap().join();\n+            if !std::thread::panicking() {\n+                result.unwrap();\n+            }\n+            // TempDir drops after the writer and its store mappings are gone.\n+        }\n+    }\n+\n+    fn test_overlay() -> TestOverlay {\n         use bm_store::AccountsStore;\n         static SWEPT: std::sync::Once = std::sync::Once::new();\n         SWEPT.call_once(|| crate::sweep_stale_test_dirs(\"bm-observer-test-\"));\n-        // Unique per call: parallel tests can observe the same nanosecond\n-        // clock, so a monotonic counter avoids two tests flocking one dir.\n-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);\n-        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);\n-        let dir = std::env::temp_dir().join(format!(\n-            \"bm-observer-test-{}-{}-{seq}\",\n-            std::process::id(),\n-            std::time::SystemTime::now()\n-                .duration_since(std::time::UNIX_EPOCH)\n-                .unwrap()\n-                .as_nanos()\n-        ));\n-        std::fs::create_dir_all(&dir).unwrap();\n-        let base = Arc::new(AccountsStore::open(&dir).unwrap());\n+        let dir = tempfile::Builder::new()\n+            .prefix(\"bm-observer-test-\")\n+            .tempdir()\n+            .unwrap();\n+        let base = Arc::new(AccountsStore::open(dir.path()).unwrap());\n         let (overlay, worker) = OverlayStore::spawn(base, 0);\n-        std::mem::forget(worker); // keep the flush worker alive for the test\n-        Arc::new(overlay)\n+        TestOverlay {\n+            shared: Some(Arc::new(overlay)),\n+            worker: Some(worker),\n+            dir,\n+        }\n+    }\n+\n+    #[test]\n+    fn observer_fixture_releases_store_directory() {\n+        let shared = test_overlay();\n+        let path = shared.dir.path().to_path_buf();\n+        assert!(path.exists());\n+        drop(shared);\n+        assert!(!path.exists());\n     }\n \n     #[test]\n@@ -1961,8 +2014,10 @@ mod tests {\n         let scratch = SpeculativeScratch::new(shared.clone());\n         // Below the scratch: absent in both.\n         assert!(scratch.get(&key, 7).unwrap().is_none());\n+        assert!(!scratch.has_private_account(&key));\n         // Private write shadows.\n         scratch.stage_write(key, AccountSharedData::new(42, 8, &Pubkey::default()));\n+        assert!(scratch.has_private_account(&key));\n         let got = scratch\n             .get(&key, 7)\n             .unwrap()\n@@ -1974,6 +2029,7 @@ mod tests {\n         assert!(shared.get(&key).unwrap().is_none());\n         // Private delete shadows back to absent.\n         scratch.stage_delete(key);\n+        assert!(scratch.has_private_account(&key));\n         assert!(scratch.get(&key, 7).unwrap().is_none());\n         assert!(shared.get(&key).unwrap().is_none());\n         // take_writes yields the full net delta \u2014 writes AND deletes: a\ndiff --git a/lib/replay/src/overlay.rs b/lib/replay/src/overlay.rs\nindex ee8e061..59570a3 100644\n--- a/lib/replay/src/overlay.rs\n+++ b/lib/replay/src/overlay.rs\n@@ -521,6 +521,11 @@ impl OverlayInner {\n }\n \n impl PinnedOverlayReader {\n+    /// Metadata-only preparation hint. Saved values/absence remain pinned for\n+    /// this reader's lifetime; no account is loaded and no hot guard spans I/O.\n+    pub(crate) fn has_preimage(&self, pubkey: &Pubkey) -> bool {\n+        self.anchor.preimages.lock().unwrap().contains_key(pubkey)\n+    }\n     /// Count only the resolving frozen delta, never a pinned preimage/fallback.\n     pub(crate) fn record_scratch_hit(&self) {\n         self.inner\n@@ -1358,6 +1363,51 @@ impl OverlayStore {\n         self.flush_tx.len()\n     }\n \n+    /// Prepare only immutable index locations. Cache/delta checks are hints;\n+    /// scratch, exact ancestry, hot writes and account-value resolution remain\n+    /// unchanged. Each hint lock is released before any I/O batch is submitted.\n+    pub(crate) fn prefetch_read_indices<'a>(\n+        &self,\n+        keys: impl IntoIterator<Item = &'a Pubkey>,\n+    ) -> Result<()> {\n+        if self.inner.base.index_prefetch_enabled() {\n+            let keys = keys.into_iter().filter(|key| {\n+                !self\n+                    .inner\n+                    .read_cache\n+                    .as_ref()\n+                    .is_some_and(|cache| cache.contains(key))\n+            });\n+            if self.inner.base.account_prefetch_enabled() && self.inner.read_cache.is_some() {\n+                self.inner\n+                    .base\n+                    .prefetch_base_accounts(keys, |view| self.install_prefetched_base(view))?;\n+            } else {\n+                self.inner.base.prefetch_read_indices(keys)?;\n+            }\n+        }\n+        Ok(())\n+    }\n+\n+    fn install_prefetched_base(&self, view: bm_store::AccountView) {\n+        let key = view.pubkey;\n+        let hot = self.inner.writes.read().unwrap();\n+        // A snapshot-present key, once changed, remains shadowed by a live delta\n+        // or tombstone. Pending writes are visible in hot before the sole writer\n+        // mutates delta. Holding hot through refill prevents stale resurrection.\n+        if hot.entries.contains_key(&key) || self.inner.base.has_delta_entry(&key) {\n+            return;\n+        }\n+        if let Some(cache) = &self.inner.read_cache {\n+            let value = account_from_view(view);\n+            cache.store(key, value.account, value.slot);\n+        }\n+    }\n+\n+    pub(crate) fn index_prefetch_enabled(&self) -> bool {\n+        self.inner.base.index_prefetch_enabled()\n+    }\n+\n     /// Slots buffered in the unsealed RAM layer (committed above the\n     /// applied root; Phase 5's root-lag window \u2014 the design's\n     /// liveness-affecting retention surface under a sustained root stall).\n@@ -1723,6 +1773,59 @@ mod tests {\n         );\n     }\n \n+    #[test]\n+    fn delayed_base_prefetch_cannot_overwrite_hot_delta_or_tombstones() {\n+        let written = Pubkey::new_unique();\n+        let deleted = Pubkey::new_unique();\n+        let unchanged = Pubkey::new_unique();\n+        let old = test_account(10, b\"snapshot\");\n+        let new = test_account(20, b\"rooted\");\n+        let (base, dir) = landed_base(\n+            &[\n+                (written, old.clone()),\n+                (deleted, old.clone()),\n+                (unchanged, old.clone()),\n+            ],\n+            None,\n+        );\n+        let (mut overlay, rx) = overlay_without_worker(base.clone());\n+        Arc::get_mut(&mut overlay.inner).unwrap().read_cache = Some(ReadCache::new(1 << 20));\n+        let pin = overlay.pin_current().unwrap();\n+        overlay.install_prefetched_base(base.base_get(&unchanged).unwrap().unwrap());\n+        assert_account(overlay.get(&unchanged).unwrap(), Some((&old, 100)));\n+        overlay\n+            .stage_commit(\n+                101,\n+                vec![\n+                    (written, new.clone()),\n+                    (deleted, AccountSharedData::default()),\n+                ],\n+            )\n+            .unwrap();\n+        // Model completions arriving after staging but before flush.\n+        for key in [written, deleted] {\n+            overlay.install_prefetched_base(base.base_get(&key).unwrap().unwrap());\n+        }\n+        assert_account(overlay.get(&written).unwrap(), Some((&new, 101)));\n+        assert!(overlay.get(&deleted).unwrap().is_none());\n+        overlay.seal_slot(101).unwrap();\n+        flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();\n+        // Model eviction followed by even later completions, after hot removal.\n+        for key in [written, deleted] {\n+            overlay.inner.read_cache.as_ref().unwrap().remove(&key);\n+            overlay.install_prefetched_base(base.base_get(&key).unwrap().unwrap());\n+        }\n+        assert_account(overlay.get(&written).unwrap(), Some((&new, 101)));\n+        assert!(overlay.get(&deleted).unwrap().is_none());\n+        assert_account(pin.get(&written).unwrap(), Some((&old, 100)));\n+        assert_account(pin.get(&deleted).unwrap(), Some((&old, 100)));\n+        drop(pin);\n+        drop(overlay);\n+        drop(rx);\n+        drop(base);\n+        std::fs::remove_dir_all(dir).unwrap();\n+    }\n+\n     #[test]\n     fn pinned_unread_base_values_and_absence_survive_flush_and_recreation() {\n         for cache_bytes in [0, 1 << 20] {\ndiff --git a/lib/replay/src/read_cache.rs b/lib/replay/src/read_cache.rs\nindex fa6b3cb..c8db9e5 100644\n--- a/lib/replay/src/read_cache.rs\n+++ b/lib/replay/src/read_cache.rs\n@@ -170,6 +170,15 @@ impl ReadCache {\n         }\n     }\n \n+    /// A preparation hint only: does not refresh LRU state or report a demand hit.\n+    pub(crate) fn contains(&self, pubkey: &Pubkey) -> bool {\n+        self.inner\n+            .shard(pubkey)\n+            .lock()\n+            .unwrap()\n+            .contains_key(pubkey)\n+    }\n+\n     /// Populate (or refresh) `pubkey`'s cached value, updating the byte budget.\n     pub fn store(&self, pubkey: Pubkey, account: AccountSharedData, modification_slot: Slot) {\n         let new_size = account_size(&account);\ndiff --git a/lib/store/Cargo.toml b/lib/store/Cargo.toml\nindex b3d6ad8..f0b5df6 100644\n--- a/lib/store/Cargo.toml\n+++ b/lib/store/Cargo.toml\n@@ -19,3 +19,7 @@ rustix = { workspace = true }\n \n [dev-dependencies]\n tempfile = \"3\"\n+\n+[target.'cfg(target_os = \"linux\")'.dependencies]\n+# Reuse the workspace lockfile's existing Agave transitive pin.\n+io-uring = \"=0.7.14\"\ndiff --git a/lib/store/examples/write_shape_io.rs b/lib/store/examples/write_shape_io.rs\nnew file mode 100644\nindex 0000000..db82562\n--- /dev/null\n+++ b/lib/store/examples/write_shape_io.rs\n@@ -0,0 +1,408 @@\n+//! Bounded write-shape experiment, NOT a production account backend. Compare\n+//! current store commits with packed direct-I/O transport. Packing here is an\n+//! append-only transport control: it has no persistent index or reclamation.\n+//! Usage: write_shape_io TRACE NEW_DIRECTORY store|direct [queue_depth]\n+\n+#[cfg(not(target_os = \"linux\"))]\n+fn main() {\n+    eprintln!(\"This measurement requires Linux io_uring/O_DIRECT\");\n+    std::process::exit(1);\n+}\n+\n+#[cfg(target_os = \"linux\")]\n+fn main() -> Result<(), Box<dyn std::error::Error>> {\n+    linux::run()\n+}\n+\n+#[cfg(target_os = \"linux\")]\n+mod linux {\n+    use std::{\n+        alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},\n+        collections::{HashMap, HashSet},\n+        fs::{self, File},\n+        io::{self, Cursor, Read},\n+        os::fd::AsRawFd,\n+        path::Path,\n+        ptr::NonNull,\n+        time::Instant,\n+    };\n+\n+    use bm_store::{AccountWrite, AccountsStore, Checkpoint};\n+    use io_uring::{IoUring, opcode, types};\n+    use solana_pubkey::Pubkey;\n+\n+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;\n+    const MEMORY_LIMIT: usize = 128 << 20;\n+    const FILE_LIMIT: u64 = 8 << 30;\n+    const CHUNK: usize = 64 << 10;\n+\n+    struct Frame {\n+        slot: u64,\n+        writes: Vec<(Pubkey, usize, bool)>,\n+        deletes: Vec<Pubkey>,\n+    }\n+\n+    fn bytes<const N: usize>(input: &mut Cursor<Vec<u8>>) -> io::Result<[u8; N]> {\n+        let mut out = [0; N];\n+        input.read_exact(&mut out)?;\n+        Ok(out)\n+    }\n+\n+    fn decode(path: &Path) -> Result<Vec<Frame>> {\n+        let file = File::open(path)?;\n+        let mut raw = Vec::new();\n+        file.take((16 << 20) + 1).read_to_end(&mut raw)?;\n+        if raw.len() > 16 << 20 {\n+            return Err(\"trace exceeds bound\".into());\n+        }\n+        let mut input = Cursor::new(raw);\n+        if bytes::<8>(&mut input)? != *b\"BMWRITE1\" {\n+            return Err(\"invalid magic\".into());\n+        }\n+        let mut frames = Vec::new();\n+        loop {\n+            match bytes::<1>(&mut input)?[0] {\n+                0 => {\n+                    let count = u32::from_le_bytes(bytes(&mut input)?) as usize;\n+                    if count != frames.len() || input.position() != input.get_ref().len() as u64 {\n+                        return Err(\"invalid footer or trailing data\".into());\n+                    }\n+                    return Ok(frames);\n+                }\n+                1 if frames.len() < 256 => {}\n+                _ => return Err(\"invalid frame tag or count\".into()),\n+            }\n+            let slot = u64::from_le_bytes(bytes(&mut input)?);\n+            let nw = u32::from_le_bytes(bytes(&mut input)?) as usize;\n+            let nd = u32::from_le_bytes(bytes(&mut input)?) as usize;\n+            if nw as u64 * 41 + nd as u64 * 32 > input.get_ref().len() as u64 - input.position() {\n+                return Err(\"frame exceeds trace\".into());\n+            }\n+            let mut writes = Vec::with_capacity(nw);\n+            let mut payload = 0usize;\n+            for _ in 0..nw {\n+                let key = Pubkey::new_from_array(bytes(&mut input)?);\n+                let len = usize::try_from(u64::from_le_bytes(bytes(&mut input)?))?;\n+                let live = bytes::<1>(&mut input)?[0];\n+                payload = payload.checked_add(len).ok_or(\"payload overflow\")?;\n+                if payload > MEMORY_LIMIT || live > 1 {\n+                    return Err(\"frame exceeds memory bound or invalid live flag\".into());\n+                }\n+                writes.push((key, len, live == 1));\n+            }\n+            let deletes = (0..nd)\n+                .map(|_| bytes(&mut input).map(Pubkey::new_from_array))\n+                .collect::<io::Result<_>>()?;\n+            frames.push(Frame {\n+                slot,\n+                writes,\n+                deletes,\n+            });\n+        }\n+    }\n+\n+    struct Aligned {\n+        pointer: NonNull<u8>,\n+        layout: Layout,\n+    }\n+\n+    impl Aligned {\n+        fn new(size: usize) -> Self {\n+            let layout = Layout::from_size_align(size.max(4096), 4096).unwrap();\n+            // SAFETY: valid nonzero layout; released with the same layout.\n+            let pointer = NonNull::new(unsafe { alloc_zeroed(layout) })\n+                .unwrap_or_else(|| handle_alloc_error(layout));\n+            Self { pointer, layout }\n+        }\n+        fn as_mut_slice(&mut self) -> &mut [u8] {\n+            // SAFETY: this owner exclusively borrows its live allocation.\n+            unsafe { std::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.layout.size()) }\n+        }\n+    }\n+\n+    impl Drop for Aligned {\n+        fn drop(&mut self) {\n+            // SAFETY: all successful operations are completed before release.\n+            unsafe { dealloc(self.pointer.as_ptr(), self.layout) }\n+        }\n+    }\n+\n+    fn fatal(error: impl std::fmt::Display) -> ! {\n+        // An I/O failure terminates this isolated benchmark. Do not unwind and\n+        // free buffers while requests could still be in flight; process teardown\n+        // owns cancellation. A production backend requires explicit drain logic.\n+        eprintln!(\"write-shape I/O experiment failed: {error}\");\n+        std::process::exit(1)\n+    }\n+\n+    fn transfer(\n+        ring: &mut IoUring,\n+        file: &File,\n+        buffer: &mut Aligned,\n+        len: usize,\n+        offset: u64,\n+        depth: usize,\n+        read: bool,\n+    ) {\n+        let pointer = buffer.pointer.as_ptr();\n+        let mut start = 0;\n+        while start < len {\n+            let sizes: Vec<_> = (start..len)\n+                .step_by(CHUNK)\n+                .take(depth)\n+                .map(|pos| (pos, (len - pos).min(CHUNK)))\n+                .collect();\n+            for (index, &(pos, size)) in sizes.iter().enumerate() {\n+                // SAFETY: the complete aligned buffer remains live and is not\n+                // accessed until every request in this group has completed.\n+                let ptr = unsafe { pointer.add(pos) };\n+                let entry = if read {\n+                    opcode::Read::new(types::Fd(file.as_raw_fd()), ptr, size as u32)\n+                        .offset(offset + pos as u64)\n+                        .build()\n+                } else {\n+                    opcode::Write::new(types::Fd(file.as_raw_fd()), ptr, size as u32)\n+                        .offset(offset + pos as u64)\n+                        .build()\n+                }\n+                .user_data(index as u64);\n+                unsafe { ring.submission().push(&entry) }.unwrap_or_else(|e| fatal(e));\n+            }\n+            let mut seen = vec![false; sizes.len()];\n+            let mut completed = 0;\n+            while completed < sizes.len() {\n+                match ring.submit_and_wait(1) {\n+                    Ok(_) => {}\n+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,\n+                    Err(error) => fatal(error),\n+                }\n+                for event in ring.completion() {\n+                    let id = event.user_data() as usize;\n+                    if id >= sizes.len() || seen[id] || event.result() != sizes[id].1 as i32 {\n+                        fatal(format!(\n+                            \"unexpected/short CQE id={id} result={}\",\n+                            event.result()\n+                        ));\n+                    }\n+                    seen[id] = true;\n+                    completed += 1;\n+                }\n+            }\n+            start = sizes.last().unwrap().0 + sizes.last().unwrap().1;\n+        }\n+    }\n+\n+    fn payload(key: &Pubkey, slot: u64, len: usize) -> Vec<u8> {\n+        let mut hasher = blake3::Hasher::new();\n+        hasher.update(key.as_array());\n+        hasher.update(&slot.to_le_bytes());\n+        let mut data = vec![0; len];\n+        hasher.finalize_xof().fill(&mut data);\n+        data\n+    }\n+\n+    pub(super) fn run() -> Result<()> {\n+        let args: Vec<_> = std::env::args().collect();\n+        if args.len() < 4 || args.len() > 5 || !matches!(args[3].as_str(), \"store\" | \"direct\") {\n+            return Err(\n+                \"usage: write_shape_io TRACE NEW_DIRECTORY store|direct [queue_depth]\".into(),\n+            );\n+        }\n+        let depth: usize = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(32);\n+        if !(1..=128).contains(&depth) {\n+            return Err(\"queue depth must be 1..128\".into());\n+        }\n+        let frames = decode(Path::new(&args[1]))?;\n+        if frames.is_empty() {\n+            return Err(\"measurement requires at least one root\".into());\n+        }\n+        let sizes: Vec<_> = frames\n+            .iter()\n+            .map(|f| {\n+                f.writes\n+                    .iter()\n+                    .filter(|w| w.2)\n+                    .map(|w| 64 + w.1)\n+                    .sum::<usize>()\n+                    .div_ceil(4096)\n+                    * 4096\n+            })\n+            .collect();\n+        let capacity = sizes.iter().sum::<usize>() as u64;\n+        let largest = sizes.iter().copied().max().unwrap_or(4096);\n+        if capacity > FILE_LIMIT || largest > MEMORY_LIMIT {\n+            return Err(\"scratch-file or buffer bound exceeded\".into());\n+        }\n+        fs::create_dir(&args[2])?; // refuse an existing store/directory\n+        let setup = Instant::now();\n+        let direct = args[3] == \"direct\";\n+        let store = if direct {\n+            None\n+        } else {\n+            Some(AccountsStore::open(Path::new(&args[2]))?)\n+        };\n+        let file = if direct {\n+            use rustix::fs::{FallocateFlags, Mode, OFlags};\n+            let fd = rustix::fs::open(\n+                Path::new(&args[2]).join(\"packed.dat\"),\n+                OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::DIRECT,\n+                Mode::RUSR | Mode::WUSR,\n+            )?;\n+            let file = File::from(fd);\n+            if capacity != 0 {\n+                rustix::fs::fallocate(&file, FallocateFlags::empty(), 0, capacity)?;\n+            }\n+            Some(file)\n+        } else {\n+            None\n+        };\n+        let mut buffer = Aligned::new(largest);\n+        let mut ring = if direct {\n+            Some(IoUring::new(depth as u32)?)\n+        } else {\n+            None\n+        };\n+        let setup_seconds = setup.elapsed().as_secs_f64();\n+        let mut expected = HashMap::new();\n+        let mut touched = HashSet::new();\n+        let mut hash = blake3::Hasher::new();\n+        let mut offset = 0;\n+        let mut commit_seconds = 0.;\n+        let mut generation_seconds = 0.;\n+        for (frame, &size) in frames.iter().zip(&sizes) {\n+            let generation = Instant::now();\n+            let data: Vec<_> = frame\n+                .writes\n+                .iter()\n+                .map(|(key, len, _)| payload(key, frame.slot, *len))\n+                .collect();\n+            generation_seconds += generation.elapsed().as_secs_f64();\n+            let writes: Vec<_> = frame\n+                .writes\n+                .iter()\n+                .zip(&data)\n+                .map(|((key, _, live), data)| AccountWrite {\n+                    pubkey: *key,\n+                    lamports: u64::from(*live),\n+                    rent_epoch: 0,\n+                    owner: Pubkey::default(),\n+                    executable: false,\n+                    data,\n+                })\n+                .collect();\n+            let start = Instant::now();\n+            if let Some(store) = &store {\n+                store.commit_slot(frame.slot, &writes, &frame.deletes, None)?;\n+            } else {\n+                let out = &mut buffer.as_mut_slice()[..size];\n+                out.fill(0);\n+                let mut pos = 0;\n+                for write in writes.iter().filter(|w| w.lamports != 0) {\n+                    out[pos..pos + 8].copy_from_slice(&frame.slot.to_le_bytes());\n+                    out[pos + 8..pos + 16].copy_from_slice(&1u64.to_le_bytes());\n+                    out[pos + 60..pos + 64]\n+                        .copy_from_slice(&(write.data.len() as u32).to_le_bytes());\n+                    out[pos + 64..pos + 64 + write.data.len()].copy_from_slice(write.data);\n+                    pos += 64 + write.data.len();\n+                }\n+                transfer(\n+                    ring.as_mut().unwrap(),\n+                    file.as_ref().unwrap(),\n+                    &mut buffer,\n+                    size,\n+                    offset,\n+                    depth,\n+                    false,\n+                );\n+            }\n+            commit_seconds += start.elapsed().as_secs_f64();\n+            if direct {\n+                hash.update(&buffer.as_mut_slice()[..size]);\n+            }\n+            for key in &frame.deletes {\n+                touched.insert(*key);\n+                expected.remove(key);\n+            }\n+            for (key, len, live) in &frame.writes {\n+                touched.insert(*key);\n+                if *live {\n+                    expected.insert(*key, (frame.slot, *len));\n+                } else {\n+                    expected.remove(key);\n+                }\n+            }\n+            offset += size as u64;\n+        }\n+        let verification = Instant::now();\n+        if let Some(store) = &store {\n+            for (key, &(slot, len)) in &expected {\n+                let actual = store.get(key)?.ok_or(\"missing final account\")?;\n+                if actual.modification_slot != slot\n+                    || actual.lamports != 1\n+                    || actual.rent_epoch != 0\n+                    || actual.owner != Pubkey::default()\n+                    || actual.executable\n+                    || actual.data != payload(key, slot, len)\n+                {\n+                    return Err(\"store readback mismatch\".into());\n+                }\n+            }\n+            for key in touched.iter().filter(|key| !expected.contains_key(key)) {\n+                if store.get(key)?.is_some() {\n+                    return Err(\"deleted account survived\".into());\n+                }\n+            }\n+        } else {\n+            let wanted = hash.finalize();\n+            let mut actual = blake3::Hasher::new();\n+            let mut offset = 0;\n+            for &size in &sizes {\n+                buffer.as_mut_slice()[..size].fill(0);\n+                transfer(\n+                    ring.as_mut().unwrap(),\n+                    file.as_ref().unwrap(),\n+                    &mut buffer,\n+                    size,\n+                    offset,\n+                    depth,\n+                    true,\n+                );\n+                actual.update(&buffer.as_mut_slice()[..size]);\n+                offset += size as u64;\n+            }\n+            if actual.finalize() != wanted {\n+                return Err(\"direct packed-byte readback mismatch\".into());\n+            }\n+        }\n+        let verification_seconds = verification.elapsed().as_secs_f64();\n+        let durability = Instant::now();\n+        if let Some(store) = &store {\n+            let checkpoint = Checkpoint {\n+                lt_hash: Vec::new(),\n+                bank_hashes: Vec::new(),\n+                recent_blockhashes: Vec::new(),\n+                running_state: vec![0],\n+                sections: Vec::new(),\n+            };\n+            store.commit_slot(frames.last().unwrap().slot, &[], &[], Some(&checkpoint))?;\n+            store.persist_on_shutdown()?;\n+        } else {\n+            file.as_ref().unwrap().sync_all()?;\n+            File::open(&args[2])?.sync_all()?;\n+        }\n+        println!(\n+            \"{{\\\"mode\\\":\\\"{}\\\",\\\"roots\\\":{},\\\"queue_depth\\\":{},\\\"chunk_bytes\\\":{},\\\"packed_bytes\\\":{},\\\"setup_seconds\\\":{},\\\"generation_seconds\\\":{},\\\"commit_seconds\\\":{},\\\"verification_seconds\\\":{},\\\"durability_seconds\\\":{},\\\"verification\\\":\\\"passed\\\",\\\"limits\\\":\\\"Synthetic contents; empty initial state; direct mode is append-only transport without index or reclamation. Completion timing excludes final durability sync and is not replay throughput. Scratch output is not reusable as a runtime store.\\\"}}\",\n+            args[3],\n+            frames.len(),\n+            depth,\n+            CHUNK,\n+            capacity,\n+            setup_seconds,\n+            generation_seconds,\n+            commit_seconds,\n+            verification_seconds,\n+            durability.elapsed().as_secs_f64()\n+        );\n+        Ok(())\n+    }\n+}\ndiff --git a/lib/store/src/appendvec.rs b/lib/store/src/appendvec.rs\nindex ef8779a..155a6f5 100644\n--- a/lib/store/src/appendvec.rs\n+++ b/lib/store/src/appendvec.rs\n@@ -19,7 +19,7 @@\n //! ```\n \n /// 48 (StoredMeta) + 56 (AccountMeta, u64-padded) + 32 (legacy AccountHash).\n-const STORE_META_OVERHEAD: usize = 136;\n+pub(crate) const STORE_META_OVERHEAD: usize = 136;\n /// `AccountMeta` starts immediately after the 48B `StoredMeta`.\n const ACCOUNT_META_OFFSET: usize = 48;\n \n@@ -49,6 +49,32 @@ fn read_pubkey(buf: &[u8], off: usize) -> [u8; 32] {\n         .expect(\"bounds-checked by caller\")\n }\n \n+/// Discover the encoded size from a complete header before bounded payload I/O.\n+#[cfg(target_os = \"linux\")]\n+pub(crate) fn record_size(buf: &[u8], off: usize) -> Result<usize, &'static str> {\n+    if off\n+        .checked_add(STORE_META_OVERHEAD)\n+        .is_none_or(|end| end > buf.len())\n+    {\n+        return Err(\"record header out of bounds\");\n+    }\n+    let len = usize::try_from(read_u64(buf, off + 8)).map_err(|_| \"data_len overflow\")?;\n+    STORE_META_OVERHEAD\n+        .checked_add(len)\n+        .ok_or(\"data_len overflow\")\n+}\n+\n+#[cfg(all(test, target_os = \"linux\"))]\n+#[test]\n+fn header_size_discovery_rejects_truncation_and_overflow() {\n+    let mut header = vec![0; STORE_META_OVERHEAD];\n+    assert_eq!(record_size(&header, 0).unwrap(), STORE_META_OVERHEAD);\n+    assert!(record_size(&header[..STORE_META_OVERHEAD - 1], 0).is_err());\n+    assert!(record_size(&header, usize::MAX).is_err());\n+    header[8..16].copy_from_slice(&u64::MAX.to_le_bytes());\n+    assert!(record_size(&header, 0).is_err());\n+}\n+\n /// Decode the record whose `StoredMeta` starts at `off`. Errors carry a\n /// `&'static str` reason \u2014 `Base::get` wraps into `StoreError::Malformed`.\n pub fn parse_at(buf: &[u8], off: usize) -> Result<AvRecord<'_>, &'static str> {\ndiff --git a/lib/store/src/base.rs b/lib/store/src/base.rs\nindex 4dedc57..7f62f9b 100644\n--- a/lib/store/src/base.rs\n+++ b/lib/store/src/base.rs\n@@ -31,6 +31,10 @@ use crate::appendvec;\n use crate::error::{Result, StoreError};\n use crate::store::AccountView;\n \n+#[cfg(target_os = \"linux\")]\n+#[path = \"base_prefetch.rs\"]\n+mod prefetched;\n+\n pub(crate) const SHARD_COUNT: usize = 256;\n \n /// One jump-table sample per this many index entries. ~1 KiB of samples per\n@@ -278,6 +282,10 @@ pub(crate) struct Base {\n     append_vecs: Vec<BaseAppendVec>,\n     shards: Vec<ShardIndex>,\n     count: u64,\n+    #[cfg(target_os = \"linux\")]\n+    index_io: Option<crate::index_io::IndexIo>,\n+    #[cfg(target_os = \"linux\")]\n+    account_prefetch: Option<prefetched::AccountPrefetch>,\n }\n \n struct BaseAppendVec {\n@@ -312,7 +320,9 @@ fn append_vec_slot(filename: &str) -> Result<u64> {\n impl Base {\n     /// Load the base if one was built (`base/av_registry` present). Returns\n     /// `None` for a not-yet-bootstrapped store (callers treat that as empty).\n-    pub(crate) fn load(db: &Path) -> Result<Option<Base>> {\n+    pub(crate) fn load(db: &Path, keep_registry: bool) -> Result<Option<Base>> {\n+        #[cfg(not(target_os = \"linux\"))]\n+        let _ = keep_registry;\n         let base = base_dir(db);\n         let registry_path = base.join(REGISTRY_FILE);\n         if !registry_path.exists() {\n@@ -407,24 +417,192 @@ impl Base {\n             append_vecs,\n             shards,\n             count,\n+            #[cfg(target_os = \"linux\")]\n+            index_io: None,\n+            #[cfg(target_os = \"linux\")]\n+            account_prefetch: keep_registry\n+                .then(|| prefetched::AccountPrefetch::new(filenames, accounts_dir(db))),\n         }))\n     }\n \n+    pub(crate) fn configure_account_io(&mut self, budget: usize) -> Result<()> {\n+        if budget == 0 {\n+            return Ok(());\n+        }\n+        #[cfg(target_os = \"linux\")]\n+        {\n+            if self.index_io.is_none() {\n+                return Err(std::io::Error::new(\n+                    std::io::ErrorKind::InvalidInput,\n+                    \"BM_BASE_PREFETCH_BYTES requires BM_INDEX_PREFETCH_BYTES\",\n+                )\n+                .into());\n+            }\n+            self.account_prefetch\n+                .as_mut()\n+                .ok_or_else(|| StoreError::Corrupt(\"base registry was not retained\".into()))?\n+                .enable(budget)?;\n+            Ok(())\n+        }\n+        #[cfg(not(target_os = \"linux\"))]\n+        {\n+            Err(std::io::Error::new(\n+                std::io::ErrorKind::Unsupported,\n+                \"base prefetch requires Linux\",\n+            )\n+            .into())\n+        }\n+    }\n+\n+    pub(crate) fn account_prefetch_enabled(&self) -> bool {\n+        #[cfg(target_os = \"linux\")]\n+        {\n+            self.account_prefetch\n+                .as_ref()\n+                .is_some_and(|state| state.enabled)\n+        }\n+        #[cfg(not(target_os = \"linux\"))]\n+        {\n+            false\n+        }\n+    }\n+\n+    #[cfg(all(test, target_os = \"linux\"))]\n+    pub(crate) fn index_read_count(&self) -> u64 {\n+        self.index_io.as_ref().unwrap().read_count()\n+    }\n+\n+    #[cfg(not(target_os = \"linux\"))]\n+    pub(crate) fn prefetch_accounts<'a>(\n+        &self,\n+        _keys: impl IntoIterator<Item = &'a Pubkey>,\n+        _consume: impl FnMut(AccountView),\n+    ) -> Result<()> {\n+        Ok(())\n+    }\n+\n+    pub(crate) fn configure_index_io(&mut self, db: &Path, budget: usize) -> Result<()> {\n+        if budget == 0 {\n+            return Ok(());\n+        }\n+        #[cfg(target_os = \"linux\")]\n+        {\n+            self.index_io = Some(crate::index_io::IndexIo::new(&base_dir(db), budget)?);\n+            Ok(())\n+        }\n+        #[cfg(not(target_os = \"linux\"))]\n+        {\n+            let _ = db;\n+            Err(std::io::Error::new(\n+                std::io::ErrorKind::Unsupported,\n+                \"BM_INDEX_PREFETCH_BYTES requires Linux io_uring/O_DIRECT\",\n+            )\n+            .into())\n+        }\n+    }\n+\n+    pub(crate) fn index_prefetch_enabled(&self) -> bool {\n+        #[cfg(target_os = \"linux\")]\n+        {\n+            self.index_io.is_some()\n+        }\n+        #[cfg(not(target_os = \"linux\"))]\n+        {\n+            false\n+        }\n+    }\n+\n+    fn lookup(&self, key: &[u8; 32]) -> Option<IndexEntry> {\n+        #[cfg(target_os = \"linux\")]\n+        if let Some(io) = &self.index_io\n+            && let Some(value) = io.cache.get(key)\n+        {\n+            return value;\n+        }\n+        let value = self.shards[key[0] as usize].get(key);\n+        #[cfg(target_os = \"linux\")]\n+        if let Some(io) = &self.index_io {\n+            io.cache.insert(*key, value);\n+        }\n+        value\n+    }\n+\n+    /// Prefetch immutable index results only. No account values or modification\n+    /// slots are selected here. Oversized prefix runs retain the ordinary lookup\n+    /// path rather than allocating an unbounded index window.\n+    pub(crate) fn prefetch_indices<'a>(\n+        &self,\n+        keys: impl IntoIterator<Item = &'a Pubkey>,\n+    ) -> Result<()> {\n+        self.prefetch_indices_budget(keys, &mut (64 * 1024 * 1024))\n+    }\n+\n+    /// Every root membership check is required. Stream the complete set through\n+    /// bounded buffers rather than exhausting the optional lookahead allowance.\n+    pub(crate) fn prefetch_required_indices<'a>(\n+        &self,\n+        keys: impl IntoIterator<Item = &'a Pubkey>,\n+    ) -> Result<()> {\n+        let mut remaining = usize::MAX;\n+        self.prefetch_indices_budget(keys, &mut remaining)\n+    }\n+\n+    fn prefetch_indices_budget<'a>(\n+        &self,\n+        keys: impl IntoIterator<Item = &'a Pubkey>,\n+        remaining: &mut usize,\n+    ) -> Result<()> {\n+        #[cfg(target_os = \"linux\")]\n+        if let Some(io) = &self.index_io {\n+            use crate::index_io::{Plan, WIDTH};\n+            io.check_health()?;\n+            let mut plans: Vec<Plan> = Vec::with_capacity(WIDTH);\n+            // Preparation is optional work. Bound bytes per call as well as\n+            // in-flight memory; later keys retain the ordinary demand path.\n+            for key in keys {\n+                let key = key.as_array();\n+                if io.cache.get(key).is_some() || plans.iter().any(|plan| plan.key == *key) {\n+                    continue;\n+                }\n+                let shard = &self.shards[key[0] as usize];\n+                let (lo, hi) = shard.jump.narrow(key, shard.entries().len());\n+                if lo == hi {\n+                    io.cache.insert(*key, None);\n+                    continue;\n+                }\n+                if let Some(plan) = Plan::new(*key, lo, hi) {\n+                    if plan.read_len() > *remaining {\n+                        break;\n+                    }\n+                    *remaining -= plan.read_len();\n+                    plans.push(plan);\n+                    if plans.len() == WIDTH {\n+                        io.read_batch(&plans)?;\n+                        plans.clear();\n+                    }\n+                }\n+            }\n+            io.read_batch(&plans)?;\n+            return Ok(());\n+        }\n+        #[cfg(not(target_os = \"linux\"))]\n+        let _ = (keys, remaining);\n+        Ok(())\n+    }\n+\n     pub(crate) fn count(&self) -> u64 {\n         self.count\n     }\n \n     pub(crate) fn contains(&self, pubkey: &Pubkey) -> bool {\n         let arr = pubkey.as_array();\n-        self.shards[arr[0] as usize].get(arr).is_some()\n+        self.lookup(arr).is_some()\n     }\n \n     /// Return the immutable base index location without touching appendvec data.\n     pub(crate) fn locate(&self, pubkey: &Pubkey) -> Option<(u32, u64)> {\n         let arr = pubkey.as_array();\n-        self.shards[arr[0] as usize]\n-            .get(arr)\n-            .map(|entry| (entry.av_index, entry.offset))\n+        self.lookup(arr).map(|entry| (entry.av_index, entry.offset))\n     }\n \n     /// Append every base account whose owner is in `owners` and whose pubkey is\n@@ -619,7 +797,7 @@ impl Base {\n \n     pub(crate) fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {\n         let arr = pubkey.as_array();\n-        let Some(entry) = self.shards[arr[0] as usize].get(arr) else {\n+        let Some(entry) = self.lookup(arr) else {\n             return Ok(None);\n         };\n         let append_vec = self\n@@ -748,4 +926,47 @@ mod tests {\n             Err(StoreError::Corrupt(message)) if message.contains(\"checksum\")\n         ));\n     }\n+    #[cfg(target_os = \"linux\")]\n+    #[test]\n+    fn required_index_preparation_is_not_limited_by_lookahead_budget() {\n+        let dir = tempfile::tempdir().unwrap();\n+        fs::create_dir_all(base_dir(dir.path())).unwrap();\n+        write_registry(&base_dir(dir.path()), &[]).unwrap();\n+        let key = [1; 32];\n+        write_shard_index(\n+            &base_dir(dir.path()),\n+            1,\n+            &[IndexEntry {\n+                pubkey: key,\n+                av_index: 0,\n+                _pad: 0,\n+                offset: 123,\n+            }],\n+        )\n+        .unwrap();\n+        let mut base = Base::load(dir.path(), false).unwrap().unwrap();\n+        base.configure_index_io(dir.path(), 8 << 20).unwrap();\n+        let key = Pubkey::new_from_array(key);\n+        base.prefetch_indices_budget([&key], &mut 0).unwrap();\n+        assert!(\n+            base.index_io\n+                .as_ref()\n+                .unwrap()\n+                .cache\n+                .get(key.as_array())\n+                .is_none()\n+        );\n+        base.prefetch_required_indices([&key]).unwrap();\n+        assert_eq!(\n+            base.index_io\n+                .as_ref()\n+                .unwrap()\n+                .cache\n+                .get(key.as_array())\n+                .unwrap()\n+                .unwrap()\n+                .offset,\n+            123\n+        );\n+    }\n }\ndiff --git a/lib/store/src/base_prefetch.rs b/lib/store/src/base_prefetch.rs\nnew file mode 100644\nindex 0000000..4006cbf\n--- /dev/null\n+++ b/lib/store/src/base_prefetch.rs\n@@ -0,0 +1,237 @@\n+//! Immutable snapshot payload preparation. Current-view publication belongs to\n+//! OverlayStore, after checking hot/delta shadows under its existing lock order.\n+use super::*;\n+use crate::index_io::{ALIGN, FileKey, MAX_READ, RangeRead, WIDTH, open_direct};\n+use std::io;\n+\n+const MAX_RECORD: usize = 16 * 1024 * 1024;\n+const MAX_CALL_BYTES: usize = 128 * 1024 * 1024;\n+\n+pub(super) struct AccountPrefetch {\n+    names: Vec<String>,\n+    directory: PathBuf,\n+    pub(super) enabled: bool,\n+}\n+\n+impl AccountPrefetch {\n+    pub(super) fn new(names: Vec<String>, directory: PathBuf) -> Self {\n+        Self {\n+            names,\n+            directory,\n+            enabled: false,\n+        }\n+    }\n+\n+    pub(super) fn enable(&mut self, budget: usize) -> Result<()> {\n+        let names = self\n+            .names\n+            .capacity()\n+            .saturating_mul(size_of::<String>())\n+            .saturating_add(self.names.iter().map(String::capacity).sum::<usize>());\n+        // Allocator slack plus one encoded and one decoded large account.\n+        // The shared ring's fixed buffers are charged to the index budget.\n+        let required = names\n+            .saturating_mul(4)\n+            .saturating_add(2 * MAX_RECORD + 1024 * 1024);\n+        if budget < required || budget > 512 * 1024 * 1024 {\n+            return Err(io::Error::new(\n+                io::ErrorKind::InvalidInput,\n+                format!(\n+                    \"BM_BASE_PREFETCH_BYTES requires {required}..536870912 bytes for this snapshot\"\n+                ),\n+            )\n+            .into());\n+        }\n+        self.enabled = true;\n+        tracing::info!(\n+            budget_bytes = budget,\n+            metadata_allowance = names * 4,\n+            \"explicit snapshot account prefetch enabled\"\n+        );\n+        Ok(())\n+    }\n+\n+    fn open(&self, key: FileKey) -> io::Result<File> {\n+        let FileKey::Account(index) = key else {\n+            return Err(io::Error::other(\"wrong account file kind\"));\n+        };\n+        let name = self\n+            .names\n+            .get(index as usize)\n+            .ok_or_else(|| io::Error::other(\"account file index out of range\"))?;\n+        open_direct(&self.directory.join(name))\n+    }\n+}\n+\n+#[derive(Clone, Copy)]\n+struct AccountPlan {\n+    key: Pubkey,\n+    file: u32,\n+    offset: u64,\n+    leading: usize,\n+    file_size: usize,\n+    slot: u64,\n+}\n+\n+fn invalid(reason: &'static str) -> io::Error {\n+    io::Error::new(io::ErrorKind::InvalidData, reason)\n+}\n+\n+fn decode(plan: &AccountPlan, bytes: &[u8]) -> io::Result<AccountView> {\n+    let record = appendvec::parse_at(bytes, plan.leading).map_err(invalid)?;\n+    if record.pubkey != plan.key.to_bytes() {\n+        return Err(invalid(\"base index points at a different account\"));\n+    }\n+    Ok(AccountView {\n+        pubkey: plan.key,\n+        modification_slot: plan.slot,\n+        lamports: record.lamports,\n+        rent_epoch: record.rent_epoch,\n+        owner: Pubkey::new_from_array(record.owner),\n+        executable: record.executable,\n+        data: record.data.to_vec(),\n+    })\n+}\n+\n+impl Base {\n+    pub(crate) fn prefetch_accounts<'a>(\n+        &self,\n+        keys: impl IntoIterator<Item = &'a Pubkey>,\n+        mut consume: impl FnMut(AccountView),\n+    ) -> Result<()> {\n+        let Some(config) = self\n+            .account_prefetch\n+            .as_ref()\n+            .filter(|config| config.enabled)\n+        else {\n+            return Ok(());\n+        };\n+        let io = self\n+            .index_io\n+            .as_ref()\n+            .expect(\"account prefetch requires index reader\");\n+        io.check_health()?;\n+        let mut remaining = MAX_CALL_BYTES;\n+        let mut keys = keys.into_iter();\n+        loop {\n+            let mut chunk = Vec::with_capacity(WIDTH);\n+            for key in keys.by_ref().take(WIDTH) {\n+                if !chunk.contains(key) {\n+                    chunk.push(*key);\n+                }\n+            }\n+            if chunk.is_empty() || remaining < ALIGN {\n+                break;\n+            }\n+            self.prefetch_indices_budget(chunk.iter(), &mut remaining)?;\n+            let mut plans = Vec::with_capacity(WIDTH);\n+            let mut requests = Vec::with_capacity(WIDTH);\n+            for key in chunk {\n+                if remaining < ALIGN {\n+                    break;\n+                }\n+                // An unprepared/oversized index window retains the demand path.\n+                let Some(entry) = io.cache.get(key.as_array()).flatten() else {\n+                    continue;\n+                };\n+                let av = self\n+                    .append_vecs\n+                    .get(entry.av_index as usize)\n+                    .ok_or_else(|| invalid(\"base av_index out of range\"))?;\n+                let offset = entry.offset / ALIGN as u64 * ALIGN as u64;\n+                let leading = (entry.offset - offset) as usize;\n+                let minimum = leading + appendvec::STORE_META_OVERHEAD;\n+                let len = minimum.div_ceil(ALIGN) * ALIGN;\n+                if len > remaining {\n+                    break;\n+                }\n+                remaining -= len;\n+                plans.push(AccountPlan {\n+                    key,\n+                    file: entry.av_index,\n+                    offset,\n+                    leading,\n+                    file_size: av.mmap.len(),\n+                    slot: av.modification_slot,\n+                });\n+                requests.push(RangeRead {\n+                    file: FileKey::Account(entry.av_index),\n+                    offset,\n+                    len,\n+                    minimum,\n+                });\n+            }\n+            let mut ready = Vec::with_capacity(WIDTH);\n+            let mut large = Vec::with_capacity(WIDTH);\n+            io.read_ranges(\n+                &requests,\n+                |key| config.open(key),\n+                |id, bytes| {\n+                    let plan = plans[id];\n+                    let size = appendvec::record_size(bytes, plan.leading).map_err(invalid)?;\n+                    let needed = plan\n+                        .leading\n+                        .checked_add(size)\n+                        .ok_or_else(|| invalid(\"account size overflow\"))?;\n+                    if plan\n+                        .offset\n+                        .checked_add(needed as u64)\n+                        .is_none_or(|end| end > plan.file_size as u64)\n+                    {\n+                        return Err(invalid(\"account data exceeds snapshot file\"));\n+                    }\n+                    if needed <= bytes.len() {\n+                        ready.push(decode(&plan, bytes)?);\n+                    } else {\n+                        let aligned = needed\n+                            .div_ceil(ALIGN)\n+                            .checked_mul(ALIGN)\n+                            .ok_or_else(|| invalid(\"account alignment overflow\"))?;\n+                        if aligned <= MAX_RECORD {\n+                            large.push((plan, needed, aligned));\n+                        }\n+                    }\n+                    Ok(())\n+                },\n+            )?;\n+            // Publication is outside the reader mutex, preserving lock order.\n+            for view in ready {\n+                consume(view);\n+            }\n+            for (plan, needed, aligned) in large {\n+                if aligned > remaining {\n+                    continue;\n+                }\n+                remaining -= aligned;\n+                let mut data = vec![0; aligned];\n+                let mut position = 0;\n+                while position < aligned {\n+                    let mut offsets = Vec::with_capacity(WIDTH);\n+                    let mut reads = Vec::with_capacity(WIDTH);\n+                    for start in (position..aligned).step_by(MAX_READ).take(WIDTH) {\n+                        let len = (aligned - start).min(MAX_READ);\n+                        offsets.push(start);\n+                        reads.push(RangeRead {\n+                            file: FileKey::Account(plan.file),\n+                            offset: plan.offset + start as u64,\n+                            len,\n+                            minimum: (needed - start).min(len),\n+                        });\n+                    }\n+                    io.read_ranges(\n+                        &reads,\n+                        |key| config.open(key),\n+                        |id, bytes| {\n+                            let start = offsets[id];\n+                            data[start..start + bytes.len()].copy_from_slice(bytes);\n+                            Ok(())\n+                        },\n+                    )?;\n+                    position = offsets.last().unwrap() + reads.last().unwrap().len;\n+                }\n+                consume(decode(&plan, &data)?);\n+            }\n+        }\n+        Ok(())\n+    }\n+}\ndiff --git a/lib/store/src/delta.rs b/lib/store/src/delta.rs\nindex a7c0901..4fc1e5c 100644\n--- a/lib/store/src/delta.rs\n+++ b/lib/store/src/delta.rs\n@@ -16,7 +16,7 @@\n //! class-homogeneous segment's slot grid against occupied slots.\n \n use std::collections::{HashMap, HashSet};\n-use std::fs::{self, OpenOptions};\n+use std::fs::{self, File, OpenOptions};\n use std::path::{Path, PathBuf};\n use std::sync::atomic::{AtomicI64, Ordering};\n use std::sync::{Arc, Mutex, RwLock};\n@@ -155,11 +155,10 @@ impl Segment {\n             .open(&path)?;\n         file.set_len(capacity as u64)?;\n         reserve_blocks(&file, capacity as u64)?;\n-        // A clean shutdown checkpoint may reference this segment. Sync the inode\n-        // and directory entry at creation; shutdown msyncs record bytes before\n-        // publishing state.bin.\n-        file.sync_all()?;\n-        std::fs::File::open(dir)?.sync_all()?;\n+        // The store is durably dirty before any canonical mutation. Persist\n+        // surviving segment inodes and directory entries at clean shutdown,\n+        // before publishing state.bin, rather than forcing journal commits for\n+        // transient segments on the replay/root critical path.\n         // SAFETY: we own this freshly-created file exclusively.\n         let mut mmap = unsafe { MmapOptions::new().map_mut(&file)? };\n         let ptr = mmap.as_mut_ptr();\n@@ -860,6 +859,13 @@ impl Delta {\n         }))\n     }\n \n+    pub(crate) fn contains_index_entry(&self, pubkey: &Pubkey) -> bool {\n+        self.index[pubkey.as_array()[0] as usize]\n+            .read()\n+            .unwrap()\n+            .contains_key(pubkey.as_array())\n+    }\n+\n     pub(crate) fn stats(&self) -> DeltaStats {\n         let state = self.alloc.lock().unwrap();\n         DeltaStats {\n@@ -878,9 +884,15 @@ impl Delta {\n \n     pub(crate) fn flush_segments(&self) -> Result<()> {\n         let segs = self.segments.read().unwrap();\n-        for seg in segs.values() {\n+        for (id, seg) in segs.iter() {\n             seg.flush()?;\n+            // msync covers mapped bytes; explicitly persist inode metadata too.\n+            // Open only for this sync so normal replay retains no extra fds.\n+            File::open(self.dir.join(Segment::filename(*id)))?.sync_all()?;\n         }\n+        // Persist segment creation/removal before the caller publishes a clean\n+        // checkpoint that references this exact segment set.\n+        File::open(&self.dir)?.sync_all()?;\n         Ok(())\n     }\n \ndiff --git a/lib/store/src/index_cache.rs b/lib/store/src/index_cache.rs\nnew file mode 100644\nindex 0000000..e274b60\n--- /dev/null\n+++ b/lib/store/src/index_cache.rs\n@@ -0,0 +1,103 @@\n+//! Bounded immutable-base location cache. Cached absence is authoritative only\n+//! for the snapshot index, never for the current account/overlay view.\n+use std::{\n+    collections::{HashMap, VecDeque},\n+    sync::Mutex,\n+};\n+\n+use crate::base::{IndexEntry, SHARD_COUNT};\n+\n+struct Shard {\n+    entries: HashMap<[u8; 32], Option<IndexEntry>>,\n+    fifo: VecDeque<[u8; 32]>,\n+}\n+\n+pub(crate) struct IndexCache {\n+    shards: Vec<Mutex<Shard>>,\n+    per_shard: usize,\n+}\n+\n+impl IndexCache {\n+    pub(crate) fn new(bytes: usize) -> std::io::Result<Self> {\n+        // Conservative allowance for hash-table load factor/power-of-two slack,\n+        // control bytes, FIFO capacity and fixed shard allocations. Evict BEFORE\n+        // inserting so neither collection grows beyond its initial capacity.\n+        let entry_charge = 4 * (size_of::<([u8; 32], Option<IndexEntry>)>() + 32 + 1);\n+        let fixed = 2 * SHARD_COUNT * size_of::<Mutex<Shard>>();\n+        let per_shard = bytes.saturating_sub(fixed) / entry_charge / SHARD_COUNT;\n+        if per_shard == 0 {\n+            return Err(std::io::Error::new(\n+                std::io::ErrorKind::InvalidInput,\n+                \"index cache budget is too small\",\n+            ));\n+        }\n+        Ok(Self {\n+            shards: (0..SHARD_COUNT)\n+                .map(|_| {\n+                    Mutex::new(Shard {\n+                        entries: HashMap::with_capacity(per_shard),\n+                        fifo: VecDeque::with_capacity(per_shard),\n+                    })\n+                })\n+                .collect(),\n+            per_shard,\n+        })\n+    }\n+\n+    pub(crate) fn get(&self, key: &[u8; 32]) -> Option<Option<IndexEntry>> {\n+        self.shards[key[0] as usize]\n+            .lock()\n+            .unwrap()\n+            .entries\n+            .get(key)\n+            .copied()\n+    }\n+\n+    pub(crate) fn insert(&self, key: [u8; 32], value: Option<IndexEntry>) {\n+        let mut shard = self.shards[key[0] as usize].lock().unwrap();\n+        if shard.entries.contains_key(&key) {\n+            return;\n+        }\n+        if shard.entries.len() == self.per_shard {\n+            let old = shard.fifo.pop_front().expect(\"full cache has FIFO entries\");\n+            shard.entries.remove(&old);\n+        }\n+        shard.entries.insert(key, value);\n+        shard.fifo.push_back(key);\n+    }\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+\n+    #[test]\n+    fn immutable_absence_and_locations_evict_without_capacity_growth() {\n+        let cache = IndexCache::new(256 * 1024).unwrap();\n+        let mut key = [0; 32];\n+        cache.insert(key, None);\n+        assert!(matches!(cache.get(&key), Some(None)));\n+        let capacity = cache.shards[0].lock().unwrap().entries.capacity();\n+        for n in 1..=cache.per_shard * 5 {\n+            key[24..].copy_from_slice(&(n as u64).to_le_bytes());\n+            cache.insert(\n+                key,\n+                Some(IndexEntry {\n+                    pubkey: key,\n+                    av_index: 7,\n+                    _pad: 0,\n+                    offset: n as u64,\n+                }),\n+            );\n+        }\n+        assert!(cache.get(&[0; 32]).is_none());\n+        assert_eq!(\n+            cache.get(&key).unwrap().unwrap().offset,\n+            (cache.per_shard * 5) as u64\n+        );\n+        let shard = cache.shards[0].lock().unwrap();\n+        assert_eq!(shard.entries.capacity(), capacity);\n+        assert_eq!(shard.entries.len(), cache.per_shard);\n+        assert_eq!(shard.fifo.len(), cache.per_shard);\n+    }\n+}\ndiff --git a/lib/store/src/index_io.rs b/lib/store/src/index_io.rs\nnew file mode 100644\nindex 0000000..630aaa0\n--- /dev/null\n+++ b/lib/store/src/index_io.rs\n@@ -0,0 +1,506 @@\n+//! Linux direct-I/O batches for immutable sorted-index windows. Account data,\n+//! fork visibility and delta writes remain owned by their existing layers.\n+use std::{\n+    alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},\n+    collections::VecDeque,\n+    fs::File,\n+    io,\n+    os::fd::AsRawFd,\n+    path::{Path, PathBuf},\n+    ptr::NonNull,\n+    sync::{Arc, Mutex},\n+    time::Instant,\n+};\n+\n+use io_uring::{\n+    IoUring, opcode,\n+    types::{CancelBuilder, Fd},\n+};\n+\n+use crate::{base::IndexEntry, index_cache::IndexCache};\n+\n+pub(crate) const WIDTH: usize = 32;\n+pub(crate) const ALIGN: usize = 4096;\n+pub(crate) const MAX_READ: usize = 128 * 1024;\n+const IO_RESERVE: usize = WIDTH * MAX_READ + 512 * 1024;\n+\n+#[derive(Clone, Copy, Eq, PartialEq)]\n+pub(crate) enum FileKey {\n+    Index(u8),\n+    Account(u32),\n+}\n+\n+#[derive(Clone, Copy)]\n+pub(crate) struct RangeRead {\n+    pub file: FileKey,\n+    pub offset: u64,\n+    pub len: usize,\n+    pub minimum: usize,\n+}\n+\n+#[derive(Clone, Copy)]\n+pub(crate) struct Plan {\n+    pub key: [u8; 32],\n+    offset: u64,\n+    read_len: usize,\n+    leading: usize,\n+    entries: usize,\n+}\n+\n+impl Plan {\n+    pub(crate) fn read_len(&self) -> usize {\n+        self.read_len\n+    }\n+    pub(crate) fn new(key: [u8; 32], lo: usize, hi: usize) -> Option<Self> {\n+        let entries = hi.checked_sub(lo)?;\n+        if entries == 0 {\n+            return None;\n+        }\n+        let start = lo.checked_mul(size_of::<IndexEntry>())?;\n+        let end = hi.checked_mul(size_of::<IndexEntry>())?;\n+        let aligned = start / ALIGN * ALIGN;\n+        let len = end\n+            .checked_sub(aligned)?\n+            .div_ceil(ALIGN)\n+            .checked_mul(ALIGN)?;\n+        (len != 0 && len <= MAX_READ).then_some(Self {\n+            key,\n+            offset: aligned as u64,\n+            read_len: len,\n+            leading: start - aligned,\n+            entries,\n+        })\n+    }\n+}\n+\n+struct Buffer {\n+    pointer: NonNull<u8>,\n+    layout: Layout,\n+}\n+\n+// SAFETY: this uniquely owned allocation moves only while no operation is\n+// accessing it. Reader serializes all submissions/completions under one mutex.\n+unsafe impl Send for Buffer {}\n+\n+impl Buffer {\n+    fn new(len: usize) -> Self {\n+        let layout = Layout::from_size_align(len, ALIGN).expect(\"bounded aligned read\");\n+        // SAFETY: valid nonzero layout, released with the identical layout.\n+        let pointer = NonNull::new(unsafe { alloc_zeroed(layout) })\n+            .unwrap_or_else(|| handle_alloc_error(layout));\n+        Self { pointer, layout }\n+    }\n+\n+    fn bytes(&self) -> &[u8] {\n+        // SAFETY: callers access bytes only after all corresponding CQEs arrive.\n+        unsafe { std::slice::from_raw_parts(self.pointer.as_ptr(), self.layout.size()) }\n+    }\n+}\n+\n+impl Drop for Buffer {\n+    fn drop(&mut self) {\n+        // SAFETY: Flight cancels/drains or quarantines buffers before release.\n+        unsafe { dealloc(self.pointer.as_ptr(), self.layout) };\n+    }\n+}\n+\n+struct Read {\n+    request: RangeRead,\n+    file: Arc<File>,\n+    buffer: Buffer,\n+}\n+\n+struct State {\n+    ring: IoUring,\n+    files: VecDeque<(FileKey, Arc<File>)>,\n+    reads: Vec<Read>,\n+    buffers: Vec<Buffer>,\n+    calls: u64,\n+    io_reads: u64,\n+    io_bytes: u64,\n+    io_ns: u128,\n+}\n+\n+/// Own every address and fd reachable by the kernel until completion. On an\n+/// error/unwind, synchronously cancel submitted work and discard the ring (there\n+/// is no SQPOLL, so unsubmitted SQEs cannot start themselves). If cancellation\n+/// itself fails, quarantine this one bounded state rather than free live buffers.\n+/// Reader remains failed; subsequent calls cannot allocate another failed batch.\n+struct Flight {\n+    state: Option<State>,\n+    armed: bool,\n+}\n+\n+impl Drop for Flight {\n+    fn drop(&mut self) {\n+        if self.armed\n+            && let Some(state) = self.state.take()\n+        {\n+            let result = state\n+                .ring\n+                .submitter()\n+                .register_sync_cancel(None, CancelBuilder::any());\n+            if let Err(error) = result\n+                && error.kind() != io::ErrorKind::NotFound\n+            {\n+                tracing::error!(%error, \"index I/O cancellation failed; quarantining bounded kernel-owned buffers\");\n+                std::mem::forget(state);\n+            }\n+        }\n+    }\n+}\n+\n+pub(crate) struct IndexIo {\n+    pub cache: IndexCache,\n+    directory: PathBuf,\n+    state: Mutex<Option<State>>,\n+}\n+\n+impl IndexIo {\n+    #[cfg(test)]\n+    pub(crate) fn read_count(&self) -> u64 {\n+        self.state.lock().unwrap().as_ref().unwrap().io_reads\n+    }\n+    pub(crate) fn check_health(&self) -> io::Result<()> {\n+        let state = self\n+            .state\n+            .lock()\n+            .map_err(|_| io::Error::other(\"index I/O mutex poisoned\"))?;\n+        if state.is_none() {\n+            return Err(io::Error::other(\"index I/O previously failed\"));\n+        }\n+        Ok(())\n+    }\n+    pub(crate) fn new(directory: &Path, bytes: usize) -> io::Result<Self> {\n+        if !(8 * 1024 * 1024..=256 * 1024 * 1024).contains(&bytes) {\n+            return Err(io::Error::new(\n+                io::ErrorKind::InvalidInput,\n+                \"BM_INDEX_PREFETCH_BYTES must be 0 or 8..256 MiB\",\n+            ));\n+        }\n+        let ring = IoUring::new(WIDTH as u32)?;\n+        // Require synchronous cancellation support up front, not after an error.\n+        match ring\n+            .submitter()\n+            .register_sync_cancel(None, CancelBuilder::any())\n+        {\n+            Ok(()) => {}\n+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}\n+            Err(error) => return Err(error),\n+        }\n+        let cache = IndexCache::new(bytes - IO_RESERVE)?;\n+        tracing::info!(\n+            budget_bytes = bytes,\n+            queue_depth = WIDTH,\n+            max_read_bytes = MAX_READ,\n+            \"explicit snapshot index prefetch enabled\"\n+        );\n+        Ok(Self {\n+            cache,\n+            directory: directory.to_path_buf(),\n+            state: Mutex::new(Some(State {\n+                ring,\n+                files: VecDeque::with_capacity(WIDTH),\n+                reads: Vec::with_capacity(WIDTH),\n+                buffers: (0..WIDTH).map(|_| Buffer::new(MAX_READ)).collect(),\n+                calls: 0,\n+                io_reads: 0,\n+                io_bytes: 0,\n+                io_ns: 0,\n+            })),\n+        })\n+    }\n+\n+    pub(crate) fn read_batch(&self, plans: &[Plan]) -> io::Result<()> {\n+        let requests: Vec<_> = plans\n+            .iter()\n+            .map(|plan| RangeRead {\n+                file: FileKey::Index(plan.key[0]),\n+                offset: plan.offset,\n+                len: plan.read_len,\n+                minimum: plan.leading + plan.entries * size_of::<IndexEntry>(),\n+            })\n+            .collect();\n+        self.read_ranges(\n+            &requests,\n+            |key| {\n+                let FileKey::Index(shard) = key else {\n+                    return Err(io::Error::other(\"wrong index file kind\"));\n+                };\n+                open_direct(&self.directory.join(format!(\"shard_{shard:03}.idx\")))\n+            },\n+            |id, bytes| {\n+                let plan = plans[id];\n+                let needed = plan.leading + plan.entries * size_of::<IndexEntry>();\n+                let entries: &[IndexEntry] = bytemuck::cast_slice(&bytes[plan.leading..needed]);\n+                let value = entries\n+                    .binary_search_by_key(&plan.key, |entry| entry.pubkey)\n+                    .ok()\n+                    .map(|index| entries[index]);\n+                self.cache.insert(plan.key, value);\n+                Ok(())\n+            },\n+        )\n+    }\n+\n+    /// The consumer runs after every CQE, but under the reader mutex. It may\n+    /// decode/copy bytes; callers must publish values only after this returns.\n+    pub(crate) fn read_ranges(\n+        &self,\n+        requests: &[RangeRead],\n+        mut open: impl FnMut(FileKey) -> io::Result<File>,\n+        mut consume: impl FnMut(usize, &[u8]) -> io::Result<()>,\n+    ) -> io::Result<()> {\n+        if requests.is_empty() {\n+            return Ok(());\n+        }\n+        if requests.len() > WIDTH\n+            || requests.iter().any(|r| {\n+                r.len == 0\n+                    || r.len > MAX_READ\n+                    || !r.len.is_multiple_of(ALIGN)\n+                    || !r.offset.is_multiple_of(ALIGN as u64)\n+                    || r.minimum == 0\n+                    || r.minimum > r.len\n+            })\n+        {\n+            return Err(io::Error::new(\n+                io::ErrorKind::InvalidInput,\n+                \"invalid direct read batch\",\n+            ));\n+        }\n+        let mut owner = self\n+            .state\n+            .lock()\n+            .map_err(|_| io::Error::other(\"index I/O mutex poisoned\"))?;\n+        let state = owner\n+            .take()\n+            .ok_or_else(|| io::Error::other(\"index I/O previously failed\"))?;\n+        let mut flight = Flight {\n+            state: Some(state),\n+            armed: false,\n+        };\n+        let state = flight.state.as_mut().expect(\"owned state\");\n+        state.reads.clear();\n+        for request in requests {\n+            let key = request.file;\n+            let file = if let Some(position) = state.files.iter().position(|entry| entry.0 == key) {\n+                let entry = state.files.remove(position).expect(\"located fd\");\n+                let file = entry.1.clone();\n+                state.files.push_back(entry);\n+                file\n+            } else {\n+                let file = Arc::new(open(key)?);\n+                if state.files.len() == WIDTH {\n+                    state.files.pop_front();\n+                }\n+                state.files.push_back((key, file.clone()));\n+                file\n+            };\n+            state.reads.push(Read {\n+                request: *request,\n+                file,\n+                buffer: state\n+                    .buffers\n+                    .pop()\n+                    .expect(\"completed buffers returned to pool\"),\n+            });\n+        }\n+        let start = Instant::now();\n+        flight.armed = true;\n+        for (id, read) in state.reads.iter().enumerate() {\n+            let entry = opcode::Read::new(\n+                Fd(read.file.as_raw_fd()),\n+                read.buffer.pointer.as_ptr(),\n+                read.request.len as u32,\n+            )\n+            .offset(read.request.offset)\n+            .build()\n+            .user_data(id as u64);\n+            // SAFETY: Flight owns fds/buffers through completion or cancellation.\n+            unsafe { state.ring.submission().push(&entry) }\n+                .map_err(|_| io::Error::other(\"unexpected full index submission queue\"))?;\n+        }\n+        let mut completed = [None; WIDTH];\n+        let mut left = state.reads.len();\n+        while left != 0 {\n+            match state.ring.submit_and_wait(1) {\n+                Ok(_) => {}\n+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,\n+                Err(error) => return Err(error),\n+            }\n+            for event in state.ring.completion() {\n+                let id = event.user_data() as usize;\n+                if id >= state.reads.len() || completed[id].is_some() {\n+                    return Err(io::Error::other(\"unexpected index completion identity\"));\n+                }\n+                completed[id] = Some(event.result());\n+                left -= 1;\n+            }\n+        }\n+        flight.armed = false;\n+        state.calls += 1;\n+        state.io_reads += state.reads.len() as u64;\n+        state.io_ns += start.elapsed().as_nanos();\n+        for (id, (read, result)) in state.reads.iter().zip(completed).enumerate() {\n+            let result = result.expect(\"every read completed\");\n+            if result < 0 {\n+                return Err(io::Error::from_raw_os_error(-result));\n+            }\n+            if result as usize > read.request.len {\n+                return Err(io::Error::other(\n+                    \"index completion exceeds submitted length\",\n+                ));\n+            }\n+            if (result as usize) < read.request.minimum {\n+                return Err(io::Error::new(\n+                    io::ErrorKind::UnexpectedEof,\n+                    \"short immutable file range\",\n+                ));\n+            }\n+            state.io_bytes += result as u64;\n+            consume(id, &read.buffer.bytes()[..result as usize])?;\n+        }\n+        if state.calls.is_multiple_of(32) {\n+            tracing::info!(\n+                batches = state.calls,\n+                reads = state.io_reads,\n+                bytes = state.io_bytes,\n+                io_ms = (state.io_ns / 1_000_000) as u64,\n+                \"snapshot direct prefetch totals\"\n+            );\n+        }\n+        for read in state.reads.drain(..) {\n+            state.buffers.push(read.buffer);\n+        }\n+        *owner = flight.state.take();\n+        Ok(())\n+    }\n+}\n+\n+pub(crate) fn open_direct(path: &Path) -> io::Result<File> {\n+    use rustix::fs::{Mode, OFlags};\n+    Ok(File::from(rustix::fs::open(\n+        path,\n+        OFlags::RDONLY | OFlags::DIRECT | OFlags::CLOEXEC,\n+        Mode::empty(),\n+    )?))\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+\n+    #[test]\n+    fn direct_index_windows_preserve_present_absent_and_eof_results() {\n+        let dir = tempfile::tempdir().unwrap();\n+        let rows: Vec<_> = (0..3000u64)\n+            .map(|n| {\n+                let mut key = [0; 32];\n+                key[..8].copy_from_slice(&(n * 2).to_be_bytes());\n+                IndexEntry {\n+                    pubkey: key,\n+                    av_index: n as u32,\n+                    _pad: 0,\n+                    offset: n * 100,\n+                }\n+            })\n+            .collect();\n+        crate::base::write_shard_index(dir.path(), 0, &rows).unwrap();\n+        let reader = IndexIo::new(dir.path(), 8 << 20).unwrap();\n+        let mut initial_buffers: Vec<_> = reader\n+            .state\n+            .lock()\n+            .unwrap()\n+            .as_ref()\n+            .unwrap()\n+            .buffers\n+            .iter()\n+            .map(|buffer| buffer.pointer.as_ptr() as usize)\n+            .collect();\n+        initial_buffers.sort_unstable();\n+        let present = rows[2999].pubkey;\n+        let mut absent = present;\n+        absent[31] = 1;\n+        reader\n+            .read_batch(&[\n+                Plan::new(present, 2048, rows.len()).unwrap(),\n+                Plan::new(absent, 2048, rows.len()).unwrap(),\n+            ])\n+            .unwrap();\n+        assert_eq!(reader.cache.get(&present).unwrap().unwrap().offset, 299900);\n+        assert!(matches!(reader.cache.get(&absent), Some(None)));\n+        let mut returned_buffers: Vec<_> = reader\n+            .state\n+            .lock()\n+            .unwrap()\n+            .as_ref()\n+            .unwrap()\n+            .buffers\n+            .iter()\n+            .map(|buffer| buffer.pointer.as_ptr() as usize)\n+            .collect();\n+        returned_buffers.sort_unstable();\n+        assert_eq!(\n+            initial_buffers, returned_buffers,\n+            \"reuse the same bounded buffer pool\"\n+        );\n+        // Demand a complete row beyond EOF: never cache phantom absence, and\n+        // subsequent reads fail rather than restarting a partially failed ring.\n+        let bad = Plan::new([0; 32], 3000, 3001).unwrap();\n+        assert_eq!(\n+            reader.read_batch(&[bad]).unwrap_err().kind(),\n+            io::ErrorKind::UnexpectedEof\n+        );\n+        assert!(reader.cache.get(&[0; 32]).is_none());\n+        assert!(reader.read_batch(&[bad]).is_err());\n+    }\n+\n+    #[test]\n+    fn oversized_prefix_windows_decline_without_allocation() {\n+        assert!(Plan::new([0; 32], 0, 100_000).is_none());\n+        assert!(Plan::new([0; 32], usize::MAX, usize::MAX).is_none());\n+        assert!(Plan::new([0; 32], 2, 1).is_none());\n+        assert!(Plan::new([0; 32], 1, 1).is_none());\n+    }\n+\n+    #[test]\n+    fn in_flight_read_is_cancelled_before_buffer_drop_on_unwind() {\n+        use std::os::{fd::OwnedFd, unix::net::UnixStream};\n+        let dir = tempfile::tempdir().unwrap();\n+        let reader = IndexIo::new(dir.path(), 8 << 20).unwrap();\n+        let (socket, _peer_kept_open_without_data) = UnixStream::pair().unwrap();\n+        let entered = std::sync::atomic::AtomicBool::new(false);\n+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n+            let mut state = reader.state.lock().unwrap().take().unwrap();\n+            state.reads.push(Read {\n+                request: RangeRead {\n+                    file: FileKey::Index(0),\n+                    offset: 0,\n+                    len: 4096,\n+                    minimum: 1,\n+                },\n+                file: Arc::new(File::from(OwnedFd::from(socket))),\n+                buffer: Buffer::new(4096),\n+            });\n+            let mut flight = Flight {\n+                state: Some(state),\n+                armed: true,\n+            };\n+            let state = flight.state.as_mut().unwrap();\n+            let read = &state.reads[0];\n+            let entry =\n+                opcode::Read::new(Fd(read.file.as_raw_fd()), read.buffer.pointer.as_ptr(), 1)\n+                    .build();\n+            // SAFETY: the armed Flight owns the live fd and buffer on unwind.\n+            unsafe { state.ring.submission().push(&entry) }.unwrap();\n+            assert_eq!(state.ring.submit().unwrap(), 1);\n+            assert!(state.ring.completion().is_empty());\n+            entered.store(true, std::sync::atomic::Ordering::Relaxed);\n+            panic!(\"exercise in-flight cleanup\");\n+        }));\n+        assert!(result.is_err());\n+        assert!(entered.load(std::sync::atomic::Ordering::Relaxed));\n+        assert!(reader.check_health().is_err());\n+    }\n+}\ndiff --git a/lib/store/src/lib.rs b/lib/store/src/lib.rs\nindex 7bf652d..656cf2f 100644\n--- a/lib/store/src/lib.rs\n+++ b/lib/store/src/lib.rs\n@@ -20,7 +20,12 @@ mod base;\n mod delta;\n mod encode;\n mod error;\n+#[cfg(any(target_os = \"linux\", test))]\n+mod index_cache;\n+#[cfg(target_os = \"linux\")]\n+mod index_io;\n mod store;\n+mod write_trace;\n \n pub use base::{BaseRecord, IndexEntry};\n pub use error::{Result, StoreError};\ndiff --git a/lib/store/src/store.rs b/lib/store/src/store.rs\nindex 666002a..51a7d3f 100644\n--- a/lib/store/src/store.rs\n+++ b/lib/store/src/store.rs\n@@ -12,7 +12,7 @@\n //! is rejected so the caller replaces the derived store from a fresh snapshot.\n \n use std::fs::{self, File};\n-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};\n+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};\n use std::path::{Path, PathBuf};\n use std::sync::Mutex;\n use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};\n@@ -307,6 +307,7 @@ pub struct AccountsStore {\n     /// Exclusive advisory flock on `meta/lock`, held for the store's lifetime\n     /// (released on drop). Never read \u2014 existence IS the mechanism.\n     _lock: File,\n+    write_trace: Option<Mutex<Option<crate::write_trace::WriteTrace>>>,\n }\n \n impl AccountsStore {\n@@ -352,13 +353,20 @@ impl AccountsStore {\n             Err(e) => return Err(e.into()),\n         }\n \n-        let base = Base::load(dir).map_err(|error| {\n+        // Configuration failures are not corrupt-snapshot/rebuild diagnoses.\n+        let index_budget = prefetch_budget(\"BM_INDEX_PREFETCH_BYTES\")?;\n+        let account_budget = prefetch_budget(\"BM_BASE_PREFETCH_BYTES\")?;\n+        let mut base = Base::load(dir, account_budget != 0).map_err(|error| {\n             tracing::error!(%error, \"snapshot base is not reusable\");\n             StoreError::FreshSnapshotRequired {\n                 dir: dir.to_path_buf(),\n                 reason: \"snapshot base is incomplete or corrupt\",\n             }\n         })?;\n+        if let Some(base) = &mut base {\n+            base.configure_index_io(dir, index_budget)?;\n+            base.configure_account_io(account_budget)?;\n+        }\n         let base_count = base.as_ref().map_or(0, Base::count);\n \n         let state_path = dir.join(STATE_FILE);\n@@ -411,6 +419,8 @@ impl AccountsStore {\n             persistence_gate: Mutex::new(()),\n             checkpoint: Mutex::new(checkpoint),\n             _lock: lock,\n+            write_trace: crate::write_trace::WriteTrace::from_env()?\n+                .map(|trace| Mutex::new(Some(trace))),\n         })\n     }\n \n@@ -514,6 +524,51 @@ impl AccountsStore {\n         self.get_with_location(pubkey).map(|(account, _)| account)\n     }\n \n+    pub fn index_prefetch_enabled(&self) -> bool {\n+        self.base.as_ref().is_some_and(Base::index_prefetch_enabled)\n+    }\n+\n+    pub fn account_prefetch_enabled(&self) -> bool {\n+        self.base\n+            .as_ref()\n+            .is_some_and(Base::account_prefetch_enabled)\n+    }\n+\n+    /// Metadata-only shadow check; callers coordinating cache publication retain\n+    /// their hot-view guard so queued/new writes cannot disappear between checks.\n+    pub fn has_delta_entry(&self, key: &Pubkey) -> bool {\n+        self.delta.contains_index_entry(key)\n+    }\n+\n+    pub fn prefetch_base_accounts<'a>(\n+        &self,\n+        keys: impl IntoIterator<Item = &'a Pubkey>,\n+        consume: impl FnMut(AccountView),\n+    ) -> Result<()> {\n+        if let Some(base) = &self.base {\n+            base.prefetch_accounts(\n+                keys.into_iter().filter(|key| !self.has_delta_entry(key)),\n+                consume,\n+            )?;\n+        }\n+        Ok(())\n+    }\n+\n+    /// Read-only preparation of immutable base-index locations. Delta presence\n+    /// (including tombstones) skips unnecessary base work; no values are cached.\n+    pub fn prefetch_read_indices<'a>(\n+        &self,\n+        keys: impl IntoIterator<Item = &'a Pubkey>,\n+    ) -> Result<()> {\n+        if let Some(base) = &self.base {\n+            base.prefetch_indices(\n+                keys.into_iter()\n+                    .filter(|key| !self.delta.contains_index_entry(key)),\n+            )?;\n+        }\n+        Ok(())\n+    }\n+\n     /// Resolve an account and report the canonical tier used by the read. This\n     /// is intended for fatal-path diagnostics where distinguishing a tombstone\n     /// from a snapshot omission matters.\n@@ -674,6 +729,20 @@ impl AccountsStore {\n             });\n         }\n         self.ensure_dirty_before_mutation()?;\n+        if let Some(base) = &self.base\n+            && base.index_prefetch_enabled()\n+        {\n+            base.prefetch_required_indices(\n+                deletes.iter().chain(\n+                    writes\n+                        .iter()\n+                        .filter(|write| {\n+                            write.lamports == 0 || !self.delta.contains_index_entry(&write.pubkey)\n+                        })\n+                        .map(|write| &write.pubkey),\n+                ),\n+            )?;\n+        }\n         for pubkey in deletes {\n             self.apply_delete(pubkey);\n         }\n@@ -707,6 +776,26 @@ impl AccountsStore {\n             *self.checkpoint.lock().unwrap() = Some(StoredCheckpoint::from(cp));\n             self.lifecycle.store(1, Ordering::Release);\n         }\n+        if let Some(trace) = &self.write_trace {\n+            let mut trace = trace.lock().unwrap();\n+            if let Some(active) = trace.as_mut() {\n+                let result = if checkpoint.is_some() {\n+                    active.finish().map(|()| true)\n+                } else {\n+                    active.record(bank_slot, writes, deletes)\n+                };\n+                match result {\n+                    Ok(false) => {}\n+                    Ok(true) => {\n+                        *trace = None;\n+                    }\n+                    Err(error) => {\n+                        tracing::warn!(%error, \"rooted write capture failed; discard incomplete trace\");\n+                        *trace = None;\n+                    }\n+                }\n+            }\n+        }\n         Ok(())\n     }\n \n@@ -855,6 +944,24 @@ impl AccountsStore {\n     }\n }\n \n+fn prefetch_budget(name: &str) -> Result<usize> {\n+    match std::env::var(name) {\n+        Ok(value) => value.parse::<usize>().map_err(|_| {\n+            std::io::Error::new(\n+                std::io::ErrorKind::InvalidInput,\n+                format!(\"{name} must be an integer\"),\n+            )\n+            .into()\n+        }),\n+        Err(std::env::VarError::NotPresent) => Ok(0),\n+        Err(_) => Err(std::io::Error::new(\n+            std::io::ErrorKind::InvalidInput,\n+            format!(\"{name} is not valid text\"),\n+        )\n+        .into()),\n+    }\n+}\n+\n fn bootstrap_bank_slot(dir: &Path) -> Result<Slot> {\n     match fs::read(meta_dir(dir).join(\"bank_slot\")) {\n         Ok(bytes) => parse_u64_le(&bytes),\n@@ -957,8 +1064,11 @@ fn state_header(bank_slot: Slot, payload_len: u64, checksum: [u8; 32]) -> [u8; S\n \n /// Validate the fixed header and payload checksum before decoding state.\n fn read_validated_state(path: &Path) -> Result<StoredState> {\n-    let mut file = File::open(path)?;\n+    let file = File::open(path)?;\n     let file_len = file.metadata()?.len();\n+    // Bincode decodes fixed arrays a byte at a time. Keep the streamed length\n+    // and checksum contract while avoiding a read syscall for every key byte.\n+    let mut file = BufReader::with_capacity(64 * 1024, file);\n     if file_len < STATE_HEADER_LEN as u64 {\n         return Err(StoreError::Corrupt(format!(\n             \"state.bin truncated header: {file_len} < {STATE_HEADER_LEN}\"\n@@ -1064,6 +1174,60 @@ mod tests {\n         assert!(store.is_empty());\n     }\n \n+    #[cfg(target_os = \"linux\")]\n+    #[test]\n+    fn root_commit_prepares_membership_beyond_optional_io_ceiling() {\n+        let dir = tempdir().unwrap();\n+        let mut keys = Vec::new();\n+        // A metadata-only base: root membership checks do not access AppendVec\n+        // payloads. Six distinct 48KiB jump windows per shard total72MiB.\n+        for shard in 0..256u16 {\n+            let entries: Vec<_> = (0..6144u64)\n+                .map(|n| {\n+                    let mut key = [0; 32];\n+                    key[0] = shard as u8;\n+                    key[1..9].copy_from_slice(&n.to_be_bytes());\n+                    if n % 1024 == 512 {\n+                        keys.push(Pubkey::new_from_array(key));\n+                    }\n+                    IndexEntry {\n+                        pubkey: key,\n+                        av_index: 0,\n+                        _pad: 0,\n+                        offset: n,\n+                    }\n+                })\n+                .collect();\n+            write_base_shard_index(dir.path(), shard as u8, &entries).unwrap();\n+        }\n+        write_base_registry(dir.path(), &[]).unwrap();\n+        let mut store = AccountsStore::open(dir.path()).unwrap();\n+        store\n+            .base\n+            .as_mut()\n+            .unwrap()\n+            .configure_index_io(dir.path(), 32 << 20)\n+            .unwrap();\n+        let writes: Vec<_> = keys\n+            .iter()\n+            .map(|key| AccountWrite {\n+                pubkey: *key,\n+                lamports: 1,\n+                rent_epoch: 0,\n+                owner: Pubkey::default(),\n+                executable: false,\n+                data: &[],\n+            })\n+            .collect();\n+        store.commit_slot(1, &writes, &[], None).unwrap();\n+        assert_eq!(keys.len(), 1536);\n+        assert_eq!(\n+            store.base.as_ref().unwrap().index_read_count(),\n+            keys.len() as u64,\n+            \"every required root window must use the batch reader, including the tail beyond64MiB\"\n+        );\n+    }\n+\n     #[test]\n     fn schema_mismatch_errors() {\n         let dir = tempdir().unwrap();\n@@ -1395,6 +1559,22 @@ mod tests {\n \n     #[test]\n     fn base_round_trip_through_landed_appendvec() {\n+        base_round_trip(false, false);\n+    }\n+\n+    #[cfg(target_os = \"linux\")]\n+    #[test]\n+    fn prefetched_index_preserves_values_absence_delta_and_clean_reopen() {\n+        base_round_trip(true, false);\n+    }\n+\n+    #[cfg(target_os = \"linux\")]\n+    #[test]\n+    fn prefetched_accounts_match_mmap_including_chunked_eof_record() {\n+        base_round_trip(true, true);\n+    }\n+\n+    fn base_round_trip(prefetch: bool, accounts_prefetch: bool) {\n         let dir = tempdir().unwrap();\n         let owner = [9u8; 32];\n \n@@ -1405,7 +1585,12 @@ mod tests {\n             let mut pk = [0u8; 32];\n             pk[..4].copy_from_slice(&i.to_le_bytes());\n             pk[31] = (i % 11) as u8;\n-            let data: Vec<u8> = (0..(i % 23) as usize).map(|j| j as u8).collect();\n+            let data_len = if i == 1499 {\n+                300_003\n+            } else {\n+                (i % 23) as usize\n+            };\n+            let data: Vec<u8> = (0..data_len).map(|j| j as u8).collect();\n             let off = push_av_record(\n                 &mut av,\n                 &pk,\n@@ -1439,7 +1624,48 @@ mod tests {\n         write_base_registry(dir.path(), &[av_name]).unwrap();\n         write_bootstrap_meta(dir.path(), 100).unwrap();\n \n-        let store = AccountsStore::open(dir.path()).unwrap();\n+        let mut store = AccountsStore::open(dir.path()).unwrap();\n+        let missing = Pubkey::new_from_array([255; 32]);\n+        if accounts_prefetch {\n+            store.base = Base::load(dir.path(), true).unwrap();\n+        }\n+        if prefetch {\n+            store\n+                .base\n+                .as_mut()\n+                .unwrap()\n+                .configure_index_io(dir.path(), 8 << 20)\n+                .unwrap();\n+            let mut keys: Vec<_> = planned\n+                .iter()\n+                .map(|(key, _, _)| Pubkey::new_from_array(*key))\n+                .collect();\n+            keys.push(missing);\n+            store.prefetch_read_indices(keys.iter()).unwrap();\n+            if accounts_prefetch {\n+                store\n+                    .base\n+                    .as_mut()\n+                    .unwrap()\n+                    .configure_account_io(64 << 20)\n+                    .unwrap();\n+                let mut count = 0;\n+                store\n+                    .prefetch_base_accounts(keys.iter(), |view| {\n+                        let expected = store.get(&view.pubkey).unwrap().unwrap();\n+                        assert_eq!(view.modification_slot, expected.modification_slot);\n+                        assert_eq!(view.lamports, expected.lamports);\n+                        assert_eq!(view.owner, expected.owner);\n+                        assert_eq!(view.rent_epoch, expected.rent_epoch);\n+                        assert_eq!(view.executable, expected.executable);\n+                        assert_eq!(view.data, expected.data);\n+                        count += 1;\n+                    })\n+                    .unwrap();\n+                assert_eq!(count, 1500);\n+            }\n+        }\n+        assert!(store.get(&missing).unwrap().is_none());\n         assert_eq!(store.bank_slot(), 100);\n         assert_eq!(store.len(), 1500);\n         for (pk, lam, _off) in &planned {\n@@ -1457,14 +1683,24 @@ mod tests {\n         store\n             .commit_slot(\n                 101,\n-                &[AccountWrite {\n-                    pubkey: pk0,\n-                    lamports: 777,\n-                    rent_epoch: 0,\n-                    owner: Pubkey::new_from_array(owner),\n-                    executable: false,\n-                    data: b\"shadow\",\n-                }],\n+                &[\n+                    AccountWrite {\n+                        pubkey: pk0,\n+                        lamports: 777,\n+                        rent_epoch: 0,\n+                        owner: Pubkey::new_from_array(owner),\n+                        executable: false,\n+                        data: b\"shadow\",\n+                    },\n+                    AccountWrite {\n+                        pubkey: missing,\n+                        lamports: 9,\n+                        rent_epoch: 0,\n+                        owner: Pubkey::new_from_array(owner),\n+                        executable: false,\n+                        data: b\"cached base absence must not hide a new delta account\",\n+                    },\n+                ],\n                 &[],\n                 None,\n             )\n@@ -1472,10 +1708,12 @@ mod tests {\n         let view = store.get(&pk0).unwrap().unwrap();\n         assert_eq!(view.modification_slot, 101);\n         assert_eq!(view.lamports, 777);\n-        assert_eq!(store.len(), 1500); // overwrote a base account, no net change\n+        assert_eq!(store.len(), 1501);\n+        assert_eq!(store.get(&missing).unwrap().unwrap().lamports, 9);\n \n-        store.commit_slot(102, &[], &[pk0], None).unwrap();\n+        store.commit_slot(102, &[], &[pk0, missing], None).unwrap();\n         assert!(store.get(&pk0).unwrap().is_none());\n+        assert!(store.get(&missing).unwrap().is_none());\n         assert_eq!(store.delta.index_snapshot(), vec![(pk0.to_bytes(), false)]);\n         assert_eq!(store.len(), 1499);\n         persist(&store);\n@@ -1752,6 +1990,43 @@ mod tests {\n         assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());\n     }\n \n+    #[test]\n+    fn segment_persistence_failure_keeps_checkpoint_unpublished_and_dirty() {\n+        let dir = tempdir().unwrap();\n+        let store = AccountsStore::open(dir.path()).unwrap();\n+        store\n+            .commit_slot(\n+                1,\n+                &[AccountWrite {\n+                    pubkey: Pubkey::new_unique(),\n+                    lamports: 100,\n+                    rent_epoch: 0,\n+                    owner: Pubkey::new_unique(),\n+                    executable: false,\n+                    data: b\"must survive clean publication\",\n+                }],\n+                &[],\n+                Some(&checkpoint()),\n+            )\n+            .unwrap();\n+        // An mmap remains usable after unlink. Shutdown must nevertheless fail\n+        // before publishing state that references the missing segment inode.\n+        let segment = fs::read_dir(delta_dir(dir.path()))\n+            .unwrap()\n+            .map(|entry| entry.unwrap().path())\n+            .find(|path| path.extension().is_some_and(|ext| ext == \"dat\"))\n+            .unwrap();\n+        fs::remove_file(segment).unwrap();\n+        assert!(store.persist_on_shutdown().is_err());\n+        assert!(!dir.path().join(STATE_FILE).exists());\n+        assert!(delta_dir(dir.path()).join(DIRTY_FILE).exists());\n+        drop(store);\n+        assert!(matches!(\n+            AccountsStore::open(dir.path()),\n+            Err(StoreError::FreshSnapshotRequired { .. })\n+        ));\n+    }\n+\n     #[test]\n     fn read_only_clean_reopen_remains_reusable() {\n         let dir = tempdir().unwrap();\ndiff --git a/lib/store/src/write_trace.rs b/lib/store/src/write_trace.rs\nnew file mode 100644\nindex 0000000..45c16d2\n--- /dev/null\n+++ b/lib/store/src/write_trace.rs\n@@ -0,0 +1,128 @@\n+//! Opt-in bounded rooted-write shape capture, not account contents or replay input.\n+//! Binary format: BMWRITE1; frames tagged 1 (slot:u64, writes:u32, deletes:u32,\n+//! writes=[pubkey:32,data_len:u64,live:u8], deletes=[pubkey:32]); terminal tag 0\n+//! followed by completed frame count:u32. Integers are little-endian. A missing\n+//! terminal record means interrupted/failed capture and must be rejected.\n+\n+use std::fs::{File, OpenOptions};\n+use std::io::{self, BufWriter, Write};\n+use std::path::Path;\n+\n+use solana_pubkey::Pubkey;\n+\n+use crate::store::AccountWrite;\n+\n+const MAX_BYTES: usize = 16 * 1024 * 1024;\n+const MAX_SLOTS: u32 = 256;\n+\n+pub(crate) struct WriteTrace {\n+    writer: BufWriter<File>,\n+    bytes: usize,\n+    slots: u32,\n+}\n+\n+impl WriteTrace {\n+    pub(crate) fn from_env() -> io::Result<Option<Self>> {\n+        std::env::var_os(\"BM_STORAGE_WRITE_TRACE\")\n+            .map(|path| Self::create(Path::new(&path)))\n+            .transpose()\n+    }\n+\n+    fn create(path: &Path) -> io::Result<Self> {\n+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;\n+        let mut writer = BufWriter::with_capacity(64 * 1024, file);\n+        writer.write_all(b\"BMWRITE1\")?;\n+        Ok(Self {\n+            writer,\n+            bytes: 8,\n+            slots: 0,\n+        })\n+    }\n+\n+    /// Returns true after writing a terminal record. Never partially admits a\n+    /// frame due to the configured byte bound. I/O failure leaves no valid footer.\n+    pub(crate) fn record(\n+        &mut self,\n+        slot: u64,\n+        writes: &[AccountWrite<'_>],\n+        deletes: &[Pubkey],\n+    ) -> io::Result<bool> {\n+        let size = writes\n+            .len()\n+            .checked_mul(41)\n+            .and_then(|n| deletes.len().checked_mul(32).and_then(|d| n.checked_add(d)))\n+            .and_then(|n| n.checked_add(17));\n+        if self.slots == MAX_SLOTS || size.is_none_or(|n| n > MAX_BYTES - self.bytes - 5) {\n+            self.finish()?;\n+            return Ok(true);\n+        }\n+        let size = size.expect(\"bounded frame size checked\");\n+        self.writer.write_all(&[1])?;\n+        self.writer.write_all(&slot.to_le_bytes())?;\n+        self.writer\n+            .write_all(&(writes.len() as u32).to_le_bytes())?;\n+        self.writer\n+            .write_all(&(deletes.len() as u32).to_le_bytes())?;\n+        for write in writes {\n+            self.writer.write_all(write.pubkey.as_array())?;\n+            self.writer\n+                .write_all(&(write.data.len() as u64).to_le_bytes())?;\n+            self.writer.write_all(&[u8::from(write.lamports != 0)])?;\n+        }\n+        for key in deletes {\n+            self.writer.write_all(key.as_array())?;\n+        }\n+        self.bytes += size;\n+        self.slots += 1;\n+        if self.slots == MAX_SLOTS {\n+            self.finish()?;\n+            return Ok(true);\n+        }\n+        Ok(false)\n+    }\n+\n+    pub(crate) fn finish(&mut self) -> io::Result<()> {\n+        self.writer.write_all(&[0])?;\n+        self.writer.write_all(&self.slots.to_le_bytes())?;\n+        self.writer.flush()?;\n+        tracing::info!(\n+            slots = self.slots,\n+            bytes = self.bytes + 5,\n+            \"rooted write shape capture complete\"\n+        );\n+        Ok(())\n+    }\n+}\n+\n+#[cfg(test)]\n+mod tests {\n+    use super::*;\n+\n+    #[test]\n+    fn capture_is_bounded_and_refuses_overwrite() {\n+        let dir = tempfile::tempdir().unwrap();\n+        let path = dir.path().join(\"writes.bin\");\n+        let mut trace = WriteTrace::create(&path).unwrap();\n+        assert!(WriteTrace::create(&path).is_err());\n+        for slot in 0..u64::from(MAX_SLOTS) {\n+            assert_eq!(\n+                trace.record(slot, &[], &[]).unwrap(),\n+                slot + 1 == u64::from(MAX_SLOTS)\n+            );\n+        }\n+        let bytes = std::fs::read(path).unwrap();\n+        assert_eq!(&bytes[..8], b\"BMWRITE1\");\n+        assert_eq!(bytes.len(), 8 + 17 * MAX_SLOTS as usize + 5);\n+        assert_eq!(&bytes[bytes.len() - 5..], &[0, 0, 1, 0, 0]);\n+    }\n+\n+    #[test]\n+    fn oversized_frame_is_not_partially_written() {\n+        let dir = tempfile::tempdir().unwrap();\n+        let path = dir.path().join(\"writes.bin\");\n+        let mut trace = WriteTrace::create(&path).unwrap();\n+        let deletes = vec![Pubkey::default(); MAX_BYTES / 32];\n+        assert!(trace.record(7, &[], &deletes).unwrap());\n+        assert_eq!(std::fs::read(path).unwrap(), b\"BMWRITE1\\0\\0\\0\\0\\0\");\n+    }\n+}\n",
+  "worktree": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "status",
+      "--short",
+      "--branch"
+    ],
+    "returncode": 0,
+    "stdout": "## bm-storage-uring\n M Cargo.lock\n M lib/replay/Cargo.toml\n M lib/replay/src/driver.rs\n M lib/replay/src/feed.rs\n M lib/replay/src/observer.rs\n M lib/replay/src/overlay.rs\n M lib/replay/src/read_cache.rs\n M lib/store/Cargo.toml\n A lib/store/examples/write_shape_io.rs\n M lib/store/src/appendvec.rs\n M lib/store/src/base.rs\n A lib/store/src/base_prefetch.rs\n M lib/store/src/delta.rs\n A lib/store/src/index_cache.rs\n A lib/store/src/index_io.rs\n M lib/store/src/lib.rs\n M lib/store/src/store.rs\n A lib/store/src/write_trace.rs\n",
+    "stderr": ""
+  },
+  "perf": {
+    "argv": [
+      "perf",
+      "version",
+      "--build-options"
+    ],
+    "returncode": 0,
+    "stdout": "perf version 6.12.107\n                   aio: [ on  ]  # HAVE_AIO_SUPPORT\n                   bpf: [ on  ]  # HAVE_LIBBPF_SUPPORT\n         bpf_skeletons: [ OFF ]  # HAVE_BPF_SKEL\n            debuginfod: [ on  ]  # HAVE_DEBUGINFOD_SUPPORT\n                 dwarf: [ on  ]  # HAVE_DWARF_SUPPORT\n    dwarf_getlocations: [ on  ]  # HAVE_DWARF_GETLOCATIONS_SUPPORT\n          dwarf-unwind: [ on  ]  # HAVE_DWARF_UNWIND_SUPPORT\n              auxtrace: [ on  ]  # HAVE_AUXTRACE_SUPPORT\n              libaudit: [ OFF ]  # HAVE_LIBAUDIT_SUPPORT\n                libbfd: [ OFF ]  # HAVE_LIBBFD_SUPPORT\n           libcapstone: [ OFF ]  # HAVE_LIBCAPSTONE_SUPPORT\n             libcrypto: [ OFF ]  # HAVE_LIBCRYPTO_SUPPORT\n    libdw-dwarf-unwind: [ on  ]  # HAVE_DWARF_SUPPORT\n                libelf: [ on  ]  # HAVE_LIBELF_SUPPORT\n               libnuma: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n            libopencsd: [ on  ]  # HAVE_CSTRACE_SUPPORT\n               libperl: [ on  ]  # HAVE_LIBPERL_SUPPORT\n               libpfm4: [ OFF ]  # HAVE_LIBPFM\n             libpython: [ on  ]  # HAVE_LIBPYTHON_SUPPORT\n              libslang: [ on  ]  # HAVE_SLANG_SUPPORT\n         libtraceevent: [ on  ]  # HAVE_LIBTRACEEVENT\n             libunwind: [ on  ]  # HAVE_LIBUNWIND_SUPPORT\n                  lzma: [ on  ]  # HAVE_LZMA_SUPPORT\nnuma_num_possible_cpus: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n         syscall_table: [ on  ]  # HAVE_SYSCALL_TABLE_SUPPORT\n                  zlib: [ on  ]  # HAVE_ZLIB_SUPPORT\n                  zstd: [ on  ]  # HAVE_ZSTD_SUPPORT\n",
+    "stderr": ""
+  },
+  "env": {
+    "BM_INDEX_PREFETCH_BYTES": "134217728",
+    "BM_BASE_PREFETCH_BYTES": "134217728"
+  },
+  "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/tmux-spawn-cd8e930d-45d2-4c15-9070-41b851752ddc.scope\n",
+  "hz": 100,
+  "clock": "CLOCK_MONOTONIC",
+  "kernel": "6.12.107+deb13-amd64",
+  "expected_phase": 9,
+  "cgroup_limits": {
+    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tmux-spawn-cd8e930d-45d2-4c15-9070-41b851752ddc.scope": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 359609682\nuser_usec 196420654\nsystem_usec 163189027\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 522293367404\nuser_usec 418369079029\nsystem_usec 103924288374\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice/user-1000.slice": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 536594527081\nuser_usec 424144282647\nsystem_usec 112450244433\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 536594527081\nuser_usec 424144282647\nsystem_usec 112450244433\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup": {
+      "cpu.stat": "usage_usec 562051861054\nuser_usec 413365277287\nsystem_usec 148686583767\nnice_usec 15993\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cpuset.cpus.effective": "0-11"
+    }
+  }
+}

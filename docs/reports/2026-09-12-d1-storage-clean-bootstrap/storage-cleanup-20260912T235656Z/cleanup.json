@@ -1,0 +1,437 @@
+{
+  "before": {
+    "utc": "2026-09-12T23:56:56.031505+00:00",
+    "df": "Filesystem         1B-blocks         Used    Available Use% Mounted on\n/dev/vda3      1080956784640 624487624704 412432588800  61% /\ntmpfs            16826843136   6845444096   9981399040  41% /tmp",
+    "memory": "MemTotal:       32864924 kB\nMemFree:        13998116 kB\nMemAvailable:   25001704 kB\nBuffers:           76780 kB\nCached:         16737192 kB\nSwapCached:            0 kB\nActive:         11318276 kB\nInactive:        5925716 kB\nActive(anon):    4598428 kB\nInactive(anon):  2537948 kB\nActive(file):    6719848 kB\nInactive(file):  3387768 kB\nUnevictable:           0 kB\nMlocked:               0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nZswap:                 0 kB\nZswapped:              0 kB\nDirty:               368 kB\nWriteback:             0 kB\nAnonPages:        426724 kB\nMapped:            63244 kB\nShmem:           6706036 kB\nKReclaimable:    1361804 kB\nSlab:            1518536 kB\nSReclaimable:    1361804 kB\nSUnreclaim:       156732 kB\nKernelStack:        4256 kB\nPageTables:         3788 kB\nSecPageTables:         0 kB\nNFS_Unstable:          0 kB\nBounce:                0 kB\nWritebackTmp:          0 kB\nCommitLimit:    16432460 kB\nCommitted_AS:    7506012 kB\nVmallocTotal:   13743895347199 kB\nVmallocUsed:       18664 kB\nVmallocChunk:          0 kB\nPercpu:             5424 kB\nHardwareCorrupted:     0 kB\nAnonHugePages:    354304 kB\nShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\nFileHugePages:         0 kB\nFilePmdMapped:         0 kB\nUnaccepted:            0 kB\nHugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:       2048 kB\nHugetlb:               0 kB\nDirectMap4k:      175780 kB\nDirectMap2M:     6111232 kB\nDirectMap1G:    29360128 kB\n"
+  },
+  "archive": "/home/bm/.blockmachine/evidence/storage-cleanup-20260912T235656Z",
+  "checkpoint_slot": 446527555,
+  "checkpoint_header_hex": "424d5354415431300a00000043789d1a00000000e7c62d2000000000075585d08a9cb7eb315060fb6520ce1233d1f7aa358463dcfd8a8b4401e62aff",
+  "checkpoint_bytes": 539871011,
+  "source_hashes": {
+    "runtime": "fdd5245e6d872896f6c1763f0c4eae707c37f02bf5f0335af91fc7211e7a4cf0",
+    "benchmark": "bc4abe534350b147865598de6ddd3ad9a39c2cf08878f25547b8be5cd01acbff"
+  },
+  "removed": [
+    {
+      "path": "/home/bm/.blockmachine/ledger",
+      "allocated_bytes": 586841518080,
+      "completed": true
+    },
+    {
+      "path": "/home/bm/.blockmachine/logs",
+      "allocated_bytes": 16013561856,
+      "completed": true
+    },
+    {
+      "path": "/home/bm/prototype/target/debug",
+      "allocated_bytes": 8247091200,
+      "completed": true
+    },
+    {
+      "path": "/home/bm/prototype/target/tmp",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/home/bm/yello-diff/target",
+      "allocated_bytes": 929255424,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116850448700-13",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116850071380-12",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116849057826-11",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116848508256-10",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116848174374-9",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116846016530-8",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116845597193-7",
+      "allocated_bytes": 134225920,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116845588499-6",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116841343131-5",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116832682127-4",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116817744037-3",
+      "allocated_bytes": 134225920,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116817266972-2",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116816895470-1",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-579587-1789250116804173095-0",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-579587-1789250111186574977-82",
+      "allocated_bytes": 536879104,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-579587-1789250110287354003-53",
+      "allocated_bytes": 536879104,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-579587-1789250108837143370-17",
+      "allocated_bytes": 402661376,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-579587-1789250108718198928-13",
+      "allocated_bytes": 536879104,
+      "completed": true
+    },
+    {
+      "path": "/tmp/579456-3-bm_parity_poller_match.ndjson",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/579456-2-bm_parity_poller.ndjson",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601550816122-13",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601550356132-12",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601549477248-11",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601548801281-10",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601548372590-9",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601531280216-8",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601522395615-7",
+      "allocated_bytes": 134225920,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601522142279-6",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601521786803-5",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601505751081-4",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601502936590-3",
+      "allocated_bytes": 134225920,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601501933132-2",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601501288724-1",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-571298-1789249601490620073-0",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-571298-1789249595831703062-82",
+      "allocated_bytes": 536879104,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-571298-1789249595076811394-56",
+      "allocated_bytes": 536879104,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-571298-1789249593717903005-18",
+      "allocated_bytes": 402661376,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-571298-1789249593681922579-13",
+      "allocated_bytes": 536879104,
+      "completed": true
+    },
+    {
+      "path": "/tmp/571167-2-bm_parity_poller.ndjson",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/571167-0-bm_parity_poller_match.ndjson",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582591726711-13",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582591378326-12",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582590214897-11",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582590055989-10",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582590002745-8",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582590008775-9",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582589957073-7",
+      "allocated_bytes": 134225920,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582589040841-6",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582588962167-5",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582588694709-4",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582588678394-3",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582588678434-2",
+      "allocated_bytes": 134225920,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582588628325-1",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-observer-test-560889-1789248582588610328-0",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-560889-1789248577105887397-82",
+      "allocated_bytes": 536879104,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-560889-1789248576193762183-49",
+      "allocated_bytes": 536879104,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-560889-1789248574994004922-18",
+      "allocated_bytes": 402661376,
+      "completed": true
+    },
+    {
+      "path": "/tmp/bm-replay-driver-stakes-test-560889-1789248574637902046-13",
+      "allocated_bytes": 536879104,
+      "completed": true
+    },
+    {
+      "path": "/tmp/560758-3-bm_parity_poller.ndjson",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/560758-1-bm_parity_poller_match.ndjson",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/24304-3-bm_parity_poller.ndjson",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/24304-2-bm_parity_poller_match.ndjson",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/6516-3-bm_parity_poller.ndjson",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/tmp/6516-2-bm_parity_poller_match.ndjson",
+      "allocated_bytes": 4096,
+      "completed": true
+    },
+    {
+      "path": "/home/bm/prototype-storage-io-bench",
+      "allocated_bytes": 383131648,
+      "completed": true,
+      "source_preserved_locally": true
+    }
+  ],
+  "preserved": [
+    "/home/bm/.blockmachine/logs/io-shape-direct-1.json",
+    "/home/bm/.blockmachine/logs/io-shape-direct-32-repeat.json",
+    "/home/bm/.blockmachine/logs/io-shape-direct-32.json",
+    "/home/bm/.blockmachine/logs/io-shape-direct-64.json",
+    "/home/bm/.blockmachine/logs/io-shape-direct-8.json",
+    "/home/bm/.blockmachine/logs/io-shape-store-1.json",
+    "/home/bm/.blockmachine/logs/io-shape-store-2.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/switch-fp-141928.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/cpu-142002.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/manifest.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/cpu-141832.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/scheduler-141928.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/baseline-142116.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/switch-fp-141928.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/cpu-142002.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/pilot-141801.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/baseline-141751.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/scheduler-141928.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/cpu-141928.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/cpu-141928.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/pilot-141801.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T141721Z-bm-eu-d1/cpu-141832.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/cpu-193341.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/baseline-193325.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/cpu-193438.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/manifest.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/cpu-193341.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/baseline-193655.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/scheduler-193438.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/scheduler-193438.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/switch-fp-193438.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/cpu-193438.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/memory-193804.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/cpu-193536.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/cpu-193536.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T193315Z-bm-eu-d1/switch-fp-193438.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T211814Z-bm-eu-d1/cpu-211857.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T211814Z-bm-eu-d1/switch-fp-211857.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T211814Z-bm-eu-d1/manifest.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T211814Z-bm-eu-d1/cpu-211942.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T211814Z-bm-eu-d1/cpu-211942.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T211814Z-bm-eu-d1/baseline-211844.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T211814Z-bm-eu-d1/cpu-211857.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T211814Z-bm-eu-d1/scheduler-211857.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T211814Z-bm-eu-d1/switch-fp-211857.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T211814Z-bm-eu-d1/scheduler-211857.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T213339Z-bm-eu-d1/manifest.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T213339Z-bm-eu-d1/pilot-213339.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T213339Z-bm-eu-d1/pilot-213339.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1/switch-fp-213724.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1/cpu-213724.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1/manifest.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1/baseline-213709.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1/cpu-213807.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1/baseline-214424.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1/scheduler-213724.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1/cpu-213807.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1/cpu-213724.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1/switch-fp-213724.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1/scheduler-213724.log",
+    "/home/bm/.blockmachine/logs/profile-20260912T220511Z-bm-eu-d1/manifest.json",
+    "/home/bm/.blockmachine/logs/profile-20260912T220511Z-bm-eu-d1/baseline-220541.json"
+  ],
+  "after": {
+    "utc": "2026-09-12T23:57:40.206654+00:00",
+    "df": "Filesystem         1B-blocks        Used     Available Use% Mounted on\n/dev/vda3      1080956784640 12076998656 1024843214848   2% /\ntmpfs            16826843136        4096   16826839040   1% /tmp",
+    "memory": "MemTotal:       32864924 kB\nMemFree:        31608340 kB\nMemAvailable:   31775160 kB\nBuffers:          276816 kB\nCached:           181468 kB\nSwapCached:            0 kB\nActive:           348096 kB\nInactive:         543720 kB\nActive(anon):     262204 kB\nInactive(anon):   192392 kB\nActive(file):      85892 kB\nInactive(file):   351328 kB\nUnevictable:           0 kB\nMlocked:               0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nZswap:                 0 kB\nZswapped:              0 kB\nDirty:                 0 kB\nWriteback:            96 kB\nAnonPages:        429900 kB\nMapped:            64200 kB\nShmem:             21036 kB\nKReclaimable:     189856 kB\nSlab:             272708 kB\nSReclaimable:     189856 kB\nSUnreclaim:        82852 kB\nKernelStack:        4288 kB\nPageTables:         3820 kB\nSecPageTables:         0 kB\nNFS_Unstable:          0 kB\nBounce:                0 kB\nWritebackTmp:          0 kB\nCommitLimit:    16432460 kB\nCommitted_AS:     822416 kB\nVmallocTotal:   13743895347199 kB\nVmallocUsed:       18728 kB\nVmallocChunk:          0 kB\nPercpu:             5424 kB\nHardwareCorrupted:     0 kB\nAnonHugePages:    354304 kB\nShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\nFileHugePages:         0 kB\nFilePmdMapped:         0 kB\nUnaccepted:            0 kB\nHugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:       2048 kB\nHugetlb:               0 kB\nDirectMap4k:      175780 kB\nDirectMap2M:     6111232 kB\nDirectMap1G:    29360128 kB\n"
+  }
+}

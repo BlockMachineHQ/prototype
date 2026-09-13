@@ -1,0 +1,968 @@
+{
+  "pid": 565871,
+  "proc": {
+    "comm": "bm",
+    "state": "S",
+    "ppid": 565869,
+    "minflt": 3182120,
+    "majflt": 914953,
+    "utime": 13355,
+    "stime": 32703,
+    "starttime": 15073850
+  },
+  "threads": {
+    "565871": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 1664130,
+      "majflt": 47047,
+      "utime": 7309,
+      "stime": 19178,
+      "starttime": 15073850
+    },
+    "565873": {
+      "comm": "bm-signals",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 3,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15073850
+    },
+    "565874": {
+      "comm": "bm-metrics-http",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 28,
+      "majflt": 11,
+      "utime": 5,
+      "stime": 14,
+      "starttime": 15073854
+    },
+    "565875": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 49933,
+      "majflt": 70216,
+      "utime": 71,
+      "stime": 963,
+      "starttime": 15073862
+    },
+    "565876": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 51781,
+      "majflt": 69500,
+      "utime": 78,
+      "stime": 1051,
+      "starttime": 15073862
+    },
+    "565877": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 52712,
+      "majflt": 72920,
+      "utime": 75,
+      "stime": 1012,
+      "starttime": 15073862
+    },
+    "565878": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 51598,
+      "majflt": 71655,
+      "utime": 78,
+      "stime": 984,
+      "starttime": 15073862
+    },
+    "565879": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 52427,
+      "majflt": 70432,
+      "utime": 72,
+      "stime": 986,
+      "starttime": 15073862
+    },
+    "565880": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 50495,
+      "majflt": 71038,
+      "utime": 87,
+      "stime": 1074,
+      "starttime": 15073862
+    },
+    "565881": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 53733,
+      "majflt": 74101,
+      "utime": 85,
+      "stime": 1055,
+      "starttime": 15073862
+    },
+    "565882": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 50775,
+      "majflt": 70208,
+      "utime": 80,
+      "stime": 956,
+      "starttime": 15073862
+    },
+    "565883": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 53355,
+      "majflt": 74356,
+      "utime": 82,
+      "stime": 1104,
+      "starttime": 15073862
+    },
+    "565884": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 50665,
+      "majflt": 69644,
+      "utime": 76,
+      "stime": 1058,
+      "starttime": 15073863
+    },
+    "565885": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 52247,
+      "majflt": 71526,
+      "utime": 77,
+      "stime": 1056,
+      "starttime": 15073863
+    },
+    "565886": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 51862,
+      "majflt": 72415,
+      "utime": 75,
+      "stime": 1081,
+      "starttime": 15073864
+    },
+    "566016": {
+      "comm": "bmReadCacheEvic",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 16,
+      "majflt": 2,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15107033
+    },
+    "566017": {
+      "comm": "bmReplayFlush",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 40,
+      "majflt": 2,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15107033
+    },
+    "566018": {
+      "comm": "bm-plugin-rpc",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 28,
+      "majflt": 4,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15107321
+    },
+    "566019": {
+      "comm": "bm-stream",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 30,
+      "majflt": 8,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15107321
+    },
+    "566020": {
+      "comm": "tokio-rt-worker",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 12,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15107321
+    },
+    "566021": {
+      "comm": "tokio-rt-worker",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 11,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15107321
+    },
+    "566022": {
+      "comm": "solRcvrGossip",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 7169,
+      "majflt": 2,
+      "utime": 18,
+      "stime": 116,
+      "starttime": 15107353
+    },
+    "566023": {
+      "comm": "solGossipCons00",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 18308,
+      "majflt": 0,
+      "utime": 459,
+      "stime": 28,
+      "starttime": 15107354
+    },
+    "566024": {
+      "comm": "solGossipCons01",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 9410,
+      "majflt": 0,
+      "utime": 430,
+      "stime": 30,
+      "starttime": 15107354
+    },
+    "566025": {
+      "comm": "solGossipCons02",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 9794,
+      "majflt": 0,
+      "utime": 443,
+      "stime": 22,
+      "starttime": 15107356
+    },
+    "566026": {
+      "comm": "solGossipCons03",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 4916,
+      "majflt": 0,
+      "utime": 437,
+      "stime": 16,
+      "starttime": 15107356
+    },
+    "566027": {
+      "comm": "solGossipCons04",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 7658,
+      "majflt": 0,
+      "utime": 441,
+      "stime": 22,
+      "starttime": 15107356
+    },
+    "566028": {
+      "comm": "solGossipCons05",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 7981,
+      "majflt": 0,
+      "utime": 432,
+      "stime": 18,
+      "starttime": 15107357
+    },
+    "566029": {
+      "comm": "solGossipConsum",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 5,
+      "stime": 7,
+      "starttime": 15107357
+    },
+    "566030": {
+      "comm": "solGossipWork00",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 16,
+      "stime": 11,
+      "starttime": 15107358
+    },
+    "566031": {
+      "comm": "solGossipWork01",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 21,
+      "majflt": 0,
+      "utime": 11,
+      "stime": 6,
+      "starttime": 15107358
+    },
+    "566032": {
+      "comm": "solGossipWork02",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 10,
+      "stime": 5,
+      "starttime": 15107359
+    },
+    "566033": {
+      "comm": "solGossipWork03",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 22,
+      "majflt": 0,
+      "utime": 9,
+      "stime": 10,
+      "starttime": 15107359
+    },
+    "566034": {
+      "comm": "solGossipWork04",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 14,
+      "stime": 5,
+      "starttime": 15107359
+    },
+    "566035": {
+      "comm": "solGossipWork05",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 7,
+      "stime": 7,
+      "starttime": 15107359
+    },
+    "566036": {
+      "comm": "solGossipListen",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 79760,
+      "majflt": 0,
+      "utime": 62,
+      "stime": 39,
+      "starttime": 15107360
+    },
+    "566037": {
+      "comm": "solGossipRun00",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 10,
+      "stime": 2,
+      "starttime": 15107361
+    },
+    "566038": {
+      "comm": "solGossipRun01",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 30,
+      "majflt": 0,
+      "utime": 5,
+      "stime": 3,
+      "starttime": 15107361
+    },
+    "566039": {
+      "comm": "solGossipRun02",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 16,
+      "majflt": 0,
+      "utime": 5,
+      "stime": 2,
+      "starttime": 15107361
+    },
+    "566040": {
+      "comm": "solGossipRun03",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 4,
+      "stime": 3,
+      "starttime": 15107361
+    },
+    "566041": {
+      "comm": "solGossipRun04",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 18,
+      "majflt": 0,
+      "utime": 7,
+      "stime": 1,
+      "starttime": 15107361
+    },
+    "566042": {
+      "comm": "solGossipRun05",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 16,
+      "majflt": 0,
+      "utime": 5,
+      "stime": 1,
+      "starttime": 15107362
+    },
+    "566043": {
+      "comm": "solGossip",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 1177,
+      "majflt": 2,
+      "utime": 15,
+      "stime": 3,
+      "starttime": 15107362
+    },
+    "566044": {
+      "comm": "solRspndrGossip",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 70,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 37,
+      "starttime": 15107363
+    },
+    "566045": {
+      "comm": "solGossipMetr",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15107363
+    },
+    "566046": {
+      "comm": "solMetricsAgent",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 61,
+      "majflt": 6,
+      "utime": 2,
+      "stime": 6,
+      "starttime": 15107379
+    },
+    "566047": {
+      "comm": "reqwest-interna",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 71,
+      "majflt": 8,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15107381
+    },
+    "566050": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15108005
+    },
+    "566051": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15108006
+    },
+    "566052": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15108006
+    },
+    "566053": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15108007
+    },
+    "566054": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15108007
+    },
+    "566055": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 109,
+      "majflt": 0,
+      "utime": 8,
+      "stime": 34,
+      "starttime": 15108007
+    },
+    "566056": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15108007
+    },
+    "566057": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15108007
+    },
+    "566058": {
+      "comm": "solBlockMShredP",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 14,
+      "majflt": 0,
+      "utime": 18,
+      "stime": 2,
+      "starttime": 15108007
+    },
+    "566059": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 70,
+      "majflt": 0,
+      "utime": 27,
+      "stime": 16,
+      "starttime": 15108007
+    },
+    "566060": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 37,
+      "majflt": 0,
+      "utime": 19,
+      "stime": 10,
+      "starttime": 15108007
+    },
+    "566061": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 27,
+      "majflt": 0,
+      "utime": 20,
+      "stime": 6,
+      "starttime": 15108007
+    },
+    "566062": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 28,
+      "majflt": 0,
+      "utime": 15,
+      "stime": 10,
+      "starttime": 15108007
+    },
+    "566063": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 3,
+      "stime": 4,
+      "starttime": 15108007
+    },
+    "566064": {
+      "comm": "solBlockMShredD",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 11875,
+      "majflt": 0,
+      "utime": 144,
+      "stime": 15,
+      "starttime": 15108007
+    },
+    "566065": {
+      "comm": "bmTipGossip",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 313,
+      "majflt": 0,
+      "utime": 3,
+      "stime": 1,
+      "starttime": 15108018
+    },
+    "566066": {
+      "comm": "bmVoteListener",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 373,
+      "majflt": 1,
+      "utime": 83,
+      "stime": 0,
+      "starttime": 15108018
+    },
+    "566067": {
+      "comm": "bmRepair",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 20140,
+      "majflt": 0,
+      "utime": 256,
+      "stime": 159,
+      "starttime": 15108018
+    },
+    "566068": {
+      "comm": "bmReplayFeed",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 15767,
+      "majflt": 1778,
+      "utime": 89,
+      "stime": 24,
+      "starttime": 15108018
+    },
+    "566069": {
+      "comm": "bmReplayVerify0",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 20,
+      "majflt": 0,
+      "utime": 163,
+      "stime": 1,
+      "starttime": 15108018
+    },
+    "566070": {
+      "comm": "bmReplayVerify0",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 150,
+      "stime": 1,
+      "starttime": 15108018
+    },
+    "566071": {
+      "comm": "bmRepairSv00",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 17,
+      "stime": 4,
+      "starttime": 15108018
+    },
+    "566073": {
+      "comm": "bmReplayVerify0",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 18,
+      "majflt": 0,
+      "utime": 149,
+      "stime": 1,
+      "starttime": 15108018
+    },
+    "566074": {
+      "comm": "bmReplayVerify0",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 148,
+      "stime": 1,
+      "starttime": 15108018
+    },
+    "566075": {
+      "comm": "bmRepairSv01",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 12,
+      "stime": 4,
+      "starttime": 15108018
+    },
+    "566076": {
+      "comm": "bmRepairSv02",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 12,
+      "stime": 6,
+      "starttime": 15108018
+    },
+    "566077": {
+      "comm": "bmReplayExec00",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 55929,
+      "majflt": 881,
+      "utime": 92,
+      "stime": 26,
+      "starttime": 15108018
+    },
+    "566078": {
+      "comm": "bmReplayExec01",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 46714,
+      "majflt": 700,
+      "utime": 83,
+      "stime": 26,
+      "starttime": 15108018
+    },
+    "566079": {
+      "comm": "bmRepairSv03",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 14,
+      "stime": 4,
+      "starttime": 15108018
+    },
+    "566080": {
+      "comm": "bmReplayExec02",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 75747,
+      "majflt": 800,
+      "utime": 100,
+      "stime": 32,
+      "starttime": 15108018
+    },
+    "566081": {
+      "comm": "bmReplayExec03",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 72676,
+      "majflt": 850,
+      "utime": 89,
+      "stime": 32,
+      "starttime": 15108018
+    },
+    "566082": {
+      "comm": "bmReplayExec04",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 81613,
+      "majflt": 722,
+      "utime": 102,
+      "stime": 27,
+      "starttime": 15108018
+    },
+    "566083": {
+      "comm": "bmReplayExec05",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 90338,
+      "majflt": 1015,
+      "utime": 95,
+      "stime": 37,
+      "starttime": 15108018
+    },
+    "566084": {
+      "comm": "bmReplayExec06",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 60827,
+      "majflt": 740,
+      "utime": 87,
+      "stime": 31,
+      "starttime": 15108018
+    },
+    "566085": {
+      "comm": "bmReplayExec07",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 74013,
+      "majflt": 784,
+      "utime": 90,
+      "stime": 38,
+      "starttime": 15108018
+    },
+    "566086": {
+      "comm": "bmReplayExec08",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 51831,
+      "majflt": 774,
+      "utime": 85,
+      "stime": 27,
+      "starttime": 15108018
+    },
+    "566087": {
+      "comm": "bmReplayExec09",
+      "state": "D",
+      "ppid": 565869,
+      "minflt": 88862,
+      "majflt": 807,
+      "utime": 92,
+      "stime": 35,
+      "starttime": 15108018
+    },
+    "566088": {
+      "comm": "bmReplayStats",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 97,
+      "majflt": 0,
+      "utime": 3,
+      "stime": 0,
+      "starttime": 15108018
+    },
+    "566153": {
+      "comm": "bmReplayFeed",
+      "state": "S",
+      "ppid": 565869,
+      "minflt": 8,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15109306
+    },
+    "566154": {
+      "comm": "bmReplayFeed",
+      "state": "R",
+      "ppid": 565869,
+      "minflt": 11,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 15109306
+    }
+  },
+  "host": "bm-eu-d1",
+  "utc": "2026-09-12T21:36:38.903512+00:00",
+  "directory": "/home/bm/.blockmachine/logs/profile-20260912T213638Z-bm-eu-d1",
+  "executable": "/home/bm/prototype/target/release/bm",
+  "command": "./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4294967296 ",
+  "build_id": {
+    "argv": [
+      "readelf",
+      "-n",
+      "/proc/565871/exe"
+    ],
+    "returncode": 0,
+    "stdout": "\nDisplaying notes found in: .note.ABI-tag\n  Owner                Data size \tDescription\n  GNU                  0x00000010\tNT_GNU_ABI_TAG (ABI version tag)\n    OS: Linux, ABI: 3.2.0\n\nDisplaying notes found in: .note.gnu.build-id\n  Owner                Data size \tDescription\n  GNU                  0x00000014\tNT_GNU_BUILD_ID (unique build ID bitstring)\n    Build ID: 1c44ef22310e42e57c01a209bd2ba9e01306d8a1\n",
+    "stderr": ""
+  },
+  "revision": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "rev-parse",
+      "HEAD"
+    ],
+    "returncode": 0,
+    "stdout": "d2a4fd4e80ead0a8206fe75e245c3f989b8c819b\n",
+    "stderr": ""
+  },
+  "source_diff_sha256": "2d0cc40c9a3f5453138c00e6f1790e179705455ec8d0b77ad1004ebc0ef1fd6f",
+  "source_diff": "diff --git a/lib/store/src/delta.rs b/lib/store/src/delta.rs\nindex a7c0901..03b8242 100644\n--- a/lib/store/src/delta.rs\n+++ b/lib/store/src/delta.rs\n@@ -16,7 +16,7 @@\n //! class-homogeneous segment's slot grid against occupied slots.\n \n use std::collections::{HashMap, HashSet};\n-use std::fs::{self, OpenOptions};\n+use std::fs::{self, File, OpenOptions};\n use std::path::{Path, PathBuf};\n use std::sync::atomic::{AtomicI64, Ordering};\n use std::sync::{Arc, Mutex, RwLock};\n@@ -155,11 +155,10 @@ impl Segment {\n             .open(&path)?;\n         file.set_len(capacity as u64)?;\n         reserve_blocks(&file, capacity as u64)?;\n-        // A clean shutdown checkpoint may reference this segment. Sync the inode\n-        // and directory entry at creation; shutdown msyncs record bytes before\n-        // publishing state.bin.\n-        file.sync_all()?;\n-        std::fs::File::open(dir)?.sync_all()?;\n+        // The store is durably dirty before any canonical mutation. Persist\n+        // surviving segment inodes and directory entries at clean shutdown,\n+        // before publishing state.bin, rather than forcing journal commits for\n+        // transient segments on the replay/root critical path.\n         // SAFETY: we own this freshly-created file exclusively.\n         let mut mmap = unsafe { MmapOptions::new().map_mut(&file)? };\n         let ptr = mmap.as_mut_ptr();\n@@ -878,9 +877,15 @@ impl Delta {\n \n     pub(crate) fn flush_segments(&self) -> Result<()> {\n         let segs = self.segments.read().unwrap();\n-        for seg in segs.values() {\n+        for (id, seg) in segs.iter() {\n             seg.flush()?;\n+            // msync covers mapped bytes; explicitly persist inode metadata too.\n+            // Open only for this sync so normal replay retains no extra fds.\n+            File::open(self.dir.join(Segment::filename(*id)))?.sync_all()?;\n         }\n+        // Persist segment creation/removal before the caller publishes a clean\n+        // checkpoint that references this exact segment set.\n+        File::open(&self.dir)?.sync_all()?;\n         Ok(())\n     }\n \ndiff --git a/lib/store/src/store.rs b/lib/store/src/store.rs\nindex 666002a..3e2203a 100644\n--- a/lib/store/src/store.rs\n+++ b/lib/store/src/store.rs\n@@ -1752,6 +1752,43 @@ mod tests {\n         assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());\n     }\n \n+    #[test]\n+    fn segment_persistence_failure_keeps_checkpoint_unpublished_and_dirty() {\n+        let dir = tempdir().unwrap();\n+        let store = AccountsStore::open(dir.path()).unwrap();\n+        store\n+            .commit_slot(\n+                1,\n+                &[AccountWrite {\n+                    pubkey: Pubkey::new_unique(),\n+                    lamports: 100,\n+                    rent_epoch: 0,\n+                    owner: Pubkey::new_unique(),\n+                    executable: false,\n+                    data: b\"must survive clean publication\",\n+                }],\n+                &[],\n+                Some(&checkpoint()),\n+            )\n+            .unwrap();\n+        // An mmap remains usable after unlink. Shutdown must nevertheless fail\n+        // before publishing state that references the missing segment inode.\n+        let segment = fs::read_dir(delta_dir(dir.path()))\n+            .unwrap()\n+            .map(|entry| entry.unwrap().path())\n+            .find(|path| path.extension().is_some_and(|ext| ext == \"dat\"))\n+            .unwrap();\n+        fs::remove_file(segment).unwrap();\n+        assert!(store.persist_on_shutdown().is_err());\n+        assert!(!dir.path().join(STATE_FILE).exists());\n+        assert!(delta_dir(dir.path()).join(DIRTY_FILE).exists());\n+        drop(store);\n+        assert!(matches!(\n+            AccountsStore::open(dir.path()),\n+            Err(StoreError::FreshSnapshotRequired { .. })\n+        ));\n+    }\n+\n     #[test]\n     fn read_only_clean_reopen_remains_reusable() {\n         let dir = tempdir().unwrap();\n",
+  "worktree": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "status",
+      "--short",
+      "--branch"
+    ],
+    "returncode": 0,
+    "stdout": "## bm-storage-uring\n M lib/store/src/delta.rs\n M lib/store/src/store.rs\n",
+    "stderr": ""
+  },
+  "perf": {
+    "argv": [
+      "perf",
+      "version",
+      "--build-options"
+    ],
+    "returncode": 0,
+    "stdout": "perf version 6.12.107\n                   aio: [ on  ]  # HAVE_AIO_SUPPORT\n                   bpf: [ on  ]  # HAVE_LIBBPF_SUPPORT\n         bpf_skeletons: [ OFF ]  # HAVE_BPF_SKEL\n            debuginfod: [ on  ]  # HAVE_DEBUGINFOD_SUPPORT\n                 dwarf: [ on  ]  # HAVE_DWARF_SUPPORT\n    dwarf_getlocations: [ on  ]  # HAVE_DWARF_GETLOCATIONS_SUPPORT\n          dwarf-unwind: [ on  ]  # HAVE_DWARF_UNWIND_SUPPORT\n              auxtrace: [ on  ]  # HAVE_AUXTRACE_SUPPORT\n              libaudit: [ OFF ]  # HAVE_LIBAUDIT_SUPPORT\n                libbfd: [ OFF ]  # HAVE_LIBBFD_SUPPORT\n           libcapstone: [ OFF ]  # HAVE_LIBCAPSTONE_SUPPORT\n             libcrypto: [ OFF ]  # HAVE_LIBCRYPTO_SUPPORT\n    libdw-dwarf-unwind: [ on  ]  # HAVE_DWARF_SUPPORT\n                libelf: [ on  ]  # HAVE_LIBELF_SUPPORT\n               libnuma: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n            libopencsd: [ on  ]  # HAVE_CSTRACE_SUPPORT\n               libperl: [ on  ]  # HAVE_LIBPERL_SUPPORT\n               libpfm4: [ OFF ]  # HAVE_LIBPFM\n             libpython: [ on  ]  # HAVE_LIBPYTHON_SUPPORT\n              libslang: [ on  ]  # HAVE_SLANG_SUPPORT\n         libtraceevent: [ on  ]  # HAVE_LIBTRACEEVENT\n             libunwind: [ on  ]  # HAVE_LIBUNWIND_SUPPORT\n                  lzma: [ on  ]  # HAVE_LZMA_SUPPORT\nnuma_num_possible_cpus: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n         syscall_table: [ on  ]  # HAVE_SYSCALL_TABLE_SUPPORT\n                  zlib: [ on  ]  # HAVE_ZLIB_SUPPORT\n                  zstd: [ on  ]  # HAVE_ZSTD_SUPPORT\n",
+    "stderr": ""
+  },
+  "env": {},
+  "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/tmux-spawn-4c44c13a-40e1-4536-85a2-7a389d4227db.scope\n",
+  "hz": 100,
+  "clock": "CLOCK_MONOTONIC",
+  "kernel": "6.12.107+deb13-amd64",
+  "cgroup_limits": {
+    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tmux-spawn-4c44c13a-40e1-4536-85a2-7a389d4227db.scope": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 461011856\nuser_usec 133863087\nsystem_usec 327148769\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 435390223573\nuser_usec 354916966691\nsystem_usec 80473256881\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice/user-1000.slice": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 437319435569\nuser_usec 356228329068\nsystem_usec 81091106501\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 437319435569\nuser_usec 356228329068\nsystem_usec 81091106501\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup": {
+      "cpu.stat": "usage_usec 457297853656\nuser_usec 346707711309\nsystem_usec 110590142346\nnice_usec 7993\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cpuset.cpus.effective": "0-11"
+    }
+  }
+}

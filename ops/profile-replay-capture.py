@@ -6,6 +6,7 @@ software. Sudo is restricted to perf recording/listing and stopping that exact
 collector on a bound violation. Data lives in the normal bm logs directory.
 """
 import argparse
+import hashlib
 from datetime import datetime, timezone
 import json
 import os
@@ -18,7 +19,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 BASE = Path('/home/bm/.blockmachine/logs')
 EXE = Path('/home/bm/prototype/target/release/bm')
+EXPECTED_PHASE = 9
 ALLOWED_ENV = ('BM_CACHE_ABSENCE', 'BM_DURABLE_READAHEAD',
+               'BM_STORAGE_WRITE_TRACE',
+               'BM_INDEX_PREFETCH_BYTES',
+               'BM_BASE_PREFETCH_BYTES',
                'BM_FLUSH_SEED_TIMING', 'BM_PROGRAM_CACHE_MULTIPLIER',
                'BM_EXPERIMENTAL_BYTE_CACHE_RANKING', 'BM_REPLAY_TIMELINE_SLOTS',
                'BM_REPLAY_TIMELINE_SKIP', 'BM_REPLAY_TIMELINE_DIR')
@@ -57,8 +62,8 @@ def snapshot(pid):
                 key, value = line.rsplit(' ', 1)
                 if key == 'bm_phase' or key.startswith(('bm_fatal', 'bm_replay_', 'bm_overlay_', 'bm_bankhash_', 'bm_tip_', 'bm_ingest_live_tip')):
                     metrics[key] = float(value)
-    if metrics.get('bm_phase') != 9 or any(v for k,v in metrics.items() if k.startswith('bm_fatal') or k in ('bm_bankhash_mismatched_total','bm_overlay_flush_error')):
-        raise RuntimeError('Target is not in healthy replay; stop profiling')
+    if metrics.get('bm_phase') != EXPECTED_PHASE or any(v for k,v in metrics.items() if k.startswith('bm_fatal') or k in ('bm_bankhash_mismatched_total','bm_overlay_flush_error')):
+        raise RuntimeError('Target is not in the selected healthy phase; stop profiling')
     return dict(utc=datetime.now(timezone.utc).isoformat(), monotonic=time.monotonic(),
                  pid=pid, proc=stat(p/'stat'), threads=threads(pid), metrics=metrics,
                  memory=Path('/proc/meminfo').read_text(),
@@ -74,6 +79,32 @@ def verify_target(pid, identity):
     a,b=(proc/'exe').stat(),EXE.stat()
     if (a.st_dev,a.st_ino)!=(b.st_dev,b.st_ino):
         raise RuntimeError('Running executable differs from checkout executable')
+
+
+def store_mapping_ranges(pid):
+    """Coalesce adjacent mappings by store tier; no account/file contents."""
+    root = '/home/bm/.blockmachine/ledger/extracted/db/'
+    ranges = []
+    with (Path('/proc') / str(pid) / 'maps').open() as stream:
+        for line in stream:
+            fields = line.rstrip().split(maxsplit=5)
+            if len(fields) != 6:
+                continue
+            path = fields[5]
+            if path.startswith(root + 'accounts/'):
+                kind = 'snapshot_account_data'
+            elif path.startswith(root + 'base/') and path.endswith('.idx'):
+                kind = 'snapshot_index'
+            elif path.startswith(root + 'delta/seg_'):
+                kind = 'delta_data'
+            else:
+                continue
+            start, end = (int(part, 16) for part in fields[0].split('-'))
+            if ranges and ranges[-1][1] == start and ranges[-1][2] == kind:
+                ranges[-1][1] = end
+            else:
+                ranges.append([start, end, kind])
+    return ranges
 
 
 def perf_stop(process):
@@ -173,19 +204,24 @@ def self_test():
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('pilot','cpu','scheduler','switch-stacks','off-cpu','baseline','joint','memory','self-test'))
+    parser.add_argument('mode', choices=('pilot','cpu','scheduler','switch-stacks','off-cpu','baseline','joint','memory','faults','self-test'))
     parser.add_argument('--directory')
     parser.add_argument('--expected-revision')
+    parser.add_argument('--expected-diff-sha256', help='Exact tracked candidate diff; untracked files still refuse')
+    parser.add_argument('--expected-phase', type=int, choices=(6, 9), default=9)
     parser.add_argument('--seconds',type=int,default=5)
     parser.add_argument('--frequency',type=int,choices=(49,99,199),default=49)
     args=parser.parse_args()
+    global EXPECTED_PHASE
+    EXPECTED_PHASE = args.expected_phase
     if args.mode=='self-test':
         self_test()
         return
     if not args.expected_revision:
         raise ValueError('--expected-revision is required for capture')
-    if not 1 <= args.seconds <= 30:
-        raise ValueError('duration must be 1..30 seconds')
+    limit = 300 if args.mode == 'baseline' else 30
+    if not 1 <= args.seconds <= limit:
+        raise ValueError(f'duration must be 1..{limit} seconds')
     pids=subprocess.check_output(['pgrep','-x','bm'],text=True).split()
     if len(pids)!=1:
         raise RuntimeError('Expected exactly one bm process')
@@ -196,8 +232,15 @@ def main():
     verify_target(pid,identity)
     revision=run(['git','-C','/home/bm/prototype','rev-parse','HEAD'])
     worktree=run(['git','-C','/home/bm/prototype','status','--porcelain'])
-    if revision['returncode'] or worktree['returncode'] or worktree['stdout'] or revision['stdout'].strip()!=args.expected_revision:
-        raise RuntimeError('Expected a clean checkout at the selected revision')
+    diff = subprocess.check_output(['git','-C','/home/bm/prototype','diff','HEAD','--binary'])
+    diff_hash = hashlib.sha256(diff).hexdigest()
+    if revision['returncode'] or worktree['returncode'] or revision['stdout'].strip()!=args.expected_revision:
+        raise RuntimeError('Expected checkout at the selected revision')
+    if args.expected_diff_sha256:
+        if diff_hash != args.expected_diff_sha256 or any(line.startswith('??') for line in worktree['stdout'].splitlines()):
+            raise RuntimeError('Candidate diff differs from the selected identity')
+    elif worktree['stdout']:
+        raise RuntimeError('Expected a clean checkout or exact candidate diff identity')
     directory=Path(args.directory) if args.directory else BASE/('profile-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+os.uname().nodename)
     if directory.parent!=BASE or not BASE.is_dir():
         raise ValueError('Only a direct capture directory inside the standard logs path is allowed')
@@ -205,6 +248,8 @@ def main():
         manifest=json.loads((directory/'manifest.json').read_text())
         if (manifest['pid'],manifest['proc']['starttime'])!=(pid,identity):
             raise RuntimeError('Capture session target changed')
+        if manifest.get('source_diff_sha256', hashlib.sha256(b'').hexdigest()) != diff_hash:
+            raise RuntimeError('Capture session source diff changed')
     else:
         directory.mkdir()
         # Allowlist only; no other environment value is persisted or printed.
@@ -218,11 +263,13 @@ def main():
                       utc=datetime.now(timezone.utc).isoformat(),directory=str(directory),
                       executable=str(EXE),command=(proc/'cmdline').read_bytes().replace(b'\0',b' ').decode(),
                       build_id=run(['readelf','-n',str(proc/'exe')]),
-                      revision=revision,
+                       revision=revision,
+                       source_diff_sha256=diff_hash, source_diff=diff.decode(),
                       worktree=run(['git','-C','/home/bm/prototype','status','--short','--branch']),
                       perf=run(['perf','version','--build-options']),env=env,
                       cgroup=(proc/'cgroup').read_text(),hz=os.sysconf('SC_CLK_TCK'),
-                      clock='CLOCK_MONOTONIC',kernel=os.uname().release)
+                       clock='CLOCK_MONOTONIC',kernel=os.uname().release)
+        manifest['expected_phase'] = EXPECTED_PHASE
         # Include effective limits along the complete cgroup ancestry.
         group=Path('/sys/fs/cgroup')/(manifest['cgroup'].strip().split('::',1)[1].lstrip('/'))
         manifest['cgroup_limits']={}
@@ -250,6 +297,14 @@ def main():
         print(json.dumps({'baseline':name,'start':a['utc'],'end':b['utc']}),flush=True)
         return
     name=args.mode+'-'+datetime.now(timezone.utc).strftime('%H%M%S')
+    if args.mode == 'faults':
+        ranges = dict(before=store_mapping_ranges(pid))
+        options = ['-e', 'major-faults', '-c', '1', '-d', '--call-graph', 'dwarf,8192', '-p', str(pid)]
+        capture(directory, pid, identity, name, args.seconds, options)
+        ranges['after'] = store_mapping_ranges(pid)
+        with (directory / (name + '-ranges.json')).open('x') as stream:
+            json.dump(ranges, stream)
+        return
     if args.mode=='joint':
         # Scheduler state has no callchains; sampled process-local switch stacks
         # use frame-pointer mode for kernel callchains. User unwind is explicitly
