@@ -1,5 +1,24 @@
 # bm — changelog
 
+## 2026-09-13 (bounded independent Yellowstone legs)
+
+- Added stdlib supervision of the existing Rust probe with strict time/attempt/byte
+  caps, exclusive read-only completed legs, explicit gaps and owned-child cleanup.
+  Credentials are inherited; stderr is count/hash only. Ten network-free tests
+  passed, including the corrected SIGTERM/selector regression.
+- Analyzed the existing second capture's bounded prefix: provider advancement
+  continues but every BM scrape failed. No BM gap/rate or bankhash claim.
+  [Validation and evidence](docs/reports/2026-09-13-yellowstone-supervisor-and-leg2.md).
+
+## 2026-09-13 (read-only Yellowstone reference monitoring)
+
+- Analyzed 963 complete JSONL records using bounded streaming reads; independently
+  checked round completeness and window gap/advancement identities. Recorded
+  five-minute rates, sampling skew, gap noise and early provider-failure termination.
+- A 60.003-second file-growth check found no growth. Preserved raw output and
+  recorded its digest; no host work, provider calls or credential inspection.
+  [Evidence and limits](docs/reports/2026-09-13-yellowstone-reference-monitor.md).
+
 ## 2026-09-13 (local bounded Yellowstone reference client)
 
 - Added an isolated headless Rust polling workspace in

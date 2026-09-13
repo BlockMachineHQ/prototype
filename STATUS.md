@@ -1,5 +1,22 @@
 # bm v0.1 project tracker
 
+**Bounded Yellowstone supervisor ready (2026-09-13, local):** stdlib wrapper now
+supports independent legs across transient failures with8h/1h/16-attempt bounds,
+capped backoff,256MiB aggregate output cap and explicit observation discontinuity.
+Ten network-free tests passed; primary launch remains pending. Existing leg2
+prefix through03:43:09UTC has provider processed/finalized3.1721 slots/s over5min,
+but all2346 BM scrapes failed HTTP: BM rates/gaps unavailable. No terminal record
+in that prefix, no bankhash proof. [Implementation and evidence](docs/reports/2026-09-13-yellowstone-supervisor-and-leg2.md).
+
+**Yellowstone reference stopped early (2026-09-13, local):** operator-started
+eight-hour TLS capture ended at01:19:52UTC after798.640s with
+`provider_poll_failed`; the final round had four provider RPC errors and two BM
+HTTP errors. Output showed zero growth over60.003s at01:26–01:27UTC. Last
+five-minute recorded provider/P1/A1 advancement was3.1786/2.4223/4.8041 slots/s;
+P1 gap4166→4393, A1 gap1556→1068. These are historical observations, not current
+liveness or eight-hour acceptance; source identity is operator-supplied. No
+bankhash proof. [Read-only evidence](docs/reports/2026-09-13-yellowstone-reference-monitor.md).
+
 **D1 soak degraded (2026-09-12, 19:47 UTC):** same clean f9bb453/PID408418
 survives, but processed gap12464/reported lag12492. Bounded degraded profile
 measured1.915/s versus earlier3.971/s; execution139→368ms and flush-barrier
