@@ -1,0 +1,722 @@
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.24
+   Compiling libc v0.2.189
+    Checking cfg-if v1.0.4
+   Compiling serde_core v1.0.228
+   Compiling serde v1.0.228
+   Compiling version_check v0.9.5
+    Checking subtle v2.6.1
+    Checking typenum v1.20.1
+    Checking const-oid v0.9.6
+   Compiling zerocopy v0.8.56
+   Compiling thiserror v2.0.20
+   Compiling autocfg v1.5.1
+   Compiling ident_case v1.0.1
+   Compiling hashbrown v0.17.1
+   Compiling equivalent v1.0.2
+   Compiling strsim v0.11.1
+   Compiling getrandom v0.3.4
+   Compiling generic-array v0.14.7
+   Compiling feature-probe v0.1.1
+   Compiling cfg_aliases v0.2.2
+   Compiling once_cell v1.21.4
+   Compiling pastey v0.2.3
+   Compiling bv v0.11.1
+   Compiling libm v0.2.16
+   Compiling indexmap v2.14.0
+   Compiling winnow v1.0.4
+   Compiling toml_datetime v1.1.1+spec-1.1.0
+    Checking solana-sanitize v3.0.1
+    Checking five8_core v1.0.0
+   Compiling num-traits v0.2.19
+    Checking five8 v1.0.0
+   Compiling borsh v1.8.0
+    Checking solana-atomic-u64 v3.0.1
+   Compiling semver v1.0.28
+    Checking getrandom v0.2.17
+    Checking cpufeatures v0.2.17
+    Checking rand_core v0.6.4
+   Compiling find-msvc-tools v0.1.11
+   Compiling rustc_version v0.4.1
+   Compiling shlex v2.0.1
+   Compiling jobserver v0.1.35
+    Checking five8_const v1.0.0
+   Compiling toml_parser v1.1.3+spec-1.1.0
+    Checking sha2-const-stable v0.1.0
+   Compiling curve25519-dalek v4.1.3
+   Compiling cc v1.4.3
+    Checking log v0.4.33
+    Checking memchr v2.8.3
+    Checking rand_core v0.9.5
+    Checking either v1.17.0
+    Checking base64 v0.22.1
+    Checking percent-encoding v2.3.2
+   Compiling bs58 v0.5.1
+    Checking itoa v1.0.18
+   Compiling toml_edit v0.25.13+spec-1.1.0
+    Checking lazy_static v1.5.0
+    Checking pin-project-lite v0.2.17
+    Checking fnv v1.0.7
+   Compiling syn v2.0.119
+   Compiling syn v3.0.3
+    Checking errno v0.3.14
+   Compiling crossbeam-utils v0.8.22
+   Compiling wincode v0.5.5
+    Checking solana-program-memory v3.1.0
+    Checking arrayvec v0.7.8
+    Checking scopeguard v1.2.0
+    Checking lock_api v0.4.14
+   Compiling parking_lot_core v0.9.12
+   Compiling crossbeam-epoch v0.9.20
+   Compiling crossbeam-deque v0.8.7
+    Checking arrayref v0.3.9
+    Checking allocator-api2 v0.2.21
+   Compiling proc-macro-crate v3.5.0
+    Checking bitflags v2.13.1
+    Checking hybrid-array v0.4.14
+   Compiling rayon-core v1.13.0
+    Checking futures-core v0.3.34
+    Checking signal-hook-registry v1.4.8
+    Checking cmov v0.5.4
+    Checking socket2 v0.6.5
+   Compiling zmij v1.0.23
+    Checking tracing-core v0.1.36
+    Checking ctutils v0.4.2
+    Checking block-buffer v0.12.1
+    Checking crypto-common v0.2.2
+    Checking mio v1.2.2
+   Compiling blake3 v1.8.6
+   Compiling ahash v0.8.12
+    Checking slab v0.4.12
+    Checking constant_time_eq v0.4.2
+   Compiling serde_json v1.0.151
+    Checking solana-define-syscall v4.0.1
+    Checking serde_bytes v0.11.19
+    Checking futures-sink v0.3.34
+    Checking futures-task v0.3.34
+    Checking futures-channel v0.3.34
+    Checking foldhash v0.2.0
+    Checking futures-io v0.3.34
+    Checking num-integer v0.1.47
+    Checking derivation-path v0.2.0
+    Checking solana-msg v3.1.0
+    Checking uriparse v0.6.4
+    Checking qstring v0.7.2
+    Checking byteorder v1.5.0
+    Checking stable_deref_trait v1.2.1
+   Compiling httparse v1.10.1
+    Checking solana-svm-feature-set v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling ring v0.17.14
+    Checking void v1.0.2
+    Checking digest v0.11.3
+    Checking unreachable v1.0.0
+    Checking ascii v0.9.3
+    Checking tower-service v0.3.3
+    Checking hash32 v0.3.1
+    Checking combine v3.8.1
+    Checking litemap v0.8.3
+    Checking rayon v1.12.0
+    Checking writeable v0.6.4
+    Checking untrusted v0.9.0
+    Checking rustc-demangle v0.1.28
+    Checking try-lock v0.2.5
+    Checking atomic-waker v1.1.2
+   Compiling icu_properties_data v2.3.0
+    Checking solana-derivation-path v3.0.0
+    Checking want v0.3.1
+    Checking utf8_iter v1.0.4
+   Compiling icu_normalizer_data v2.3.0
+    Checking solana-seed-derivable v3.0.0
+    Checking httpdate v1.0.3
+   Compiling rustls v0.23.43
+    Checking ipnet v2.12.1
+   Compiling pkg-config v0.3.34
+    Checking sync_wrapper v1.0.2
+    Checking tower-layer v0.3.3
+   Compiling rustversion v1.0.23
+    Checking form_urlencoded v1.2.2
+    Checking crossbeam-channel v0.5.16
+   Compiling rustix v1.1.4
+   Compiling radium v0.7.0
+   Compiling anyhow v1.0.103
+   Compiling thiserror v1.0.69
+   Compiling crc32fast v1.5.0
+    Checking tap v1.0.1
+    Checking wyz v0.5.1
+    Checking ppv-lite86 v0.2.21
+    Checking rand_chacha v0.9.0
+    Checking rand_chacha v0.3.1
+    Checking itertools v0.14.0
+    Checking rand v0.8.7
+    Checking rand v0.9.5
+    Checking funty v2.0.0
+    Checking adler2 v2.0.1
+    Checking simd-adler32 v0.3.10
+   Compiling num-bigint v0.2.6
+    Checking miniz_oxide v0.8.9
+   Compiling darling_core v0.23.0
+   Compiling synstructure v0.13.2
+    Checking alloc-no-stdlib v2.0.4
+    Checking alloc-stdlib v0.2.4
+    Checking num-bigint v0.4.8
+    Checking num_cpus v1.17.0
+    Checking flate2 v1.1.9
+   Compiling num-rational v0.2.4
+   Compiling num-complex v0.2.4
+    Checking brotli-decompressor v5.0.3
+    Checking rand_xorshift v0.3.0
+    Checking core-foundation-sys v0.8.7
+    Checking rand_core v0.10.1
+   Compiling zstd-sys v2.0.16+zstd.1.5.7
+    Checking num-iter v0.1.46
+    Checking solana-precompile-error v3.0.0
+    Checking compression-core v0.4.32
+   Compiling getrandom v0.4.3
+    Checking solana-svm-type-overrides v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking eager v0.1.0
+    Checking solana-svm-log-collector v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking ryu v1.0.23
+   Compiling thiserror-impl v2.0.20
+   Compiling bytemuck_derive v1.12.0
+   Compiling tokio-macros v2.7.2
+   Compiling futures-macro v0.3.34
+   Compiling displaydoc v0.2.7
+   Compiling zerovec-derive v0.11.5
+   Compiling serde_derive v1.0.228
+   Compiling zeroize_derive v1.5.0
+   Compiling borsh-derive v1.8.0
+   Compiling solana-sdk-macro v3.0.1
+   Compiling tracing-attributes v0.1.31
+   Compiling zerofrom-derive v0.1.7
+    Checking zeroize v1.9.0
+   Compiling yoke-derive v0.8.2
+   Compiling cfg_eval v0.1.2
+    Checking futures-util v0.3.34
+   Compiling thiserror-impl v1.0.69
+    Checking bytemuck v1.25.1
+    Checking rustls-pki-types v1.15.1
+    Checking zerofrom v0.1.8
+    Checking tracing v0.1.44
+   Compiling num-derive v0.4.2
+    Checking webpki-roots v1.0.9
+    Checking brotli v8.0.4
+    Checking crypto-common v0.1.7
+    Checking block-buffer v0.10.4
+    Checking digest v0.10.7
+   Compiling darling_macro v0.23.0
+    Checking sha2 v0.10.9
+    Checking signature v2.2.0
+    Checking hmac v0.12.1
+    Checking pbkdf2 v0.11.0
+    Checking ed25519 v2.2.3
+    Checking solana-seed-phrase v3.0.0
+   Compiling darling v0.23.0
+   Compiling enum-iterator-derive v1.5.0
+    Checking num v0.2.1
+    Checking percentage v0.1.0
+    Checking solana-svm-measure v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-sbpf v0.21.1
+   Compiling zstd-safe v7.2.4
+   Compiling syn v1.0.109
+    Checking enum-iterator v2.3.0
+    Checking rustls-webpki v0.103.14
+    Checking yoke v0.8.3
+   Compiling blst v0.3.17
+   Compiling paste v1.0.15
+   Compiling num_enum_derive v0.7.6
+    Checking threadpool v1.8.1
+    Checking aho-corasick v1.1.5
+    Checking compression-codecs v0.4.38
+    Checking regex-syntax v0.8.11
+    Checking num_enum v0.7.6
+    Checking solana-program-error v3.0.1
+    Checking solana-nullable v1.3.0
+    Checking solana-borsh v3.0.2
+    Checking security-framework-sys v2.17.0
+    Checking core-foundation v0.10.1
+    Checking byte-slice-cast v1.2.3
+   Compiling wincode-derive v0.4.6
+   Compiling serde_with_macros v3.22.0
+   Compiling heck v0.5.0
+    Checking security-framework v3.7.0
+    Checking regex-automata v0.4.18
+    Checking serde_with v3.22.0
+   Compiling crunchy v0.2.4
+    Checking solana-time-utils v3.0.0
+    Checking zerovec v0.11.7
+    Checking zerotrie v0.2.5
+    Checking bytes v1.12.1
+    Checking bincode v1.3.3
+    Checking smallvec v1.15.2
+    Checking serde-big-array v0.5.1
+    Checking http v1.5.0
+    Checking parking_lot v0.12.5
+    Checking ed25519-dalek v2.2.0
+    Checking tokio v1.53.1
+    Checking ed25519-dalek-bip32 v0.3.0
+    Checking http-body v1.1.0
+    Checking bitvec v1.1.1
+    Checking solana-fee-structure v3.0.0
+    Checking http-body-util v0.1.5
+    Checking solana-serde-varint v3.0.1
+    Checking serde_urlencoded v0.7.1
+    Checking solana-curve25519 v4.0.1
+   Compiling portable-atomic v1.15.0
+   Compiling prost-derive v0.14.4
+    Checking regex v1.13.1
+    Checking solana-commitment-config v3.1.1
+    Checking der v0.7.10
+    Checking tinystr v0.8.4
+    Checking potential_utf v0.1.6
+    Checking icu_collections v2.3.0
+    Checking icu_locale_core v2.3.0
+   Compiling async-trait v0.1.92
+   Compiling enum-ordinalize-derive v4.4.2
+    Checking gethostname v1.1.0
+    Checking fastrand v2.5.0
+   Compiling spl-discriminator-syn v0.2.1
+    Checking digest v0.9.0
+   Compiling ark-serialize-derive v0.5.0
+    Checking ark-std v0.5.0
+    Checking tempfile v3.27.0
+    Checking opaque-debug v0.3.1
+    Checking foldhash v0.1.5
+   Compiling spl-discriminator-derive v0.2.0
+   Compiling ark-serialize-derive v0.4.2
+    Checking spki v0.7.3
+   Compiling enum-ordinalize v4.4.2
+    Checking icu_provider v2.3.0
+    Checking hashbrown v0.15.5
+   Compiling ark-ff-macros v0.5.0
+    Checking solana-program-pack v3.1.0
+    Checking ark-serialize v0.5.0
+   Compiling ark-ff-asm v0.5.0
+    Checking ark-std v0.4.0
+    Checking icu_properties v2.3.0
+    Checking icu_normalizer v2.3.0
+    Checking ff v0.13.1
+    Checking itertools v0.13.0
+    Checking keccak v0.1.6
+    Checking group v0.13.0
+   Compiling num-conv v0.2.2
+    Checking base16ct v0.2.0
+   Compiling pulldown-cmark v0.13.4
+    Checking pairing v0.23.0
+   Compiling time-core v0.1.9
+    Checking blstrs v0.7.1
+   Compiling prettyplease v0.2.37
+   Compiling time-macros v0.2.32
+   Compiling libsecp256k1-core v0.3.0
+    Checking sec1 v0.7.3
+    Checking idna_adapter v1.2.2
+    Checking idna v1.1.0
+    Checking ark-serialize v0.4.2
+    Checking url v2.5.8
+    Checking pkcs8 v0.10.2
+   Compiling derivative v2.2.0
+   Compiling ark-ff-macros v0.4.2
+   Compiling ark-ff-asm v0.4.2
+    Checking solana-inflation v3.1.1
+    Checking solana-zero-copy v1.2.0
+   Compiling educe v0.6.0
+    Checking crypto-bigint v0.5.5
+    Checking arc-swap v1.9.2
+   Compiling openssl-src v300.6.1+3.6.3
+    Checking itertools v0.10.5
+    Checking powerfmt v0.2.0
+   Compiling solana-version v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-measure v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking deranged v0.5.8
+   Compiling unicase v2.9.0
+   Compiling vcpkg v0.2.15
+    Checking elliptic-curve v0.13.8
+   Compiling prost v0.14.4
+    Checking sha3 v0.10.9
+    Checking solana-zk-sdk-pod v0.1.2
+    Checking futures-executor v0.3.34
+   Compiling openssl-sys v0.9.117
+    Checking rfc6979 v0.4.0
+    Checking hashbrown v0.13.2
+   Compiling fixedbitset v0.5.7
+   Compiling petgraph v0.8.3
+    Checking ecdsa v0.16.9
+    Checking time v0.3.55
+    Checking futures v0.3.34
+   Compiling libsecp256k1-gen-genmult v0.3.0
+   Compiling libsecp256k1-gen-ecmult v0.3.0
+    Checking ark-ff v0.5.0
+    Checking block-buffer v0.9.0
+    Checking crypto-mac v0.8.0
+    Checking tokio-util v0.7.19
+    Checking tokio-rustls v0.26.4
+    Checking async-compression v0.4.43
+    Checking ark-ff v0.4.2
+   Compiling getrandom v0.1.16
+   Compiling multimap v0.10.1
+    Checking hashbrown v0.14.5
+    Checking solana-hash v4.4.0
+    Checking solana-instruction-error v2.4.0
+    Checking solana-signature v3.4.1
+    Checking solana-sha256-hasher v3.1.0
+    Checking solana-short-vec v3.2.2
+    Checking solana-address v2.6.1
+    Checking solana-transaction-error v3.3.1
+    Checking solana-fee-calculator v3.2.2
+    Checking h2 v0.4.16
+    Checking solana-pubkey v4.2.0
+    Checking solana-sdk-ids v3.1.0
+    Checking solana-get-sysvar v1.0.0
+    Checking solana-account-info v3.1.1
+    Checking tower v0.5.3
+    Checking solana-instruction v3.4.0
+    Checking solana-sysvar-id v3.1.0
+    Checking solana-signer v3.0.1
+    Checking solana-program-entrypoint v3.1.1
+    Checking solana-clock v3.1.1
+    Checking solana-epoch-schedule v3.2.0
+    Checking solana-slot-hashes v3.1.0
+    Checking solana-rent v4.3.0
+    Checking solana-slot-history v3.1.0
+    Checking solana-epoch-rewards v3.1.0
+    Checking solana-last-restart-slot v3.1.0
+    Checking solana-message v4.2.4
+    Checking solana-serialize-utils v3.1.2
+    Checking solana-system-interface v3.2.0
+    Checking solana-keypair v3.1.2
+    Checking solana-instructions-sysvar v4.0.0
+    Checking solana-cpi v3.1.0
+    Checking solana-stable-layout v3.0.1
+    Checking solana-svm-timings v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-loader-v3-interface v7.0.0
+    Checking tower-http v0.6.11
+    Checking solana-transaction v4.1.5
+    Checking solana-packet v4.1.0
+    Checking solana-svm-transaction v4.2.0
+    Checking solana-address v1.1.0
+    Checking solana-pubkey v3.0.0
+    Checking solana-cluster-type v3.1.0
+    Checking solana-reward-info v6.2.0
+    Checking solana-nonce v3.2.0
+    Checking spl-generic-token v2.0.1
+    Checking solana-bincode v3.1.0
+    Checking solana-compute-budget-interface v3.0.0
+    Checking solana-bls-signatures v3.3.0
+    Checking spl-discriminator v0.5.2
+    Checking solana-system-interface v2.0.0
+    Checking solana-wincode-varint v1.0.0
+    Checking solana-instructions-sysvar v3.0.1
+    Checking solana-zk-elgamal-proof-interface v0.1.3
+   Compiling prost-types v0.14.4
+    Checking solana-stake-history v1.0.0
+    Checking solana-address-lookup-table-interface v3.1.0
+    Checking solana-vote-interface v6.0.3
+    Checking agave-feature-set v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking hyper v1.11.0
+    Checking solana-sysvar v4.1.0
+    Checking solana-account v3.4.0
+    Checking zstd v0.13.3
+    Checking solana-account v4.3.1
+    Checking solana-stake-interface v4.3.0
+    Checking solana-config-interface v2.0.0
+    Checking solana-transaction-context v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-svm-callback v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-account-decoder-client-types v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling pulldown-cmark-to-cmark v22.0.1
+    Checking agave-transaction-view v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-builtins-default-costs v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-program-runtime v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking minimal-lexical v0.2.1
+    Checking solana-program-option v3.1.0
+   Compiling native-tls v0.2.18
+    Checking mime v0.3.17
+   Compiling prost-build v0.14.4
+    Checking axum-core v0.5.6
+    Checking nom v7.1.3
+    Checking dashmap v5.5.3
+    Checking hyper-util v0.1.20
+    Checking solana-transaction-status-client-types v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-compute-budget v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-compute-budget-instruction v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-runtime-transaction v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking spl-type-length-value v0.9.1
+    Checking spl-token-group-interface v0.7.2
+    Checking sha2 v0.9.9
+    Checking hmac v0.8.1
+   Compiling libsecp256k1 v0.7.2
+    Checking k256 v0.13.4
+   Compiling tonic-build v0.14.6
+    Checking solana-signer-store v0.1.0
+    Checking hyper-rustls v0.27.9
+    Checking solana-serde v3.0.0
+    Checking inout v0.1.4
+   Compiling lz4-sys v1.11.1+lz4-1.10.0
+    Checking reqwest v0.12.28
+   Compiling openssl v0.10.81
+    Checking data-encoding v2.11.1
+   Compiling solana-perf v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking unicode-width v0.2.2
+    Checking foreign-types-shared v0.1.1
+    Checking matchit v0.8.4
+    Checking spl-token-metadata-interface v1.0.1
+    Checking spl-token-confidential-transfer-proof-extraction v0.6.1
+    Checking anstyle v1.0.14
+    Checking foreign-types v0.3.2
+    Checking agave-votor-messages v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling tonic-prost-build v0.14.6
+    Checking cipher v0.4.4
+    Checking axum v0.8.9
+    Checking spl-token-2022-interface v3.1.1
+    Checking rusticata-macros v4.1.0
+    Checking solana-metrics v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking hmac-drbg v0.3.0
+    Checking spl-token-interface v3.0.0
+    Checking tokio-stream v0.1.19
+    Checking Inflector v0.11.4
+   Compiling openssl-macros v0.1.1
+   Compiling asn1-rs-derive v0.6.0
+   Compiling asn1-rs-impl v0.2.0
+   Compiling glob v0.3.4
+    Checking rand_core v0.5.1
+    Checking console v0.16.4
+    Checking solana-rpc-client-types v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-keccak-hasher v3.1.0
+    Checking solana-epoch-info v3.1.0
+    Checking universal-hash v0.5.1
+   Compiling clang-sys v1.9.1
+    Checking chacha20 v0.10.1
+    Checking memmap2 v0.9.11
+    Checking solana-account-decoder v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling quinn-udp v0.5.15
+   Compiling memoffset v0.9.1
+    Checking siphasher v1.0.3
+    Checking asn1-rs v0.7.2
+   Compiling oid-registry v0.8.1
+    Checking static_assertions v1.1.0
+    Checking unit-prefix v0.5.2
+    Checking solana-hash-512 v1.1.0
+    Checking tinyvec_macros v0.1.1
+    Checking solana-sha512-hasher v1.0.1
+    Checking tinyvec v1.12.0
+    Checking indicatif v0.18.6
+    Checking fastbloom v0.17.0
+    Checking reqwest-middleware v0.4.2
+    Checking rand v0.10.2
+    Checking polyval v0.6.2
+    Checking aes v0.8.4
+    Checking ctr v0.9.2
+    Checking solana-secp256k1-recover v3.3.0
+    Checking solana-feature-gate-interface v4.0.0
+    Checking solana-blake3-hasher v3.1.0
+    Checking jsonrpc-core v18.0.0
+    Checking solana-bls12-381-syscall v0.1.1
+    Checking rustls-platform-verifier v0.7.0
+    Checking aead v0.5.2
+   Compiling pin-project-internal v1.1.13
+   Compiling qualifier_attr v0.2.2
+   Compiling modular-bitfield-impl v0.13.1
+    Checking rand_pcg v0.10.2
+    Checking iana-time-zone v0.1.65
+   Compiling autotools v0.2.7
+   Compiling quinn v0.11.11
+   Compiling nix v0.31.3
+    Checking lru-slab v0.1.2
+    Checking rustc-hash v2.1.3
+    Checking quinn-proto v0.11.17
+    Checking solana-rpc-client-api v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking modular-bitfield v0.13.1
+    Checking pin-project v1.1.13
+   Compiling protobuf-src v1.1.0+21.5
+    Checking chrono v0.4.45
+    Checking aes-gcm-siv v0.11.1
+    Checking rand_chacha v0.2.2
+    Checking solana-vote-program v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-vote v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking hyper-timeout v0.5.2
+    Checking agave-reserved-account-keys v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-nonce-account v4.1.0
+    Checking merlin v3.0.0
+    Checking solana-hard-forks v3.1.1
+    Checking agave-random v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking agave-cpu-utils v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking libbz2-rs-sys v0.2.5
+    Checking predicates-core v1.0.10
+    Checking ark-poly v0.5.0
+   Compiling mockall_derive v0.14.0
+    Checking signature v1.6.4
+    Checking ieee754 v0.2.6
+    Checking der-parser v10.0.0
+   Compiling bindgen v0.72.1
+    Checking bzip2 v0.6.1
+    Checking solana-bucket-map v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking fast-math v0.1.1
+    Checking ed25519 v1.5.3
+    Checking x509-parser v0.18.1
+    Checking agave-xdp v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling cexpr v0.6.0
+    Checking solana-leader-schedule v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-shred-version v3.0.1
+    Checking solana-zk-sdk v5.0.1
+    Checking ark-ec v0.5.0
+    Checking rand v0.7.3
+    Checking tonic v0.14.6
+    Checking solana-client-traits v4.0.0
+    Checking ark-poly v0.4.2
+    Checking curve25519-dalek v3.2.0
+    Checking tokio-native-tls v0.3.1
+    Checking seqlock v0.2.0
+    Checking agave-fs v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-poh-config v3.1.0
+   Compiling strum_macros v0.28.0
+    Checking safe_arch v0.7.4
+    Checking solana-lattice-hash v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking xattr v1.6.1
+    Checking solana-rayon-threadlimit v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling include_dir_macros v0.7.4
+   Compiling proc-macro-error-attr2 v2.0.0
+    Checking ark-ec v0.4.2
+    Checking filetime v0.2.29
+    Checking memmap2 v0.5.10
+   Compiling ahash v0.7.8
+    Checking solana-nohash-hasher v0.2.1
+    Checking bitmaps v3.2.1
+   Compiling shlex v1.3.0
+   Compiling mockall v0.14.0
+    Checking base64 v0.13.1
+    Checking termtree v0.5.1
+    Checking utf8parse v0.2.2
+    Checking imbl-sized-chunks v0.1.3
+    Checking pem v1.1.1
+    Checking anstyle-parse v1.0.0
+    Checking predicates-tree v1.0.13
+    Checking solana-tls-utils v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-accounts-db v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-genesis-config v4.0.0
+    Checking tar v0.4.46
+    Checking solana-zk-elgamal-proof-program v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking tonic-prost v0.14.6
+   Compiling include_dir v0.7.4
+   Compiling proc-macro-error2 v2.0.1
+    Checking ed25519-dalek v1.0.1
+    Checking ark-bn254 v0.5.0
+    Checking wide v0.7.33
+    Checking hyper-tls v0.6.0
+    Checking solana-merkle-tree v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking predicates v3.1.4
+    Checking solana-net-utils v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking light-poseidon v0.4.0
+    Checking solana-bn254 v3.2.1
+    Checking solana-system-program v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking strum v0.28.0
+    Checking solana-cost-model v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-rpc-client v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-secp256k1-program v3.0.1
+    Checking solana-zk-token-proof-program v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-compute-budget-program v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-loader-v4-interface v3.1.0
+    Checking solana-ed25519-program v3.0.0
+    Checking ark-bn254 v0.4.0
+    Checking sha1 v0.10.7
+    Checking webpki-roots v0.26.11
+    Checking fragile v2.1.0
+    Checking rand_xoshiro v0.7.0
+    Checking parking v2.2.1
+    Checking downcast v0.11.0
+    Checking colorchoice v1.0.5
+    Checking light-poseidon v0.2.0
+    Checking assert_matches v1.5.0
+    Checking histogram v0.6.9
+    Checking anstyle-query v1.1.5
+    Checking is_terminal_polyfill v1.70.2
+    Checking unwrap_none v0.1.2
+    Checking symlink v0.1.0
+    Checking siphasher v0.3.11
+    Checking archery v1.2.3
+    Checking utf-8 v0.7.6
+   Compiling parking_lot_core v0.8.6
+    Checking solana-epoch-rewards-hasher v3.1.0
+    Checking tungstenite v0.28.0
+    Checking imbl v7.0.1
+    Checking solana-unified-scheduler-logic v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-streamer v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking anstream v1.0.0
+    Checking event-listener v5.4.2
+   Compiling aquamarine v0.6.0
+    Checking solana-entry v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking reqwest v0.13.4
+    Checking agave-bls-cert-verify v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-connection-cache v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking console v0.15.11
+    Checking solana-poseidon v4.0.0
+    Checking solana-fee v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking spl-associated-token-account-interface v2.0.0
+    Checking solana-loader-v2-interface v3.0.0
+    Checking solana-syscalls v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking lz4 v1.28.1
+    Checking solana-system-transaction v4.0.0
+    Checking spl-memo-interface v2.1.0
+    Checking instant v0.1.13
+    Checking solana-native-token v3.0.0
+    Checking simpl v0.1.0
+    Checking hashbrown v0.12.3
+    Checking tokio-tungstenite v0.28.0
+    Checking solana-transaction-status v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking event-listener-strategy v0.5.4
+    Checking agave-snapshots v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking attohttpc v0.30.1
+   Compiling reed-solomon-erasure v6.0.0
+   Compiling signal-hook v0.4.4
+    Checking jiff-core v0.1.0
+    Checking solana-pubsub-client v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking lru v0.7.8
+    Checking async-lock v3.4.2
+    Checking solana-bpf-loader-program v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking parking_lot v0.11.2
+   Compiling prost-derive v0.11.9
+    Checking env_filter v2.0.0
+    Checking spin v0.9.9
+   Compiling protosol v9.0.1
+    Checking solana-builtins v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-svm v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-file-download v3.1.4
+    Checking solana-quic-client v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-tpu-client v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-udp-client v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-rpc-client-nonce-utils v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking chrono-humanize v0.2.3
+    Checking lazy-lru v0.1.4
+    Checking lru v0.18.2
+    Checking fs_extra v1.3.0
+    Checking jiff v0.2.35
+    Checking trees v0.4.2
+    Checking solana-bloom v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking rapidhash v4.5.1
+    Checking bm-carve v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/carve)
+    Checking bm-bridge v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/bridge)
+    Checking solana-client v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking bm-store v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/store)
+    Checking metrics v0.24.6
+    Checking ureq v2.12.1
+   Compiling bm-stream v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/fanout/stream)
+   Compiling tikv-jemalloc-sys v0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7
+    Checking bm-metrics v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/metrics)
+    Checking matchers v0.2.0
+    Checking tracing-log v0.2.0
+    Checking sharded-slab v0.1.7
+    Checking thread_local v1.1.10
+    Checking clap_lex v1.1.0
+    Checking nu-ansi-term v0.50.3
+    Checking prost v0.11.9
+    Checking bm-plugin-rpc v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/fanout/rpc)
+   Compiling clap_derive v4.6.4
+    Checking clap_builder v4.6.6
+    Checking dotenvy v0.15.7
+    Checking tracing-subscriber v0.3.23
+    Checking clap v4.6.6
+    Checking env_logger v0.11.11
+    Checking agave-logger v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling librocksdb-sys v0.17.3+10.4.2
+   Compiling solana-storage-proto v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+make: *** [check] Terminated: 15

@@ -30,6 +30,27 @@ pub(crate) struct RejectedCandidate {
     _charge: RetainedCharge,
 }
 
+#[cfg(test)]
+#[path = "gossip_retirement_tests.rs"]
+mod gossip_retirement_tests;
+
+/// Retire only the expired prefix, keeping every exact-hash/voter sibling at
+/// the root. Use the same inclusive slot boundary as pinned Agave's unfrozen
+/// gossip split; these deduplication leases remain BM-owned. Hash/Pubkey derive
+/// bytewise Ord and Default over [u8; 32], so zero is the inclusive slot boundary.
+fn retire_gossip(gossip: &mut BTreeMap<(Slot, Hash, Pubkey), RetainedCharge>, root: Slot) {
+    // Keep an ordered removal cursor: no allocation, repeated root searches,
+    // or split_off's result-length recount over potentially retained entries.
+    if gossip
+        .first_key_value()
+        .is_some_and(|(key, _)| key.0 < root)
+    {
+        gossip
+            .extract_if(..(root, Hash::default(), Pubkey::default()), |_, _| true)
+            .for_each(drop);
+    }
+}
+
 const MAX_REJECTED_CANDIDATES: usize = crate::observer::MAX_OBSERVER_BANKS;
 const REJECTED_CANDIDATE_BYTES: u64 = 1024;
 
@@ -513,7 +534,7 @@ impl FrozenBanks {
             }
         }
         self.canonical.retain(|_, key| self.banks.contains_key(key));
-        self.gossip.retain(|(slot, _, _), _| *slot >= root.0);
+        retire_gossip(&mut self.gossip, root.0);
         self.rejected_versions.retain(|(slot, _), _| *slot > root.0);
         self.rejected_candidates
             .retain(|(slot, _), _| *slot > root.0);

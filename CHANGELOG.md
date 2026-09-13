@@ -37,6 +37,22 @@
   real fresh/anchor/advanced clean restart. All75 lock changes are source-only.
   [Detailed evidence and limits](docs/reports/2026-09-13-shared-tick-validation.md).
 
+## 2026-09-13 (RAM-only gossip evidence retirement)
+
+- Replaced BM FrozenBanks' root-time gossip retain scan with an expired-prefix
+  range cursor; kept the inclusive slot boundary, exact hash/voter siblings and
+  final-owner charge release. Pinned native gossip already uses split_off; no
+  shared helper or native budget change was warranted. Selected range extraction
+  after inspecting split_off's result-length recount and allocation tradeoff.
+- Added root-boundary/sibling/lease regression and bounded RAM-only alternating
+  retain/split/pop/range benchmark with raw per-root timings, independent exact
+  key/charge checks and untimed allocator constraints. At393216 entries, partial
+  expiry median5.359ms→0.154ms/root locally; full expiry roughly unchanged, empty
+  costs negligible. This establishes no live replay speed or historical cause.
+- Full local gate passed (replay455 passed,3 ignored); benchmark passed explicitly.
+  Cold-build timeouts and one corrected benchmark type-complexity lint are recorded.
+  [Evidence and reproduction](docs/reports/2026-09-13-evidence-retirement/README.md).
+
 ## 2026-09-13 (frontier integration validation)
 
 - Integrated ddfc803 onto evidence commit001daee; resolved only STATUS/CHANGELOG,
