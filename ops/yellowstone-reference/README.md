@@ -40,6 +40,66 @@ URLs and operator-supplied labels are deliberately absent from output. Without
 tunnels, join the provider JSONL with separately collected timestamped BM metrics.
 This tool does not establish tunnels or contact remote machines itself.
 
+## Multi-leg overnight supervision (Python standard library)
+
+`supervise.py` runs this existing Rust binary in independent legs. It makes no
+network calls itself and inherits the primary operator's environment without
+reading or serializing credentials. Build the Rust binary using the commands
+above first. The primary launches this command after supplying the environment;
+replace the output placeholder with a **new directory under an existing parent**:
+
+```sh
+python3 -B ops/yellowstone-reference/supervise.py \
+  --output-dir "<existing-parent>/<new-capture-directory>" \
+  --duration-secs 28800 --leg-secs 3600 --max-attempts 16 \
+  --backoff-secs 1 --max-bytes 268435456 \
+  --interval-ms 5000 --timeout-ms 5000 \
+  --bm-port 19091 --bm-port 19092
+```
+
+Source indices follow port order. Record host/process/revision mapping separately;
+the supervisor does not establish, inspect or restart tunnels or BM. Provider
+failures end a Rust leg, then the supervisor starts a new independent leg after
+1/2/4/8/16/30-second capped exponential backoff. A successfully completed leg resets
+the failure streak and rotates immediately. Every invocation consumes an attempt,
+including successful rotations. Sixteen attempts, eight hours, a local I/O/spawn
+failure or the byte cap can end the wrapper before the requested duration.
+
+- `events.jsonl` records run/leg starts and ends, fixed failure classifications,
+  owned child PID, raw byte count/digest, stderr count/digest, planned backoff and
+  actual inter-leg time. It never records argv, environment or arbitrary errors.
+- `leg-001.jsonl`, etc. are exclusive-created, separate raw Rust outputs. The
+  directory must not already exist. Files are flushed while active, closed and
+  chmod0400 at leg end; they are never reopened for writing. This is application
+  immutability, not protection against an owner explicitly changing permissions.
+- Total persisted output is at most 256 MiB, including a separately enforced
+  64 KiB metadata reserve. Raw output stops at the remaining byte allowance;
+  its final line can be partial. Readers must ignore incomplete JSONL tails.
+  Stderr is drained into a count and SHA-256 only, never saved or printed.
+- Monotonic deadlines cover the whole run, backoff and each leg. At a deadline,
+  byte cap or catchable interruption the wrapper kills/reaps only its own live
+  child via its `Popen` handle. Reaping has a two-second timeout; file finalization
+  follows. No process-group signals, external PID controls or host changes.
+  OS suspension, uninterruptible kernel I/O and SIGKILL cannot guarantee cleanup.
+- Per-leg enforcement may cut off a Rust terminal record at the hour boundary;
+  `leg_deadline` records this explicitly. The supervisor does not promise that
+  every leg ends cleanly or that eight hours yields eight hours of observations.
+- `gap_start`/`inter_leg_gap_s` describe process downtime, **not the full observation
+  gap**. Compare last successful and next successful receipts per series using UTC;
+  each Rust leg resets `sample` and `mono_us`. Never concatenate monotonic clocks,
+  interpolate failed intervals or infer BM health from provider-only success.
+- `global_deadline` exits 0 to indicate the scheduled bound was reached, not probe
+  health or BM acceptance. Other normal stop reasons exit 1; local supervisor
+  exceptions use a fixed message and exit 2. Inspect leg status and missing-series
+  counts even after exit 0. Raw stdout relies on the existing Rust allowlist;
+  `--binary` must identify that trusted probe, not an arbitrary program.
+
+Network-free wrapper tests (synthetic subprocesses only):
+
+```sh
+python3 -B -m unittest discover -s ops/yellowstone-reference -p 'test_supervise.py' -v
+```
+
 ## Transport and credentials
 
 Application configuration reads **only `B_ENDPOINT` and `B_X_TOKEN`** from the

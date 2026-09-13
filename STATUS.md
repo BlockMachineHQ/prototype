@@ -1,5 +1,28 @@
 # bm v0.1 project tracker
 
+**Oracle + supervisor integration candidate (2026-09-13, local):** verified
+base521cdab; integrated published acea77b and local Yellowstone branch tip
+d1e3b34f574dfeeb969406fb9222e32ca12e07e6. Runtime/tests/build/pins equal
+acea77b, whose full gate passed855 tests/4 ignored. Integration oracle28 and
+wait3 passed in each default-off/enabled mode, provenance5, profiler19 and
+supervisor10 passed; formatting passed. Full gate was not repeated for unchanged
+runtime. A1 deployment and live oracle coverage remain pending.
+[Integration scope and evidence](docs/reports/2026-09-13-oracle-supervisor-integration.md).
+
+**Latest supplied host observations (2026-09-13, bounded handoff):** P1
+PID1830635 on521cdab, reuse04:22 UTC, gap11187 and still below tip. A1
+PID2755473 ona5769c7 was near tip, validated only through04:10 UTC; current
+liveness is not inferred. These supersede the earlier session identities below.
+No host operations or new host measurements were performed by this integration.
+Sustained catch-up, RSS and oracle-coverage acceptance remain open.
+
+**Primary Yellowstone supervisor launch (2026-09-13, local manifest):**
+run_start04:50:15.160552 UTC, child_started04:50:15.162984 UTC/PID9189,
+two sources,8h total/1h legs/16 attempts/256MiB cap. Inspected event prefix has
+no leg_end or run_end; launch is established, current health, completed coverage
+and bankhash comparison are not. Secret inputs and raw leg contents were not read.
+This supersedes the earlier report's launch-pending status.
+
 **Late executed oracle evidence fixed (2026-09-13, local):** deterministic
 production-root-writer negative control on521cdab reproduced retained computed
 slot2 staying pending after root3 despite a successfully executed completing
@@ -20,7 +43,7 @@ retirement1 and explicit RAM-only benchmark1 passed. Deployment, sustained
 catch-up, RSS and oracle coverage remain open; no live speedup claimed.
 [Exact identity, source review and gate hashes](docs/reports/2026-09-13-native-retirement-integration.md).
 
-**Current session source (2026-09-13, operator handoff):** A1 is now on fixed
+**Historical session source (2026-09-13, 02:48 UTC handoff):** A1 was on fixed
 `a5769c786ac289a782082e81ac42f92b3ebc80c8`, PID2755473, resumed02:48 UTC.
 First five minutes:3.945 processed slots/s, gain234 slots against tip, parked
 gossip8347→307724, one oracle age-out. P1 remains the same revision/PID1767955
@@ -184,6 +207,22 @@ missing-source quality and separate wall scopes; arbitrary CPU capture names are
 supported. Initial synthetic validation preceded the historical host observations
 above. Full-duration results and sustained collection overhead remain unmeasured.
 [Launch commands, evidence contract and limits](ops/profile-replay-night.md).
+**Bounded Yellowstone supervisor implementation (2026-09-13, local):** stdlib wrapper now
+supports independent legs across transient failures with8h/1h/16-attempt bounds,
+capped backoff,256MiB aggregate output cap and explicit observation discontinuity.
+Ten network-free tests passed; primary launch was pending at that report. Existing leg2
+prefix through03:43:09UTC has provider processed/finalized3.1721 slots/s over5min,
+but all2346 BM scrapes failed HTTP: BM rates/gaps unavailable. No terminal record
+in that prefix, no bankhash proof. [Implementation and evidence](docs/reports/2026-09-13-yellowstone-supervisor-and-leg2.md).
+
+**Yellowstone reference stopped early (2026-09-13, local):** operator-started
+eight-hour TLS capture ended at01:19:52UTC after798.640s with
+`provider_poll_failed`; the final round had four provider RPC errors and two BM
+HTTP errors. Output showed zero growth over60.003s at01:26–01:27UTC. Last
+five-minute recorded provider/P1/A1 advancement was3.1786/2.4223/4.8041 slots/s;
+P1 gap4166→4393, A1 gap1556→1068. These are historical observations, not current
+liveness or eight-hour acceptance; source identity is operator-supplied. No
+bankhash proof. [Read-only evidence](docs/reports/2026-09-13-yellowstone-reference-monitor.md).
 
 **D1 soak degraded (2026-09-12, 19:47 UTC):** same clean f9bb453/PID408418
 survives, but processed gap12464/reported lag12492. Bounded degraded profile
