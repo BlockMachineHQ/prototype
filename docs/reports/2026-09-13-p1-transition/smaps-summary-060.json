@@ -1,0 +1,207 @@
+{
+  "index": 60,
+  "count": {
+    "other-file": 287,
+    "[anonymous]": 1517,
+    "delta": 139,
+    "anonymous-executable": 460,
+    "snapshot": 436329,
+    "[stack]": 1
+  },
+  "kib": {
+    "other-file": {
+      "Size": 54864952,
+      "Rss": 9340084,
+      "Pss": 9339242,
+      "Private_Dirty": 1348,
+      "Anonymous": 1348
+    },
+    "[anonymous]": {
+      "Size": 37886664,
+      "Rss": 9679764,
+      "Pss": 9679764,
+      "Private_Dirty": 9673620,
+      "Anonymous": 9679764
+    },
+    "delta": {
+      "Size": 3613160,
+      "Rss": 308908,
+      "Pss": 308908,
+      "Private_Dirty": 99032,
+      "Anonymous": 0
+    },
+    "anonymous-executable": {
+      "Size": 792964,
+      "Rss": 792964,
+      "Pss": 792964,
+      "Private_Dirty": 756100,
+      "Anonymous": 792964
+    },
+    "snapshot": {
+      "Size": 497683364,
+      "Rss": 1911068,
+      "Pss": 1911068,
+      "Private_Dirty": 0,
+      "Anonymous": 0
+    },
+    "[stack]": {
+      "Size": 132,
+      "Rss": 64,
+      "Pss": 64,
+      "Private_Dirty": 64,
+      "Anonymous": 64
+    }
+  },
+  "top_rss_mappings": [
+    [
+      "[anonymous]",
+      {
+        "Size": 38679628,
+        "Rss": 10472728,
+        "Pss": 10472728,
+        "Private_Dirty": 10429720,
+        "Anonymous": 10472728
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/delta/seg_000002.dat",
+      {
+        "Size": 131072,
+        "Rss": 56632,
+        "Pss": 56632,
+        "Private_Dirty": 13028,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_007.idx",
+      {
+        "Size": 215656,
+        "Rss": 48832,
+        "Pss": 48832,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_005.idx",
+      {
+        "Size": 216276,
+        "Rss": 48668,
+        "Pss": 48668,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_086.idx",
+      {
+        "Size": 213852,
+        "Rss": 47524,
+        "Pss": 47524,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_013.idx",
+      {
+        "Size": 215700,
+        "Rss": 47284,
+        "Pss": 47284,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_006.idx",
+      {
+        "Size": 224500,
+        "Rss": 47084,
+        "Pss": 47084,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_106.idx",
+      {
+        "Size": 213996,
+        "Rss": 46896,
+        "Pss": 46896,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_010.idx",
+      {
+        "Size": 215736,
+        "Rss": 46632,
+        "Pss": 46632,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_011.idx",
+      {
+        "Size": 216404,
+        "Rss": 46620,
+        "Pss": 46620,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_072.idx",
+      {
+        "Size": 213964,
+        "Rss": 46324,
+        "Pss": 46324,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_024.idx",
+      {
+        "Size": 213944,
+        "Rss": 46240,
+        "Pss": 46240,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_056.idx",
+      {
+        "Size": 213984,
+        "Rss": 46072,
+        "Pss": 46072,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_120.idx",
+      {
+        "Size": 213904,
+        "Rss": 46036,
+        "Pss": 46036,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ],
+    [
+      "/home/bm/.blockmachine/ledger/extracted/db/base/shard_112.idx",
+      {
+        "Size": 214068,
+        "Rss": 45996,
+        "Pss": 45996,
+        "Private_Dirty": 0,
+        "Anonymous": 0
+      }
+    ]
+  ]
+}

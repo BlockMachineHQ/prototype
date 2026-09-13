@@ -1,6 +1,33 @@
 # bm v0.1 project tracker
 
-**Night integration blocked from live validation (2026-09-13, local):** operator
+**Fresh P1/A1 actual state (2026-09-13, agent evidence + operator handoff):**
+both old runs clean-stopped; reclaimed P1 **595.07 GiB**, A1 **579.01 GiB**
+(operator-reported lifecycle completion). Fresh clean `7e0679d` runs are now
+replaying: P1 PID **1734615**, A1 PID **2689309**, after image verification and
+bank-hash self-check. Both Linux gates passed **847 top-level tests, 3 ignored**;
+851 includes four nested subprocess results and is not a different gate count.
+Initial paired five-minute pace P1 3.362/s, A1 3.604/s shrank gaps; subsequent
+transition windows lost headroom. A1 later recovery is confounded by the fixed
+snapshot+8192 vote horizon; sustained catch-up, RSS and oracle coverage remain open.
+[Fresh bootstrap and evidence locations](docs/reports/2026-09-13-fresh-replay/README.md);
+[A1 transition and admission boundary](docs/reports/2026-09-13-a1-transition/README.md).
+Independent Yellowstone reference TLS connected at **01:06 UTC**, ongoing at
+operator handoff; primary secret was not supplied. Connection alone establishes
+no comparison result. This integration makes no host observation or change.
+
+**P1 transition profile (2026-09-13, 00:36–00:46 UTC):** verified7e0679d,
+PID1734615, wait attribution1. Ten-minute5s sampling measured2.235/s versus
+tip3.165/s, processed gap2574→3132. Execution313ms/advanced slot dominates
+feed cost; root flush barrier35ms, hot-lock acquisition0.194µs/flush. CPU pool/
+handlers45.6%, verification29.1%, identified JIT0.203%, unresolved leaves16.5%.
+Anonymous RSS+0.481GiB while total RSS fell; allocator ownership unresolved.
+3214 computed=3208 matched+6 pending, mismatch/age-out/flush errors0. Profilers
+and this sampler exited; final P1 checkout clean and binary unchanged. All294
+raw files locally hash-verified. Observer overhead/readiness/255 cause remain
+gaps; sustained catch-up fails this window. No A1/D1 observation in this task.
+[Costs, raw provenance and deviations](docs/reports/2026-09-13-p1-transition/README.md).
+
+**Historical integration-only blocker (2026-09-13, superseded by fresh evidence above):** operator
 requested fresh bootstrap and reclamation of old runtime data; neither was
 performed because SSH/network access is unavailable. No host work is being
 performed by this integration; current remote process/store state is unverified.
@@ -36,7 +63,7 @@ timeouts were followed by successful bounded reruns. Live overhead and runtime
 attribution remain unmeasured.
 [Metric boundaries and validation](docs/development/replay-wait-attribution.md).
 
-**Profiling lifecycle handoff (historical 2026-09-13, operator update):** separate
+**Profiling lifecycle handoff (historical 2026-09-13, superseded above):** separate
 lifecycle agents were assigned P1/A1 stops for user-directed fresh bootstrap. The profiling
 observations below are historical, not current running-state assertions.
 Clean-stop/bootstrap completion and final collector status are not verified by

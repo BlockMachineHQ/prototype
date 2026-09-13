@@ -1,5 +1,30 @@
 # bm — changelog
 
+## 2026-09-13 (fresh bootstrap and compact evidence integration)
+
+- Preserved the P1 transition report and added compact fresh-bootstrap/A1
+  transition editions from the misplaced original report directories, read-only.
+  Source evidence links, raw locations and A1 artifact hashes are retained;
+  archives, perf data and full mapping dumps are excluded from Git.
+- Recorded operator-confirmed clean stops and reclamation: P1 595.07 GiB,
+  A1 579.01 GiB. Same7e0679d fresh PIDs1734615/2689309 passed image/self-check
+  and entered replay. Both Linux gates:847 top-level passed,3 ignored;851 was
+  the count including four nested subprocess results.
+- Recorded independent Yellowstone TLS connection01:06 UTC, ongoing at operator
+  handoff; primary secret not supplied and no completed comparison claimed.
+  [Fresh evidence](docs/reports/2026-09-13-fresh-replay/README.md) and
+  [A1 transition](docs/reports/2026-09-13-a1-transition/README.md).
+
+## 2026-09-13 (P1 transition profiling)
+
+- Captured121 five-second raw metrics/process-memory samples on7e0679d/PID1734615,
+  a3s19Hz CPU pilot,20s49Hz DWARF CPU and bounded scheduler/switch profiles.
+  Unsupported off-CPU build and intermittent255 attachment failures documented;
+  rejected artifacts retained. All294 raw source files transferred and SHA-256
+  verified. Runtime code/binary unchanged; accidental Python bytecode moved from
+  checkout into logs, restoring clean status. No BM signals or other-host access.
+  [Findings, measurement limits and evidence](docs/reports/2026-09-13-p1-transition/README.md).
+
 ## 2026-09-13 (combined night integration, local)
 
 - Merged wait attribution28808c4 into native selection2bad2ca as93f235f, then

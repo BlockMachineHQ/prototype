@@ -1,0 +1,86 @@
+{
+  "utc": "2026-09-13T00:59:50.819310+00:00",
+  "cgroups": {
+    "bm": {
+      "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tmux-spawn-bf0804f3-7ee5-4e22-bc70-499565f7b34a.scope": {
+        "cpu.max": "max 100000\n",
+        "cpu.stat": "usage_usec 9231640340\nuser_usec 7591482299\nsystem_usec 1640158041\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n",
+        "memory.max": "max\n",
+        "memory.high": "max\n",
+        "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+      },
+      "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service": {
+        "cpu.max": "max 100000\n",
+        "cpu.stat": "usage_usec 720774613775\nuser_usec 597401060565\nsystem_usec 123373553209\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n",
+        "memory.max": "max\n",
+        "memory.high": "max\n",
+        "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+      },
+      "/sys/fs/cgroup/user.slice/user-1000.slice": {
+        "cpu.max": "max 100000\n",
+        "cpu.stat": "usage_usec 781387877495\nuser_usec 648370943530\nsystem_usec 133016933964\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n",
+        "memory.max": "max\n",
+        "memory.high": "max\n",
+        "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+      },
+      "/sys/fs/cgroup/user.slice": {
+        "cpu.max": "max 100000\n",
+        "cpu.stat": "usage_usec 847147550179\nuser_usec 687048506309\nsystem_usec 160099043870\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n",
+        "memory.max": "max\n",
+        "memory.high": "max\n",
+        "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+      },
+      "/sys/fs/cgroup": {
+        "cpu.stat": "usage_usec 898250658051\nuser_usec 673591040040\nsystem_usec 224659618010\nnice_usec 24000\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n",
+        "cpuset.cpus.effective": "0-11\n"
+      }
+    },
+    "inspector": {
+      "/sys/fs/cgroup/user.slice/user-1000.slice/session-1499.scope": {
+        "cpu.max": "max 100000\n",
+        "cpu.stat": "usage_usec 61775\nuser_usec 49420\nsystem_usec 12355\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n",
+        "memory.max": "max\n",
+        "memory.high": "max\n",
+        "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+      },
+      "/sys/fs/cgroup/user.slice/user-1000.slice": {
+        "cpu.max": "max 100000\n",
+        "cpu.stat": "usage_usec 781387878910\nuser_usec 648370944705\nsystem_usec 133016934205\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n",
+        "memory.max": "max\n",
+        "memory.high": "max\n",
+        "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+      },
+      "/sys/fs/cgroup/user.slice": {
+        "cpu.max": "max 100000\n",
+        "cpu.stat": "usage_usec 847147551595\nuser_usec 687048507457\nsystem_usec 160099044137\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n",
+        "memory.max": "max\n",
+        "memory.high": "max\n",
+        "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+      },
+      "/sys/fs/cgroup": {
+        "cpu.stat": "usage_usec 898250658051\nuser_usec 673591040040\nsystem_usec 224659618010\nnice_usec 24000\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\n",
+        "cpuset.cpus.effective": "0-11\n"
+      }
+    }
+  },
+  "checkout": {
+    "rc": 0,
+    "stdout": "## night/replay-integration...origin/night/replay-integration\n",
+    "stderr": ""
+  },
+  "pid": {
+    "rc": 0,
+    "stdout": "    PID     ELAPSED COMMAND\n1734615       54:30 ./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4294967296 --fresh-snapshot\n",
+    "stderr": ""
+  },
+  "perf": {
+    "rc": 1,
+    "stdout": "    PID    PPID     ELAPSED COMMAND\n",
+    "stderr": ""
+  },
+  "exe": {
+    "rc": 0,
+    "stdout": "244942410482629e00012cda795109fd6b3d0b6908a0b81776cdbd273e84e571  /proc/1734615/exe\n",
+    "stderr": ""
+  }
+}

@@ -1,0 +1,9 @@
+# Raw evidence stays in the original report directory; summaries only in Git.
+raw/
+*raw*.jsonl*
+series*.jsonl
+*.data*
+*.tar*
+*maps*
+handoff-log.txt
+logs-selected.json
