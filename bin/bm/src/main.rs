@@ -1447,11 +1447,15 @@ fn init_replay(
         }
         let (accounts_lt_hash_bytes, bank_hashes_bytes, recent_blockhashes_bytes, running_state) =
             resolve_resume_checkpoint(store, resume_slot)?;
+        let (tick_height, max_tick_height) =
+            resume_tick_heights(manifest_seed, resume_slot, &bank_hashes_bytes)?;
         tracing::info!(
             resume_slot,
             "resuming replay from persisted checkpoint (no re-extract)",
         );
         bm_replay::DriverSeed::Resume(Box::new(bm_replay::ResumeSeed {
+            tick_height,
+            max_tick_height,
             fee_governor: {
                 let blob = store
                     .checkpoint_section(bm_replay::fee_governor::CHECKPOINT_SECTION)
@@ -1498,6 +1502,8 @@ fn init_replay(
             })?;
         let last_blockhash = recent_blockhashes[0];
         bm_replay::DriverSeed::Manifest(Box::new(bm_replay::BankHashSeed {
+            tick_height: manifest_seed.timing.tick_height,
+            max_tick_height: manifest_seed.timing.max_tick_height,
             fee_governor: bm_replay::fee_governor::FeeGovernorState {
                 governor: manifest_seed.restored_fee_rate_governor(),
                 signature_count: manifest_seed.signature_count,
@@ -1739,6 +1745,36 @@ fn decode_running_state(blob: Option<Vec<u8>>) -> Result<(u64, u64), String> {
 /// blockhash window inconsistent with the persisted sysvar account is
 /// corruption, not permission to fall back to the manifest snapshot.
 type ResumeCheckpoint = (Vec<u8>, Vec<u8>, Vec<u8>, (u64, u64));
+
+/// Invoked only after clean-store, applied-root, clock and checkpoint validation.
+/// The original anchor may be incomplete: preserve its actual manifest state
+/// and require exact bank identity. Advanced applied roots are produced only
+/// after successful full-bank verification/finalization and drained shutdown.
+fn resume_tick_heights(
+    manifest: &ManifestSeed,
+    resume_slot: Slot,
+    bank_hashes_bytes: &[u8],
+) -> Result<(u64, u64), String> {
+    let hashes: HashMap<Slot, solana_hash::Hash> = bincode::deserialize(bank_hashes_bytes)
+        .map_err(|error| format!("resume tick state bank identity: {error}"))?;
+    let hash = hashes
+        .get(&resume_slot)
+        .ok_or("resume tick state missing bank hash")?;
+    if resume_slot < manifest.bank_slot {
+        return Err("resume tick state precedes manifest anchor".into());
+    }
+    if resume_slot == manifest.bank_slot {
+        if *hash != manifest.bank_hash {
+            return Err("resume tick state differs from manifest anchor identity".into());
+        }
+        return Ok((manifest.timing.tick_height, manifest.timing.max_tick_height));
+    }
+    let height = resume_slot
+        .checked_add(1)
+        .and_then(|slot| slot.checked_mul(manifest.timing.ticks_per_slot))
+        .ok_or("resume max tick height overflowed")?;
+    Ok((height, height))
+}
 
 fn resolve_resume_checkpoint(
     store: &AccountsStore,

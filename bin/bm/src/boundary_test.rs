@@ -454,7 +454,9 @@ fn build_manifest(validators: &[Validator], orphan: &(Pubkey, Delegation)) -> Ma
             burn_percent: 50,
         },
         timing: TimingSeed {
-            tick_height: SNAPSHOT_SLOT * TICKS_PER_SLOT,
+            // This fixture represents a completed snapshot bank. Incomplete
+            // anchors are exercised explicitly by the actual-state regressions.
+            tick_height: (SNAPSHOT_SLOT + 1) * TICKS_PER_SLOT,
             max_tick_height: (SNAPSHOT_SLOT + 1) * TICKS_PER_SLOT,
             // None: only cumulative tick COUNT is enforced, so tx entries can
             // hash freely — the low-power PoH config, a real protocol value.
@@ -1896,6 +1898,128 @@ fn replay_init_restores_dynamic_fees_and_checkpoint_state() {
             assert_eq!(store.checkpoint_slot(), checkpoint);
             assert_eq!(store.running_state_blob(), running_before);
         }
+    }
+}
+
+#[test]
+fn resume_tick_state_preserves_anchor_identity_and_derives_advanced_root() {
+    let mut fixture = build_fixture();
+    fixture.manifest.timing.tick_height -= TICKS_PER_SLOT;
+    let manifest = &fixture.manifest;
+    let anchor = manifest.bank_slot;
+    let hashes = |slot, hash| bincode::serialize(&HashMap::from([(slot, hash)])).unwrap();
+    assert_eq!(
+        super::resume_tick_heights(manifest, anchor, &hashes(anchor, manifest.bank_hash)).unwrap(),
+        (manifest.timing.tick_height, manifest.timing.max_tick_height)
+    );
+    assert!(
+        super::resume_tick_heights(manifest, anchor, &hashes(anchor, Hash::new_unique()))
+            .unwrap_err()
+            .contains("identity")
+    );
+    assert!(
+        super::resume_tick_heights(
+            manifest,
+            anchor - 1,
+            &hashes(anchor - 1, Hash::new_unique())
+        )
+        .is_err()
+    );
+    // A validated advanced applied root represents a successfully completed
+    // produced bank, even when several intervening slots were skipped.
+    let advanced = anchor + 7;
+    assert_eq!(
+        super::resume_tick_heights(manifest, advanced, &hashes(advanced, Hash::new_unique()))
+            .unwrap(),
+        (
+            (advanced + 1) * TICKS_PER_SLOT,
+            (advanced + 1) * TICKS_PER_SLOT
+        )
+    );
+    assert!(
+        super::resume_tick_heights(manifest, advanced, &hashes(anchor, manifest.bank_hash))
+            .is_err()
+    );
+    assert!(
+        super::resume_tick_heights(manifest, u64::MAX, &hashes(u64::MAX, Hash::new_unique()))
+            .is_err()
+    );
+}
+
+#[test]
+fn tick_state_survives_fresh_anchor_and_advanced_clean_resume() {
+    for checkpoint in [None, Some(SNAPSHOT_SLOT), Some(SNAPSHOT_SLOT + 3)] {
+        let mut fixture = build_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        build_store_dir(
+            dir.path(),
+            &base_accounts(
+                &fixture.validators,
+                &(fixture.orphan_pubkey, fixture.orphan_stake_account.clone()),
+                &fixture.payer,
+            ),
+            &fixture,
+        );
+        if let Some(slot) = checkpoint.filter(|slot| *slot > SNAPSHOT_SLOT) {
+            run_leg(dir.path(), &fixture, slot, None, 1);
+        }
+        // Tick heights are not part of the bank hash. Exercise the actual
+        // incomplete anchor without changing its account or bank identity.
+        fixture.manifest.timing.tick_height -= TICKS_PER_SLOT;
+        if checkpoint == Some(SNAPSHOT_SLOT) {
+            let store = Arc::new(bm_snapshot::open_store(dir.path()).unwrap().unwrap());
+            let init = init_replay(
+                &store,
+                dir.path(),
+                &fixture.manifest,
+                SNAPSHOT_SLOT,
+                0,
+                None,
+            )
+            .unwrap();
+            let harness = bm_replay::ReplayHarness::new(&init.driver, 1).unwrap();
+            init.driver
+                .checkpoint_on_shutdown(SNAPSHOT_SLOT, harness.shutdown_checkpoint(&init.driver))
+                .unwrap();
+            drop(harness);
+            drop(init.driver);
+            drop(init.overlay_store);
+            init.overlay_flush.join().unwrap();
+            store.persist_on_shutdown().unwrap();
+        }
+        let store = Arc::new(bm_snapshot::open_store(dir.path()).unwrap().unwrap());
+        let parent = checkpoint.unwrap_or(SNAPSHOT_SLOT);
+        assert_eq!(store.checkpoint_slot(), checkpoint);
+        let init = init_replay(&store, dir.path(), &fixture.manifest, parent, 0, None).unwrap();
+        let mut harness = bm_replay::ReplayHarness::new(&init.driver, 1).unwrap();
+        let entries = solana_entry::entry::create_ticks(
+            TICKS_PER_SLOT,
+            1,
+            init.driver.last_blockhash().unwrap(),
+        );
+        init.driver
+            .begin_bank(block_metadata(
+                parent + 1,
+                parent,
+                init.driver.current_bank_id().block_id,
+                &entries,
+            ))
+            .unwrap();
+        let result = harness.replay(parent + 1, parent, entries, &init.driver);
+        if parent == SNAPSHOT_SLOT {
+            assert!(
+                result
+                    .err()
+                    .expect("incomplete anchor must reject short child")
+                    .contains("too few ticks")
+            );
+        } else {
+            assert!(result.is_ok());
+        }
+        drop(harness);
+        drop(init.driver);
+        drop(init.overlay_store);
+        init.overlay_flush.join().unwrap();
     }
 }
 
