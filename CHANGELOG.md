@@ -1,5 +1,34 @@
 # bm — changelog
 
+## 2026-09-13 (published Yellowstone evidence merge)
+
+- Merged published6c0e86e on compact-evidence commit ecd53e9; supervisor d1e3b34
+  was already common. Resolved only STATUS/CHANGELOG conflicts, preserving both
+  measured histories and the current06:05 summary. Imported dated reports retain
+  their original observation scope. Runtime/build/pins remain equal to32329a2.
+- Focused documentation links, accounting, hashes, artifact-size and whitespace
+  checks passed; no full gate or host operations were needed.
+
+## 2026-09-13 (post-restart Yellowstone catch-up and final near-tip window)
+
+- Completed sparse30-minute read-only monitoring, then a bounded six-minute
+  extension after analysis to obtain the final post-catch-up15-minute window.
+  A1 sampled gap1–62, ending19; P1 ending14225. Recorded exact segmented rates,
+  gap/churn/skew percentiles and raw-prefix hashes, with no raw artifacts in git.
+- Excluded A1's117 failed scrape/restart interval and kept client rotation clocks
+  separate. Leg2 output remained live through06:05UTC. Root/oracle coverage is
+  reserved for the primary's matching evidence, not inferred from provider slots.
+  [Measured report](docs/reports/2026-09-13-yellowstone-post-restart-thirty-minute.md).
+
+## 2026-09-13 (supervised ten-minute Yellowstone comparison)
+
+- Observed primary-launched TLS leg1 for600.739s with successful provider and both
+  BM series. Measured same-round rates, gap buckets/extrema and timing skew;
+  independently verified complete rounds, prefix digest and gap/delta identities.
+- P1 gap grew162 slots; A1 ended21 slots behind the provider with sampled max67.
+  Raw preserved; root/age-out coverage and bankhash fidelity remain separate,
+  unmeasured gates. [Evidence](docs/reports/2026-09-13-yellowstone-supervised-ten-minute.md).
+
 ## 2026-09-13 (compact live evidence integration)
 
 - Preserved corrected-cohort analysis, source, identity and raw hashes; raw843144

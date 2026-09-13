@@ -13,10 +13,29 @@ existing finite collection bounds; provider output grew through06:05 UTC.
 This is an evidence integration, with no new host observation. Longer-run
 stability, RSS, pending reconciliation and independent bankhash fidelity remain open.
 [Oracle accounting and source](docs/reports/2026-09-13-corrected-cohort/README.md);
+[independent tip comparison](docs/reports/2026-09-13-yellowstone-post-restart-thirty-minute.md);
 [earlier valid-tip evidence](docs/reports/2026-09-13-valid-tip-hold/README.md).
 
 The dated entries below preserve earlier integration and observation state;
 their launch/deployment-pending language is superseded by the current entry.
+
+**A1 post-restart near-tip window measured (2026-09-13,06:05UTC):** supplied A1
+PID2822765/rev32329a followed an excluded restart/observation-loss interval; P1
+remains suppliedPID1830635/rev521cdab. Final15min:1092 successful observations,
+provider/P1/A1 within-leg pace3.196523/2.725763/3.183143 slots/s. A1 sampled
+gap1–62(p50=14,p95=46), ending19; P1 ending14225. Client rotated cleanly to
+leg2/PID13793; growing output through06:05UTC, nominal overall deadline12:50UTC.
+Separate oracle evidence is joined in the current entry; no bankhash proof.
+[Segmented rates, restart gap and provenance](docs/reports/2026-09-13-yellowstone-post-restart-thirty-minute.md).
+
+**Supervised mainnet comparison measured (2026-09-13,05:02UTC):** primary-launched
+TLS leg1 at locald1e3b34 grew throughout600.739s of read-only monitoring. All726
+observations in121 rounds succeeded. Provider processed/P1/A1 advancement over
+600.232s was3.1888/2.9189/3.1804 slots/s; P1 gap12482→12644(max12647), A1
+16→21(max67). A1 had107/121 samples within31 slots. Supplied P1 identity521cdab,
+A1a5769c; no host revalidation. Root/oracle age-out coverage remains unmeasured
+in that provider report; no bankhash proof.
+[Measured evidence](docs/reports/2026-09-13-yellowstone-supervised-ten-minute.md).
 
 **Oracle + supervisor integration candidate (2026-09-13, local):** verified
 base521cdab; integrated published acea77b and local Yellowstone branch tip
