@@ -1,5 +1,15 @@
 # bm v0.1 project tracker
 
+**Applied-root vote frontier fixed (2026-09-13, local):** production-path
+regression advances real feed/SVM roots beyond the bootstrap+8192 ceiling and
+reproduces rejection of an unfrozen future vote. Applied-root notification now
+advances the committed frontier monotonically after successful root application;
+the bounded horizon and evidence retirement rules remain. Negative control
+failed, corrected tests and full local gate passed (replay454 passed,2 ignored).
+Agave remains930d26a. Sustained admission cost, live catch-up and oracle coverage
+remain unmeasured; no historical performance cause is claimed.
+[Proof, sequencing and risks](docs/reports/2026-09-13-replay-frontier-fix.md).
+
 **Night integration blocked from live validation (2026-09-13, local):** operator
 requested fresh bootstrap and reclamation of old runtime data; neither was
 performed because SSH/network access is unavailable. No host work is being

@@ -2296,12 +2296,21 @@ mod tests {
 
     #[test]
     fn tower_root_application_leads_cluster_finality_and_releases_the_span() {
+        rolling_root_application(false);
+    }
+
+    #[test]
+    fn applied_roots_keep_unfrozen_vote_admission_moving_past_bootstrap_horizon() {
+        rolling_root_application(true);
+    }
+
+    fn rolling_root_application(frontier_regression: bool) {
         // Split-root contract: after 31-lockout evictions the simulated
         // tower roots ahead of the (lagging) cluster supermajority root;
         // durability follows the tower root, the unrooted span collapses,
         // and the SERVED finalized pin stays at cluster finality until the
         // supermajority root itself advances onto the applied path.
-        let fixture = Fixture::new(1024);
+        let fixture = Fixture::new(32768);
         let (mut driver, worker, _) = fixture.open();
         let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
         let bridge = bm_bridge::Bridge::new();
@@ -2791,12 +2800,14 @@ mod tests {
             "rolling-root scratch bytes: {} -> {scratch_bytes}; all old delta views released",
             steady_bytes.unwrap()
         );
-        // Measure the actual replacement pass, excluding replay and disk flush.
-        // This one-voter fixture is a baseline, not a mainnet performance claim.
-        for bank_count in [32, 128] {
-            while chain.frozen.banks.len() < bank_count {
-                let slot = parent.id.slot + 1;
-                let vote = vote_chain(&mut mirror, &parent);
+        if frontier_regression {
+            // Advance the production feed/root coordinator beyond the bootstrap vote
+            // horizon. Skipped slots keep this a bounded fixture while exercising real
+            // shreds, SVM vote-account roots, durable application and retirement.
+            let initial_ceiling = 1 + 8192;
+            for _ in 0..34 {
+                let slot = parent.id.slot + 256;
+                let vote = fixture.vote_root(&parent, parent.parent_slot.unwrap());
                 parent = execute_slot(
                     &fixture,
                     &window,
@@ -2813,26 +2824,82 @@ mod tests {
                     &commitment,
                     &bridge,
                 );
-            }
-            let mut samples = Vec::new();
-            for _ in 0..3 {
-                let started = std::time::Instant::now();
-                writer
-                    .rebase_descendants(&mut chain.frozen, &mut forks)
-                    .unwrap();
-                samples.push(started.elapsed());
+                crate::feed::apply_cluster_roots(
+                    &mut writer,
+                    &bridge,
+                    &commitment,
+                    &mut chain,
+                    &mut forks,
+                    &mut shadow,
+                    &mut tower,
+                    None,
+                )
+                .unwrap();
                 parent = chain.frozen.banks[&(parent.id.slot, parent.hash)]
                     .state
                     .clone()
                     .unwrap();
-                assert_eq!(parent.accounts.depth, bank_count - 1);
-                assert_eq!(forks.bank_count(), bank_count);
             }
-            samples.sort_unstable();
-            eprintln!(
-                "rebase {bank_count} banks, one voter: median {:?}, samples {samples:?}",
-                samples[1]
-            );
+            assert!(writer.root().id.slot > initial_ceiling);
+            {
+                let mut tracker = commitment.lock().unwrap();
+                assert_eq!(tracker.applied_floor(), writer.root().id.slot);
+                let future = parent.id.slot + 1;
+                let hash = Hash::new_unique();
+                let (visible, outcome) =
+                    tracker.observe_vote_with_outcome(fixture.vote.pubkey(), future, hash);
+                assert!(
+                    outcome.counted,
+                    "unfrozen vote beyond bootstrap ceiling must reach tally"
+                );
+                assert_eq!(visible, None, "admission must not invent a frozen bank");
+                assert_eq!(tracker.confirmed_hash(future), Some(hash));
+                assert_eq!(tracker.pending_len(), 1);
+            }
+        } else {
+            // Measure the actual replacement pass, excluding replay and disk flush.
+            // This one-voter fixture is a baseline, not a mainnet performance claim.
+            for bank_count in [32, 128] {
+                while chain.frozen.banks.len() < bank_count {
+                    let slot = parent.id.slot + 1;
+                    let vote = vote_chain(&mut mirror, &parent);
+                    parent = execute_slot(
+                        &fixture,
+                        &window,
+                        &pool,
+                        &mut slots,
+                        &mut forks,
+                        &writer,
+                        &parent,
+                        slot,
+                        vec![vote],
+                        &mut chain,
+                        &mut shadow,
+                        &mut tower,
+                        &commitment,
+                        &bridge,
+                    );
+                }
+                let mut samples = Vec::new();
+                for _ in 0..3 {
+                    let started = std::time::Instant::now();
+                    writer
+                        .rebase_descendants(&mut chain.frozen, &mut forks)
+                        .unwrap();
+                    samples.push(started.elapsed());
+                    parent = chain.frozen.banks[&(parent.id.slot, parent.hash)]
+                        .state
+                        .clone()
+                        .unwrap();
+                    assert_eq!(parent.accounts.depth, bank_count - 1);
+                    assert_eq!(forks.bank_count(), bank_count);
+                }
+                samples.sort_unstable();
+                eprintln!(
+                    "rebase {bank_count} banks, one voter: median {:?}, samples {samples:?}",
+                    samples[1]
+                );
+            }
         }
         writer.finish().unwrap();
         let base = driver.store.base().clone();

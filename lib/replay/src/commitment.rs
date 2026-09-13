@@ -664,7 +664,11 @@ impl CommitmentTracker {
     /// Retire adjudicated evidence and close its intake permanently. Keep the
     /// root's own attestation until the next root so delayed conflicts at that
     /// exact boundary can still be checked by the coordinator.
+    /// A successfully applied root is also committed progress. The retained-bank
+    /// feed does not call `note_committed` on speculative freezes; advance the
+    /// bounded vote horizon here, after durable application, not on those forks.
     pub fn note_applied_root(&mut self, root: Slot) {
+        self.committed_frontier = self.committed_frontier.max(root);
         self.applied_floor = self.applied_floor.max(root);
         self.tallies.retain(|slot, _| *slot >= self.applied_floor);
         self.tally_charges
@@ -780,6 +784,57 @@ mod tests {
             .publish(EpochStakeContext::new(0, records).unwrap())
             .unwrap();
         catalog
+    }
+
+    #[test]
+    fn applied_frontier_preserves_vote_bounds_and_root_evidence_lifetime() {
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        let root = 100 + VOTE_RETENTION_SLOTS + 1;
+        tracker.note_frozen(root);
+        assert!(
+            !tracker
+                .observe_vote_with_outcome(pk(0), root + 1, h(1))
+                .1
+                .counted
+        );
+        tracker.note_applied_root(root);
+        assert_eq!(tracker.committed_frontier, root);
+        for slot in [root, root + 1, root + VOTE_RETENTION_SLOTS] {
+            assert!(
+                tracker
+                    .observe_vote_with_outcome(pk(0), slot, h(1))
+                    .1
+                    .counted
+            );
+            assert!(
+                !tracker
+                    .observe_vote_with_outcome(pk(0), slot, h(1))
+                    .1
+                    .counted
+            );
+        }
+        for slot in [root - 1, root + VOTE_RETENTION_SLOTS + 1] {
+            assert!(
+                !tracker
+                    .observe_vote_with_outcome(pk(0), slot, h(1))
+                    .1
+                    .counted
+            );
+        }
+        assert_eq!(tracker.tallies.len(), 3);
+        tracker.note_applied_root(root - 1);
+        assert_eq!(tracker.committed_frontier, root);
+        assert_eq!(tracker.applied_floor(), root);
+        assert!(tracker.tallies.contains_key(&root));
+        tracker.note_applied_root(root + 1);
+        assert!(!tracker.tallies.contains_key(&root));
+        assert!(tracker.tallies.contains_key(&(root + 1)));
+        assert_eq!(tracker.intake_len, 2);
+        // Compatibility callers may have already committed ahead of application.
+        tracker.note_committed(root + 100);
+        tracker.note_applied_root(root + 2);
+        assert_eq!(tracker.committed_frontier, root + 100);
+        assert_eq!(tracker.intake_len, 1);
     }
 
     #[test]

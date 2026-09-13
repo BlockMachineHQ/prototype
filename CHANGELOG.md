@@ -1,5 +1,15 @@
 # bm — changelog
 
+## 2026-09-13 (applied-root vote frontier)
+
+- Fixed the bootstrap-stuck commitment admission frontier by advancing it
+  monotonically at the existing successful applied-root notification.
+- Added a negative-control-proven production feed/root regression crossing
+  8192 slots and boundary/lifetime tests; corrected the listener's stale gate
+  comment. Full local gate passed (replay454 passed,2 ignored) after an initial
+  tool timeout. Live performance acceptance remains open.
+  [Evidence](docs/reports/2026-09-13-replay-frontier-fix.md).
+
 ## 2026-09-13 (combined night integration, local)
 
 - Merged wait attribution28808c4 into native selection2bad2ca as93f235f, then
