@@ -1,5 +1,24 @@
 # bm — changelog
 
+## 2026-09-13 (final corrected-cohort and independent near-tip evidence)
+
+- Recorded primary-supplied A1 deployment32329a2/PID2822765, gate855 passed/4
+  ignored, checkpoint446618690 and clean/resume/child/root timings; derived
+  clean-checkpoint→first-root10m11s. P1 remains521cdab/PID1830635.
+- Finalized the staged deployment supplement with the corrected-cohort observer's
+  369-scrape result and published Yellowstone6c0e86e final15min comparison.
+  Floor2000 positions into the new cohort,0 new age-outs;10192 new computed=
+  10179 matches+13 pending. A1near-tip sampled gapmax62; P1 still loses ground.
+- Recorded these as bounded session diagnostics, correcting source requested-gate
+  phrasing. Included a compact hosted cohort edition because the original report
+  was still untracked in integration; retained source hashes and script paths.
+  Complete coverage/48h/RSS acceptance remain open. Processes left ongoing.
+- Clarified publication forks/probe failures, unknown native-pool RSS, retained
+  historical pcaps and why removing~2ms retirement work neither establishes a
+  solved feedback cycle nor attributes every remaining cost to storage.
+- Verified immutable native/Yellowstone source links and documentation/accounting;
+  no new Rust gate or host work. [Final report](docs/reports/2026-09-13-replay-night-summary.md).
+
 ## 2026-09-13 (interim replay-night evidence summary)
 
 - Consolidated repository reports and preserved local A1 valid-admission,

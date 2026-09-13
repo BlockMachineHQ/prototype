@@ -1,25 +1,31 @@
 # bm v0.1 project tracker
 
-**Night summary — interim, final oracle hold pending (2026-09-13):** consolidated
-fresh startup, fixed-frontier A1 admission/near-tip evidence, native validation,
-profiling limits and the independent04:52–05:02 UTC Yellowstone comparison.
-A1 measured3.180420/s versus provider3.188767/s, gap16→21/max67; P1
-2.918870/s, gap12482→12644. These precede live oracle-fix acceptance. Operator
-reports A1 deployment in progress; new exact process identity and post-fix cohort
-resolution remain pending. No overall live speedup or complete coverage claimed.
-This docs-only summary performs no host work.
-[Interim result matrix, source provenance and missing evidence](docs/reports/2026-09-13-replay-night-summary.md).
+**Night final observation (2026-09-13, through06:05 UTC):** corrected A1
+32329a2/PID2822765 passed bounded session diagnostics, not a user-defined product
+gate: sampled near-tip progress and floor446620691,2000 slot positions into cohort
+446618691, with0 observed new-cohort age-outs. Endpoint65880=65788 matched+79 old
+age-outs+13 pending; new10192=10179 matched+13 pending. Complete coverage remains
+open. Independent Yellowstone final15min: A1gap9→19/max62, median14/p95=46,
+3.183143/s versus provider3.196523/s;1092/1092 observations successful.
+P1 remains521cdab/PID1830635,2.725763/s, gap13803→14225: still losing ground.
+A1 independent06:00:24 identity/health check: selected446629067, tip446629074,
+gap7, frozen32, mismatch/flush/prefetch0. Both healthy processes continue in source
+handoffs; A1 and original collector left running. No host work by summary author.
+No48h/indefinite hold, complete oracle coverage, overall optimization speedup,
+solved feedback cycle or all-storage attribution claimed; native-pool RSS unknown.
+[Final executive, evidence tables and source provenance](docs/reports/2026-09-13-replay-night-summary.md).
 
-**Oracle + supervisor integration candidate (2026-09-13, local):** verified
+**Historical local integration validation (2026-09-13; deployment superseded above):** verified
 base521cdab; integrated published acea77b and local Yellowstone branch tip
 d1e3b34f574dfeeb969406fb9222e32ca12e07e6. Runtime/tests/build/pins equal
 acea77b, whose full gate passed855 tests/4 ignored. Integration oracle28 and
 wait3 passed in each default-off/enabled mode, provenance5, profiler19 and
 supervisor10 passed; formatting passed. Full gate was not repeated for unchanged
-runtime. A1 deployment and live oracle coverage remain pending.
+runtime. At that local validation, A1 deployment and live oracle coverage were
+pending; the supplied deployment update is above, with final coverage still open.
 [Integration scope and evidence](docs/reports/2026-09-13-oracle-supervisor-integration.md).
 
-**Latest supplied host observations (2026-09-13, bounded handoff):** P1
+**Earlier supplied host observations (2026-09-13, pre-deployment handoff):** P1
 PID1830635 on521cdab, reuse04:22 UTC, gap11187 and still below tip. A1
 PID2755473 ona5769c7 was near tip, validated only through04:10 UTC; current
 liveness is not inferred. These supersede the earlier session identities below.
