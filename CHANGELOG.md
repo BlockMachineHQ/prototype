@@ -77,6 +77,358 @@
   passed; replay447 passed/2 ignored) for repeatable explicit-I/O experiments.
   [Baseline and first candidate provenance](docs/reports/2026-09-12-d1-storage-baseline/README.md).
 
+## 2026-09-13 (final verified host and residual coverage handoff)
+
+- Reverified live executable hashes, clean revisions, collectors and mainnet
+  observation at06:36 UTC. A1 remains near tip; P1 remains behind. Preserved
+  independent provider prefix hashes, timing boundaries and exact run paths.
+- A1 age-outs rose to91:12 later new-cohort expirations beyond the initial
+  bounded zero-age-out endpoint. Updated summary without rewriting earlier
+  observations. Separately published diagnostic2688966 is locally gated but
+  not deployed; no expiration cause is claimed.
+- [Final host handoff](docs/reports/2026-09-13-final-host-handoff.md) and
+  [night report](docs/reports/2026-09-13-replay-night-summary.md).
+
+## 2026-09-13 (06:20 post-cohort follow-up)
+
+- Integrated primary live-read tool output relayed by the operator, with no
+  preserved raw fixture: A1 gossip gap20, P1 gap14256, frozen32 each.
+- A1 accounting69946=69848+86+12; age-outs79→86 after the earlier cohort floor
+  crossing establish seven later post-fix new-cohort expiries. Updated tracker
+  and night executive summary; preserved earlier dated evidence and endpoints.
+- Retained valid15-minute Yellowstone evidence through06:05; no new provider
+  interval verified at06:20. Newly diagnostic candidate being prepared, not deployed.
+- Documentation accounting, gaps, links and whitespace checked; no host/code work.
+  [Latest report](docs/reports/2026-09-13-post-cohort-followup.md).
+
+## 2026-09-13 (published Yellowstone evidence merge)
+
+- Merged published6c0e86e on compact-evidence commit ecd53e9; supervisor d1e3b34
+  was already common. Resolved only STATUS/CHANGELOG conflicts, preserving both
+  measured histories and the current06:05 summary. Imported dated reports retain
+  their original observation scope. Runtime/build/pins remain equal to32329a2.
+- Focused documentation links, accounting, hashes, artifact-size and whitespace
+  checks passed; no full gate or host operations were needed.
+
+## 2026-09-13 (post-restart Yellowstone catch-up and final near-tip window)
+
+- Completed sparse30-minute read-only monitoring, then a bounded six-minute
+  extension after analysis to obtain the final post-catch-up15-minute window.
+  A1 sampled gap1–62, ending19; P1 ending14225. Recorded exact segmented rates,
+  gap/churn/skew percentiles and raw-prefix hashes, with no raw artifacts in git.
+- Excluded A1's117 failed scrape/restart interval and kept client rotation clocks
+  separate. Leg2 output remained live through06:05UTC. Root/oracle coverage is
+  reserved for the primary's matching evidence, not inferred from provider slots.
+  [Measured report](docs/reports/2026-09-13-yellowstone-post-restart-thirty-minute.md).
+
+## 2026-09-13 (supervised ten-minute Yellowstone comparison)
+
+- Observed primary-launched TLS leg1 for600.739s with successful provider and both
+  BM series. Measured same-round rates, gap buckets/extrema and timing skew;
+  independently verified complete rounds, prefix digest and gap/delta identities.
+- P1 gap grew162 slots; A1 ended21 slots behind the provider with sampled max67.
+  Raw preserved; root/age-out coverage and bankhash fidelity remain separate,
+  unmeasured gates. [Evidence](docs/reports/2026-09-13-yellowstone-supervised-ten-minute.md).
+
+## 2026-09-13 (compact live evidence integration)
+
+- Preserved corrected-cohort analysis, source, identity and raw hashes; raw843144
+  byte sampler output remains locally ignored. Corrected draft wording to session
+  bounded diagnostic, preserving numerical evidence and original draft digest.
+- Preserved a compact valid-tip report and original-source hash manifest from the
+  primary worktree using apply_patch; the full original artifacts remain intact.
+- Joined supplied06:05 mainnet identities and Yellowstone near-tip observations
+  with the separate05:59:40 oracle accounting. Historical79 age-outs remain;
+  new10192=10179 matched+13 pending with0 new age-outs across2000 expired slot
+  positions. P1 catch-up still fails. Healthy bounded collectors continue.
+- Local accounting/identity/source-hash checks, original valid-tip hashes,
+  JSON parsing, changed documentation links, staged size/credential-pattern
+  checks and diff whitespace checks passed. No full gate was repeated.
+- [Corrected cohort](docs/reports/2026-09-13-corrected-cohort/README.md) and
+  [historical valid-tip hold](docs/reports/2026-09-13-valid-tip-hold/README.md).
+
+## 2026-09-13 (final corrected-cohort and independent near-tip evidence)
+
+- Recorded primary-supplied A1 deployment32329a2/PID2822765, gate855 passed/4
+  ignored, checkpoint446618690 and clean/resume/child/root timings; derived
+  clean-checkpoint→first-root10m11s. P1 remains521cdab/PID1830635.
+- Finalized the staged deployment supplement with the corrected-cohort observer's
+  369-scrape result and published Yellowstone6c0e86e final15min comparison.
+  Floor2000 positions into the new cohort,0 new age-outs;10192 new computed=
+  10179 matches+13 pending. A1near-tip sampled gapmax62; P1 still loses ground.
+- Recorded these as bounded session diagnostics, correcting source requested-gate
+  phrasing. Included a compact hosted cohort edition because the original report
+  was still untracked in integration; retained source hashes and script paths.
+  Complete coverage/48h/RSS acceptance remain open. Processes left ongoing.
+- Clarified publication forks/probe failures, unknown native-pool RSS, retained
+  historical pcaps and why removing~2ms retirement work neither establishes a
+  solved feedback cycle nor attributes every remaining cost to storage.
+- Verified immutable native/Yellowstone source links and documentation/accounting;
+  no new Rust gate or host work. [Final report](docs/reports/2026-09-13-replay-night-summary.md).
+
+## 2026-09-13 (interim replay-night evidence summary)
+
+- Consolidated repository reports and preserved local A1 valid-admission,
+  Yellowstone ten-minute and native verification/SVM benchmark evidence on a
+  docs-only branch from32329a2. Recorded source-report hashes and transfer gaps.
+- Distinguished biased old A1 recovery, fixed-frontier near-tip progress and the
+  still-pending post-acea77b live oracle cohort. Kept operator-supplied retirement
+  timings explicitly separate from archived benchmark evidence; no overall live
+  speedup or final acceptance claimed.
+- [Interim report and exact missing evidence](docs/reports/2026-09-13-replay-night-summary.md).
+
+## 2026-09-13 (oracle and bounded supervisor integration)
+
+- Integrated published oracle acea77b on verified521cdab and Yellowstone
+  d1e3b34f574dfeeb969406fb9222e32ca12e07e6; documentation conflicts retain
+  measured histories with explicitly bounded latest status.
+- Runtime/tests/build/pins equal the oracle candidate with prior full gate
+  855 passed/4 ignored. Integration oracle28 and wait3 passed in both modes,
+  provenance5, profiler19, supervisor10 and formatting passed. No full-gate
+  repetition; deployment and live acceptance remain open.
+- Recorded supervisor launch from04:50:15 UTC event metadata and supplied
+  P1/A1 observation limits. No host operations or raw captures committed.
+- [Validation and provenance](docs/reports/2026-09-13-oracle-supervisor-integration.md).
+
+## 2026-09-13 (selected-lineage late oracle evidence)
+
+- Reproduced the production `observer_root` prior-root cutoff dropping a real
+  successfully executed late vote that direct Oracle reconciliation accepts.
+- Changed only the persistent-oracle intake lower bound to its current retained
+  floor; preserved upper root bound, selected ancestry, ordered capture intake,
+  deduplication, retention and post-durable failure handling.
+- Added production-writer regressions for late match, sibling exclusion, one-shot
+  threshold crossing across rescans, below-floor rejection and typed terminal
+  late mismatch with checkpoint/reopen refusal. Full local `make gate` passed:
+  855 tests,4 ignored (replay458/3). Initial gate found three test-only Clippy
+  slice-clone warnings, fixed before the successful full rerun.
+- [Proof, limits and validation](docs/reports/2026-09-13-oracle-late-evidence.md).
+
+## 2026-09-13 (combined native tick and retirement integration gate)
+
+- Preserved monitor evidence first at2fafbb8, then merged immutable tick consumer
+  9150ab5 and resolved retirementcad7eccb729492b5b0cdeafb7e8a61acaa98754b.
+  Only tracker/changelog conflicts; candidate runtime/tests preserved exactly.
+- Full combined gate on395ba27c13db6a69592baf6a469d3580cd8df188 passed with Apple
+  clang, jobs4 and the finished native target:853 top-level passed,4 ignored.
+  Focused tick9, exact retirement1 and ignored RAM-only benchmark1 passed.
+  All75 patches/lock sources pin63bca54; provenance5 passed within the gate.
+- Recorded operator's fixed-a5769c7 A1/P1 session source. Live deployment and
+  speed acceptance remain open. [Validation and raw hashes](docs/reports/2026-09-13-native-retirement-integration.md).
+
+## 2026-09-13 (compact monitor evidence and session handoff)
+
+- Preserved the earlier paired frontier monitor report, bounded endpoint evidence
+  and analysis, plus the P1 vote-pressure report and raw SHA-256 manifest.
+  Raw perf/decoded archives remain at their reported local/remote paths, ignored.
+- Updated STATUS's current session source to operator-reported fixed a5769c7
+  A1/PID2755473 after02:48 resume and unchanged P1/PID1767955, still below tip.
+  The first A1 window is observational; no candidate live speedup is claimed.
+
+## 2026-09-13 (P1 bounded vote-pressure profiling)
+
+- Captured exact a5769c7/PID1767955 with20s49Hz native CPU and10s scheduler
+  switch stacks; preserved22 raw files,160483062 bytes, with verified SHA-256s.
+- Completed fresh five-minute meter after the initial clean-checkout guard
+  detected decoder-created Python bytecode; removed only that artifact and
+  disabled bytecode writes. Final checkout/executable identity matched; BM live,
+  task profilers/samplers exited. No runtime change, A1/D1 or storage profiling.
+- Reported inclusive CPU weights separately from elapsed boundaries and futex
+  thread time; no commitment-mutex or native-readiness cause established.
+  [Measurements and limitations](docs/reports/2026-09-13-vote-pressure-profile/README.md).
+
+## 2026-09-13 (shared native tick validation and actual parent state)
+
+- Replaced BM's tick-check port with the same `solana-entry` implementation used
+  by native ledger. Published Agave63bca54a preserves error order, counter mutation
+  and native BlockError mapping; no new production dependency edge.
+- Bootstrap carries actual manifest tick/max heights. Exact-parent branch state
+  captures/restores them, successful full-slot finalization establishes completed
+  child heights, and clean resume distinguishes the original manifest identity
+  from validated advanced applied roots without a new checkpoint format.
+- Native entry28/ledger335 tests passed (3 ignored), plus production check and
+  Clippy. BM provisional gate and immutable no-override `make gate` passed;
+  final852 top-level tests,3 ignored (replay455, binary60). Coverage includes
+  incomplete-anchor TooFewTicks, skipped/sibling parents, hash-error ordering and
+  real fresh/anchor/advanced clean restart. All75 lock changes are source-only.
+  [Detailed evidence and limits](docs/reports/2026-09-13-shared-tick-validation.md).
+
+## 2026-09-13 (RAM-only gossip evidence retirement)
+
+- Replaced BM FrozenBanks' root-time gossip retain scan with an expired-prefix
+  range cursor; kept the inclusive slot boundary, exact hash/voter siblings and
+  final-owner charge release. Pinned native gossip already uses split_off; no
+  shared helper or native budget change was warranted. Selected range extraction
+  after inspecting split_off's result-length recount and allocation tradeoff.
+- Added root-boundary/sibling/lease regression and bounded RAM-only alternating
+  retain/split/pop/range benchmark with raw per-root timings, independent exact
+  key/charge checks and untimed allocator constraints. At393216 entries, partial
+  expiry median5.359ms→0.154ms/root locally; full expiry roughly unchanged, empty
+  costs negligible. This establishes no live replay speed or historical cause.
+- Full local gate passed (replay455 passed,3 ignored); benchmark passed explicitly.
+  Cold-build timeouts and one corrected benchmark type-complexity lint are recorded.
+  [Evidence and reproduction](docs/reports/2026-09-13-evidence-retirement/README.md).
+
+## 2026-09-13 (frontier integration validation)
+
+- Integrated ddfc803 onto evidence commit001daee; resolved only STATUS/CHANGELOG,
+  preserving frontier proof and fresh/P1/A1 observations. Source identity against
+  the already-full-gated candidate passed outside documentation.
+- Fresh integration-local release build completed in5m46s; frontier3 and wait3
+  tests passed both default-off and enabled (12 successful test executions).
+  Formatting and diff checks passed. Prior frontier full gate suffices for the
+  identical runtime/build/pins; no repeated combined gate or host work.
+  [Commands, evidence scope and deploy handoff](docs/reports/2026-09-13-frontier-integration.md).
+
+## 2026-09-13 (applied-root vote frontier)
+
+- Fixed the bootstrap-stuck commitment admission frontier by advancing it
+  monotonically at the existing successful applied-root notification.
+- Added a negative-control-proven production feed/root regression crossing
+  8192 slots and boundary/lifetime tests; corrected the listener's stale gate
+  comment. Full local gate passed (replay454 passed,2 ignored) after an initial
+  tool timeout. Live performance acceptance remains open.
+  [Evidence](docs/reports/2026-09-13-replay-frontier-fix.md).
+
+## 2026-09-13 (fresh bootstrap and compact evidence integration)
+
+- Preserved the P1 transition report and added compact fresh-bootstrap/A1
+  transition editions from the misplaced original report directories, read-only.
+  Source evidence links, raw locations and A1 artifact hashes are retained;
+  archives, perf data and full mapping dumps are excluded from Git.
+- Recorded operator-confirmed clean stops and reclamation: P1 595.07 GiB,
+  A1 579.01 GiB. Same7e0679d fresh PIDs1734615/2689309 passed image/self-check
+  and entered replay. Both Linux gates:847 top-level passed,3 ignored;851 was
+  the count including four nested subprocess results.
+- Recorded independent Yellowstone TLS connection01:06 UTC, ongoing at operator
+  handoff; primary secret not supplied and no completed comparison claimed.
+  [Fresh evidence](docs/reports/2026-09-13-fresh-replay/README.md) and
+  [A1 transition](docs/reports/2026-09-13-a1-transition/README.md).
+
+## 2026-09-13 (P1 transition profiling)
+
+- Captured121 five-second raw metrics/process-memory samples on7e0679d/PID1734615,
+  a3s19Hz CPU pilot,20s49Hz DWARF CPU and bounded scheduler/switch profiles.
+  Unsupported off-CPU build and intermittent255 attachment failures documented;
+  rejected artifacts retained. All294 raw source files transferred and SHA-256
+  verified. Runtime code/binary unchanged; accidental Python bytecode moved from
+  checkout into logs, restoring clean status. No BM signals or other-host access.
+  [Findings, measurement limits and evidence](docs/reports/2026-09-13-p1-transition/README.md).
+
+## 2026-09-13 (combined night integration, local)
+
+- Merged wait attribution28808c4 into native selection2bad2ca as93f235f, then
+  profilerfe78ba3 as5860bed. Resolved only STATUS/CHANGELOG conflicts, preserving
+  dated entries and marking the profiling lifecycle handoff historical.
+- Combined locked `make gate` passed with explicit Clang and four Cargo jobs,
+  including replay452 passed,2 ignored. Wait-enabled focused tests3, profiler
+  tests19 and both profiler self-tests passed. Source review found no integration
+  correction needed; Cargo manifests/lock remain identical to2bad2ca (Agave930d26a).
+- Fresh bootstrap and old-runtime reclamation remain unperformed because of the
+  reported SSH/network outage; this integration performed no host work.
+  [Commands, logs and review](docs/reports/2026-09-13-night-integration.md).
+
+## 2026-09-13 (shared native account selection)
+
+- Imported Agave's existing Bank write selector, replacing duplicated selection.
+  Pinned all75 Agave dependencies to published930d26a and updated source hashes.
+  Group rejection, last-write semantics and independent execution effects retain
+  their contracts.
+- No-override BM write2 plus real-SVM/rejection/stake7 and provenance5 tests
+  passed. Full locked gate passed (844 tests,3 ignored; replay449,2 ignored),
+  including workspace check, Clippy, release tests and release build. Initial
+  cold release compilation hit the600s tool limit; the resumed full gate passed.
+- Earlier native selector7 and existing loader15 tests passed. Targeted
+  cooperative panic reproduction was not attempted; loader suite success does
+  not establish cooperative-wait behavior. Performance acceptance remains open.
+  [Commands, failures and evidence](docs/reports/2026-09-13-native-account-selection.md).
+
+## 2026-09-13 (local wait-attribution validation)
+
+- Optional execution/flush boundary aggregates and shared-overlay read sampling
+  candidate passed focused tests (3), enabled debug replay (450 passed,2 ignored)
+  and full local `make gate` (default-off release replay450 passed,2 ignored),
+  using explicit Clang compilers and four Cargo jobs. Earlier120s focused and
+  600s gate cold-build timeouts were followed by successful bounded reruns.
+- Default-off propagation review removed the repeated completion flag lookup;
+  hot-lock metric emission now occurs after lock release. Private channel payload
+  and branch costs remain; no measured overhead or degradation cause is claimed.
+  [Boundaries, caveats and validation](docs/development/replay-wait-attribution.md).
+
+## 2026-09-13 (finite metric comparison and P1/A1 sparse evidence)
+
+- Preserve valid nonfinite Prometheus series without invalidating unrelated
+  finite measurements; expose per-series availability. Regression and19-test
+  suite plus capture/analyzer self-tests pass. Generated canary/baseline reports.
+- Exact old-run CPU recordings failed perf255; separate10s scheduler recordings
+  completed and decoded after capture, with state/role accounting and explicit
+  unknown/wait-cause limits. At the historical2026-09-12 22:35UTC observation,
+  no perf remained and BM/telemetry were unchanged. Subsequent operator-directed
+  stops/fresh bootstrap belong to separate lifecycle agents; this is not a
+  current running-state or completed-stop assertion.
+  [Evidence and blockers](docs/reports/2026-09-13-p1-a1-night-profiling/COMPARE-AND-SPARSE.md).
+
+## 2026-09-13 (P1/A1 independent profiling review and launch)
+
+- Original17 profiling tests and both self-tests passed. Live canaries exposed
+  Linux proc sysctl ENOMEM on a4-MiB read; bounded4-KiB chunks plus a regression
+  passed18 tests and both self-tests. Corrected60s canaries completed on both hosts.
+- Launched independent exact-PID eight-hour telemetry in tmux on clean P1/A1
+  checkouts; verified growing raw samples. Strict comparison rejects infinite
+  catch-up ETA; missing cgroup files remain explicit. No perf or BM changes.
+  [Review, evidence and handoff](docs/reports/2026-09-13-p1-a1-night-profiling/README.md).
+
+## 2026-09-13 (local overnight profiling-tool validation)
+
+- Added standalone stdlib P1/A1 telemetry with PID/start/executable identity,
+  per-source raw read windows and missing evidence, finite time/output budgets,
+  numeric environment whitelist and finalized failure/interruption metadata.
+  Optional sparse perf uses only a directly owned unprivileged child and hard
+  per-file limits; the collector never signals or restarts BM.
+- Added interval-aware offline comparison and arbitrary-name CPU decoding using
+  the existing analyzer; wall scopes retain independent coverage denominators.
+  Reused the existing capture stat parser and environment-name allowlist.
+- Local synthetic tests cover identity/reuse, resets, missing/partial evidence,
+  interval/proc timing, scope coverage, redaction, budgets, capture failures and
+  owned-child cleanup. Existing capture/analyzer self-tests passed. No host
+  access, commit, deployment, or performance claim.
+  [Usage and limitations](ops/profile-replay-night.md).
+## 2026-09-13 (bounded independent Yellowstone legs)
+
+- Added stdlib supervision of the existing Rust probe with strict time/attempt/byte
+  caps, exclusive read-only completed legs, explicit gaps and owned-child cleanup.
+  Credentials are inherited; stderr is count/hash only. Ten network-free tests
+  passed, including the corrected SIGTERM/selector regression.
+- Analyzed the existing second capture's bounded prefix: provider advancement
+  continues but every BM scrape failed. No BM gap/rate or bankhash claim.
+  [Validation and evidence](docs/reports/2026-09-13-yellowstone-supervisor-and-leg2.md).
+
+## 2026-09-13 (read-only Yellowstone reference monitoring)
+
+- Analyzed 963 complete JSONL records using bounded streaming reads; independently
+  checked round completeness and window gap/advancement identities. Recorded
+  five-minute rates, sampling skew, gap noise and early provider-failure termination.
+- A 60.003-second file-growth check found no growth. Preserved raw output and
+  recorded its digest; no host work, provider calls or credential inspection.
+  [Evidence and limits](docs/reports/2026-09-13-yellowstone-reference-monitor.md).
+
+## 2026-09-13 (local bounded Yellowstone reference client)
+
+- Added an isolated headless Rust polling workspace in
+  [`ops/yellowstone-reference`](ops/yellowstone-reference/README.md), using client
+  13.5.0/proto12.7.0 with explicit TLS crypto support, env-only credentials,
+  bounded request/run/output handling and allowlisted JSONL observations.
+- Provider processed/finalized slot and latest-blockhash requests retain separate
+  timestamps/context slots; optional explicit loopback BM metric scrapes preserve
+  observation skew. BM comparison is processed-only; provider finalized rows do
+  not establish BM finality. No bank-hash validation or exact-slot block-meta
+  subscription is implemented. Explicit limits permit 12 hours/432,000 rounds;
+  short-run defaults and first-provider-failure termination remain in effect.
+- Offline build, six unit tests, two CLI subprocess tests and strict all-target
+  Clippy passed locally. Inspected sibling yellow-diff without modifying it.
+  No provider connection, secret-file access or host work; live validation remains
+  with the primary operator. Product dependency manifests and lockfile unchanged.
+
 ## 2026-09-12 (degraded D1 capture and memory evidence)
 
 - At operator request, trimmed both local D1 reports to READMEs, numeric summaries,

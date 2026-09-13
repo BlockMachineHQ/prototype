@@ -1,0 +1,4 @@
+{
+  "deviation": "Python imports wrote only two untracked ops/__pycache__ bytecode files. Both moved to this logs directory and empty cache directory removed. Source and executable unchanged.",
+  "status": "## night/replay-integration...origin/night/replay-integration\n"
+}

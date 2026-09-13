@@ -1,5 +1,5 @@
 # Original source origin: BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
-# Resolved revision: 39fe69b77c82bd80b86a34ca5ad49ba2eaeedf72
+# Resolved revision: 63bca54a15bd12de505a11aa6f0f5258356db537
 # Original Tower source blob: e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
 # Current Tower source differs from origin only by removal of an unused import.
 # Original repair reference blob: 63f8ebcd75194b75c5a564e6c6d11786642ff27c core/src/repair/cluster_slot_state_verifier.rs
@@ -27,7 +27,9 @@ dc6980d625637dba9c6de86cbe0459d3b1e94b14 runtime/src/consensus/tree_diff.rs
 781bb3d72203702288c037db0fc4e4aa3705cf07 runtime/src/commitment.rs
 e7ce137a5b655465b362736be968be86b3960b2f runtime/src/epoch_stakes.rs
 # Shared Core-BPF implementation, Bank rent adapter and public export surface.
-0b5ff14cad2f64e9f18f75eef846b6ef9e56f09b runtime/src/lib.rs
+bacf6df020029b5a789242c2612feb0ea351933c runtime/src/lib.rs
+# Shared native Bank account-store selection and its focused tests.
+5072d95f59deaf2e71df5d9d3407a5cdb3fa205f runtime/src/account_saver.rs
 # Native Bank also explicitly disables optional program_load_cache in its config.
 a1840006504c8ab7e0e6e4924605cd6b75bd52ee runtime/src/bank.rs
 # Shared sysvar helpers and native rent collector adapter (current source).
@@ -58,3 +60,7 @@ a8e336e9dffd47b93d66ec8ce9ecd7bf822836dc unified-scheduler-logic/src/lib.rs
 5fe1fb4ca24fa6ab50cebdfb9801a9014409e3da unified-scheduler-logic/tests/schedule_next_task.rs
 # Unconditional preexisting-lock batch check.
 558bbee054f69dd53fa4bdde7a39ad18242fc332 accounts-db/src/account_locks.rs
+# Shared tick validation, entry export and production ledger error adapter.
+8d13853c228667e9421d494070926318916625c3 entry/src/lib.rs
+a4a61bf5c2294916075eb3bc1fe49f91f6da30b0 entry/src/tick_verification.rs
+47f6a5fe751d20d521ac218a65ac68b6c13e7c4d ledger/src/blockstore_processor.rs

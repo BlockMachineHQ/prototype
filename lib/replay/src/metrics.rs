@@ -257,6 +257,14 @@ pub fn describe() {
         "Wall-clock seconds from replay-feed start until first reaching the caught-up lag threshold"
     );
     describe_counter!(REPLAY_SLOTS, "Slots replayed");
+    describe_counter!(
+        crate::wait_metrics::NS,
+        "Opt-in boundary elapsed nanoseconds by fixed stage; overlapping task/flush sums, not CPU time or exact readiness; see docs/development/replay-wait-attribution.md"
+    );
+    describe_counter!(
+        crate::wait_metrics::COUNT,
+        "Observed boundaries by fixed stage for wait-attribution means; includes rejected/cancelled tasks returned for descheduling and failed flush calls"
+    );
     describe_counter!(REPLAY_ENTRIES, "Entries replayed");
     describe_counter!(REPLAY_TRANSACTIONS, "Transactions replayed");
     describe_counter!(

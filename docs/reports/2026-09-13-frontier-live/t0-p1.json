@@ -1,0 +1,41 @@
+{
+  "utc": "2026-09-13T02:06:57.251036+00:00",
+  "pid": 1767955,
+  "alive": true,
+  "revision": {
+    "code": 0,
+    "out": "a5769c786ac289a782082e81ac42f92b3ebc80c8\n",
+    "err": ""
+  },
+  "worktree": {
+    "code": 0,
+    "out": "",
+    "err": ""
+  },
+  "tmux": {
+    "code": 0,
+    "out": "0 %1 bash\n0 %26 htop\nbm-p1-night-a5769c-p1767955 %34 python3\nbm-p1-reuse-a5769c %33 make\n",
+    "err": ""
+  },
+  "exe": "/home/bm/prototype/target/release/bm",
+  "exe_stat": [
+    65027,
+    944133
+  ],
+  "checkout_exe_stat": [
+    65027,
+    944133
+  ],
+  "cmdline": "./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4294967296 ",
+  "stat": "1767955 (bm) S 1767953 1767939 1767939 34817 1767939 4194304 23160267 0 1799507 0 343461 47244 0 0 20 0 87 0 44692353 595179720704 5833921 18446744073709551615 94334325986304 94334348708016 140730209344672 0 0 0 0 3149824 17475 0 0 0 17 0 0 0 0 0 0 94334349932920 94334349977376 94335396147200 140730209353033 140730209353400 140730209353400 140730209353700 0\n",
+  "status": "State:\tS (sleeping)\nVmRSS:\t23336508 kB\nThreads:\t87",
+  "wait_env": [
+    "BM_REPLAY_WAIT_ATTRIBUTION=1"
+  ],
+  "pane": {
+    "code": 1,
+    "out": "",
+    "err": "can't find pane: bm-p1-a5769c\n"
+  },
+  "end_utc": "2026-09-13T02:06:57.512429+00:00"
+}

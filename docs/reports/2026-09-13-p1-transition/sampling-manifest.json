@@ -1,0 +1,37 @@
+{
+  "utc": "2026-09-13T00:36:09.420506+00:00",
+  "pid": 1734615,
+  "starttime": 44085098,
+  "hz": 100,
+  "exe_sha256": "244942410482629e00012cda795109fd6b3d0b6908a0b81776cdbd273e84e571",
+  "revision": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "rev-parse",
+      "HEAD"
+    ],
+    "returncode": 0,
+    "stdout": "7e0679de99391b611533f61cf8c24039ea894aaf\n",
+    "stderr": ""
+  },
+  "worktree": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "status",
+      "--short",
+      "--branch"
+    ],
+    "returncode": 0,
+    "stdout": "## night/replay-integration...origin/night/replay-integration\n?? ops/__pycache__/\n",
+    "stderr": ""
+  },
+  "cmdline": "./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4294967296 --fresh-snapshot ",
+  "wait_env": [
+    "BM_REPLAY_WAIT_ATTRIBUTION=1"
+  ],
+  "cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tmux-spawn-bf0804f3-7ee5-4e22-bc70-499565f7b34a.scope"
+}

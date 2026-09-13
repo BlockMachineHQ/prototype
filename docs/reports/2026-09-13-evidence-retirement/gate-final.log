@@ -1,0 +1,1215 @@
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+    Checking bm-replay v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/replay)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.57s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+cargo clippy --workspace --all-targets --locked -- -D warnings
+    Checking bm-replay v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/replay)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.33s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+ulimit -n 65536 && cargo test --workspace --release --locked
+   Compiling bs58 v0.5.1
+   Compiling axum v0.8.9
+   Compiling anstream v1.0.0
+   Compiling ureq v2.12.1
+   Compiling bm-stream v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/fanout/stream)
+   Compiling tikv-jemalloc-sys v0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7
+   Compiling strsim v0.11.1
+   Compiling clap_lex v1.1.0
+   Compiling clap_derive v4.6.4
+   Compiling dotenvy v0.15.7
+   Compiling bm-bridge v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/bridge)
+   Compiling bm-metrics v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/metrics)
+   Compiling bm-carve v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/carve)
+   Compiling solana-account-decoder-client-types v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-lattice-hash v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling env_logger v0.11.11
+   Compiling clap_builder v4.6.6
+   Compiling solana-accounts-db v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling agave-logger v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling bm-store v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/store)
+   Compiling solana-transaction-status-client-types v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-account-decoder v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-rpc-client-types v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling clap v4.6.6
+   Compiling solana-transaction-status v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling tonic v0.14.6
+   Compiling bm-plugin-rpc v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/fanout/rpc)
+   Compiling solana-rpc-client-api v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling agave-snapshots v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-pubsub-client v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-storage-proto v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-rpc-client v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-runtime v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling tonic-prost v0.14.6
+   Compiling solana-quic-client v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-storage-bigtable v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-tpu-client v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-rpc-client-nonce-utils v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-client v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-download-utils v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-genesis-utils v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-ledger v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling solana-gossip v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+   Compiling bm-shred v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/shred)
+   Compiling bm-gossip v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/gossip)
+   Compiling bm-snapshot v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/snapshot)
+   Compiling bm-parity v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/parity)
+   Compiling bm-replay v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/replay)
+   Compiling tikv-jemallocator v0.6.1
+   Compiling bm v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/bin/bm)
+    Finished `release` profile [optimized] target(s) in 1m 02s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/main.rs (target/release/deps/bm-0d5292f7a1eea8ff)
+
+running 59 tests
+test bank_capture::tests::json_strings_escape_every_control_quote_and_backslash ... ok
+test bank_capture::tests::begin_write_or_flush_failure_leaves_incomplete_prefix ... ok
+test bank_capture::tests::nonvacuous_and_overflow_requirements_forbid_end ... ok
+test bank_capture::tests::write_and_flush_failures_revoke_or_omit_end ... ok
+test bank_capture::tests::disabled_capture_and_exclusive_path_fail_before_attaching_source ... ok
+test bank_capture::tests::cli_requires_explicit_complete_provenance ... ok
+test cli::tests::snapshot_peer_spec_parses_into_identity_and_rpc_endpoint ... ok
+test epoch_source::tests::generated_epoch_retention_matches_agave ... ok
+test leaders::tests::malformed_nonzero_stake_vote_account_is_an_error ... ok
+test leaders::tests::malformed_zero_stake_vote_account_is_skipped ... ok
+test metrics::tests::network_progress_survives_common_store_ready_publication ... ok
+test metrics::tests::skipped_acquisition_has_explicit_mode_and_no_download_progress ... ok
+test shutdown::tests::interrupt_requires_two_presses_and_expired_press_rearms ... ok
+test shutdown::tests::lifecycle_signals_bypass_confirmation_and_never_escalate ... ok
+test shutdown::tests::signal_child ... ignored, subprocess fixture for signal_delivery
+test epoch_source::tests::epoch_preparation_is_branch_local_and_has_no_publication_effects ... ok
+test bank_capture::tests::actual_publications_finish_and_unclean_or_drop_never_end ... ok
+test tests::only_clean_typed_feed_exit_authorizes_persistence ... ok
+test tests::resume_decodes_a_valid_running_state_blob ... ok
+test tests::resume_refuses_missing_or_empty_running_state ... ok
+test tests::shutdown_request_keeps_inputs_alive_until_retained_feed_drain_finishes ... ok
+test tip::tests::clamp_at_poll_cadence_allows_normal_slot_rate ... ok
+test tip::tests::clamps_only_after_first_publish ... ok
+test tip::tests::empty_catalog_fails_validation ... ok
+test tip::tests::low_stake_voters_do_not_produce_tip ... ok
+test tip::tests::next_epoch_independently_produces_highest_valid_estimate ... ok
+test tip::tests::rejects_single_high_outlier ... ok
+test tip::tests::requires_two_voters_even_when_one_crosses_stake_threshold ... ok
+test epoch_source::tests::generated_epoch_artifact_is_content_addressed_and_idempotent ... ok
+test tip::tests::voters_from_adjacent_epochs_cannot_combine_support ... ok
+test tip::tests::unknown_epoch_votes_do_not_contribute ... ok
+test vote_listener::tests::corrupt_signature_is_rejected ... ok
+test vote_listener::tests::extra_valid_signature_is_rejected_before_sigverify ... ok
+test bank_capture::tests::writer_failure_and_panic_are_sticky_and_supervised ... ok
+test vote_listener::tests::forwarding_gate_forwards_counted_votes_exactly_once ... ok
+test vote_listener::tests::forwarding_gate_prunes_only_below_the_advanced_floor ... ok
+test vote_listener::tests::forwarding_gate_holds_the_band_between_applied_floor_and_root ... ok
+test vote_listener::tests::forwarding_gate_survives_supermajority_tally_retirement ... ok
+test vote_listener::tests::full_shadow_channel_counts_dropped_votes_without_failing ... ok
+test vote_listener::tests::future_bound_drops_before_epoch_coverage_is_consulted_far_out ... ok
+test vote_listener::tests::future_bound_admits_root_plus_50_000_and_drops_root_plus_50_001 ... ok
+test vote_listener::tests::multi_instruction_vote_is_rejected_before_sigverify ... ok
+test vote_listener::tests::n_plus_one_vote_uses_n_plus_one_authorized_voter ... ok
+test vote_listener::tests::shutdown_before_root_drain_keeps_listener_alive ... ok
+test vote_listener::tests::unknown_epoch_is_rejected ... ok
+test vote_listener::tests::verified_vote_passes ... ok
+test vote_listener::tests::wrong_authorized_voter_is_rejected ... ok
+test vote_listener::tests::listener_keeps_ticking_while_the_shadow_channel_is_full ... ok
+test vote_listener::tests::exact_hash_confirmation_survives_far_ahead_gossip ... ok
+test cli::tests::snapshot_peer_and_only_combine ... ok
+test cli::tests::snapshot_peer_flag_defaults_to_off ... ok
+test cli::tests::snapshot_peer_only_requires_a_pinned_peer ... ok
+test shutdown::tests::signal_delivery ... ok
+test boundary_test::replay_init_refuses_missing_live_stake_capture_before_execution ... ok
+test boundary_test::replay_init_restores_dynamic_fees_and_checkpoint_state ... ok
+test boundary_test::dynamic_fee_governor_boundary_replay_restart_is_deterministic ... ok
+test boundary_test::integrated_boundary_replay_restart_is_deterministic ... ok
+test boundary_test::replay_init_requires_exact_root_status_identity_ages_and_slot_history ... ok
+test cli::tests::snapshot_peer_spec_rejects_malformed_input ... ok
+
+test result: ok. 58 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 30.01s
+
+     Running unittests src/lib.rs (target/release/deps/bm_bridge-ec46a7535b40d9fc)
+
+running 18 tests
+test account_batch::tests::empty_batch_accessors ... ok
+test account_batch::tests::data_is_shared_not_copied ... ok
+test account_batch::tests::closed_detection_is_lamports_zero ... ok
+test event::tests::phase_display_is_neutral ... ok
+test event::tests::slot_event_constructors ... ok
+test account_batch::tests::publish_stamps_monotone_write_versions_across_batches ... ok
+test account_batch::tests::slow_account_subscriber_is_evicted_not_blocked ... ok
+test hub::tests::dropped_subscription_is_swept_on_next_publish ... ok
+test hub::tests::full_subscriber_is_evicted_without_blocking_the_publisher ... ok
+test view::tests::blockhash_ring_is_bounded_and_latest_is_newest ... ok
+test view::tests::fresh_view_reads_zero_and_empty ... ok
+test view::tests::oldest_retained_blockhash_is_still_valid_at_the_boundary ... ok
+test view::tests::seed_blockhash_window_restores_the_full_validity_window ... ok
+test hub::tests::zero_capacity_fails_loud - should panic ... ok
+test view::tests::seed_blockhash_window_trims_beyond_ring_capacity ... ok
+test view::tests::writers_are_visible_to_readers ... ok
+test account_batch::tests::empty_delta_publishes_nothing ... ok
+test hub::tests::publish_delivers_to_every_subscriber_in_order ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/banks.rs (target/release/deps/banks-0aa210b7b7f1052e)
+
+running 11 tests
+test confirmed_served_and_attested_hashes_are_separate ... ok
+test dropping_capture_detaches_and_source_loss_cannot_complete ... ok
+test capture_preserves_actual_identity_changes_and_successful_drain_sequence ... ok
+test legacy_watermarks_never_create_query_banks ... ok
+test finish_write_error_cannot_authorize_end_and_empty_bank_is_refused ... ok
+test live_drain_is_bounded_even_when_each_write_publishes_another_bank ... ok
+test pinned_store_read_failures_propagate_as_errors_not_absence ... ok
+test overflow_and_writer_failure_permanently_forbid_complete_end ... ok
+test zero_lamport_post_state_is_absence_like_pinned_accounts_db_load ... ok
+test immutable_pins_keep_all_bank_fields_across_replacement_and_bridge_drop ... ok
+test capture_registration_and_concurrent_publication_have_no_initial_gap ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/deps/bm_carve-d95d9e4c8d01b5f0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/release/deps/bm_carve-724e52e80f05acf1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/carve.rs (target/release/deps/carve-796bdcde07be7149)
+
+running 4 tests
+test carve_skips_non_udp_and_truncated_tail ... ok
+test carve_classifies_streams_and_counts_duplicates ... ok
+test cli_packets_opt_in_keeps_real_datagrams_without_changing_summary ... ok
+test cli_requires_files_and_refuses_invalid_captures ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running unittests src/lib.rs (target/release/deps/bm_gossip-34547a37854045d8)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/deps/bm_metrics-25c98df514d3a571)
+
+running 2 tests
+test tests::render_round_trip ... ok
+test tests::serves_over_http ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+     Running unittests src/lib.rs (target/release/deps/bm_parity-1ec38216476c887f)
+
+running 8 tests
+test vendored::tower_selection::tests::stake_threshold_bypasses_unchanged_lockout_after_expiration ... ok
+test vendored::tower_selection::tests::gca_and_descendant_helpers ... ok
+test vendored::tower_selection::tests::switch_threshold_kernel ... ok
+test vendored::tower_selection::tests::stake_threshold_shallow_boundaries_preserve_failure_depths_and_order ... ok
+test vendored::tower_selection::tests::stake_threshold_checks_skip_absent_depths ... ok
+test vendored::tower_selection::tests::recent_voted_and_lockout_basics ... ok
+test vendored::tower_selection::tests::switching_proof_vote_topology ... ok
+test vendored::tower_selection::tests::stake_threshold_deep_insufficient_stake_cannot_bypass_increased_lockout ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/bm-parity-decode.rs (target/release/deps/bm_parity_decode-aae4084a82f1d892)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/bm-parity-trace.rs (target/release/deps/bm_parity_trace-9d6f082551089229)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/captured_fixtures.rs (target/release/deps/captured_fixtures-489a19ff85abf8a7)
+
+running 3 tests
+test captured_gossip_vote_sample_is_wellformed ... ok
+test captured_duplicate_shred_proofs_are_wellformed ... ok
+test captured_classified_conflict_sample_is_wellformed ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/conflict.rs (target/release/deps/conflict-6bb5fa95ee7b2629)
+
+running 6 tests
+test gossip_effects_classification_splits_non_push_pull_from_invalid ... ok
+test synthetic_pcap_roundtrips_through_carve ... ok
+test duplicate_shred_proofs_join_per_slot_and_back_data_conflicts ... ok
+test direction_aware_repair_overrides_symmetric_shred_source_port ... ok
+test direction_aware_decode_excludes_host_outbound_and_mines_misdirected_shreds ... ok
+test two_block_versions_yield_deduplicated_classified_conflicts ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/gossip_decode.rs (target/release/deps/gossip_decode-3ad4c2e721d181d0)
+
+running 2 tests
+test detail_decode_distinguishes_non_push_pull_from_invalid_wire ... ok
+test tower_sync_vote_recovers_slot_hash_and_root ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/hsf_fixtures.rs (target/release/deps/hsf_fixtures-a859f23f8d1fe801)
+
+running 2 tests
+test sibling_defection_moves_stake_at_each_step ... ok
+test hsf_fixtures ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/runtime_consensus.rs (target/release/deps/runtime_consensus-b7796acb67f9246c)
+
+running 9 tests
+test tower_growth_expiration_and_duplicate_contracts ... ok
+test latest_votes_frozen_filter_duplicates_dirty_drain_and_channel_isolation ... ok
+test hsf_ties_filtering_invalidation_and_tree_diff_use_public_kernel ... ok
+test historical_paths_are_runtime_types ... ok
+test gossip_parking_removal_and_root_contract_preserve_native_quirks ... ok
+test hsf_lookup_uses_old_and_new_vote_epochs_and_zero_for_missing_stake ... ok
+test stake_threshold_crossings_are_strict_and_pubkey_deduplicated ... ok
+test tower_root_rollover_and_inclusive_lockout_boundary ... ok
+test hsf_still_rejects_uncollapsed_pubkeys - should panic ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/source_provenance.rs (target/release/deps/source_provenance-016bed74c4aed8c7)
+
+running 5 tests
+test core_bpf_exports_share_bank_checks_and_rent_adapters ... ok
+test native_bank_and_rent_collector_delegate_sysvar_updates ... ok
+test runtime_exports_and_native_core_share_consensus ... ok
+test selected_source_blobs_match_cargo_pin ... ok
+test threshold_simulation_compares_against_pre_vote_tower_in_pinned_source ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.55s
+
+     Running tests/switch_proof.rs (target/release/deps/switch_proof-c511bcb9622b8fad)
+
+running 5 tests
+test duplicate_rollback_uses_progress_not_hsf_containment ... ok
+test only_latest_computed_bank_on_each_fork_supplies_intervals ... ok
+test dedup_across_intervals_forks_and_gossip_strict_38_percent_candidate_epoch ... ok
+test unsimulated_intervals_include_end_equality_and_older_votes ... ok
+test pinned_common_ancestor_case_and_pruned_gossip ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/trace.rs (target/release/deps/trace-5dc1aa4c29f28eeb)
+
+running 14 tests
+test bm_commitments_log_parses_all_three_sequences ... ok
+test bm_slot_replayed_lines_parse_with_ansi_and_field_order ... ok
+test sequence_diff_finds_divergence_and_missing_slots ... ok
+test bank_frozen_lines_parse_with_hashes ... ok
+test bm_sequence_diffs_against_reference_levels ... ok
+test poller_rows_compact_to_first_seen_sequences ... ok
+test strict_requires_expected_reference_revision_not_just_equal_traces ... ok
+test legacy_cli_is_explicitly_diagnostic_even_for_empty_or_malformed_inputs ... ok
+test strict_pass_preserves_returns_and_ignores_timing_and_cross_commitment_interleaving ... ok
+test strict_fails_reordering_and_missing_transition_in_declared_complete_capture ... ok
+test strict_never_passes_two_empty_captures_and_compares_new_legs_separately ... ok
+test strict_fails_wrong_hash_at_same_slot_for_each_commitment_and_initial_state ... ok
+test strict_cli_reports_usage_and_io_errors_as_incomplete_json ... ok
+test strict_incomplete_for_untrustworthy_or_missing_evidence_on_either_side ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.99s
+
+     Running tests/vote_tally.rs (target/release/deps/vote_tally-d5af9d3bb8248cdb)
+
+running 7 tests
+test revote_same_hash_is_free_before_and_after_second_hash ... ok
+test below_threshold_stream_stays_silent_on_both_sides ... ok
+test per_hash_crossing_is_one_shot_against_the_slot_latch ... ok
+test floor_boundary_parity_for_a_two_hash_stream ... ok
+test third_hash_is_capped_with_no_tally_change ... ok
+test second_distinct_hash_tracked_and_crosses_independently ... ok
+test two_threshold_crossings_match_vendored_tracker ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/deps/bm_plugin_rpc-efeed9c88a9f482f)
+
+running 9 tests
+test methods::tests::unknown_methods_stay_not_found ... ok
+test methods::tests::blockhash_methods_serve_the_ring ... ok
+test methods::tests::store_read_failures_answer_internal_error_not_absence ... ok
+test methods::tests::get_slot_maps_commitment_levels_to_published_banks ... ok
+test methods::tests::account_methods_serve_pinned_reads ... ok
+test methods::tests::positional_params_match_the_agave_wire_form ... ok
+test methods::tests::account_info_serves_base64_zstd ... ok
+test methods::tests::every_state_query_uses_commitment_and_checks_minimum_context ... ok
+test methods::tests::account_and_context_keep_one_pin_while_selection_changes ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/smoke.rs (target/release/deps/smoke-fc3e9dc744201abb)
+
+running 1 test
+test health_version_and_bridge_queries_round_trip ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.20s
+
+     Running unittests src/lib.rs (target/release/deps/bm_replay-b260f29efdd35f3e)
+
+running 458 tests
+test bankhash::tests::bank_hash_is_deterministic ... ok
+test bankhash::tests::apply_is_invertible_and_order_independent ... ok
+test bankhash::tests::lt_hash_bytes_round_trip ... ok
+test bankhash::tests::bank_hash_mixes_hard_fork_registration_count_once ... ok
+test bankhash::tests::lt_hash_hello_checksum_matches_agave ... ok
+test bankhash::tests::zero_lamport_account_is_identity ... ok
+test commitment::tests::applied_frontier_preserves_vote_bounds_and_root_evidence_lifetime ... ok
+test callback::tests::inspect_captures_first_seen_writable_only ... ok
+test callback::tests::callback_uses_leader_schedule_epoch_stakes ... ok
+test callback::tests::scratch_aware_reads_shadow_the_committed_view ... ok
+test commitment::tests::bootstrap_freeze_is_exact_not_all_slots_below_the_root ... ok
+test commitment::tests::catchup_crossing_after_commit_is_immediately_visible ... ok
+test alt::tests::scratch_deletes_do_not_resurrect_shared_tables ... ok
+test commitment::tests::confirmed_slot_reobservation_cannot_exhaust_the_terminal_intake_cap ... ok
+test alt::tests::rejects_index_extended_this_slot ... ok
+test commitment::tests::crossing_after_sibling_freeze_above_commit_is_immediately_visible ... ok
+test commitment::tests::conflicting_crossing_spans_supermajority_confirmation ... ok
+test commitment::tests::crossing_before_commit_pends_until_commit ... ok
+test commitment::tests::crossing_before_freeze_pends_until_freeze ... ok
+test alt::tests::resolves_active_table ... ok
+test commitment::tests::crossing_requires_two_thirds_not_half ... ok
+test alt::tests::rejects_non_alt_owner ... ok
+test alt::tests::missing_table_is_not_found ... ok
+test commitment::tests::descendant_votes_do_not_confirm_ancestor ... ok
+test alt::tests::rejects_deactivated_table ... ok
+test commitment::tests::duplicate_latch_survives_stale_partial_tally_and_retires_only_at_root ... ok
+test alt::tests::close_tombstone_hides_table_immediately_and_durably ... ok
+test commitment::tests::finalized_is_clamped_to_the_committed_frontier ... ok
+test commitment::tests::freeze_publication_leads_the_committed_frontier ... ok
+test commitment::tests::fresh_tracker_seeds_the_bootstrap_root ... ok
+test commitment::tests::gossip_and_replayed_votes_dedup_by_voter ... ok
+test commitment::tests::hash_capped_third_hash_never_conflicts_and_never_changes_the_tally ... ok
+test commitment::tests::identical_recross_of_the_latched_hash_is_not_a_conflict ... ok
+test commitment::tests::later_commit_does_not_publish_a_skipped_pending_slot ... ok
+test alt::tests::extension_written_this_slot_activates_next_slot ... ok
+test commitment::tests::repeated_votes_never_recross_pending_or_visible_slots ... ok
+test commitment::tests::post_supermajority_flip_still_records_the_conflicting_crossing ... ok
+test commitment::tests::retention_preserves_unrooted_frozen_tallies_across_sparse_slot_gaps ... ok
+test commitment::tests::root_moving_backwards_is_ignored ... ok
+test alt::tests::deactivation_cooldown_follows_slot_hashes ... ok
+test commitment::tests::split_hashes_never_cross ... ok
+test commitment::tests::skipped_slot_crossing_after_later_commit_still_waits_for_freeze ... ok
+test commitment::tests::stale_and_unknown_epoch_votes_do_not_count ... ok
+test commitment::tests::supermajority_root_crosses_at_two_thirds ... ok
+test commitment::tests::supermajority_preserves_consumed_hash_allowances ... ok
+test commitment::tests::truncated_crossing_boundaries ... ok
+test commitment::tests::unrooted_live_stake_does_not_supply_a_root ... ok
+test commitment::tests::unfrozen_lower_slot_stays_pending_across_a_higher_freeze ... ok
+test confirmed::tests::applied_floor_prevents_retired_crossing_reinsertion ... ok
+test confirmed::tests::attested_differs_from_served_under_slot_keyed_visibility ... ok
+test confirmed::tests::late_lower_entry_on_a_divergent_version_records_ambiguous ... ok
+test confirmed::tests::cross_epoch_entries_count_loudly ... ok
+test confirmed::tests::records_ascending_and_reports_tip ... ok
+test confirmed::tests::missing_ancestry_is_not_proven_by_canonical_hash_labels ... ok
+test confirmed::tests::sibling_entry_outside_the_chain_lineage_records_ambiguous ... ok
+test confirmed::tests::unresolved_crossings_wait_for_their_freeze ... ok
+test core_bpf_migration::tests::program_account_synthesis ... ok
+test commitment::tests::binding_preserves_accepted_evidence_or_refunds_every_reservation_on_failure ... ok
+test core_bpf_migration::tests::program_data_account_synthesis ... ok
+test core_bpf_migration::tests::shared_api_error_ordering_and_generic_arithmetic ... ok
+test core_bpf_migration::tests::shared_build_hash_preserves_padding_error_arguments_and_empty_elf_panic ... ok
+test core_bpf_migration::tests::shared_targets_validate_program_before_data_and_preserve_prefunding_rules ... ok
+test core_bpf_migration::tests::source_buffer_checks ... ok
+test commitment::tests::confirmed_tally_stays_charged_until_root_retirement ... ok
+test core_bpf_migration::tests::target_builtin_stateless_checks ... ok
+test core_bpf_migration::tests::zero_rent_synthesis_keeps_both_accounts_live ... ok
+test driver::native_write_tests::native_writes_keep_zero_lamport_tombstone_as_last_write ... ok
+test driver::native_write_tests::native_writes_last_transaction_wins_across_all_rollback_shapes ... ok
+test alt::tests::post_snapshot_create_is_visible_in_hot_and_after_flush_in_delta ... ok
+test driver::tests::builtin_registration_preserves_activation_metadata_on_reconstruction ... ok
+test confirmed::tests::retention_never_discards_unadjudicated_evidence - should panic ... ok
+test commitment::tests::required_byte_failures_distinguish_intake_from_tally_and_stay_terminal ... ok
+test driver::tests::cost_admission_accumulates_and_rejects_at_limit ... ok
+test commitment::tests::optional_byte_ceiling_preserves_votes_and_required_progress_without_pressure_release ... ok
+test commitment::tests::retention_keeps_pending_hashes_until_exact_freeze ... ok
+test commitment::tests::retention_does_not_allow_recent_crossings_to_be_reconstructed ... ok
+test driver::tests::bootstrap_frozen_parent_executes_first_child_without_canonical_latch_execution ... ok
+test driver::tests::canonical_advancement_still_rejects_real_metadata_parent_and_hash_conflicts ... ok
+test driver::tests::entry_batch_v0_static_dynamic_duplicate_key_is_account_loaded_twice ... ok
+test driver::tests::entry_batch_duplicate_key_is_full_message_hash_not_signature_or_status_slice ... ok
+test driver::tests::entry_batch_duplicate_static_key_is_account_loaded_twice ... ok
+test driver::tests::dynamic_fee_governor_tracks_exact_parent_nonce_and_sysvar_fees ... ok
+test driver::tests::epoch_advance_activates_cache_and_publishes_svm_context ... ok
+test driver::tests::fork_ancestry_committed_chain_answers_by_ordering ... ok
+test driver::tests::entry_batch_lock_limit_boundary_is_default_64 ... ok
+test driver::tests::entry_batch_lock_error_precedes_later_duplicate_message_hash ... ok
+test driver::tests::fork_ancestry_conflicts_are_order_independent_sticky_and_private_fail_closed ... ok
+test driver::tests::fork_ancestry_fork_branches_are_unrelated ... ok
+test driver::tests::fork_ancestry_root_advance_prunes_and_linearizes ... ok
+test driver::tests::fork_ancestry_unobserved_slots_are_unknown_and_skips_are_exact ... ok
+test driver::tests::gather_recent_timestamps_applies_epoch_cutoff ... ok
+test driver::tests::fork_ancestry_complete_paths_cross_512_hops_without_guessing ... ok
+test driver::tests::manifest_hard_fork_counts_restore_exactly ... ok
+test driver::tests::fee_deposit_to_incinerator_is_visible_before_freeze_burn ... ok
+test driver::tests::fatal_evidence_artifact_captures_tx_hot_and_delta ... ok
+test driver::tests::finalize_stashes_net_changed_write_set_for_the_bridge ... ok
+test driver::tests::resume_accepts_full_high_block_height_window ... ok
+test driver::tests::resume_accepts_valid_early_block_height_windows ... ok
+test driver::tests::resume_checkpoint_validation_rejects_partial_or_corrupt_state ... ok
+test driver::tests::resume_rejects_malformed_or_truncated_recent_blockhashes_sysvar ... ok
+test driver::tests::resume_rejects_truncated_checkpoint_windows ... ok
+test driver::tests::resume_rejects_mismatched_sysvar_head_or_order ... ok
+test driver::tests::resume_validates_explicit_sparse_queue_ages_without_inventing_registration_ages ... ok
+test driver::tests::bootstrap_status_allocations_retire_with_actual_roots_not_process_lifetime ... ok
+test driver::tests::program_cache_reroot_advances_fast_path_and_prunes_orphans ... ok
+test driver::tests::recent_blockhash_window_exposes_the_restored_window_newest_first ... ok
+test driver::tests::native_cache_reuses_parent_and_isolates_same_slot_upgrades_and_close ... ok
+test driver::tests::recurring_sysvar_rent_increase_then_decrease_preserves_live_fields_and_capitalization ... ok
+test commitment::tests::required_intake_survives_canary_shaped_future_votes_and_advancing_roots ... ok
+test driver::tests::refused_epoch_preflight_restores_exact_parent_and_allows_retry ... ok
+test driver::tests::rejected_alt_sanitation_preserves_exact_transaction_evidence ... ok
+test driver::tests::retained_scope_restores_workspace_on_success_error_panic_cost_and_budget_failure ... ok
+test driver::tests::reward_stake_state_write_preserves_account_data_length ... ok
+test driver::tests::reward_integration::reward_closeout_retained_siblings_preserve_parent_and_hash_net_writes ... ok
+test driver::tests::reward_integration::reward_intermediate_issuance_burn_and_intervening_funding_are_separate ... ok
+test driver::tests::retained_competing_epoch_contexts_rewards_and_environments_are_isolated ... ok
+test driver::tests::retained_historical_parent_survives_untouched_cache_mutations_and_multiple_flushes ... ok
+test driver::tests::canonical_advancement_preserves_pending_metadata_and_retained_descendants ... ok
+test driver::tests::scratch_execution_promotes_only_after_oracle_point ... ok
+test driver::tests::scratch_freeze_rejects_wrong_value_before_hash_is_chained ... ok
+test driver::tests::scratch_lifecycle_preserves_bootstrap_direct_writes ... ok
+test driver::tests::scratch_freeze_poison_does_not_abort_fatal_evidence_with_prior_alt_capture ... ok
+test driver::tests::same_entry_ww_wr_admission_matches_native_with_feature_on_and_off ... ok
+test driver::tests::speculative_window_restores_branch_state_exactly ... ok
+test driver::tests::reward_integration::reward_creation_uses_current_fields_and_accounts_for_rent_once ... ok
+test driver::tests::scratch_missing_after_promotion_or_speculation_rejects_writes_before_mutation ... ok
+test driver::tests::svm_timing_metrics_preserve_units_modes_and_overlapping_scopes ... ok
+test driver::tests::scratch_prepare_rejects_even_empty_leftovers ... ok
+test driver::tests::stake_cache_ignores_svm_rollback_writes_but_applies_direct_writes ... ok
+test driver::tests::reward_integration::reward_late_closeout_defaults_missing_and_corrupt_current_data ... ok
+test driver::tests::inflation_collectors_account_for_burns_hashes_and_active_reward_restore ... ok
+test driver::vote_funnel_diagnostic_tests::vote_funnel_diagnostic_pinned_bank_hash_mismatch_error ... ok
+test driver::vote_funnel_diagnostic_tests::vote_funnel_diagnostic_simple_vote_is_shape_not_payload ... ok
+test driver::vote_funnel_diagnostic_tests::vote_funnel_diagnostic_unprocessed_and_fees_only_verdicts ... ok
+test features::tests::builtin_transitions_are_generic_and_precompiles_stay_ungated ... ok
+test features::tests::inflation_transitions_apply_in_agave_order ... ok
+test features::tests::inherited_active_features_are_not_reloaded_from_branch_accounts ... ok
+test features::tests::rent_deprecation_folds_threshold ... ok
+test features::tests::rent_gates_apply_in_table_order ... ok
+test features::tests::rent_safeguard_overrides_same_boundary_reduction ... ok
+test driver::tests::svm_status_checks_include_processed_failures_and_exclude_siblings_and_future_roots ... ok
+test driver::tests::sysvar_capitalization_wraps_and_hashes_only_the_net_account ... ok
+test feed::tests::bridge_account_updates_maps_every_field ... ok
+test feed::tests::completion_classification_is_root_aware ... ok
+test driver::tests::reward_integration::reward_distribution_rejects_missing_corrupt_inactive_and_overdistributed_sysvars ... ok
+test driver::tests::speculative_vote_cache_captures_then_restores_on_all_exits ... ok
+test driver::tests::zero_total_points_boundary_produces_empty_reward_set ... ok
+test feed::tests::alt_resolution_failure_rejects_the_entire_entry ... ok
+test driver::tests::optional_rebase_unavailable_state_preserves_structural_failure_order ... ok
+test driver::tests::sysvar_rent_boundary_stages_intermediate_funding_and_net_hash ... ok
+test feed::tests::duplicate_key_entry_rejects_before_execution_with_zero_side_effects ... ok
+test driver::tests::tx_account_lock_limit_follows_increase_tx_account_lock_limit_feature ... ok
+test feed::tests::confirmed_pointer_keeps_same_slot_identity_and_moves_on_higher_freeze ... ok
+test feed::tests::absent_duplicate_winner_dumps_sole_loser_and_processed_resolves_without_a_new_vote ... ok
+test feed::tests::duplicate_repair_hashless_rejection_direct_conflict_still_fatals_first ... ok
+test driver::tests::scratch_promotion_requires_canonical_frozen_matching_slot_once ... ok
+test feed::tests::duplicate_repair_protocol_execution_failure_not_eviction_creates_intent ... ok
+test feed::tests::duplicate_repair_rejection_byte_capacity_cannot_forget_existing_state ... ok
+test feed::tests::duplicate_repair_rejection_capacity_is_mandatory_idempotent_and_root_released ... ok
+test feed::tests::empty_entry_block_fails_verification ... ok
+test driver::tests::same_entry_duplicate_rejects_before_execution_with_one_or_many_handlers ... ok
+test feed::tests::duplicate_repair_rejection_entry_cap_fatals_production_feed_after_rollback ... ok
+test feed::tests::fatal_halt_sets_bm_fatal_reason_and_both_flags ... ok
+test feed::tests::duplicate_repair_hashless_rejection_matching_local_sibling_never_requests ... ok
+test driver::tests::migration_env::migration_env_boundary_selection_and_old_early_install_differ ... ok
+test feed::tests::duplicate_sixty_percent_dumps_real_loser_unblocks_switch_and_keeps_oracles_distinct ... ok
+test feed::tests::mismatch_counter_is_emitted_at_reconciliation_time ... ok
+test feed::tests::executed_vote_funnel_matches_pinned_selection ... ok
+test feed::tests::duplicate_repair_hashless_rejection_event_orders_and_udp_freeze ... ok
+test feed::tests::duplicate_two_heights_in_one_gossip_pass_skip_already_dumped_descendants ... ok
+test feed::tests::gossip_parking_deduplicates_root_stall_repeats_and_refuses_capacity ... ok
+test feed::tests::packet_sized_legacy_and_v0_remain_supported ... ok
+
+running 1 test
+test feed::tests::duplicate_repair_hashless_rejection_wrong_hash_and_merkle_claim_keep_ticket ... ok
+test feed::tests::equal_bank_hash_distinct_protocol_blocks_are_counted_but_not_guessed ... ok
+test feed::tests::native_dataflow_partial_entry_failure_drains_and_restores_candidate ... ok
+
+thread 'feed::tests::persistent_execution_workers_reuse_and_quiesce_after_rejection' (30775536) panicked at lib/replay/src/feed.rs:3295:5:
+replay execution width must be positive
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'feed::tests::persistent_execution_workers_reuse_and_quiesce_after_rejection' (30775536) panicked at lib/replay/src/feed.rs:3296:5:
+replay execution width exceeds supplied pool capacity
+test feed::tests::non_alt_sanitize_failures_remain_fatal ... ok
+test feed::tests::heal_pass_heals_completion_map_hole_from_window_state ... ok
+test feed::tests::duplicate_repair_wrong_svm_hash_and_merkle_hash_claim_do_not_clear_intent ... ok
+test feed::tests::native_transaction_dataflow_prioritizes_unblocked_chain_with_real_svm_backlog ... ok
+test feed::tests::duplicate_repair_udp_completion_replays_expected_bank_before_clearing_intent ... ok
+test feed::tests::native_dataflow_reverse_completions_preserve_ledger_vote_order ... ok
+
+running 1 test
+test feed::tests::duplicate_repair_rejected_sibling_prefix_clears_only_after_real_svm_match ... ok
+test feed::tests::local_inherited_vote_support_confirms_ancestor_before_conflicting_gossip ... ok
+test feed::tests::production_vote_capture_charges_one_voter_not_thousands_of_delegations ... ok
+
+thread 'feed::tests::persistent_execution_workers_reuse_and_quiesce_after_rejection' (30775536) panicked at lib/replay/src/feed.rs:3295:5:
+replay execution width must be positive
+
+thread 'feed::tests::persistent_execution_workers_reuse_and_quiesce_after_rejection' (30775536) panicked at lib/replay/src/feed.rs:3296:5:
+replay execution width exceeds supplied pool capacity
+test feed::tests::retained_cached_refusals_have_bounded_inspection_and_do_not_starve_later_work ... ok
+
+thread '<unnamed>' (30775735) panicked at lib/replay/src/driver.rs:215:9:
+unprovable private program deployment ancestry: 20 vs 3: Unknown
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread '<unnamed>' (30775734) panicked at /Users/aniket/.cargo/git/checkouts/agave-1f7b66ec7d5892f3/930d26a/svm/src/transaction_processor.rs:861:73:
+called `Result::unwrap()` on an `Err` value: PoisonError { .. }
+test feed::tests::retained_cached_metadata_without_payload_does_not_allocate_anchor ... ok
+test feed::tests::retained_discovery_finds_spool_sibling_with_a_different_available_parent ... ok
+test feed::tests::persistent_execution_workers_reuse_and_quiesce_after_rejection ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 457 filtered out; finished in 0.48s
+
+test feed::tests::retained_cooperative_loading_panic_wakes_all_handlers ... ok
+test feed::tests::persistent_execution_workers_reuse_and_quiesce_after_rejection ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 457 filtered out
+; finished in 0.26s
+
+
+running 1 test
+test feed::tests::retained_capacity_does_not_mask_shared_flush_failure ... ok
+test feed::tests::retained_high_water_tracks_the_live_budget_limit ... ok
+test feed::tests::retained_feed_keeps_exact_parent_across_513_slot_gap ... ok
+test feed::tests::retained_handler_capacity_refusal_does_not_cancel_program_cache ... ok
+test feed::tests::retained_empty_two_generations_match_straight_line_sysvars_and_hashes ... ok
+
+thread '<unnamed>' (30775899) panicked at lib/replay/src/driver.rs:215:9:
+unprovable private program deployment ancestry: 4 vs 3: Unknown
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread '<unnamed>' (30775898) panicked at /Users/aniket/.cargo/git/checkouts/agave-1f7b66ec7d5892f3/930d26a/program-runtime/src/loaded_programs.rs:597:51:
+called `Option::unwrap()` on a `None` value
+test feed::tests::retained_depth_blocks_real_root_carrying_child_with_zero_canonical_unsealed ... ok
+test feed::tests::retained_feed_peeks_primary_and_sibling_descendants_with_exact_parent_hashes ... ok
+test driver::tests::reward_integration::reward_fresh_optional_commission_maps_and_current_collectors ... ok
+test feed::tests::retained_parent_resolution_refuses_injected_duplicate_block_identity ... ok
+test feed::tests::retention_guard_fails_closed_only_on_sustained_wedge ... ok
+test feed::tests::retention_guard_gates_one_root_progress_admission_per_root_advance ... ok
+test feed::tests::retained_cooperative_loading_panic_wakes_all_handlers ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 457 filtered out; finished in 0.27s
+
+test feed::tests::retained_cooperative_loading_panic_wakes_all_handlers ... ok
+
+running 1 test
+test feed::tests::real_vote_execution_distinguishes_hash_mismatch_and_missing_payer ... ok
+test feed::tests::retained_fixed_overcap_window_progresses_distinct_banks_and_preserves_needed_parent ... ok
+test feed::tests::retained_svm_nonce_reads_exact_parent_and_retains_failed_transaction_advance ... ok
+test feed::tests::retained_real_vote_reobservation_preserves_oracle_and_hsf_accounting ... ok
+test feed::tests::retained_capacity_failure_keeps_frozen_snapshots_and_restores_workspace ... ok
+test feed::tests::spool_seed_makes_gap_deployments_visible_to_the_program_cache ... ok
+test feed::tests::static_transaction_uses_supplied_message_hash_and_v1_configuration ... ok
+test feed::tests::transaction_v1_is_rejected_before_activation ... ok
+test feed::tests::transaction_v1_size_limit_does_not_relax_legacy_or_v0 ... ok
+test feed::tests::retained_svm_program_upgrade_close_and_same_slot_sibling_isolation ... ok
+test feed::tests::verification_wall_metrics_cover_success_and_early_failures ... ok
+test feed::tests::retained_svm_votes_inherit_branch_cache_and_exact_slot_hashes ... ok
+test feed::tests::same_entry_program_and_stake_commits_roll_back_on_outer_failure ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 457 filtered out; finished in 0.28s
+
+test feed::tests::same_entry_program_and_stake_commits_roll_back_on_outer_failure ... ok
+test feed::tests::verify_ticks_hashes_per_tick_none_disables_hash_check ... ok
+test feed::tests::rooted_workspace_duplicate_conflict_still_refuses_dump ... ok
+test feed::tests::valid_replay_produces_concrete_hash_and_shutdown_checkpoint ... ok
+test feed::tests::transaction_failure_warns_at_info_with_original_ledger_coordinates ... ok
+test feed::tests::second_conflicting_crossing_fatals_the_feed_with_latch_unchanged ... ok
+test feed::tests::saturated_real_frozen_registry_with_reader_pins_fails_typed_without_spin ... ok
+test feed::tests::verify_ticks_accepts_a_full_slot ... ok
+test fees::tests::collector_deposit_checks ... ok
+test fees::tests::deposit_burns_for_non_system_owner ... ok
+test fees::tests::deposit_burns_when_credit_leaves_account_rent_paying ... ok
+test fees::tests::deposit_credits_rent_exempt_system_leader ... ok
+test fees::tests::priority_only_fee_is_fully_distributed ... ok
+test fees::tests::split_burns_half_the_base_fee_and_deposits_all_priority ... ok
+test fees::tests::zero_deposit_is_noop ... ok
+test frozen_banks::gossip_retirement_tests::gossip_retirement_benchmark ... ignored, bounded RAM-only experiment; run release, --ignored --nocapture --test-threads=1
+test frozen_banks::gossip_retirement_tests::gossip_retirement_exact_siblings_and_charge_leases ... ok
+test locks::tests::dag_chain_sums_weights ... ok
+test locks::tests::dag_disjoint_is_max_weight ... ok
+test locks::tests::dag_independent_heavy_entry_dominates_a_light_chain ... ok
+test locks::tests::native_same_batch_writers_have_separate_transaction_profiles ... ok
+test locks::tests::native_same_batch_read_write_has_separate_transaction_profiles ... ok
+test observer::tests::discovery_cursor_bounds_large_slot_map_visits ... ok
+test frozen_banks::evidence::tests::selected_projection_requires_consistent_epoch_contexts ... ok
+test feed::tests::retained_attempt_shared_flush_failure_wins_after_restoration ... ok
+test frozen_banks::evidence::tests::selected_projection_excludes_other_forks_dedups_voters_and_rejects_real_mismatch ... ok
+test feed::tests::verify_ticks_rejects_non_tick_trailing_entry ... ok
+test feed::tests::spool_floor_reanchor_unblocks_bootstrap_execution_and_healed_edges ... ok
+test feed::tests::retained_handler_rejection_outranks_pressure_and_keeps_observed_error_order ... ok
+test feed::tests::verify_ticks_rejects_wrong_hashes_per_tick ... ok
+test feed::tests::retained_svm_siblings_fund_spend_and_keep_old_views_after_canonical_flush ... ok
+test feed::tests::verify_ticks_rejects_too_few_and_too_many ... ok
+test observer::tests::scratch_freeze_checks_raw_values_and_normalizes_zero_writes ... ok
+test observer::tests::capacity_refusal_leaves_scratch_mutex_healthy_and_write_retryable ... ok
+test observer::tests::observer_scratch_over_overlay ... ok
+test observer::tests::observer_forks_retention_supersession_and_ledger ... ok
+test observer::tests::eviction_spares_protected_ancestries_first ... ok
+test observer::tests::scratch_freeze_rejects_lost_extra_wrong_keys_and_values ... ok
+test observer::tests::scratch_read_stats_count_active_and_frozen_hits_once ... ok
+test observer::tests::scratch_write_delete_and_byte_accounting ... ok
+test observer::tests::frozen_account_depth_limit_counts_actual_links ... ok
+test observer::tests::scratch_concurrent_stage_and_read ... ok
+test observer::tests::scratch_lifecycle_rejects_late_writes_and_duplicate_consumption ... ok
+test observer::tests::rebased_account_views_share_deltas_and_preserve_external_siblings ... ok
+test observer::tests::frozen_account_views_keep_deletes_modification_slots_and_pending_anchor ... ok
+test observer::tests::observer_forks_eviction_is_bounded_and_counted ... ok
+test driver::tests::reward_integration::reward_closeout_current_balance_and_capitalization_matrix ... ok
+test feed::tests::verify_ticks_accepts_a_block_after_skipped_slots ... ok
+test feed::tests::retained_transaction_rejection_matches_pinned_block_verification ... ok
+test observer_root::tests::checkpoint_failure_after_selected_writes_never_cleans_the_store ... ok
+test observer_root::tests::adversarial_swapped_parent_is_refused_before_execution_and_reanchors_still_work ... ok
+test observer_root::tests::missing_oracle_epoch_context_is_recoverable_not_a_concrete_mismatch ... ok
+test observer_root::tests::native_cache_preserves_hot_code_across_real_root_advancement ... ok
+test observer_root::tests::parallel_rebase_publication_matches_serial_under_pressure ... ok
+test observer_root::tests::applied_roots_keep_unfrozen_vote_admission_moving_past_bootstrap_horizon ... ok
+test observer_root::tests::authority_cannot_mix_with_canonical_pending_or_promotion ... ok
+test observer_root::tests::malformed_root_proposals_refuse_without_poisoning_the_store ... ok
+test observer_root::tests::pending_future_confirmation_allows_lower_root_then_delayed_adjudication ... ok
+test observer_root::tests::finalized_uses_root_anchor_and_catches_up_without_another_root_step ... ok
+test oracle::tests::below_floor_is_ignored ... ok
+test oracle::tests::checkpoint_refuses_a_different_manifest_stake_context ... ok
+test oracle::tests::checkpoint_refuses_changed_fingerprint_for_one_referenced_epoch ... ok
+test oracle::tests::computed_hash_ages_out_explicitly_never_silently ... ok
+test oracle::tests::duplicate_voter_is_not_double_counted ... ok
+test oracle::tests::oracle_intake_outcomes_are_exclusive_and_preserve_zero_stake_tallies ... ok
+test oracle::tests::oracle_multigeneration_equivalence ... ok
+test oracle::tests::oracle_restart_preserves_exhausted_hash_allowances ... ok
+test oracle::tests::oracle_restore_rejects_over_cap_persisted_evidence ... ok
+test oracle::tests::pending_adjacent_epochs_restore_with_distinct_stakes_and_thresholds ... ok
+test oracle::tests::pending_state_survives_checkpoint_round_trip ... ok
+test oracle::tests::reconciles_match_only_once_threshold_crossed ... ok
+test oracle::tests::reconciles_mismatch_when_majority_attests_other_hash ... ok
+test oracle::tests::restores_v1_checkpoint_with_matching_single_epoch_context ... ok
+test oracle::tests::restores_v1_checkpoint_written_with_zero_stake_entries ... ok
+test oracle::tests::retention_accounting_survives_repeated_resume ... ok
+test oracle::tests::retention_counts_confirmed_but_unreconciled_as_cluster_only ... ok
+test oracle::tests::split_minority_votes_never_confirm ... ok
+test oracle::tests::unknown_epoch_is_not_weighted_and_is_rejected_on_restore ... ok
+test oracle::tests::v1_checkpoint_cannot_span_epoch_contexts ... ok
+test overlay::tests::account_trace_named_and_opt_in_birth_selection ... ok
+test overlay::tests::birth_trace_requires_exact_opt_in ... ok
+test observer_root::tests::persistent_oracle_mismatch_is_typed_and_terminal_after_adoption ... ok
+test overlay::tests::concurrent_optional_reservations_preserve_required_byte_headroom ... ok
+test overlay::tests::delete_tombstone_hides_base_until_flush_is_durable ... ok
+test observer_root::tests::production_coordinator_defers_at_high_water_and_root_drain_releases_charges ... ok
+test overlay::tests::fatal_barrier_returns_error_when_previous_flush_fails ... ok
+test overlay::tests::cache_fill_cannot_race_promotion_and_flush ... ok
+test overlay::tests::fatal_barrier_wakes_when_previous_flush_panics ... ok
+test overlay::tests::fatal_barrier_waits_for_previous_flush_completion ... ok
+test overlay::tests::flushed_account_leaves_hot_map_without_read_cache ... ok
+test overlay::tests::multiple_slots_buffer_unsealed_then_seal_in_root_order ... ok
+test overlay::tests::flushed_account_seeds_read_cache_and_leaves_hot_map ... ok
+test overlay::tests::pin_clones_share_budget_and_dead_registrations_reap_lazily ... ok
+test overlay::tests::pin_registration_cannot_observe_a_partial_stage_batch ... ok
+test observer_root::tests::production_coordinator_executes_no_vote_siblings_roots_winner_and_drains_served_bank ... ok
+test overlay::tests::pins_and_charges_do_not_keep_flush_sender_or_store_alive ... ok
+test overlay::tests::pins_share_captures_and_keep_first_value_across_generations_and_old_flushes ... ok
+test observer_root::tests::reward_closeout_clean_reopen_burns_excess_without_repaying_ccc ... ok
+test observer_root::tests::selected_epoch_root_reopens_with_active_rewards_and_exact_continuation ... ok
+test overlay::tests::seal_emits_one_flush_per_slot_with_telescoped_writes ... ok
+test overlay::tests::protected_root_stall_is_bounded_and_recovers_past_512 ... ok
+test read_cache::tests::load_after_store_hits_then_remove_invalidates ... ok
+test read_cache::tests::store_overwrite_tracks_size_delta ... ok
+test rewards::tests::commission_accounts_match_pinned_collector_vectors ... ok
+test rewards::tests::commission_reload_matches_pinned_post_vat_balance ... ok
+test rewards::tests::commission_split_discards_residual ... ok
+test rewards::tests::commission_split_endpoints ... ok
+test rewards::tests::delayed_commission_prefers_snapshot_then_rewarded_then_live ... ok
+test rewards::tests::delegation_at_maximum_needs_no_adjustment ... ok
+test rewards::tests::delegation_may_need_adjustment_predicate ... ok
+test rewards::tests::distribution_cap_and_immediate_deactivation ... ok
+test rewards::tests::distribution_num_blocks_div_ceil_and_clamp ... ok
+test rewards::tests::hash_partitions_are_deterministic_and_total_preserving ... ok
+test rewards::tests::native_rent_redemption_saturates_delegation ... ok
+test rewards::tests::non_stake_inputs_are_explicitly_omitted ... ok
+test rewards::tests::redeem_legacy_branch_stays_payout_only ... ok
+test rewards::tests::redeem_with_rent_adjustment_branches ... ok
+test rewards::tests::repeated_commissions_merge_before_rent_and_burn_foreign_vote_rewards_in_any_order ... ok
+test rewards::tests::reward_stake_math_dispatch_selects_legacy_or_fixed_point_method ... ok
+test rewards::tests::tower_points_and_redemption_stop_at_migration_marker ... ok
+test scheduler::tests::coordinator_unwind_clears_running_and_buffered_cycles_after_join ... ok
+test scheduler::tests::disjoint_tasks_run_concurrently ... ok
+test scheduler::tests::empty_schedule_is_immediately_done ... ok
+test scheduler::tests::incremental_admission_prioritizes_unblocked_chain_over_independent_backlog ... ok
+test scheduler::tests::independent_task_between_conflict_stays_parallel ... ok
+test scheduler::tests::metadata_refusal_refunds_without_a_coordinator_or_partial_native_tasks ... ok
+test scheduler::tests::native_scheduler_never_silently_deduplicates_tasks ... ok
+test scheduler::tests::readers_never_jump_a_queued_writer ... ok
+test scheduler::tests::repeated_slots_do_not_reinitialize_thread_tokens ... ok
+test scheduler::tests::shared_readonly_runs_concurrently ... ok
+test scheduler::tests::single_handler_serializes_everything_but_completes ... ok
+test scheduler::tests::unwind_releases_running_blocked_and_unadmitted_inputs ... ok
+test scheduler::tests::write_conflict_serializes_in_fifo_order ... ok
+test shadow::tests::bank_vote_stats_follow_exact_best_key_and_missing_stats_refuse ... ok
+test shadow::tests::bank_vote_stats_match_pinned_expiration_and_root_rollover ... ok
+test shadow::tests::bank_vote_stats_refuse_ambiguous_duplicate_ancestry ... ok
+test shadow::tests::captured_intervals_precede_simulation_and_frozen_dirty_set_is_drained ... ok
+test shadow::tests::duplicate_confirmed_ancestor_cannot_be_invalidated - should panic ... ok
+test shadow::tests::duplicate_purge_restores_hash_ambiguous_landed_votes_without_a_new_capture ... ok
+test shadow::tests::duplicate_slot_collision_is_conservatively_refused ... ok
+test shadow::tests::duplicate_slot_sibling_competes_by_stake ... ok
+test shadow::tests::duplicate_validity_preserves_weight_and_purge_retains_rollback_history ... ok
+test shadow::tests::duplicate_votes_from_one_voter_in_a_batch_keep_the_latest ... ok
+test shadow::tests::equal_slot_hash_permutations_match_hsf_smallest_hash_rule ... ok
+test shadow::tests::gossip_votes_park_until_their_version_freezes ... ok
+test shadow::tests::lagging_cluster_root_does_not_rewind_tower_or_panic_on_its_sibling ... ok
+test shadow::tests::root_capture_is_unsimulated_and_unrooted_stake_stays_in_denominator ... ok
+test shadow::tests::root_notification_cannot_replace_equal_slot_hash - should panic ... ok
+test shadow::tests::shadow_follows_stake_and_reroots ... ok
+test shadow::tests::shadow_tower_bank_local_healthy_chain ... ok
+test shadow::tests::shadow_tower_bank_local_insufficient_stake ... ok
+test shadow::tests::shadow_tower_reroots_in_lockstep_with_the_hsf ... ok
+test shadow::tests::shadow_tower_switches_with_assembled_proof ... ok
+test shadow::tests::shadow_tower_votes_the_best_and_accrues_lockouts ... ok
+test shadow::tests::shallow_threshold_failures_do_not_veto ... ok
+test shadow::tests::switch_refused_without_sufficient_proof ... ok
+test shadow::tests::tower_roots_by_lockout_eviction_and_adoption_consumes_evidence ... ok
+test shadow::tests::unknown_replay_vote_requires_reobservation_after_freeze ... ok
+test shadow::tests::valid_duplicate_descendant_clears_invalid_ancestor ... ok
+test shadow::tests::votes_without_stakes_credit_zero ... ok
+test slot_params::tests::effectiveness_lags_activation_by_one_epoch ... ok
+test slot_params::tests::inconsistent_seed_fails_closed ... ok
+test slot_params::tests::mainnet_350ms_is_effective_at_epoch_1020_start ... ok
+test slot_params::tests::out_of_order_activation_normalizes_to_shortest_effective ... ok
+test slot_params::tests::resume_after_effective_derives_reduced_timing_from_archive ... ok
+test slot_params::tests::slot_range_duration_in_years_is_piecewise_across_the_transition ... ok
+test slot_params::tests::slot_range_duration_nanos_is_piecewise_across_the_transition ... ok
+test slot_params::tests::snapshot_after_effective_uses_legacy_baseline_and_reduced_seed ... ok
+test slot_params::tests::snapshot_before_effective_uses_restored_baseline ... ok
+test slot_params::tests::test_cost_limits_scaling_matches_simd_0525 ... ok
+test stakes::tests::branch_stakes_capture_requires_active_undo - should panic ... ok
+test stakes::tests::branch_stakes_capture_restores_epoch_change ... ok
+test stakes::tests::branch_stakes_captures_successful_readonly_stream_and_shares_payloads ... ok
+test stakes::tests::branch_stakes_cumulative_descendants_and_siblings_redelegate_exactly ... ok
+test stakes::tests::branch_stakes_install_rejects_nested_window - should panic ... ok
+test stakes::tests::branch_stakes_install_rejects_wrong_epoch - should panic ... ok
+test stakes::tests::branch_stakes_journal_and_budget_scale_with_touched_keys ... ok
+test stakes::tests::branch_stakes_raw_images_preserve_zero_absence_and_exception_removal ... ok
+test stakes::tests::branch_stakes_removal_then_unrelated_owner_retains_history ... ok
+test stakes::tests::checkpoint_rejects_wrong_slot_epoch_history_and_manifest ... ok
+test stakes::tests::checkpoint_restores_crossed_epoch_and_owner_transition_exception ... ok
+test stakes::tests::checkpoint_restores_remove_then_owner_transition_history ... ok
+test stakes::tests::root_rebase_preserves_growing_cumulative_stake_deltas ... ok
+test stakes::tests::selected_root_adopts_raw_owner_history_and_preserves_old_cache_pins ... ok
+test stakes::tests::shared_read_rebase_benchmark ... ignored, manual release-mode multi-bank rebase benchmark
+test stakes::tests::shared_read_rebase_siblings_budget_and_panic ... ok
+test stakes::tests::speculative_stakes_restore_sparse_updates_and_owner_history ... ok
+test stakes::tests::stake_math_dispatch_selects_legacy_or_fixed_point_methods ... ok
+test stakes::tests::stakes_activation_updates_history_warmup_cooldown_and_vote_stakes ... ok
+test stakes::tests::stakes_owner_change_preserves_agave_stale_cache_entry_quirk ... ok
+test stakes::tests::stakes_redelegation_moves_effective_stake ... ok
+test stakes::tests::stakes_seed_restores_full_accounts_and_effective_stakes ... ok
+test stakes::tests::stakes_seed_validation_rejects_missing_and_mismatched_accounts ... ok
+test stakes::tests::stakes_zero_lamport_and_malformed_replacements_remove_entries ... ok
+test stakes::tests::unrelated_non_member_store_skips_stake_state_entirely ... ok
+test stakes::tests::vat_filter_can_drop_an_all_tied_set ... ok
+test stakes::tests::vat_filter_matches_agave_border_tie_and_admission_rules ... ok
+test status_cache::codec::tests::all_pinned_error_variants_match_sdk_except_legacy_borsh_string ... ok
+test status_cache::codec::tests::pinned_wire_keeps_offsets_keys_errors_and_empty_roots ... ok
+test status_cache::codec::tests::slot_history_validation_is_bidirectional_and_counts_empty_roots ... ok
+test status_cache::codec::tests::streaming_wire_rejects_duplicate_maps_and_declared_root_overflow ... ok
+test status_cache::tests::ancestors_see_processed_failures_siblings_never_do ... ok
+test status_cache::tests::checkpoint_preserves_original_first_visible_insertion_not_slot_sort ... ok
+test status_cache::tests::discard_and_root_refuse_dangling_parents_before_mutation ... ok
+test status_cache::tests::nonzero_import_offset_clamps_message_and_signature_independently ... ok
+test status_cache::tests::reexecution_empty_bank_foreign_token_and_independent_clone ... ok
+test status_cache::tests::reexecution_partial_abort_mismatch_and_panic_restore_prior_inventory ... ok
+test status_cache::tests::reexecution_preserves_descendants_offsets_order_and_canonical_checkpoint ... ok
+test status_cache::tests::reexecution_truncated_collisions_preserve_per_key_first_visible_order ... ok
+test status_cache::tests::retained_byte_accounting_includes_real_capacities_and_root_delta_retirement ... ok
+test status_cache::tests::root_300_with_1000_transactions_touches_only_changed_slot_keys ... ok
+test status_cache::tests::root_count_retention_keeps_legacy_global_offset_across_checkpoint ... ok
+test status_cache::tests::rooted_checkpoint_excludes_siblings_descendants_and_rejects_bad_input ... ok
+test svm_metrics::tests::batched_matches_singletons_including_failed_worker_and_modes ... ok
+test svm_metrics::tests::native_cache_sample_is_delta_only_and_poison_is_omitted ... ok
+test svm_metrics::tests::release_overhead_harness ... ignored, manual release overhead measurement
+test sysvars::tests::advance_writes_exact_clock_fields_and_padded_slot_hashes ... ok
+test sysvars::tests::finalize_adds_slot_to_padded_history_and_registers_blockhash ... ok
+test sysvars::tests::recent_blockhashes_byte_layout_and_roundtrip ... ok
+test sysvars::tests::recurring_sysvars_absent_and_zero_balance_floor ... ok
+test sysvars::tests::recurring_sysvars_retain_only_current_fields_and_never_defund ... ok
+test sysvars::tests::timestamp_is_stake_weighted_and_monotonic ... ok
+test sysvars::tests::timestamp_poh_offset_is_piecewise_across_a_slot_time_transition ... ok
+test timestamp::tests::elapsed_slot_duration_integrates_piecewise ... ok
+test timestamp::tests::test_calculate_stake_weighted_timestamp_early_fix ... ok
+test timestamp::tests::test_calculate_stake_weighted_timestamp_poh ... ok
+test timestamp::tests::test_calculate_stake_weighted_timestamp_uses_median ... ok
+test wait_metrics::tests::process_opt_in_controls_clocks_and_per_thread_sampling ... ok
+test wait_metrics::tests::returned_tasks_aggregate_on_unwind_without_counting_disabled_samples ... ok
+test wait_metrics::tests::timers_cover_error_unwind_and_disabled_timer_emits_nothing ... ok
+test wall_metrics::tests::error_and_unwind_emit_attempts_and_closed_partitions ... ok
+test wall_metrics::tests::exclusive_partition_reentry_and_independent_denominator ... ok
+test wall_metrics::tests::join_tail_transition_survives_execution_unwind_and_scoped_join ... ok
+test observer_root::tests::selected_sibling_writes_and_tombstones_reach_the_only_writer_without_canonical_replay ... ok
+test overlay::tests::unsealed_writes_need_budget_even_without_live_pins ... ok
+test observer_root::tests::tower_root_application_leads_cluster_finality_and_releases_the_span ... ok
+test overlay::tests::preimage_store_error_leaves_all_views_and_budget_unchanged ... ok
+test observer_root::tests::confirmed_root_conflict_dominates_unresolved_future_confirmation ... ok
+test overlay::tests::pin_budget_refusal_is_atomic_and_reservations_refund ... ok
+test observer_root::tests::descendant_rebase_capacity_failure_poisoned_writer_cannot_checkpoint ... ok
+test observer_root::tests::injected_oracle_capture_mismatch_is_terminal_before_writes_or_checkpoint ... ok
+test overlay::tests::pinned_unread_base_values_and_absence_survive_flush_and_recreation ... ok
+test observer_root::tests::selected_root_storage_and_epoch_publication_failures_are_terminal ... ok
+test observer_root::tests::adversarial_confirmed_conflict_is_terminal_before_writes ... ok
+test overlay::tests::pinned_fallback_and_refill_hold_hot_guard_with_and_without_w2 ... ok
+test observer_root::tests::adversarial_duplicate_only_fork_can_orphan_but_same_slot_version_cannot_root ... ok
+
+test result: ok. 455 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 52.20s
+
+     Running unittests src/lib.rs (target/release/deps/bm_shred-c4c17ade3a7b3cc8)
+
+running 100 tests
+test epoch::tests::duplicate_vote_pubkeys_are_rejected ... ok
+test epoch::tests::zero_stake_records_are_rejected ... ok
+test epoch::tests::total_stake_overflow_is_rejected ... ok
+test epoch::tests::zero_total_is_rejected ... ok
+test epoch::tests::records_are_serializable_and_context_is_deterministic ... ok
+test epoch::tests::conflicting_publication_is_rejected_without_changing_snapshot ... ok
+test epoch::tests::identical_publication_is_idempotent ... ok
+test epoch::tests::slot_lookup_uses_epoch_schedule ... ok
+test epoch::tests::snapshots_are_complete_and_shared_by_catalog_clones ... ok
+test epoch::tests::prune_below_drops_only_older_epochs ... ok
+test repair::tests::inflight_highest_accepts_at_or_above_requested_index ... ok
+test repair::tests::fresh_nonce_retries_until_unused ... ok
+test repair::tests::highest_request_uses_discriminant_nine ... ok
+test repair::tests::pong_discriminant_is_seven ... ok
+test repair::tests::request_redundancy_is_nonzero ... ok
+test repair::tests::repair_request_signature_offsets_match_agave ... ok
+test repair::tests::selected_version_changes_cooldown_identity_not_wire_bytes ... ok
+test sigverify::tests::conflicting_overlap_is_rejected_without_publication ... ok
+test sigverify::tests::install_preserves_prior_and_current_schedules ... ok
+test sigverify::tests::identical_overlap_is_idempotent ... ok
+test sigverify::tests::snapshot_retains_old_data_after_publication ... ok
+test sigverify::tests::install_prunes_before_bound ... ok
+test vote_tally::tests::budget_allows_exactly_max_vote_hashes_per_pubkey ... ok
+test vote_tally::tests::crossing_uses_the_pinned_floor_semantics ... ok
+test vote_tally::tests::per_hash_crossings_are_one_shot_and_latch_independent ... ok
+test vote_tally::tests::revoting_an_admitted_hash_is_free ... ok
+test vote_tally::tests::serde_accepts_existing_wire_layout_and_rejects_over_cap_evidence ... ok
+test vote_tally::tests::serde_preserves_consumed_hash_allowances ... ok
+test vote_tally::tests::serde_restores_partial_stakes_and_zero_stake_allowances ... ok
+test vote_tally::tests::third_distinct_hash_is_dropped_entirely ... ok
+test vote_tally::tests::zero_stake_voters_consume_hash_budget ... ok
+test repair::tests::dispatch_probes_before_selection_and_uses_only_published_exclusions ... ok
+test prefilter::tests::pinned_admission_checks_erasure_parent_flags_and_layout ... ok
+test window::tests::completes_out_of_order_and_decodes_once ... ok
+test window::tests::completion_requires_exact_consumed_height ... ok
+test window::tests::common_admission_rejects_root_stale_data_through_recovery_repair_and_take ... ok
+test repair::tests::repair_reply_identity_and_signature_rejections_do_not_consume_nonce ... ok
+test window::tests::conflicting_version_completes_promotes_over_stalled_primary_and_takes ... ok
+test repair::tests::spool_handoff_admission_rejection_is_not_a_bad_nonce_or_signature ... ok
+test window::tests::duplicate_repair_dispatch_budget_preserves_pending_intents_and_root_generations ... ok
+test window::tests::completed_slot_rejects_late_data_and_ignores_post_completion_fec ... ok
+test window::tests::completed_slot_parent_reports_only_complete_untaken_slots ... ok
+test window::tests::frontier_probe_seeds_empty_window ... ok
+test window::tests::conflicting_version_retained_after_primary_complete ... ok
+test prefilter::tests::admission_uses_shred_slot_historical_limits_not_latest_rules ... ok
+test window::tests::fec_recovery_reconstructs_last_shred_and_completes ... ok
+test window::tests::duplicate_shreds_are_not_appended_twice ... ok
+test window::tests::fec_recovery_reconstructs_missing_data_shred ... ok
+test repair::tests::queued_discovery_keeps_request_generation_after_promotion_and_prune ... ok
+test window::tests::open_adopts_empty_window_dir ... ok
+test window::tests::open_refuses_filesystem_root ... ok
+test window::tests::duplicate_repair_without_metadata_discovers_primary_without_guessing_hash_identity ... ok
+test window::tests::missing_last_shred_blocks_completion ... ok
+test window::tests::open_refuses_unowned_nonempty_window_dir ... ok
+test window::tests::admission_and_take_refuse_signed_non_fixed_fec_layouts ... ok
+test window::tests::open_wipes_owned_window_dir_and_never_touches_siblings ... ok
+test window::tests::maintained_indexes_track_incomplete_and_complete_counts ... ok
+test window::tests::parent_offset_parser_matches_typed_shred ... ok
+test repair::tests::duplicate_repair_dispatch_and_queued_reply_are_fenced_by_intent_and_root ... ok
+test window::tests::peek_slot_version_refuses_ambiguous_tags ... ok
+test window::tests::backward_duplicate_repair_reuses_rejected_sibling_prefix_without_reviving_it ... ok
+test window::tests::duplicate_repair_candidate_flood_is_bounded_without_erasing_taken_loser ... ok
+test window::tests::promotes_spilled_slot_into_zone_h_as_root_advances ... ok
+test window::tests::peek_slot_version_distinguishes_parent_blocks_at_the_same_slot_without_consuming ... ok
+test window::tests::non_fixed_coding_is_refused_before_primary_or_sibling_recovery ... ok
+test window::tests::recovery_filter_requires_published_feature_state_and_gates_all_fetch_checks ... ok
+test window::tests::raw_repair_harness_adapter_validates_and_completes_data_only ... ok
+test window::tests::duplicate_repair_walks_back_to_shared_head_without_requesting_invalid_prefix ... ok
+test window::tests::rejected_recovered_shred_does_not_suppress_valid_recovery ... ok
+test window::tests::peek_slot_version_revalidates_payload_despite_cached_completion ... ok
+test window::tests::pre_activation_recovery_provenance_survives_spill_and_is_root_qualified ... ok
+test window::tests::queued_sibling_completions_are_generation_fenced_and_lossless ... ok
+test window::tests::rejected_tail_does_not_mutate_spilled_slot ... ok
+test window::tests::rejects_first_last_below_received_height ... ok
+test window::tests::rejects_out_of_bounds_data_and_coding_indexes ... ok
+test window::tests::repair_highest_discovers_disconnected_tail_and_fills_three_sets ... ok
+test window::tests::repair_targets_skip_confirmed_gaps_and_probe_above_tip ... ok
+test window::tests::repair_discovery_fragments_are_bounded_and_retire_at_root ... ok
+test window::tests::repair_targets_probe_discovers_metaless_gap_above_frontier_child ... ok
+test window::tests::repair_targets_are_frontier_first_over_known_incomplete ... ok
+test window::tests::peek_slot_version_head_sharing_uses_actual_flags_in_ram_and_on_disk ... ok
+test window::tests::peek_slot_version_refuses_genuine_but_mischained_fec_sets ... ok
+test window::tests::peek_slot_version_follows_genuine_parent_child_grandchild_block_ids ... ok
+test window::tests::recovery_tickets_refuse_promotion_prune_and_same_root_replacement ... ok
+test window::tests::selected_sibling_repair_excludes_foreign_and_invalid_versions ... ok
+test window::tests::sibling_coding_never_recovers_the_primary_and_vice_versa ... ok
+test window::tests::sibling_fec_recovery_completes_promotes_and_serves_the_version ... ok
+test window::tests::unpromoted_zone_h_slot_is_served_by_the_take_slot_disk_fallback ... ok
+test window::tests::spills_farthest_and_keeps_zone_h_resident ... ok
+test window::tests::sibling_retention_is_bounded_and_counted ... ok
+test repair::tests::turbine_off_highest_and_window_responses_complete_three_set_block ... ok
+test window::tests::sibling_reverse_and_disjoint_set_arrival_reassembles_exact_version ... ok
+test window::tests::retained_prefix_refuses_parent_last_layout_overlap_and_capacity_without_mutation ... ok
+test window::tests::snapshot_handoff_reanchors_spool_filter_and_repairs_bridging_block ... ok
+test window::tests::recovered_shared_head_hole_completes_all_siblings_without_losing_signals ... ok
+test window::tests::taken_primary_and_sibling_heads_survive_until_real_root ... ok
+test window::tests::head_sharing_sibling_completes_signals_and_takes_per_version ... ok
+test window::tests::head_sharing_sibling_promotes_over_stalled_primary ... ok
+test window::tests::sibling_later_fec_hole_recovers_with_data_or_coding_first ... ok
+test window::tests::head_sharing_sibling_with_foreign_head_never_completes ... ok
+
+test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.95s
+
+     Running unittests src/lib.rs (target/release/deps/bm_snapshot-82f59b4487eb5b45)
+
+running 57 tests
+test manifest::tests::accounts_lt_hash_deserializes_fixed_tuple_without_vec_len ... ok
+test manifest::tests::blockhash_window_is_newest_first_with_last_hash_first ... ok
+test manifest::tests::blockhash_window_includes_age_150_and_excludes_age_151 ... ok
+test manifest::tests::manifest_path_requires_matching_leaf ... ok
+test manifest::tests::blockhash_window_rejects_invalid_queue_invariants ... ok
+test fetch::tests::completed_download_is_reported_at_100_percent ... ok
+test manifest::tests::manifest_supported_fee_matrix ... ok
+test manifest::tests::invalid_vote_accounts_drop_like_agave ... ok
+test manifest::tests::snapshot_hash_is_the_lt_hash_checksum ... ok
+test manifest::tests::trailing_extra_fields_capture_real_block_id_and_refuse_legacy ... ok
+test stake_capture::tests::absent_file_is_none ... ok
+test stake_capture::tests::fold_uses_exact_merge_comparator ... ok
+test stake_capture::tests::partial_record_header_is_an_error ... ok
+test status_codec::tests::all_pinned_error_variants_match_sdk_except_legacy_borsh_string ... ok
+test stake_capture::tests::lost_sidecar_with_capability_marker_is_an_error ... ok
+test status_codec::tests::pinned_wire_keeps_offsets_keys_errors_and_empty_roots ... ok
+test status_codec::tests::slot_history_validation_is_bidirectional_and_counts_empty_roots ... ok
+test status_codec::tests::streaming_wire_rejects_duplicate_maps_and_declared_root_overflow ... ok
+test stake_capture::tests::zero_lamport_winner_is_retained ... ok
+test stake_capture::tests::short_record_data_is_an_error ... ok
+test stake_capture::tests::parseable_payload_corruption_is_rejected ... ok
+test stake_capture::tests::bad_magic_and_version_are_errors ... ok
+test status_cache::tests::sidecar_requires_exact_identity_and_pristine_bytes ... ok
+test stake_capture::tests::invalid_executable_and_data_length_are_errors ... ok
+test tests::lifecycle_lock_covers_bootstrap_before_db_exists ... ok
+test tests::persisted_manifest_is_required_and_must_parse ... ok
+test tests::mutated_store_without_checkpoint_requests_fresh_snapshot ... ok
+test tests::read_only_open_does_not_make_store_dirty ... ok
+test discover::tests::serving_server_waits_for_fragmented_requests ... ok
+test av::tests::landing_never_overwrites_existing_file ... ok
+test unpack::tests::bounded_read_rejects_before_touching_reader_and_checks_exact_length ... ok
+test unpack::tests::captures_manifest_and_forwards_account_entries ... ok
+test tests::local_archive_identity_mismatch_on_wrong_hash_fails ... ok
+test unpack::tests::duplicate_status_or_manifest_entries_are_errors ... ok
+test unpack::tests::duplicate_storage_slots_and_manifest_aliases_fail_before_second_send ... ok
+test discover::tests::serving_server_rejects_bad_requests_and_keeps_serving ... ok
+test unpack::tests::logical_cap_sparse_and_pax_effective_lengths ... ok
+test unpack::tests::no_snapshot_dir_is_error ... ok
+test unpack::tests::shared_grammar_kinds_and_normalized_numeric_paths ... ok
+test unpack::tests::sparse_truncation_corruption_reader_and_sink_errors ... ok
+test unpack::tests::version_matrix_and_required_inputs ... ok
+test unpack::tests::wrong_status_path_without_manifest_is_rejected ... ok
+test verify::tests::fold_is_order_independent ... ok
+test verify::tests::per_account_hash_matches_plain_blake3 ... ok
+test discover::tests::pinned_discovery_fails_closed_on_an_unserving_peer ... ok
+test discover::tests::pinned_discovery_resolves_exactly_the_named_peer ... ok
+test tests::full_identity_mismatch_bails_without_trying_remaining_peers ... ok
+test tests::incremental_identity_mismatch_bails_without_peer_retry ... ok
+test unpack::tests::early_manifest_late_invalid_entry_never_publishes_ready ... ok
+test av::tests::captured_winner_locations_match_merged_base_index ... ok
+test tests::capitalization_off_by_one_fails_closed ... ok
+test tests::bootstrap_verifies_merged_image_and_stamps_meta ... ok
+test tests::tampered_winner_byte_fails_lattice_and_publishes_nothing ... ok
+test unpack::tests::cross_archive_slot_fence_preserves_first_bytes_and_join_precedence ... ok
+test tests::winner_semantics_incremental_shadows_and_zero_lamport_excluded ... ok
+test tests::streamed_bootstrap_verifies_image_and_identity ... ok
+test tests::full_incremental_replaces_all_bank_inputs_before_ready_stamp ... ok
+
+test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.26s
+
+     Running tests/replay_status_cache.rs (target/release/deps/replay_status_cache-e8c58931f4183ed2)
+
+running 16 tests
+test status_cache::codec::tests::streaming_wire_rejects_duplicate_maps_and_declared_root_overflow ... ok
+test status_cache::codec::tests::pinned_wire_keeps_offsets_keys_errors_and_empty_roots ... ok
+test status_cache::tests::checkpoint_preserves_original_first_visible_insertion_not_slot_sort ... ok
+test status_cache::tests::reexecution_empty_bank_foreign_token_and_independent_clone ... ok
+test status_cache::tests::discard_and_root_refuse_dangling_parents_before_mutation ... ok
+test status_cache::tests::ancestors_see_processed_failures_siblings_never_do ... ok
+test status_cache::tests::reexecution_truncated_collisions_preserve_per_key_first_visible_order ... ok
+test status_cache::codec::tests::slot_history_validation_is_bidirectional_and_counts_empty_roots ... ok
+test status_cache::tests::reexecution_preserves_descendants_offsets_order_and_canonical_checkpoint ... ok
+test status_cache::codec::tests::all_pinned_error_variants_match_sdk_except_legacy_borsh_string ... ok
+test status_cache::tests::nonzero_import_offset_clamps_message_and_signature_independently ... ok
+test status_cache::tests::rooted_checkpoint_excludes_siblings_descendants_and_rejects_bad_input ... ok
+test status_cache::tests::reexecution_partial_abort_mismatch_and_panic_restore_prior_inventory ... ok
+test status_cache::tests::retained_byte_accounting_includes_real_capacities_and_root_delta_retirement ... ok
+test status_cache::tests::root_count_retention_keeps_legacy_global_offset_across_checkpoint ... ok
+test status_cache::tests::root_300_with_1000_transactions_touches_only_changed_slot_keys ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s
+
+     Running unittests src/lib.rs (target/release/deps/bm_store-06957cde91e81e88)
+
+running 43 tests
+test base::tests::append_vec_registry_filename_yields_modification_slot ... ok
+test delta::tests::size_class_boundaries ... ok
+test encode::tests::small_data ... ok
+test encode::tests::empty_data ... ok
+test encode::tests::ten_kib_data ... ok
+test base::tests::narrow_covers_prefix_run_spanning_jump_blocks ... ok
+test encode::tests::data_len_mismatch_errors ... ok
+test encode::tests::truncated_header_errors ... ok
+test delta::tests::put_get_tombstone ... ok
+test delta::tests::overwrite_reuses_slot_and_bounds_capacity ... ok
+test base::tests::jump_sidecar_round_trips_and_detects_corruption ... ok
+test delta::tests::dedicated_segment_for_oversized_record ... ok
+test store::tests::accounts_by_owner_overlays_delta_and_skips_tombstones ... ok
+test delta::tests::concurrent_readers_during_churn ... ok
+test store::tests::bounded_delta_account_index_counts_without_retaining_account_data ... ok
+test delta::tests::drained_segment_is_unlinked ... ok
+test delta::tests::snapshot_restore_preserves_entries_and_rebuilds_freelist ... ok
+test store::tests::commit_slot_writes_and_deletes ... ok
+test store::tests::checkpoint_closes_store_and_late_mismatch_redirties_it ... ok
+test store::tests::clean_shutdown_clears_dirty_marker ... ok
+test store::tests::empty_running_state_cannot_close_store ... ok
+test store::tests::get_missing_returns_none ... ok
+test store::tests::crash_after_clean_resume_requires_fresh_snapshot ... ok
+test store::tests::deleting_delta_only_account_removes_index_key ... ok
+test store::tests::checkpoint_persists_and_survives_reopen ... ok
+test store::tests::delta_modification_slot_survives_frontier_advance_and_reopen ... ok
+test store::tests::exclusive_lock_refuses_second_opener ... ok
+test store::tests::mismatch_refuses_shutdown_checkpoint ... ok
+test store::tests::open_creates_empty_store ... ok
+test store::tests::mismatch_before_first_mutation_requires_fresh_snapshot ... ok
+test store::tests::fatal_before_first_mutation_invalidates_clean_resume ... ok
+test store::tests::missing_clean_checkpoint_state_requires_fresh_snapshot ... ok
+test store::tests::shutdown_without_new_checkpoint_stays_dirty ... ok
+test store::tests::zero_lamport_write_deletes ... ok
+test store::tests::read_only_clean_reopen_remains_reusable ... ok
+test store::tests::older_schema_store_fails_open ... ok
+test store::tests::schema_mismatch_errors ... ok
+test store::tests::state_envelope_rejects_payload_corruption ... ok
+test store::tests::state_header_rejects_truncation_and_trailing_bytes ... ok
+test store::tests::many_writes_round_trip_after_reopen ... ok
+test store::tests::mismatch_racing_shutdown_publication_never_leaves_reusable_state ... ok
+test store::tests::fold_base_winners_visits_every_indexed_winner_once ... ok
+test store::tests::base_round_trip_through_landed_appendvec ... ok
+
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.18s
+
+     Running unittests src/lib.rs (target/release/deps/bm_stream-0fc00689422ae883)
+
+running 12 tests
+test account_filters::tests::empty_filter_matches_everything ... ok
+test account_filters::tests::memcmp_matches_slice_and_rejects_out_of_range ... ok
+test account_filters::tests::lamports_comparisons ... ok
+test account_filters::tests::memcmp_base58_and_base64_decode_at_compile_time ... ok
+test service::tests::default_subscription_forwards_only_cluster_confirmed_and_root ... ok
+test account_filters::tests::nonempty_txn_signature_matches_nothing ... ok
+test service::tests::phase_mapping_covers_the_observed_lifecycle ... ok
+test account_filters::tests::token_account_state_and_cuckoo_are_refused ... ok
+test account_filters::tests::owner_and_pubkey_lists_are_allowlists ... ok
+test service::tests::slot_forwarder_reports_bounded_eviction_loudly ... ok
+test service::tests::validate_accepts_slots_and_accounts ... ok
+test service::tests::validate_refuses_unsupported_kinds ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/smoke.rs (target/release/deps/smoke-94029f4357998662)
+
+running 3 tests
+test unsupported_surfaces_fail_closed ... ok
+test slot_stream_and_unary_queries_serve_the_bridge ... ok
+test account_subscriptions_stream_net_write_sets ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.41s
+
+   Doc-tests bm_bridge
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests bm_carve
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests bm_gossip
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests bm_metrics
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests bm_parity
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests bm_plugin_rpc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests bm_replay
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests bm_shred
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests bm_snapshot
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests bm_store
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests bm_stream
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+cargo build --workspace --release --locked
+   Compiling bm v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/bin/bm)
+    Finished `release` profile [optimized] target(s) in 5.53s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`

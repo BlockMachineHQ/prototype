@@ -1,0 +1,52 @@
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+   Compiling openssl-sys v0.9.117
+   Compiling librocksdb-sys v0.17.3+10.4.2
+   Compiling tikv-jemalloc-sys v0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7
+    Checking tikv-jemallocator v0.6.1
+    Checking rocksdb v0.24.0
+   Compiling openssl v0.10.81
+    Checking solana-secp256r1-program v3.0.0
+    Checking smpl_jwt v0.9.0
+    Checking goauth v0.17.0
+    Checking agave-precompiles v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-runtime v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-storage-bigtable v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-download-utils v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-genesis-utils v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-ledger v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking solana-gossip v4.2.1 (https://github.com/BlockMachineHQ/agave.git?rev=930d26acab1139e5bc0a8535298e15946fc772ca#930d26ac)
+    Checking bm-shred v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/shred)
+    Checking bm-gossip v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/gossip)
+    Checking bm-snapshot v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/snapshot)
+    Checking bm-parity v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/parity)
+    Checking bm-replay v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/replay)
+    Checking bm v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/bin/bm)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 42s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+cargo clippy --workspace --all-targets --locked -- -D warnings
+    Checking bm-carve v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/carve)
+    Checking bm-bridge v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/bridge)
+    Checking bm-store v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/store)
+   Compiling bm-stream v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/fanout/stream)
+    Checking bm-metrics v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/metrics)
+    Checking bm-shred v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/shred)
+    Checking bm-gossip v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/gossip)
+    Checking bm-plugin-rpc v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/fanout/rpc)
+    Checking bm-snapshot v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/snapshot)
+    Checking bm-parity v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/parity)
+    Checking bm-replay v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/lib/replay)
+    Checking bm v0.1.0 (/Users/aniket/Projects/BlockMachine/prototype-night-evidence-retirement/bin/bm)
+error: very complex type used. Consider factoring parts into `type` definitions
+   --> lib/replay/src/gossip_retirement_tests.rs:157:18
+    |
+157 |     let methods: [(&str, fn(&mut Gossip, Slot)); 3] =
+    |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#type_complexity
+    = note: `-D clippy::type-complexity` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::type_complexity)]`
+
+error: could not compile `bm-replay` (lib test) due to 1 previous error
+make: *** [clippy] Error 101

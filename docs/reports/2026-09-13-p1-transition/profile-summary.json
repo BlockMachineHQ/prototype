@@ -1,0 +1,2337 @@
+{
+  "cpu": {
+    "first_ns": 442786475649407,
+    "last_ns": 442806468626017,
+    "samples": 2467,
+    "period_weight_ns": 50346938121,
+    "thread_count": 46,
+    "tids": [
+      1734618,
+      1734619,
+      1734620,
+      1734621,
+      1734622,
+      1734623,
+      1734624,
+      1734625,
+      1734627,
+      1734633,
+      1734634,
+      1734635,
+      1734636,
+      1734637,
+      1734638,
+      1734639,
+      1734640,
+      1734641,
+      1734691,
+      1734697,
+      1734698,
+      1734699,
+      1734700,
+      1734701,
+      1734702,
+      1734703,
+      1734704,
+      1735098,
+      1735103,
+      1735104,
+      1735105,
+      1735106,
+      1735107,
+      1735108,
+      1735109,
+      1735114,
+      1735115,
+      1735116,
+      1735117,
+      1735118,
+      1735119,
+      1735120,
+      1735121,
+      1735122,
+      1735123,
+      1735124
+    ],
+    "unknown_named_tids": 0,
+    "roles": {
+      "Feed / coordinator (shared name)": 3918367296,
+      "Verification": 14653061034,
+      "Transaction handlers (stack-inferred)": 8551020297,
+      "Exec pool / rebase / helpers": 14408163078,
+      "Other bm / bmVoteListener": 1142857128,
+      "Other bm / solBlockMShredD": 1244897943,
+      "Other bm / bmRepair": 612244890,
+      "Flush": 897959172,
+      "Other bm / solGossipCons01": 285714282,
+      "Other bm / solGossip": 306122445,
+      "Other bm / solGossipCons03": 244897956,
+      "Other bm / solGossipCons04": 285714282,
+      "Other bm / solBlockMShredR": 387755097,
+      "Other bm / solBlockMShredS": 1183673454,
+      "Other bm / solGossipCons00": 367346934,
+      "Other bm / solGossipListen": 224489793,
+      "Other bm / solGossipCons02": 224489793,
+      "Other bm / solRspndrGossip": 224489793,
+      "Other bm / solGossipRun00": 244897956,
+      "Other bm / solGossipRun04": 163265304,
+      "Other replay": 102040815,
+      "Other bm / solBlockMShredP": 204081630,
+      "Other bm / solGossipCons05": 244897956,
+      "Other bm / solGossipRun05": 61224489,
+      "Other bm / solGossipRun01": 40816326,
+      "Other bm / bmTipGossip": 20408163,
+      "Other bm / solGossipRun02": 20408163,
+      "Other bm / solGossipRun03": 20408163,
+      "Other bm / solRcvrGossip": 20408163,
+      "Other bm / bm-metrics-http": 20408163,
+      "Other bm / solGossipWork00": 20408163
+    },
+    "categories": {
+      "Other / unclassified CPU": 13918367166,
+      "Unresolved leaf / generated code": 8306122341,
+      "Verification thread CPU": 13857142677,
+      "Account resolution/loading path": 3693877503,
+      "Exec pool CPU": 9469387632,
+      "Flush thread CPU": 632653053,
+      "Other program loading path": 367346934,
+      "JIT compilation path": 102040815
+    },
+    "leaf_top": [
+      [
+        "sha2[fbe25c8521120182]::sha256::x86::digest_blocks (bm)",
+        8938775394
+      ],
+      [
+        "[unknown] (libc.so.6)",
+        5346938706
+      ],
+      [
+        "[unknown] (perf-1734615.map)",
+        2959183635
+      ],
+      [
+        "solana_sha256_hasher[b024b499b60735cc]::hashv (bm)",
+        2408163234
+      ],
+      [
+        "<curve25519_dalek[b8d3704477619d69]::backend::serial::u64::field::FieldElement51>::pow2k (bm)",
+        2265306093
+      ],
+      [
+        "<&curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::field::FieldElement2625x4 as <&curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::field::FieldElement2625x4 as core[c0acaeba6ab4c2e0]::ops::arith::Mul>::mul::__Impl_mul__>::_impl_mul (bm)",
+        2040816300
+      ],
+      [
+        "<solana_sbpf[f07d49c49fe2295e]::memory_region::MemoryMapping>::load::<u64> (bm)",
+        1367346921
+      ],
+      [
+        "<bm_replay[a6e33b861a3ef1e1]::observer::FrozenAccountView>::get_with_location (bm)",
+        1122448965
+      ],
+      [
+        "<curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::field::FieldElement2625x4 as <curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::field::FieldElement2625x4>::square_and_negate_D::__Impl_square_and_negate_D__>::_impl_square_and_negate_D (bm)",
+        836734683
+      ],
+      [
+        "<solana_sbpf[f07d49c49fe2295e]::memory_region::MemoryMapping>::store::<u64> (bm)",
+        755102031
+      ],
+      [
+        "<bm_replay[a6e33b861a3ef1e1]::frozen_banks::FrozenBanks>::retire (bm)",
+        591836727
+      ],
+      [
+        "_raw_spin_unlock_irqrestore ([kernel.kallsyms])",
+        551020401
+      ],
+      [
+        "<bm_replay[a6e33b861a3ef1e1]::read_cache::ReadCache>::load (bm)",
+        510204075
+      ],
+      [
+        "finish_task_switch.isra.0 ([kernel.kallsyms])",
+        510204075
+      ],
+      [
+        "<std[6c98fd8553dbae28]::hash::random::RandomState as core[c0acaeba6ab4c2e0]::hash::BuildHasher>::hash_one::<&solana_address[8f226f88c7c375b1]::Address> (bm)",
+        489795912
+      ],
+      [
+        "<std[6c98fd8553dbae28]::hash::random::DefaultHasher as core[c0acaeba6ab4c2e0]::hash::Hasher>::write (bm)",
+        448979586
+      ],
+      [
+        "<bm_replay[a6e33b861a3ef1e1]::stakes::ReplayStakesCache>::rebase_history_view::{closure#0} (bm)",
+        428571423
+      ],
+      [
+        "_blake3_compress_in_place_avx512 (bm)",
+        408163260
+      ],
+      [
+        "<crossbeam_channel[7d1f66635f680f7e]::channel::Receiver<bm_replay[a6e33b861a3ef1e1]::feed::ExecJob>>::recv (bm)",
+        408163260
+      ],
+      [
+        "<hashbrown[7935eaef6992b3b8]::raw::RawTable<usize>>::find::<indexmap[138ab4e10c88d539]::inner::equivalent<solana_gossip[8af436e92a598b12]::crds_value::CrdsValueLabel, solana_gossip[8af436e92a598b12]::crds::VersionedCrdsValue, solana_gossip[8af436e92a598b12]::crds_value::CrdsValueLabel>::{closure#0}> (bm)",
+        387755097
+      ],
+      [
+        "sha2[fbe25c8521120182]::sha256::compress256 (bm)",
+        367346934
+      ],
+      [
+        "<solana_vote[a1003a0042c176db]::vote_account::VoteAccountInner as core[c0acaeba6ab4c2e0]::cmp::PartialEq>::eq (bm)",
+        346938771
+      ],
+      [
+        "core[c0acaeba6ab4c2e0]::ptr::drop_glue::<solana_sbpf[f07d49c49fe2295e]::error::StableResult<u64, solana_sbpf[f07d49c49fe2295e]::error::EbpfError>> (bm)",
+        346938771
+      ],
+      [
+        "<solana_sbpf[f07d49c49fe2295e]::memory_region::MemoryMapping>::load::<u8> (bm)",
+        326530608
+      ],
+      [
+        "<&curve25519_dalek[b8d3704477619d69]::backend::serial::u64::field::FieldElement51 as core[c0acaeba6ab4c2e0]::ops::arith::Mul>::mul (bm)",
+        306122445
+      ],
+      [
+        "<bm_replay[a6e33b861a3ef1e1]::stakes::ReplayStakesCache>::try_check_and_store (bm)",
+        306122445
+      ],
+      [
+        "<crossbeam_epoch[2798842a17f447b0]::internal::Global>::try_advance (bm)",
+        265306119
+      ],
+      [
+        "malloc (bm)",
+        265306119
+      ],
+      [
+        "<curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::edwards::ExtendedPoint as <curve25519_dalek[b8d3704477619d69]::backend::vector::avx2::edwards::ExtendedPoint>::double::__Impl_double__>::_impl_double (bm)",
+        244897956
+      ],
+      [
+        "syscall (libc.so.6)",
+        224489793
+      ]
+    ],
+    "quality": {
+      "unresolved_leaf_weight_ns": 8306122341,
+      "role_from_stack": 419,
+      "single_frame_weight_ns": 3428571384
+    },
+    "census_check": {
+      "start_ns": 442786570860477,
+      "end_ns": 442805829835641,
+      "proc_cpu_ns": 53970000000.0,
+      "sample_period_ns": 48346938147,
+      "sample_to_proc_ratio": 0.8958113423568649,
+      "uncertainty": "proc CPU ticks are quantized; read/timestamp skew and sampling boundaries remain"
+    }
+  },
+  "scheduler": {
+    "first_ns": 443008904056289,
+    "last_ns": 443018912536995,
+    "thread_count": 127,
+    "roles": {
+      "Other bm / solMetricsAgent": {
+        "unknown": 693245,
+        "runnable": 333186066,
+        "running": 43046844,
+        "sleeping": 9631554551
+      },
+      "Feed / coordinator (shared name)": {
+        "running": 2147573357,
+        "runnable": 2221386097,
+        "uninterruptible": 215513643,
+        "sleeping": 13976272302,
+        "unknown": 367640953
+      },
+      "Verification": {
+        "unknown": 20649070,
+        "runnable": 344233232,
+        "running": 6104051065,
+        "sleeping": 33564989457
+      },
+      "Exec pool / rebase / helpers": {
+        "unknown": 65866055,
+        "runnable": 7190576197,
+        "running": 11847879544,
+        "sleeping": 78413322856,
+        "uninterruptible": 2567162408
+      },
+      "Other bm / bmRepair": {
+        "unknown": 15821572,
+        "runnable": 177478689,
+        "running": 335023249,
+        "sleeping": 9480157196
+      },
+      "Other bm / solBlockMShredR": {
+        "unknown": 1812920389,
+        "runnable": 516739277,
+        "running": 241076891,
+        "sleeping": 77497109091
+      },
+      "Other bm / solBlockMShredP": {
+        "unknown": 41035157,
+        "runnable": 544313156,
+        "running": 149848120,
+        "sleeping": 9273284273
+      },
+      "Other bm / solBlockMShredS": {
+        "unknown": 198575991,
+        "runnable": 3694261181,
+        "running": 878715915,
+        "sleeping": 45269731113,
+        "uninterruptible": 1119330
+      },
+      "Other bm / solBlockMShredD": {
+        "unknown": 41272558,
+        "runnable": 207354354,
+        "running": 590638982,
+        "sleeping": 9146980130,
+        "uninterruptible": 22234682
+      },
+      "Other bm / bmReadCacheEvic": {
+        "unknown": 48220782,
+        "runnable": 44581434,
+        "running": 2097599,
+        "sleeping": 9913580891
+      },
+      "Other bm / bmTipGossip": {
+        "unknown": 63738677,
+        "runnable": 29682485,
+        "running": 38622294,
+        "sleeping": 9876437250
+      },
+      "Other bm / solGossip": {
+        "unknown": 65963185,
+        "runnable": 59668371,
+        "running": 175180603,
+        "sleeping": 9707668547
+      },
+      "Other bm / solGossipRun00": {
+        "unknown": 66627675,
+        "runnable": 225217230,
+        "running": 164992217,
+        "sleeping": 9551643584
+      },
+      "Other bm / solGossipRun01": {
+        "unknown": 66658633,
+        "runnable": 284658222,
+        "running": 43513418,
+        "sleeping": 9613650433
+      },
+      "Other bm / solGossipRun02": {
+        "unknown": 66663280,
+        "runnable": 222751553,
+        "running": 101276201,
+        "sleeping": 9617789672
+      },
+      "Other bm / solGossipRun03": {
+        "unknown": 66710795,
+        "runnable": 270595760,
+        "running": 86036812,
+        "sleeping": 9585137339
+      },
+      "Other bm / solGossipRun04": {
+        "unknown": 66717565,
+        "runnable": 302493136,
+        "running": 46958460,
+        "sleeping": 9592311545
+      },
+      "Other bm / solGossipRun05": {
+        "unknown": 66745639,
+        "runnable": 323312407,
+        "running": 52883878,
+        "sleeping": 9565538782
+      },
+      "Other bm / bmVoteListener": {
+        "unknown": 84440758,
+        "runnable": 94250283,
+        "running": 592475156,
+        "sleeping": 9237314509
+      },
+      "Other bm / bmRepairSv00": {
+        "unknown": 92008081,
+        "runnable": 131750818,
+        "running": 21262008,
+        "sleeping": 9763459799
+      },
+      "Other bm / bmRepairSv01": {
+        "unknown": 92031879,
+        "runnable": 136725038,
+        "running": 10962963,
+        "sleeping": 9768760826
+      },
+      "Other bm / bmRepairSv02": {
+        "unknown": 92034993,
+        "runnable": 90173513,
+        "running": 11575457,
+        "sleeping": 9814696743
+      },
+      "Other bm / tokio-rt-worker": {
+        "unknown": 221376071,
+        "runnable": 41072414,
+        "running": 8581363,
+        "sleeping": 19745931564
+      },
+      "Other bm / bm-metrics-http": {
+        "unknown": 142331331,
+        "runnable": 6390711,
+        "running": 13297126,
+        "sleeping": 9846461538
+      },
+      "Other bm / bm-stream": {
+        "unknown": 143782741,
+        "runnable": 787897,
+        "running": 1779078,
+        "sleeping": 9862130990
+      },
+      "Other bm / bm-plugin-rpc": {
+        "unknown": 156906291,
+        "runnable": 1281419,
+        "running": 1870909,
+        "sleeping": 9848422087
+      },
+      "Other bm / solRspndrGossip": {
+        "unknown": 172624669,
+        "runnable": 161719609,
+        "running": 143841909,
+        "sleeping": 9530294519
+      },
+      "Other bm / solRcvrGossip": {
+        "unknown": 178350082,
+        "runnable": 115288455,
+        "running": 42518927,
+        "sleeping": 9672323242
+      },
+      "Other bm / solGossipConsum": {
+        "unknown": 178439963,
+        "runnable": 184499450,
+        "running": 25147432,
+        "sleeping": 9620393861
+      },
+      "Other bm / solGossipCons00": {
+        "unknown": 178562705,
+        "runnable": 417057607,
+        "running": 264571181,
+        "sleeping": 9148289213
+      },
+      "Other bm / solGossipCons02": {
+        "unknown": 178612904,
+        "runnable": 550819021,
+        "running": 144543505,
+        "sleeping": 9134505276
+      },
+      "Other bm / solGossipCons01": {
+        "unknown": 178629078,
+        "runnable": 478003217,
+        "running": 169886327,
+        "sleeping": 9181962084
+      },
+      "Other bm / solGossipCons03": {
+        "unknown": 178666448,
+        "runnable": 533820615,
+        "running": 196143309,
+        "sleeping": 9099850334
+      },
+      "Other bm / solGossipCons04": {
+        "unknown": 178670254,
+        "runnable": 358418433,
+        "running": 231984741,
+        "sleeping": 9239407278
+      },
+      "Other bm / solGossipCons05": {
+        "unknown": 178748526,
+        "runnable": 427201981,
+        "running": 211144964,
+        "sleeping": 9191385235
+      },
+      "Other bm / solGossipListen": {
+        "unknown": 179386634,
+        "runnable": 193238064,
+        "running": 154828326,
+        "sleeping": 9478208794,
+        "uninterruptible": 2818888
+      },
+      "Other bm / solGossipWork00": {
+        "unknown": 179449492,
+        "runnable": 256394621,
+        "running": 47104358,
+        "sleeping": 9525532235
+      },
+      "Other bm / solGossipWork01": {
+        "unknown": 179492369,
+        "runnable": 333493613,
+        "running": 38218501,
+        "sleeping": 9457276223
+      },
+      "Other bm / solGossipWork03": {
+        "unknown": 179503156,
+        "runnable": 329007276,
+        "running": 33567443,
+        "sleeping": 9466402831
+      },
+      "Other bm / solGossipWork04": {
+        "unknown": 179508805,
+        "runnable": 308707279,
+        "running": 36497184,
+        "sleeping": 9483767438
+      },
+      "Other bm / solGossipWork02": {
+        "unknown": 179548867,
+        "runnable": 260603514,
+        "running": 35621238,
+        "sleeping": 9532707087
+      },
+      "Other bm / solGossipWork05": {
+        "unknown": 179557581,
+        "runnable": 329167250,
+        "running": 31839028,
+        "sleeping": 9467916847
+      },
+      "Other bm / bmRepairSv03": {
+        "unknown": 236125244,
+        "runnable": 97356501,
+        "running": 7790624,
+        "sleeping": 9667208337
+      },
+      "Other replay": {
+        "unknown": 383524609,
+        "runnable": 10230784,
+        "running": 58525149,
+        "sleeping": 9556200164
+      },
+      "Flush": {
+        "unknown": 401318393,
+        "runnable": 44947550,
+        "running": 423499816,
+        "uninterruptible": 265264171,
+        "sleeping": 8873450776
+      },
+      "Other bm / bm": {
+        "unknown": 548808070,
+        "runnable": 4715443,
+        "running": 153159,
+        "sleeping": 9454804034
+      },
+      "Other bm / solGossipMetr": {
+        "unknown": 945911622,
+        "runnable": 1973455,
+        "running": 208346,
+        "sleeping": 9060387283
+      },
+      "Other bm / bm-signals": {
+        "unknown": 10008480706
+      },
+      "Other bm / reqwest-interna": {
+        "unknown": 10008480706
+      },
+      "Other bm / bmSnapFetch": {
+        "unknown": 120101768472
+      }
+    },
+    "threads": [
+      {
+        "tid": 1734643,
+        "name": "solMetricsAgent",
+        "role": "Other bm / solMetricsAgent",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 693245,
+          "runnable": 333186066,
+          "running": 43046844,
+          "sleeping": 9631554551
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1740721,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443008907881691,
+        "end": 443009262625627,
+        "states": {
+          "running": 22170588,
+          "runnable": 120474036,
+          "uninterruptible": 1023357,
+          "sleeping": 211075955
+        },
+        "lifetime_ns": 354743936
+      },
+      {
+        "tid": 1740720,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443008907715342,
+        "end": 443008993011546,
+        "states": {
+          "running": 1343267,
+          "uninterruptible": 385263,
+          "runnable": 453980,
+          "sleeping": 83113694
+        },
+        "lifetime_ns": 85296204
+      },
+      {
+        "tid": 1735106,
+        "name": "bmReplayVerify0",
+        "role": "Verification",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 5642192,
+          "runnable": 92108564,
+          "running": 1625434544,
+          "sleeping": 8285295406
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735107,
+        "name": "bmReplayVerify0",
+        "role": "Verification",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 4998066,
+          "runnable": 62056171,
+          "running": 1508610985,
+          "sleeping": 8432815484
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735108,
+        "name": "bmReplayVerify0",
+        "role": "Verification",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 4998727,
+          "runnable": 106157227,
+          "running": 1490189650,
+          "sleeping": 8407135102
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735109,
+        "name": "bmReplayVerify0",
+        "role": "Verification",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 5010085,
+          "runnable": 83911270,
+          "running": 1479815886,
+          "sleeping": 8439743465
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735114,
+        "name": "bmReplayExec00",
+        "role": "Exec pool / rebase / helpers",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 5762561,
+          "runnable": 740367469,
+          "running": 1178683765,
+          "sleeping": 7866742489,
+          "uninterruptible": 216924422
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735116,
+        "name": "bmReplayExec02",
+        "role": "Exec pool / rebase / helpers",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 5772577,
+          "runnable": 814054961,
+          "running": 1163966895,
+          "uninterruptible": 259061883,
+          "sleeping": 7765624390
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735117,
+        "name": "bmReplayExec03",
+        "role": "Exec pool / rebase / helpers",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 7122887,
+          "runnable": 572176555,
+          "running": 1333658506,
+          "sleeping": 7850381506,
+          "uninterruptible": 245141252
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735115,
+        "name": "bmReplayExec01",
+        "role": "Exec pool / rebase / helpers",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 8753947,
+          "runnable": 585725395,
+          "running": 1293473403,
+          "sleeping": 7848107911,
+          "uninterruptible": 272420050
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735119,
+        "name": "bmReplayExec05",
+        "role": "Exec pool / rebase / helpers",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 8550891,
+          "runnable": 674027835,
+          "running": 1101410664,
+          "sleeping": 7972309557,
+          "uninterruptible": 252181759
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735121,
+        "name": "bmReplayExec07",
+        "role": "Exec pool / rebase / helpers",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 5798928,
+          "runnable": 718339327,
+          "running": 1112951027,
+          "sleeping": 7916430642,
+          "uninterruptible": 254960782
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735118,
+        "name": "bmReplayExec04",
+        "role": "Exec pool / rebase / helpers",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 6602735,
+          "runnable": 591790641,
+          "running": 1293396785,
+          "sleeping": 7832209561,
+          "uninterruptible": 284480984
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735122,
+        "name": "bmReplayExec08",
+        "role": "Exec pool / rebase / helpers",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 5817888,
+          "runnable": 793484704,
+          "running": 1093601661,
+          "sleeping": 7814251511,
+          "uninterruptible": 301324942
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735123,
+        "name": "bmReplayExec09",
+        "role": "Exec pool / rebase / helpers",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 5822335,
+          "runnable": 856542238,
+          "running": 1146939611,
+          "sleeping": 7797903288,
+          "uninterruptible": 201273234
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735120,
+        "name": "bmReplayExec06",
+        "role": "Exec pool / rebase / helpers",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 5861306,
+          "runnable": 844067072,
+          "running": 1129797227,
+          "sleeping": 7749362001,
+          "uninterruptible": 279393100
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735104,
+        "name": "bmRepair",
+        "role": "Other bm / bmRepair",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 15821572,
+          "runnable": 177478689,
+          "running": 335023249,
+          "sleeping": 9480157196
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734691,
+        "name": "solBlockMShredR",
+        "role": "Other bm / solBlockMShredR",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 39899743,
+          "runnable": 496365461,
+          "running": 237675318,
+          "sleeping": 9234540184
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734697,
+        "name": "solBlockMShredP",
+        "role": "Other bm / solBlockMShredP",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 41035157,
+          "runnable": 544313156,
+          "running": 149848120,
+          "sleeping": 9273284273
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734702,
+        "name": "solBlockMShredS",
+        "role": "Other bm / solBlockMShredS",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 39625782,
+          "runnable": 454563053,
+          "running": 62254623,
+          "sleeping": 9452037248
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734698,
+        "name": "solBlockMShredS",
+        "role": "Other bm / solBlockMShredS",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 39671745,
+          "runnable": 817285431,
+          "running": 264983022,
+          "sleeping": 8886540508
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734699,
+        "name": "solBlockMShredS",
+        "role": "Other bm / solBlockMShredS",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 39756446,
+          "runnable": 782910639,
+          "running": 191514136,
+          "sleeping": 8994299485
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734700,
+        "name": "solBlockMShredS",
+        "role": "Other bm / solBlockMShredS",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 39757078,
+          "runnable": 841092348,
+          "running": 186725197,
+          "sleeping": 8940906083
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734701,
+        "name": "solBlockMShredS",
+        "role": "Other bm / solBlockMShredS",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 39764940,
+          "runnable": 798409710,
+          "running": 173238937,
+          "sleeping": 8995947789,
+          "uninterruptible": 1119330
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734703,
+        "name": "solBlockMShredD",
+        "role": "Other bm / solBlockMShredD",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 41272558,
+          "runnable": 207354354,
+          "running": 590638982,
+          "sleeping": 9146980130,
+          "uninterruptible": 22234682
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735097,
+        "name": "bmReadCacheEvic",
+        "role": "Other bm / bmReadCacheEvic",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 48220782,
+          "runnable": 44581434,
+          "running": 2097599,
+          "sleeping": 9913580891
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734704,
+        "name": "bmTipGossip",
+        "role": "Other bm / bmTipGossip",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 63738677,
+          "runnable": 29682485,
+          "running": 38622294,
+          "sleeping": 9876437250
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734640,
+        "name": "solGossip",
+        "role": "Other bm / solGossip",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 65963185,
+          "runnable": 59668371,
+          "running": 175180603,
+          "sleeping": 9707668547
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734634,
+        "name": "solGossipRun00",
+        "role": "Other bm / solGossipRun00",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 66627675,
+          "runnable": 225217230,
+          "running": 164992217,
+          "sleeping": 9551643584
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734635,
+        "name": "solGossipRun01",
+        "role": "Other bm / solGossipRun01",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 66658633,
+          "runnable": 284658222,
+          "running": 43513418,
+          "sleeping": 9613650433
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734636,
+        "name": "solGossipRun02",
+        "role": "Other bm / solGossipRun02",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 66663280,
+          "runnable": 222751553,
+          "running": 101276201,
+          "sleeping": 9617789672
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734637,
+        "name": "solGossipRun03",
+        "role": "Other bm / solGossipRun03",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 66710795,
+          "runnable": 270595760,
+          "running": 86036812,
+          "sleeping": 9585137339
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734638,
+        "name": "solGossipRun04",
+        "role": "Other bm / solGossipRun04",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 66717565,
+          "runnable": 302493136,
+          "running": 46958460,
+          "sleeping": 9592311545
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734639,
+        "name": "solGossipRun05",
+        "role": "Other bm / solGossipRun05",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 66745639,
+          "runnable": 323312407,
+          "running": 52883878,
+          "sleeping": 9565538782
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735103,
+        "name": "bmVoteListener",
+        "role": "Other bm / bmVoteListener",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 84440758,
+          "runnable": 94250283,
+          "running": 592475156,
+          "sleeping": 9237314509
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735110,
+        "name": "bmRepairSv00",
+        "role": "Other bm / bmRepairSv00",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 92008081,
+          "runnable": 131750818,
+          "running": 21262008,
+          "sleeping": 9763459799
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735111,
+        "name": "bmRepairSv01",
+        "role": "Other bm / bmRepairSv01",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 92031879,
+          "runnable": 136725038,
+          "running": 10962963,
+          "sleeping": 9768760826
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735112,
+        "name": "bmRepairSv02",
+        "role": "Other bm / bmRepairSv02",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 92034993,
+          "runnable": 90173513,
+          "running": 11575457,
+          "sleeping": 9814696743
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735102,
+        "name": "tokio-rt-worker",
+        "role": "Other bm / tokio-rt-worker",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 110648799,
+          "runnable": 22738997,
+          "running": 4219246,
+          "sleeping": 9870873664
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735100,
+        "name": "tokio-rt-worker",
+        "role": "Other bm / tokio-rt-worker",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 110727272,
+          "runnable": 18333417,
+          "running": 4362117,
+          "sleeping": 9875057900
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734618,
+        "name": "bm-metrics-http",
+        "role": "Other bm / bm-metrics-http",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 142331331,
+          "runnable": 6390711,
+          "running": 13297126,
+          "sleeping": 9846461538
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735101,
+        "name": "bm-stream",
+        "role": "Other bm / bm-stream",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 143782741,
+          "runnable": 787897,
+          "running": 1779078,
+          "sleeping": 9862130990
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735099,
+        "name": "bm-plugin-rpc",
+        "role": "Other bm / bm-plugin-rpc",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 156906291,
+          "runnable": 1281419,
+          "running": 1870909,
+          "sleeping": 9848422087
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734641,
+        "name": "solRspndrGossip",
+        "role": "Other bm / solRspndrGossip",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 172624669,
+          "runnable": 161719609,
+          "running": 143841909,
+          "sleeping": 9530294519
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734619,
+        "name": "solRcvrGossip",
+        "role": "Other bm / solRcvrGossip",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 178350082,
+          "runnable": 115288455,
+          "running": 42518927,
+          "sleeping": 9672323242
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734626,
+        "name": "solGossipConsum",
+        "role": "Other bm / solGossipConsum",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 178439963,
+          "runnable": 184499450,
+          "running": 25147432,
+          "sleeping": 9620393861
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734620,
+        "name": "solGossipCons00",
+        "role": "Other bm / solGossipCons00",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 178562705,
+          "runnable": 417057607,
+          "running": 264571181,
+          "sleeping": 9148289213
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734622,
+        "name": "solGossipCons02",
+        "role": "Other bm / solGossipCons02",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 178612904,
+          "runnable": 550819021,
+          "running": 144543505,
+          "sleeping": 9134505276
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734621,
+        "name": "solGossipCons01",
+        "role": "Other bm / solGossipCons01",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 178629078,
+          "runnable": 478003217,
+          "running": 169886327,
+          "sleeping": 9181962084
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734623,
+        "name": "solGossipCons03",
+        "role": "Other bm / solGossipCons03",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 178666448,
+          "runnable": 533820615,
+          "running": 196143309,
+          "sleeping": 9099850334
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734624,
+        "name": "solGossipCons04",
+        "role": "Other bm / solGossipCons04",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 178670254,
+          "runnable": 358418433,
+          "running": 231984741,
+          "sleeping": 9239407278
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734625,
+        "name": "solGossipCons05",
+        "role": "Other bm / solGossipCons05",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 178748526,
+          "runnable": 427201981,
+          "running": 211144964,
+          "sleeping": 9191385235
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734633,
+        "name": "solGossipListen",
+        "role": "Other bm / solGossipListen",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 179386634,
+          "runnable": 193238064,
+          "running": 154828326,
+          "sleeping": 9478208794,
+          "uninterruptible": 2818888
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734627,
+        "name": "solGossipWork00",
+        "role": "Other bm / solGossipWork00",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 179449492,
+          "runnable": 256394621,
+          "running": 47104358,
+          "sleeping": 9525532235
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734628,
+        "name": "solGossipWork01",
+        "role": "Other bm / solGossipWork01",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 179492369,
+          "runnable": 333493613,
+          "running": 38218501,
+          "sleeping": 9457276223
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734630,
+        "name": "solGossipWork03",
+        "role": "Other bm / solGossipWork03",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 179503156,
+          "runnable": 329007276,
+          "running": 33567443,
+          "sleeping": 9466402831
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734631,
+        "name": "solGossipWork04",
+        "role": "Other bm / solGossipWork04",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 179508805,
+          "runnable": 308707279,
+          "running": 36497184,
+          "sleeping": 9483767438
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734629,
+        "name": "solGossipWork02",
+        "role": "Other bm / solGossipWork02",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 179548867,
+          "runnable": 260603514,
+          "running": 35621238,
+          "sleeping": 9532707087
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734632,
+        "name": "solGossipWork05",
+        "role": "Other bm / solGossipWork05",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 179557581,
+          "runnable": 329167250,
+          "running": 31839028,
+          "sleeping": 9467916847
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734695,
+        "name": "solBlockMShredR",
+        "role": "Other bm / solBlockMShredR",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 223980384,
+          "runnable": 2278502,
+          "running": 466470,
+          "sleeping": 9781755350
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734690,
+        "name": "solBlockMShredR",
+        "role": "Other bm / solBlockMShredR",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 229517042,
+          "runnable": 3392183,
+          "running": 580790,
+          "sleeping": 9774990691
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735113,
+        "name": "bmRepairSv03",
+        "role": "Other bm / bmRepairSv03",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 236125244,
+          "runnable": 97356501,
+          "running": 7790624,
+          "sleeping": 9667208337
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734692,
+        "name": "solBlockMShredR",
+        "role": "Other bm / solBlockMShredR",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 246125000,
+          "runnable": 1664523,
+          "running": 456416,
+          "sleeping": 9760234767
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734694,
+        "name": "solBlockMShredR",
+        "role": "Other bm / solBlockMShredR",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 246132392,
+          "runnable": 1675506,
+          "running": 411716,
+          "sleeping": 9760261092
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734693,
+        "name": "solBlockMShredR",
+        "role": "Other bm / solBlockMShredR",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 256299140,
+          "runnable": 7897249,
+          "running": 575680,
+          "sleeping": 9743708637
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734696,
+        "name": "solBlockMShredR",
+        "role": "Other bm / solBlockMShredR",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 263960349,
+          "runnable": 1545708,
+          "running": 439238,
+          "sleeping": 9742535411
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734689,
+        "name": "solBlockMShredR",
+        "role": "Other bm / solBlockMShredR",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 307006339,
+          "runnable": 1920145,
+          "running": 471263,
+          "sleeping": 9699082959
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735105,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 367309255,
+          "runnable": 111778248,
+          "running": 1677506861,
+          "sleeping": 7702602095,
+          "uninterruptible": 149284247
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735124,
+        "name": "bmReplayStats",
+        "role": "Other replay",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 383524609,
+          "runnable": 10230784,
+          "running": 58525149,
+          "sleeping": 9556200164
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1735098,
+        "name": "bmReplayFlush",
+        "role": "Flush",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 401318393,
+          "runnable": 44947550,
+          "running": 423499816,
+          "uninterruptible": 265264171,
+          "sleeping": 8873450776
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1740722,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443009427310851,
+        "end": 443009510300871,
+        "states": {
+          "unknown": 10927,
+          "runnable": 69649,
+          "running": 1239095,
+          "uninterruptible": 182848,
+          "sleeping": 81487501
+        },
+        "lifetime_ns": 82990020
+      },
+      {
+        "tid": 1740723,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443009427440072,
+        "end": 443009850777045,
+        "states": {
+          "unknown": 6211,
+          "runnable": 157514122,
+          "running": 26552966,
+          "uninterruptible": 245395,
+          "sleeping": 239018279
+        },
+        "lifetime_ns": 423336973
+      },
+      {
+        "tid": 1734615,
+        "name": "bm",
+        "role": "Other bm / bm",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 548808070,
+          "runnable": 4715443,
+          "running": 153159,
+          "sleeping": 9454804034
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734642,
+        "name": "solGossipMetr",
+        "role": "Other bm / solGossipMetr",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 945911622,
+          "runnable": 1973455,
+          "running": 208346,
+          "sleeping": 9060387283
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1740724,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443009965497141,
+        "end": 443010048669956,
+        "states": {
+          "unknown": 9004,
+          "runnable": 61027,
+          "running": 1395501,
+          "sleeping": 81707283
+        },
+        "lifetime_ns": 83172815
+      },
+      {
+        "tid": 1740725,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443009965639864,
+        "end": 443010330177444,
+        "states": {
+          "unknown": 4887,
+          "runnable": 67056503,
+          "running": 24032444,
+          "sleeping": 273443746
+        },
+        "lifetime_ns": 364537580
+      },
+      {
+        "tid": 1740726,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443010456989336,
+        "end": 443010544901433,
+        "states": {
+          "unknown": 13933,
+          "runnable": 62036,
+          "running": 1697043,
+          "sleeping": 86139085
+        },
+        "lifetime_ns": 87912097
+      },
+      {
+        "tid": 1740727,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443010457143648,
+        "end": 443010908568481,
+        "states": {
+          "unknown": 5629,
+          "runnable": 122537518,
+          "running": 23887238,
+          "sleeping": 294633166,
+          "uninterruptible": 10361282
+        },
+        "lifetime_ns": 451424833
+      },
+      {
+        "tid": 1740728,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443011115842862,
+        "end": 443011213345826,
+        "states": {
+          "unknown": 9023,
+          "runnable": 93749,
+          "running": 1738951,
+          "uninterruptible": 603109,
+          "sleeping": 95058132
+        },
+        "lifetime_ns": 97502964
+      },
+      {
+        "tid": 1740729,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443011115976390,
+        "end": 443011407101206,
+        "states": {
+          "unknown": 6300,
+          "runnable": 72386617,
+          "running": 20730379,
+          "uninterruptible": 664082,
+          "sleeping": 197337438
+        },
+        "lifetime_ns": 291124816
+      },
+      {
+        "tid": 1740730,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443011574989268,
+        "end": 443011662841411,
+        "states": {
+          "unknown": 6771,
+          "runnable": 252302,
+          "running": 1461642,
+          "uninterruptible": 1367704,
+          "sleeping": 84763724
+        },
+        "lifetime_ns": 87852143
+      },
+      {
+        "tid": 1740731,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443011575113482,
+        "end": 443011934112873,
+        "states": {
+          "unknown": 8785,
+          "runnable": 137851643,
+          "running": 20840178,
+          "uninterruptible": 2547383,
+          "sleeping": 197751402
+        },
+        "lifetime_ns": 358999391
+      },
+      {
+        "tid": 1740732,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443012077055049,
+        "end": 443012183000213,
+        "states": {
+          "unknown": 8463,
+          "runnable": 265374,
+          "running": 1983759,
+          "uninterruptible": 5824062,
+          "sleeping": 97863506
+        },
+        "lifetime_ns": 105945164
+      },
+      {
+        "tid": 1740733,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443012077258467,
+        "end": 443012571947662,
+        "states": {
+          "unknown": 6991,
+          "runnable": 132946516,
+          "running": 25532742,
+          "uninterruptible": 6709231,
+          "sleeping": 329493715
+        },
+        "lifetime_ns": 494689195
+      },
+      {
+        "tid": 1740734,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443012742545802,
+        "end": 443012835908060,
+        "states": {
+          "unknown": 14593,
+          "runnable": 84763,
+          "running": 1226867,
+          "sleeping": 92036035
+        },
+        "lifetime_ns": 93362258
+      },
+      {
+        "tid": 1740735,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443012742788522,
+        "end": 443013210047234,
+        "states": {
+          "unknown": 13061,
+          "runnable": 96333679,
+          "running": 26868121,
+          "sleeping": 344043851
+        },
+        "lifetime_ns": 467258712
+      },
+      {
+        "tid": 1740736,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443013360704755,
+        "end": 443013441069029,
+        "states": {
+          "unknown": 7822,
+          "runnable": 678813,
+          "running": 2922157,
+          "uninterruptible": 4696645,
+          "sleeping": 72058837
+        },
+        "lifetime_ns": 80364274
+      },
+      {
+        "tid": 1740737,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443013360866137,
+        "end": 443013715562237,
+        "states": {
+          "unknown": 8073,
+          "runnable": 100056230,
+          "running": 20678792,
+          "uninterruptible": 7130761,
+          "sleeping": 226822244
+        },
+        "lifetime_ns": 354696100
+      },
+      {
+        "tid": 1740738,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443013843728409,
+        "end": 443013928974426,
+        "states": {
+          "unknown": 7150,
+          "runnable": 33102,
+          "running": 968083,
+          "sleeping": 84237682
+        },
+        "lifetime_ns": 85246017
+      },
+      {
+        "tid": 1740739,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443013843857721,
+        "end": 443014217819167,
+        "states": {
+          "unknown": 6130,
+          "runnable": 123123630,
+          "running": 22390333,
+          "sleeping": 228441353
+        },
+        "lifetime_ns": 373961446
+      },
+      {
+        "tid": 1740740,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443014369337373,
+        "end": 443014458914113,
+        "states": {
+          "unknown": 8964,
+          "runnable": 64931,
+          "running": 1300035,
+          "sleeping": 88202810
+        },
+        "lifetime_ns": 89576740
+      },
+      {
+        "tid": 1740741,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443014369493497,
+        "end": 443014720444732,
+        "states": {
+          "unknown": 3786,
+          "runnable": 73289090,
+          "running": 23023582,
+          "sleeping": 254634777
+        },
+        "lifetime_ns": 350951235
+      },
+      {
+        "tid": 1740742,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443014903069589,
+        "end": 443014977399277,
+        "states": {
+          "unknown": 17637,
+          "runnable": 77904,
+          "running": 1205733,
+          "uninterruptible": 8875,
+          "sleeping": 73019539
+        },
+        "lifetime_ns": 74329688
+      },
+      {
+        "tid": 1740743,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443014903211891,
+        "end": 443015160417148,
+        "states": {
+          "unknown": 3196,
+          "runnable": 126062980,
+          "running": 16773903,
+          "sleeping": 114365178
+        },
+        "lifetime_ns": 257205257
+      },
+      {
+        "tid": 1740744,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443015280130432,
+        "end": 443015354705853,
+        "states": {
+          "unknown": 7340,
+          "runnable": 31441,
+          "running": 767548,
+          "sleeping": 73769092
+        },
+        "lifetime_ns": 74575421
+      },
+      {
+        "tid": 1740745,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443015280245781,
+        "end": 443015526147553,
+        "states": {
+          "unknown": 5120,
+          "runnable": 85194024,
+          "running": 16861703,
+          "sleeping": 143840925
+        },
+        "lifetime_ns": 245901772
+      },
+      {
+        "tid": 1740746,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443015650081486,
+        "end": 443015740428901,
+        "states": {
+          "unknown": 10657,
+          "runnable": 2086953,
+          "running": 1527757,
+          "uninterruptible": 2010407,
+          "sleeping": 84711641
+        },
+        "lifetime_ns": 90347415
+      },
+      {
+        "tid": 1740747,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443015650203247,
+        "end": 443016029914143,
+        "states": {
+          "unknown": 6620,
+          "runnable": 58944749,
+          "running": 21068445,
+          "uninterruptible": 4168226,
+          "sleeping": 295522856
+        },
+        "lifetime_ns": 379710896
+      },
+      {
+        "tid": 1740748,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443016196217919,
+        "end": 443016276764798,
+        "states": {
+          "unknown": 7472,
+          "runnable": 106237,
+          "running": 1526624,
+          "uninterruptible": 118987,
+          "sleeping": 78787559
+        },
+        "lifetime_ns": 80546879
+      },
+      {
+        "tid": 1740749,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443016196338097,
+        "end": 443016600134416,
+        "states": {
+          "unknown": 4827,
+          "runnable": 138351118,
+          "running": 28145490,
+          "sleeping": 237029540,
+          "uninterruptible": 265344
+        },
+        "lifetime_ns": 403796319
+      },
+      {
+        "tid": 1740750,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443016736917170,
+        "end": 443016822198893,
+        "states": {
+          "unknown": 7963,
+          "runnable": 676156,
+          "running": 1714877,
+          "uninterruptible": 6649253,
+          "sleeping": 76233474
+        },
+        "lifetime_ns": 85281723
+      },
+      {
+        "tid": 1740751,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443016737043727,
+        "end": 443017128911134,
+        "states": {
+          "unknown": 3607,
+          "runnable": 134109684,
+          "running": 20712664,
+          "uninterruptible": 10680737,
+          "sleeping": 226360715
+        },
+        "lifetime_ns": 391867407
+      },
+      {
+        "tid": 1740752,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443017255993579,
+        "end": 443017332232333,
+        "states": {
+          "unknown": 14743,
+          "runnable": 61265,
+          "running": 1440924,
+          "sleeping": 74721822
+        },
+        "lifetime_ns": 76238754
+      },
+      {
+        "tid": 1740753,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443017256243040,
+        "end": 443017519939347,
+        "states": {
+          "unknown": 5919,
+          "runnable": 108892964,
+          "running": 16238453,
+          "sleeping": 138558971
+        },
+        "lifetime_ns": 263696307
+      },
+      {
+        "tid": 1740754,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443017638775438,
+        "end": 443017716126330,
+        "states": {
+          "unknown": 10557,
+          "runnable": 1339963,
+          "running": 1264467,
+          "uninterruptible": 117674,
+          "sleeping": 74618231
+        },
+        "lifetime_ns": 77350892
+      },
+      {
+        "tid": 1740755,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443017638934166,
+        "end": 443017900325199,
+        "states": {
+          "unknown": 7232,
+          "runnable": 102959363,
+          "running": 15740772,
+          "uninterruptible": 304617,
+          "sleeping": 142379049
+        },
+        "lifetime_ns": 261391033
+      },
+      {
+        "tid": 1740756,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443018020068960,
+        "end": 443018145377532,
+        "states": {
+          "unknown": 8022,
+          "runnable": 55745,
+          "running": 1147116,
+          "uninterruptible": 32881,
+          "sleeping": 124064808
+        },
+        "lifetime_ns": 125308572
+      },
+      {
+        "tid": 1740757,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443018020202688,
+        "end": 443018117688755,
+        "states": {
+          "unknown": 10037,
+          "runnable": 55129326,
+          "running": 8863358,
+          "uninterruptible": 131273,
+          "sleeping": 33352073
+        },
+        "lifetime_ns": 97486067
+      },
+      {
+        "tid": 1740758,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443018296619837,
+        "end": 443018389467822,
+        "states": {
+          "unknown": 10547,
+          "runnable": 52410,
+          "running": 1419421,
+          "sleeping": 91365607
+        },
+        "lifetime_ns": 92847985
+      },
+      {
+        "tid": 1740759,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443018296814210,
+        "end": 443018672208327,
+        "states": {
+          "unknown": 8364,
+          "runnable": 55284507,
+          "running": 26784895,
+          "sleeping": 293316351
+        },
+        "lifetime_ns": 375394117
+      },
+      {
+        "tid": 1740760,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443018790032607,
+        "end": 443018869378739,
+        "states": {
+          "unknown": 8124,
+          "runnable": 62186,
+          "running": 1162128,
+          "sleeping": 78113694
+        },
+        "lifetime_ns": 79346132
+      },
+      {
+        "tid": 1740761,
+        "name": "bmReplayFeed",
+        "role": "Feed / coordinator (shared name)",
+        "born": 443018790198898,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 7211,
+          "runnable": 34439564,
+          "running": 11716455,
+          "sleeping": 76174867
+        },
+        "lifetime_ns": 122338097
+      },
+      {
+        "tid": 1734617,
+        "name": "bm-signals",
+        "role": "Other bm / bm-signals",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734644,
+        "name": "reqwest-interna",
+        "role": "Other bm / reqwest-interna",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734947,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734948,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734949,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734950,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734951,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734952,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734953,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734954,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734955,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734956,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734957,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      },
+      {
+        "tid": 1734958,
+        "name": "bmSnapFetch",
+        "role": "Other bm / bmSnapFetch",
+        "born": 443008904056289,
+        "end": 443018912536995,
+        "states": {
+          "unknown": 10008480706
+        },
+        "lifetime_ns": 10008480706
+      }
+    ],
+    "quality": {
+      "switch_out_without_observed_running": 24,
+      "switch_out_previous_runnable": 24,
+      "redundant_or_racing_wakeup": 167,
+      "unmatched_or_ambiguous_blocked_intervals": 29896
+    },
+    "blocked_ns": 661080723281,
+    "stack_matched_blocked_ns": 623781466592,
+    "max_stack_match_error_ns": 48545,
+    "stack_match_tolerance_ns": 50000,
+    "wait_categories": {
+      "Unattributed blocked time": 37299256689,
+      "Other blocked stack": 95603390622,
+      "Futex wait (lock/channel/parking unresolved)": 176365172088,
+      "File-backed paging stack": 2463529016,
+      "Rayon pool parking": 282137260625,
+      "Timed sleep": 47466818929,
+      "Poll/event wait": 19745295312
+    },
+    "timeline_roles": "bmReplay* only; full bm thread accounting above",
+    "output_events": 531538,
+    "stack_events": 350464
+  }
+}

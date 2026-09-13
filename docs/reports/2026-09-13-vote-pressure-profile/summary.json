@@ -1,0 +1,2378 @@
+{
+  "initial_meter": {
+    "start": "2026-09-13T02:22:08.848919+00:00",
+    "end": "2026-09-13T02:23:38.814575+00:00",
+    "samples": 19,
+    "seconds": 89.98451204650337,
+    "advanced": 140.0,
+    "processed_per_second": 1.5558232946537398,
+    "tip_per_second": 3.1338726363739613,
+    "gap_start": 6834.0,
+    "gap_end": 6976.0,
+    "cpu_seconds": 202.3699999999999,
+    "cpu_cores": 2.2489425724219796,
+    "metrics": {
+      "bm_bankhash_cluster_disagreements_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_bankhash_cluster_only_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_bankhash_computed_pending": {
+        "start": 12.0,
+        "end": 13.0,
+        "delta": 1.0,
+        "per_second": 0.011113023533240998,
+        "ms_per_advanced_slot": null,
+        "min": 12.0,
+        "max": 13.0
+      },
+      "bm_bankhash_computed_total": {
+        "start": 17744.0,
+        "end": 17884.0,
+        "delta": 140.0,
+        "per_second": 1.5558232946537398,
+        "ms_per_advanced_slot": null,
+        "min": 17744.0,
+        "max": 17884.0
+      },
+      "bm_bankhash_computed_unreconciled_total": {
+        "start": 12.0,
+        "end": 12.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 12.0,
+        "max": 12.0
+      },
+      "bm_bankhash_confirmed_cluster_pending": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_bankhash_matched_total": {
+        "start": 17720.0,
+        "end": 17859.0,
+        "delta": 139.0,
+        "per_second": 1.5447102711204987,
+        "ms_per_advanced_slot": null,
+        "min": 17720.0,
+        "max": 17859.0
+      },
+      "bm_bankhash_mismatched_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_bankhash_oldest_unreconciled_slot": {
+        "start": 446573078.0,
+        "end": 446573078.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 446573078.0,
+        "max": 446573078.0
+      },
+      "bm_bankhash_oracle_floor_slot": {
+        "start": 446572436.0,
+        "end": 446572576.0,
+        "delta": 140.0,
+        "per_second": 1.5558232946537398,
+        "ms_per_advanced_slot": null,
+        "min": 446572436.0,
+        "max": 446572576.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"already_reconciled\"}": {
+        "start": 6565220.0,
+        "end": 6727498.0,
+        "delta": 162278.0,
+        "per_second": 1803.3992329272826,
+        "ms_per_advanced_slot": null,
+        "min": 6565220.0,
+        "max": 6727498.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_threshold_crossing\"}": {
+        "start": 5648.0,
+        "end": 5787.0,
+        "delta": 139.0,
+        "per_second": 1.5447102711204987,
+        "ms_per_advanced_slot": null,
+        "min": 5648.0,
+        "max": 5787.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_voter_hash\"}": {
+        "start": 1550.0,
+        "end": 1781.0,
+        "delta": 231.0,
+        "per_second": 2.5671084361786707,
+        "ms_per_advanced_slot": null,
+        "min": 1550.0,
+        "max": 1781.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"weighted_addition\"}": {
+        "start": 974603.0,
+        "end": 998100.0,
+        "delta": 23497.0,
+        "per_second": 261.1227139605637,
+        "ms_per_advanced_slot": null,
+        "min": 974603.0,
+        "max": 998100.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"zero_stake\"}": {
+        "start": 1834.0,
+        "end": 1890.0,
+        "delta": 56.0,
+        "per_second": 0.6223293178614959,
+        "ms_per_advanced_slot": null,
+        "min": 1834.0,
+        "max": 1890.0
+      },
+      "bm_bankhash_pending": {
+        "start": 12.0,
+        "end": 13.0,
+        "delta": 1.0,
+        "per_second": 0.011113023533240998,
+        "ms_per_advanced_slot": null,
+        "min": 12.0,
+        "max": 13.0
+      },
+      "bm_bankhash_reconciled_total": {
+        "start": 17720.0,
+        "end": 17859.0,
+        "delta": 139.0,
+        "per_second": 1.5447102711204987,
+        "ms_per_advanced_slot": null,
+        "min": 17720.0,
+        "max": 17859.0
+      },
+      "bm_ingest_live_tip_slot": {
+        "start": 446587480.0,
+        "end": 446587762.0,
+        "delta": 282.0,
+        "per_second": 3.1338726363739613,
+        "ms_per_advanced_slot": null,
+        "min": 446587480.0,
+        "max": 446587762.0
+      },
+      "bm_replay_cluster_confirmed_lag_slots": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_cluster_finalized_lag_slots": {
+        "start": 32.0,
+        "end": 32.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 32.0,
+        "max": 32.0
+      },
+      "bm_replay_commitment_capacity_rejected_total{reason=\"optional_intake_headroom\",required=\"false\",ceiling=\"entries\"}": {
+        "start": 1629247.0,
+        "end": 1718010.0,
+        "delta": 88763.0,
+        "per_second": 986.4253078810707,
+        "ms_per_advanced_slot": null,
+        "min": 1629247.0,
+        "max": 1718010.0
+      },
+      "bm_replay_execute_ns_total": {
+        "start": 1258970197009.0,
+        "end": 1326951519975.0,
+        "delta": 67981322966.0,
+        "per_second": 755478041.9420147,
+        "ms_per_advanced_slot": 485.5808783285715,
+        "min": 1258970197009.0,
+        "max": 1326951519975.0
+      },
+      "bm_replay_execute_svm_ns_total": {
+        "start": 3078041190795.0,
+        "end": 3208745863572.0,
+        "delta": 130704672777.0,
+        "per_second": 1452524104.475365,
+        "ms_per_advanced_slot": 933.60480555,
+        "min": 3078041190795.0,
+        "max": 3208745863572.0
+      },
+      "bm_replay_feed_dispatch_ns_total": {
+        "start": 87759232114.0,
+        "end": 89756959625.0,
+        "delta": 1997727511.0,
+        "per_second": 22200792.842745963,
+        "ms_per_advanced_slot": 14.269482221428571,
+        "min": 87759232114.0,
+        "max": 89756959625.0
+      },
+      "bm_replay_finalize_slot_ns_total": {
+        "start": 80316815304.0,
+        "end": 82473836039.0,
+        "delta": 2157020735.0,
+        "per_second": 23971022.189743795,
+        "ms_per_advanced_slot": 15.407290964285714,
+        "min": 80316815304.0,
+        "max": 82473836039.0
+      },
+      "bm_replay_gossip_capacity_dropped_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_gossip_retained_entries": {
+        "start": 393216.0,
+        "end": 393216.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 393216.0,
+        "max": 393216.0
+      },
+      "bm_replay_identity_retained": {
+        "start": 32.0,
+        "end": 32.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 32.0,
+        "max": 32.0
+      },
+      "bm_replay_lag_slots": {
+        "start": 6863.0,
+        "end": 7005.0,
+        "delta": 142.0,
+        "per_second": 1.5780493417202217,
+        "ms_per_advanced_slot": null,
+        "min": 6863.0,
+        "max": 7005.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"hits\"}": {
+        "start": 54789617.0,
+        "end": 56089204.0,
+        "delta": 1299587.0,
+        "per_second": 14442.340914494069,
+        "ms_per_advanced_slot": null,
+        "min": 54789617.0,
+        "max": 56089204.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"insertions\"}": {
+        "start": 1271.0,
+        "end": 1276.0,
+        "delta": 5.0,
+        "per_second": 0.05556511766620499,
+        "ms_per_advanced_slot": null,
+        "min": 1271.0,
+        "max": 1276.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"lost_insertions\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"misses\"}": {
+        "start": 12317.0,
+        "end": 12568.0,
+        "delta": 251.0,
+        "per_second": 2.7893689068434906,
+        "ms_per_advanced_slot": null,
+        "min": 12317.0,
+        "max": 12568.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"one_hit_wonders\"}": {
+        "start": 486.0,
+        "end": 491.0,
+        "delta": 5.0,
+        "per_second": 0.05556511766620499,
+        "ms_per_advanced_slot": null,
+        "min": 486.0,
+        "max": 491.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"prunes_environment\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"prunes_orphan\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"reloads\"}": {
+        "start": 11005.0,
+        "end": 11250.0,
+        "delta": 245.0,
+        "per_second": 2.7226907656440447,
+        "ms_per_advanced_slot": null,
+        "min": 11005.0,
+        "max": 11250.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"replacements\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_native_cache_samples_total{outcome=\"ok\"}": {
+        "start": 5688.0,
+        "end": 5828.0,
+        "delta": 140.0,
+        "per_second": 1.5558232946537398,
+        "ms_per_advanced_slot": null,
+        "min": 5688.0,
+        "max": 5828.0
+      },
+      "bm_replay_prepare_slot_ns_total": {
+        "start": 9069822814.0,
+        "end": 9299961443.0,
+        "delta": 230138629.0,
+        "per_second": 2557535.999984819,
+        "ms_per_advanced_slot": 1.6438473500000002,
+        "min": 9069822814.0,
+        "max": 9299961443.0
+      },
+      "bm_replay_retained_bytes": {
+        "start": 4709648308.0,
+        "end": 4722576056.0,
+        "delta": 12927748.0,
+        "per_second": 143666.36775580925,
+        "ms_per_advanced_slot": null,
+        "min": 4675531503.0,
+        "max": 4748470844.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": {
+        "start": 736.0,
+        "end": 736.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 736.0,
+        "max": 736.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": {
+        "start": 18028195.0,
+        "end": 17263900.0,
+        "delta": -764295.0,
+        "per_second": -8493.628321338429,
+        "ms_per_advanced_slot": null,
+        "min": 14284666.0,
+        "max": 23370485.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": {
+        "start": 636464048.0,
+        "end": 636456136.0,
+        "delta": -7912.0,
+        "per_second": -87.92624219500277,
+        "ms_per_advanced_slot": null,
+        "min": 630001648.0,
+        "max": 636925298.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": {
+        "start": 665060352.0,
+        "end": 665060352.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 665060352.0,
+        "max": 665176064.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": {
+        "start": 5530368.0,
+        "end": 5478144.0,
+        "delta": -52224.0,
+        "per_second": -580.3665409999778,
+        "ms_per_advanced_slot": null,
+        "min": 5342976.0,
+        "max": 5539584.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": {
+        "start": 11592.0,
+        "end": 11592.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 11592.0,
+        "max": 11592.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": {
+        "start": 201326592.0,
+        "end": 201326592.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 201326592.0,
+        "max": 201326592.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": {
+        "start": 25878144.0,
+        "end": 25878144.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 25878144.0,
+        "max": 25878144.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": {
+        "start": 5689624.0,
+        "end": 5689624.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 5689624.0,
+        "max": 5689624.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": {
+        "start": 561124001.0,
+        "end": 537973268.0,
+        "delta": -23150733.0,
+        "per_second": -257274.64064077896,
+        "ms_per_advanced_slot": null,
+        "min": 537668772.0,
+        "max": 594679820.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": {
+        "start": 1807884288.0,
+        "end": 1807884288.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 1807884288.0,
+        "max": 1807884288.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": {
+        "start": 782650368.0,
+        "end": 819553280.0,
+        "delta": 36902912.0,
+        "per_second": 410102.92950112163,
+        "ms_per_advanced_slot": null,
+        "min": 764529664.0,
+        "max": 825623552.0
+      },
+      "bm_replay_retained_limit": {
+        "start": 8589934592.0,
+        "end": 8589934592.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 8589934592.0,
+        "max": 8589934592.0
+      },
+      "bm_replay_sanitize_verify_ns_total": {
+        "start": 62927825444.0,
+        "end": 64336781577.0,
+        "delta": 1408956133.0,
+        "per_second": 15657762.663333233,
+        "ms_per_advanced_slot": 10.063972378571428,
+        "min": 62927825444.0,
+        "max": 64336781577.0
+      },
+      "bm_replay_shadow_processed_slot": {
+        "start": 446580659.0,
+        "end": 446580799.0,
+        "delta": 140.0,
+        "per_second": 1.5558232946537398,
+        "ms_per_advanced_slot": null,
+        "min": 446580659.0,
+        "max": 446580799.0
+      },
+      "bm_replay_shadow_veto_voted_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_svm_timing_batches_total{mode=\"speculative\"}": {
+        "start": 6362011.0,
+        "end": 6514945.0,
+        "delta": 152934.0,
+        "per_second": 1699.5591410326788,
+        "ms_per_advanced_slot": null,
+        "min": 6362011.0,
+        "max": 6514945.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"account_lookup\",mode=\"speculative\"}": {
+        "start": 1310173452392.0,
+        "end": 1400442909430.0,
+        "delta": 90269457038.0,
+        "per_second": 1003166600.3961812,
+        "ms_per_advanced_slot": 644.7818359857142,
+        "min": 1310173452392.0,
+        "max": 1400442909430.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"call\",mode=\"speculative\"}": {
+        "start": 3078902175212.0,
+        "end": 3209599454783.0,
+        "delta": 130697279571.0,
+        "per_second": 1452441943.603101,
+        "ms_per_advanced_slot": 933.5519969357143,
+        "min": 3078902175212.0,
+        "max": 3209599454783.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"deserialize\",mode=\"speculative\"}": {
+        "start": 49449760000.0,
+        "end": 50679232000.0,
+        "delta": 1229472000.0,
+        "per_second": 13663151.269460876,
+        "ms_per_advanced_slot": 8.781942857142857,
+        "min": 49449760000.0,
+        "max": 50679232000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"execute\",mode=\"speculative\"}": {
+        "start": 1675790992000.0,
+        "end": 1713880726000.0,
+        "delta": 38089734000.0,
+        "per_second": 423292110.31688976,
+        "ms_per_advanced_slot": 272.0695285714285,
+        "min": 1675790992000.0,
+        "max": 1713880726000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"get_or_create_executor\",mode=\"speculative\"}": {
+        "start": 257702000.0,
+        "end": 268164000.0,
+        "delta": 10462000.0,
+        "per_second": 116264.45220476732,
+        "ms_per_advanced_slot": 0.07472857142857142,
+        "min": 257702000.0,
+        "max": 268164000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"load\",mode=\"speculative\"}": {
+        "start": 1309816472000.0,
+        "end": 1400263660000.0,
+        "delta": 90447188000.0,
+        "per_second": 1005141728.7594727,
+        "ms_per_advanced_slot": 646.0513428571428,
+        "min": 1309816472000.0,
+        "max": 1400263660000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"process_message\",mode=\"speculative\"}": {
+        "start": 1529840063000.0,
+        "end": 1564492304000.0,
+        "delta": 34652241000.0,
+        "per_second": 385091169.71253854,
+        "ms_per_advanced_slot": 247.51600714285715,
+        "min": 1529840063000.0,
+        "max": 1564492304000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"program_cache\",mode=\"speculative\"}": {
+        "start": 75622878000.0,
+        "end": 77315293000.0,
+        "delta": 1692415000.0,
+        "per_second": 18807847.723010063,
+        "ms_per_advanced_slot": 12.088678571428572,
+        "min": 75622878000.0,
+        "max": 77315293000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"program_jit_compile\",mode=\"speculative\"}": {
+        "start": 32309259000.0,
+        "end": 33012939000.0,
+        "delta": 703680000.0,
+        "per_second": 7820012.399871025,
+        "ms_per_advanced_slot": 5.026285714285714,
+        "min": 32309259000.0,
+        "max": 33012939000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"program_load_elf\",mode=\"speculative\"}": {
+        "start": 14462651000.0,
+        "end": 14776607000.0,
+        "delta": 313956000.0,
+        "per_second": 3489000.416402211,
+        "ms_per_advanced_slot": 2.2425428571428574,
+        "min": 14462651000.0,
+        "max": 14776607000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"program_register_syscalls\",mode=\"speculative\"}": {
+        "start": 2426000.0,
+        "end": 2426000.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": 0.0,
+        "min": 2426000.0,
+        "max": 2426000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"program_verify_code\",mode=\"speculative\"}": {
+        "start": 4960750000.0,
+        "end": 5066656000.0,
+        "delta": 105906000.0,
+        "per_second": 1176935.870311421,
+        "ms_per_advanced_slot": 0.7564714285714286,
+        "min": 4960750000.0,
+        "max": 5066656000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"serialize\",mode=\"speculative\"}": {
+        "start": 158245237000.0,
+        "end": 161996833000.0,
+        "delta": 3751596000.0,
+        "per_second": 41691574.635212794,
+        "ms_per_advanced_slot": 26.797114285714287,
+        "min": 158245237000.0,
+        "max": 161996833000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"vm_create\",mode=\"speculative\"}": {
+        "start": 12450641000.0,
+        "end": 12771123000.0,
+        "delta": 320482000.0,
+        "per_second": 3561524.0079801413,
+        "ms_per_advanced_slot": 2.289157142857143,
+        "min": 12450641000.0,
+        "max": 12771123000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"vm_execute_inner\",mode=\"speculative\"}": {
+        "start": 1256819399000.0,
+        "end": 1284677755000.0,
+        "delta": 27858356000.0,
+        "per_second": 309590565.82540554,
+        "ms_per_advanced_slot": 198.98825714285715,
+        "min": 1256819399000.0,
+        "max": 1284677755000.0
+      },
+      "bm_replay_transaction_dag_calc_ns_total": {
+        "start": 11498590934.0,
+        "end": 11783112897.0,
+        "delta": 284521963.0,
+        "per_second": 3161899.2705429243,
+        "ms_per_advanced_slot": 2.032299735714286,
+        "min": 11498590934.0,
+        "max": 11783112897.0
+      },
+      "bm_replay_transaction_locks_ns_total": {
+        "start": 10428021895.0,
+        "end": 10683000324.0,
+        "delta": 254978429.0,
+        "per_second": 2833581.281945819,
+        "ms_per_advanced_slot": 1.821274492857143,
+        "min": 10428021895.0,
+        "max": 10683000324.0
+      },
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"executed_failed\",error=\"other\"}": {
+        "start": 35374.0,
+        "end": 36771.0,
+        "delta": 1397.0,
+        "per_second": 15.524893875937673,
+        "ms_per_advanced_slot": null,
+        "min": 35374.0,
+        "max": 36771.0
+      },
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"successful\",error=\"none\"}": {
+        "start": 3796291.0,
+        "end": 3889144.0,
+        "delta": 92853.0,
+        "per_second": 1031.8775741320264,
+        "ms_per_advanced_slot": null,
+        "min": 3796291.0,
+        "max": 3889144.0
+      },
+      "bm_replay_vote_scan_ns_total": {
+        "start": 3592570182.0,
+        "end": 3687011228.0,
+        "delta": 94441046.0,
+        "per_second": 1049525.5667018956,
+        "ms_per_advanced_slot": 0.6745789,
+        "min": 3592570182.0,
+        "max": 3687011228.0
+      },
+      "bm_replay_vote_timestamp_ns_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_wait_attribution_ns_total{stage=\"completion_to_deschedule\"}": {
+        "start": 902985563844.0,
+        "end": 925019134730.0,
+        "delta": 22033570886.0,
+        "per_second": 244859591.7774517,
+        "ms_per_advanced_slot": 157.38264918571429,
+        "min": 902985563844.0,
+        "max": 925019134730.0
+      },
+      "bm_replay_wait_attribution_ns_total{stage=\"dispatch_to_receive\"}": {
+        "start": 282388962364.0,
+        "end": 289822806240.0,
+        "delta": 7433843876.0,
+        "per_second": 82612481.93642747,
+        "ms_per_advanced_slot": 53.09888482857143,
+        "min": 282388962364.0,
+        "max": 289822806240.0
+      },
+      "bm_replay_wait_attribution_observations_total{stage=\"completion_to_deschedule\"}": {
+        "start": 6362011.0,
+        "end": 6514945.0,
+        "delta": 152934.0,
+        "per_second": 1699.5591410326788,
+        "ms_per_advanced_slot": null,
+        "min": 6362011.0,
+        "max": 6514945.0
+      },
+      "bm_replay_wait_attribution_observations_total{stage=\"dispatch_to_receive\"}": {
+        "start": 6362011.0,
+        "end": 6514945.0,
+        "delta": 152934.0,
+        "per_second": 1699.5591410326788,
+        "ms_per_advanced_slot": null,
+        "min": 6362011.0,
+        "max": 6514945.0
+      },
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": {
+        "start": 314168116.0,
+        "end": 314233376.0,
+        "delta": 65260.0,
+        "per_second": 725.2359157793076,
+        "ms_per_advanced_slot": 0.00046614285714285714,
+        "min": 314168116.0,
+        "max": 314233376.0
+      },
+      "bm_stage_active{stage=\"gossip\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_tip_recent_voters": {
+        "start": 676.0,
+        "end": 675.0,
+        "delta": -1.0,
+        "per_second": -0.011113023533240998,
+        "ms_per_advanced_slot": null,
+        "min": 675.0,
+        "max": 679.0
+      },
+      "bm_tip_slot": {
+        "start": 446587493.0,
+        "end": 446587775.0,
+        "delta": 282.0,
+        "per_second": 3.1338726363739613,
+        "ms_per_advanced_slot": null,
+        "min": 446587493.0,
+        "max": 446587775.0
+      },
+      "bm_tip_slots_per_sec": {
+        "start": 3.1646944367633103,
+        "end": 3.155270319602092,
+        "delta": -0.00942411716121816,
+        "per_second": -0.00010473043579263776,
+        "ms_per_advanced_slot": null,
+        "min": 3.0862994817162557,
+        "max": 3.1767855356431034
+      },
+      "bm_tip_support_voters": {
+        "start": 7.0,
+        "end": 22.0,
+        "delta": 15.0,
+        "per_second": 0.16669535299861496,
+        "ms_per_advanced_slot": null,
+        "min": 3.0,
+        "max": 30.0
+      },
+      "bm_votelistener_drained_total": {
+        "start": 2039302.0,
+        "end": 2128445.0,
+        "delta": 89143.0,
+        "per_second": 990.6482568237022,
+        "ms_per_advanced_slot": null,
+        "min": 2039302.0,
+        "max": 2128445.0
+      },
+      "bm_votelistener_heartbeat_total": {
+        "start": 17417.0,
+        "end": 18196.0,
+        "delta": 779.0,
+        "per_second": 8.657045332394738,
+        "ms_per_advanced_slot": null,
+        "min": 17417.0,
+        "max": 18196.0
+      },
+      "bm_votelistener_parse_failed_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_votelistener_shadow_send_dropped_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_votelistener_sigverify_failed_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_votelistener_too_far_ahead_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_votelistener_unauthorized_total": {
+        "start": 7953.0,
+        "end": 8331.0,
+        "delta": 378.0,
+        "per_second": 4.2007228955650975,
+        "ms_per_advanced_slot": null,
+        "min": 7953.0,
+        "max": 8331.0
+      },
+      "bm_votelistener_unsupported_epoch_total": {
+        "start": 8742.0,
+        "end": 8744.0,
+        "delta": 2.0,
+        "per_second": 0.022226047066481996,
+        "ms_per_advanced_slot": null,
+        "min": 8742.0,
+        "max": 8744.0
+      }
+    },
+    "dispatch_to_receive_mean_us": 48.608183111669085,
+    "completion_to_deschedule_mean_us": 144.07241611414074
+  },
+  "five_minute_meter": {
+    "start": "2026-09-13T02:28:42.584770+00:00",
+    "end": "2026-09-13T02:33:42.519087+00:00",
+    "samples": 61,
+    "seconds": 299.9670110765146,
+    "advanced": 868.0,
+    "processed_per_second": 2.893651528162853,
+    "tip_per_second": 3.1636812214591563,
+    "gap_start": 7009.0,
+    "gap_end": 7090.0,
+    "cpu_seconds": 905.7900000000009,
+    "cpu_cores": 3.019632048035292,
+    "metrics": {
+      "bm_bankhash_cluster_disagreements_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_bankhash_cluster_only_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_bankhash_computed_pending": {
+        "start": 13.0,
+        "end": 13.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 13.0,
+        "max": 13.0
+      },
+      "bm_bankhash_computed_total": {
+        "start": 18792.0,
+        "end": 19660.0,
+        "delta": 868.0,
+        "per_second": 2.893651528162853,
+        "ms_per_advanced_slot": null,
+        "min": 18792.0,
+        "max": 19660.0
+      },
+      "bm_bankhash_computed_unreconciled_total": {
+        "start": 14.0,
+        "end": 14.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 14.0,
+        "max": 14.0
+      },
+      "bm_bankhash_confirmed_cluster_pending": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_bankhash_matched_total": {
+        "start": 18765.0,
+        "end": 19633.0,
+        "delta": 868.0,
+        "per_second": 2.893651528162853,
+        "ms_per_advanced_slot": null,
+        "min": 18765.0,
+        "max": 19633.0
+      },
+      "bm_bankhash_mismatched_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_bankhash_oldest_unreconciled_slot": {
+        "start": 446574418.0,
+        "end": 446574418.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 446574418.0,
+        "max": 446574418.0
+      },
+      "bm_bankhash_oracle_floor_slot": {
+        "start": 446573484.0,
+        "end": 446574352.0,
+        "delta": 868.0,
+        "per_second": 2.893651528162853,
+        "ms_per_advanced_slot": null,
+        "min": 446573484.0,
+        "max": 446574352.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"already_reconciled\"}": {
+        "start": 7792101.0,
+        "end": 8790610.0,
+        "delta": 998509.0,
+        "per_second": 3328.729370661708,
+        "ms_per_advanced_slot": null,
+        "min": 7792101.0,
+        "max": 8790610.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_threshold_crossing\"}": {
+        "start": 6708.0,
+        "end": 7575.0,
+        "delta": 867.0,
+        "per_second": 2.890317828245615,
+        "ms_per_advanced_slot": null,
+        "min": 6708.0,
+        "max": 7575.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_voter_hash\"}": {
+        "start": 2188.0,
+        "end": 2188.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 2188.0,
+        "max": 2188.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"weighted_addition\"}": {
+        "start": 1160263.0,
+        "end": 1315775.0,
+        "delta": 155512.0,
+        "per_second": 518.4303415295641,
+        "ms_per_advanced_slot": null,
+        "min": 1160263.0,
+        "max": 1315775.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"zero_stake\"}": {
+        "start": 2255.0,
+        "end": 2658.0,
+        "delta": 403.0,
+        "per_second": 1.343481066647039,
+        "ms_per_advanced_slot": null,
+        "min": 2255.0,
+        "max": 2658.0
+      },
+      "bm_bankhash_pending": {
+        "start": 13.0,
+        "end": 13.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 13.0,
+        "max": 13.0
+      },
+      "bm_bankhash_reconciled_total": {
+        "start": 18765.0,
+        "end": 19633.0,
+        "delta": 868.0,
+        "per_second": 2.893651528162853,
+        "ms_per_advanced_slot": null,
+        "min": 18765.0,
+        "max": 19633.0
+      },
+      "bm_ingest_live_tip_slot": {
+        "start": 446588724.0,
+        "end": 446589676.0,
+        "delta": 952.0,
+        "per_second": 3.173682321210871,
+        "ms_per_advanced_slot": null,
+        "min": 446588724.0,
+        "max": 446589676.0
+      },
+      "bm_replay_cluster_confirmed_lag_slots": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 1.0
+      },
+      "bm_replay_cluster_finalized_lag_slots": {
+        "start": 32.0,
+        "end": 32.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 32.0,
+        "max": 32.0
+      },
+      "bm_replay_commitment_capacity_rejected_total{reason=\"optional_intake_headroom\",required=\"false\",ceiling=\"entries\"}": {
+        "start": 1818507.0,
+        "end": 1925616.0,
+        "delta": 107109.0,
+        "per_second": 357.06926443547815,
+        "ms_per_advanced_slot": null,
+        "min": 1818507.0,
+        "max": 1925616.0
+      },
+      "bm_replay_execute_ns_total": {
+        "start": 1498639005874.0,
+        "end": 1685123976017.0,
+        "delta": 186484970143.0,
+        "per_second": 621684929.5319078,
+        "ms_per_advanced_slot": 214.84443564861752,
+        "min": 1498639005874.0,
+        "max": 1685123976017.0
+      },
+      "bm_replay_execute_svm_ns_total": {
+        "start": 3658876826332.0,
+        "end": 4104058832580.0,
+        "delta": 445182006248.0,
+        "per_second": 1484103217.3849425,
+        "ms_per_advanced_slot": 512.8824956774193,
+        "min": 3658876826332.0,
+        "max": 4104058832580.0
+      },
+      "bm_replay_feed_dispatch_ns_total": {
+        "start": 103434017845.0,
+        "end": 117449266097.0,
+        "delta": 14015248252.0,
+        "per_second": 46722631.93776677,
+        "ms_per_advanced_slot": 16.146599368663594,
+        "min": 103434017845.0,
+        "max": 117449266097.0
+      },
+      "bm_replay_finalize_slot_ns_total": {
+        "start": 94984775571.0,
+        "end": 106625470802.0,
+        "delta": 11640695231.0,
+        "per_second": 38806584.728181094,
+        "ms_per_advanced_slot": 13.410939206221197,
+        "min": 94984775571.0,
+        "max": 106625470802.0
+      },
+      "bm_replay_gossip_capacity_dropped_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_gossip_retained_entries": {
+        "start": 390526.0,
+        "end": 393216.0,
+        "delta": 2690.0,
+        "per_second": 8.967652777371054,
+        "ms_per_advanced_slot": null,
+        "min": 390526.0,
+        "max": 398702.0
+      },
+      "bm_replay_identity_retained": {
+        "start": 32.0,
+        "end": 32.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 32.0,
+        "max": 32.0
+      },
+      "bm_replay_lag_slots": {
+        "start": 7030.0,
+        "end": 7107.0,
+        "delta": 77.0,
+        "per_second": 0.2566948936273499,
+        "ms_per_advanced_slot": null,
+        "min": 7029.0,
+        "max": 7107.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"hits\"}": {
+        "start": 64986022.0,
+        "end": 73846738.0,
+        "delta": 8860716.0,
+        "per_second": 29538.96819587217,
+        "ms_per_advanced_slot": null,
+        "min": 64986022.0,
+        "max": 73846738.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"insertions\"}": {
+        "start": 1310.0,
+        "end": 1391.0,
+        "delta": 81.0,
+        "per_second": 0.2700296932963031,
+        "ms_per_advanced_slot": null,
+        "min": 1310.0,
+        "max": 1391.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"lost_insertions\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"misses\"}": {
+        "start": 14562.0,
+        "end": 16445.0,
+        "delta": 1883.0,
+        "per_second": 6.277356944159738,
+        "ms_per_advanced_slot": null,
+        "min": 14562.0,
+        "max": 16445.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"one_hit_wonders\"}": {
+        "start": 514.0,
+        "end": 532.0,
+        "delta": 18.0,
+        "per_second": 0.06000659851028958,
+        "ms_per_advanced_slot": null,
+        "min": 514.0,
+        "max": 532.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"prunes_environment\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"prunes_orphan\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"reloads\"}": {
+        "start": 13203.0,
+        "end": 14994.0,
+        "delta": 1791.0,
+        "per_second": 5.970656551773813,
+        "ms_per_advanced_slot": null,
+        "min": 13203.0,
+        "max": 14994.0
+      },
+      "bm_replay_native_cache_events_total{stat=\"replacements\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_native_cache_samples_total{outcome=\"ok\"}": {
+        "start": 6751.0,
+        "end": 7619.0,
+        "delta": 868.0,
+        "per_second": 2.893651528162853,
+        "ms_per_advanced_slot": null,
+        "min": 6751.0,
+        "max": 7619.0
+      },
+      "bm_replay_prepare_slot_ns_total": {
+        "start": 10750758053.0,
+        "end": 12091976227.0,
+        "delta": 1341218174.0,
+        "per_second": 4471218.915662318,
+        "ms_per_advanced_slot": 1.5451822281105991,
+        "min": 10750758053.0,
+        "max": 12091976227.0
+      },
+      "bm_replay_retained_bytes": {
+        "start": 4719696817.0,
+        "end": 4748765882.0,
+        "delta": 29069065.0,
+        "per_second": 96907.53958469506,
+        "ms_per_advanced_slot": null,
+        "min": 4659372366.0,
+        "max": 4869673520.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": {
+        "start": 736.0,
+        "end": 736.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 736.0,
+        "max": 1104.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": {
+        "start": 15233191.0,
+        "end": 18769991.0,
+        "delta": 3536800.0,
+        "per_second": 11790.629867288455,
+        "ms_per_advanced_slot": null,
+        "min": 14250247.0,
+        "max": 47645119.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": {
+        "start": 636428544.0,
+        "end": 636428850.0,
+        "delta": 306.0,
+        "per_second": 1.0201121746749229,
+        "ms_per_advanced_slot": null,
+        "min": 630591432.0,
+        "max": 636465636.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": {
+        "start": 652746240.0,
+        "end": 667849728.0,
+        "delta": 15103488.0,
+        "per_second": 50350.49669560981,
+        "ms_per_advanced_slot": null,
+        "min": 652746240.0,
+        "max": 667869184.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": {
+        "start": 5543168.0,
+        "end": 5513728.0,
+        "delta": -29440.0,
+        "per_second": -98.14412556349585,
+        "ms_per_advanced_slot": null,
+        "min": 5342208.0,
+        "max": 5650944.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": {
+        "start": 11592.0,
+        "end": 11592.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 11592.0,
+        "max": 11592.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": {
+        "start": 199949312.0,
+        "end": 201326592.0,
+        "delta": 1377280.0,
+        "per_second": 4591.43822201398,
+        "ms_per_advanced_slot": null,
+        "min": 199949312.0,
+        "max": 204135424.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": {
+        "start": 25878144.0,
+        "end": 25878144.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 25878144.0,
+        "max": 25878144.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": {
+        "start": 5688536.0,
+        "end": 5688536.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 5688536.0,
+        "max": 5688536.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": {
+        "start": 558009226.0,
+        "end": 541952705.0,
+        "delta": -16056521.0,
+        "per_second": -53527.62272883519,
+        "ms_per_advanced_slot": null,
+        "min": 511865299.0,
+        "max": 646928395.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": {
+        "start": 1807884288.0,
+        "end": 1807884288.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 1807884288.0,
+        "max": 1807884288.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": {
+        "start": 812323840.0,
+        "end": 837460992.0,
+        "delta": 25137152.0,
+        "per_second": 83799.72154200682,
+        "ms_per_advanced_slot": null,
+        "min": 770587648.0,
+        "max": 887524352.0
+      },
+      "bm_replay_retained_limit": {
+        "start": 8589934592.0,
+        "end": 8589934592.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 8589934592.0,
+        "max": 8589934592.0
+      },
+      "bm_replay_sanitize_verify_ns_total": {
+        "start": 71650586031.0,
+        "end": 78431674396.0,
+        "delta": 6781088365.0,
+        "per_second": 22606113.72118617,
+        "ms_per_advanced_slot": 7.812313784562211,
+        "min": 71650586031.0,
+        "max": 78431674396.0
+      },
+      "bm_replay_shadow_processed_slot": {
+        "start": 446581722.0,
+        "end": 446582590.0,
+        "delta": 868.0,
+        "per_second": 2.893651528162853,
+        "ms_per_advanced_slot": null,
+        "min": 446581722.0,
+        "max": 446582590.0
+      },
+      "bm_replay_shadow_veto_voted_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_svm_timing_batches_total{mode=\"speculative\"}": {
+        "start": 7547371.0,
+        "end": 8559353.0,
+        "delta": 1011982.0,
+        "per_second": 3373.6443096466596,
+        "ms_per_advanced_slot": null,
+        "min": 7547371.0,
+        "max": 8559353.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"account_lookup\",mode=\"speculative\"}": {
+        "start": 1576991466916.0,
+        "end": 1760316611721.0,
+        "delta": 183325144805.0,
+        "per_second": 611151020.0641297,
+        "ms_per_advanced_slot": 211.2040838767281,
+        "min": 1576991466916.0,
+        "max": 1760316611721.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"call\",mode=\"speculative\"}": {
+        "start": 3671056330688.0,
+        "end": 4117131490292.0,
+        "delta": 446075159604.0,
+        "per_second": 1487080722.6539207,
+        "ms_per_advanced_slot": 513.9114741981566,
+        "min": 3671056330688.0,
+        "max": 4117131490292.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"deserialize\",mode=\"speculative\"}": {
+        "start": 58534228000.0,
+        "end": 65121724000.0,
+        "delta": 6587496000.0,
+        "per_second": 21960734.870007697,
+        "ms_per_advanced_slot": 7.589281105990784,
+        "min": 58534228000.0,
+        "max": 65121724000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"execute\",mode=\"speculative\"}": {
+        "start": 1984555215000.0,
+        "end": 2233644934000.0,
+        "delta": 249089719000.0,
+        "per_second": 830390375.6152139,
+        "ms_per_advanced_slot": 286.9697223502304,
+        "min": 1984555215000.0,
+        "max": 2233644934000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"get_or_create_executor\",mode=\"speculative\"}": {
+        "start": 299134000.0,
+        "end": 328783000.0,
+        "delta": 29649000.0,
+        "per_second": 98840.86884619866,
+        "ms_per_advanced_slot": 0.03415783410138249,
+        "min": 299134000.0,
+        "max": 328783000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"load\",mode=\"speculative\"}": {
+        "start": 1576708554000.0,
+        "end": 1759086920000.0,
+        "delta": 182378366000.0,
+        "per_second": 607994743.6402582,
+        "ms_per_advanced_slot": 210.11332488479263,
+        "min": 1576708554000.0,
+        "max": 1759086920000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"process_message\",mode=\"speculative\"}": {
+        "start": 1812875826000.0,
+        "end": 2040687611000.0,
+        "delta": 227811785000.0,
+        "per_second": 759456128.8004117,
+        "ms_per_advanced_slot": 262.4559735023042,
+        "min": 1812875826000.0,
+        "max": 2040687611000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"program_cache\",mode=\"speculative\"}": {
+        "start": 88728401000.0,
+        "end": 99665759000.0,
+        "delta": 10937358000.0,
+        "per_second": 36461869.45940577,
+        "ms_per_advanced_slot": 12.600642857142857,
+        "min": 88728401000.0,
+        "max": 99665759000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"program_jit_compile\",mode=\"speculative\"}": {
+        "start": 37857308000.0,
+        "end": 42524512000.0,
+        "delta": 4667204000.0,
+        "per_second": 15559057.58853431,
+        "ms_per_advanced_slot": 5.376963133640553,
+        "min": 37857308000.0,
+        "max": 42524512000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"program_load_elf\",mode=\"speculative\"}": {
+        "start": 17076394000.0,
+        "end": 19233308000.0,
+        "delta": 2156914000.0,
+        "per_second": 7190504.023290153,
+        "ms_per_advanced_slot": 2.4849239631336406,
+        "min": 17076394000.0,
+        "max": 19233308000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"program_register_syscalls\",mode=\"speculative\"}": {
+        "start": 2426000.0,
+        "end": 2804000.0,
+        "delta": 378000.0,
+        "per_second": 1260.1385687160812,
+        "ms_per_advanced_slot": 0.00043548387096774196,
+        "min": 2426000.0,
+        "max": 2804000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"program_verify_code\",mode=\"speculative\"}": {
+        "start": 5826948000.0,
+        "end": 6572850000.0,
+        "delta": 745902000.0,
+        "per_second": 2486613.43566789,
+        "ms_per_advanced_slot": 0.8593341013824886,
+        "min": 5826948000.0,
+        "max": 6572850000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"serialize\",mode=\"speculative\"}": {
+        "start": 187412066000.0,
+        "end": 210691787000.0,
+        "delta": 23279721000.0,
+        "per_second": 77607603.97103095,
+        "ms_per_advanced_slot": 26.819955069124426,
+        "min": 187412066000.0,
+        "max": 210691787000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"vm_create\",mode=\"speculative\"}": {
+        "start": 14820197000.0,
+        "end": 16654906000.0,
+        "delta": 1834709000.0,
+        "per_second": 6116369.241456383,
+        "ms_per_advanced_slot": 2.1137200460829493,
+        "min": 14820197000.0,
+        "max": 16654906000.0
+      },
+      "bm_replay_svm_timing_ns_total{stage=\"vm_execute_inner\",mode=\"speculative\"}": {
+        "start": 1490167222000.0,
+        "end": 1678570001000.0,
+        "delta": 188402779000.0,
+        "per_second": 628078328.7597677,
+        "ms_per_advanced_slot": 217.05389285714287,
+        "min": 1490167222000.0,
+        "max": 1678570001000.0
+      },
+      "bm_replay_transaction_dag_calc_ns_total": {
+        "start": 13532192532.0,
+        "end": 15373368244.0,
+        "delta": 1841175712.0,
+        "per_second": 6137927.318715586,
+        "ms_per_advanced_slot": 2.1211701751152074,
+        "min": 13532192532.0,
+        "max": 15373368244.0
+      },
+      "bm_replay_transaction_locks_ns_total": {
+        "start": 12266134725.0,
+        "end": 13929633058.0,
+        "delta": 1663498333.0,
+        "per_second": 5545604.255048167,
+        "ms_per_advanced_slot": 1.9164727338709677,
+        "min": 12266134725.0,
+        "max": 13929633058.0
+      },
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"executed_failed\",error=\"other\"}": {
+        "start": 43634.0,
+        "end": 49235.0,
+        "delta": 5601.0,
+        "per_second": 18.672053236451774,
+        "ms_per_advanced_slot": null,
+        "min": 43634.0,
+        "max": 49235.0
+      },
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"successful\",error=\"none\"}": {
+        "start": 4502994.0,
+        "end": 5081187.0,
+        "delta": 578193.0,
+        "per_second": 1927.5219562477703,
+        "ms_per_advanced_slot": null,
+        "min": 4502994.0,
+        "max": 5081187.0
+      },
+      "bm_replay_vote_scan_ns_total": {
+        "start": 4265767426.0,
+        "end": 4804669269.0,
+        "delta": 538901843.0,
+        "per_second": 1796537.0294086728,
+        "ms_per_advanced_slot": 0.6208546578341013,
+        "min": 4265767426.0,
+        "max": 4804669269.0
+      },
+      "bm_replay_vote_timestamp_ns_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_replay_wait_attribution_ns_total{stage=\"completion_to_deschedule\"}": {
+        "start": 1072294150513.0,
+        "end": 1209968718536.0,
+        "delta": 137674568023.0,
+        "per_second": 458965696.0240952,
+        "ms_per_advanced_slot": 158.6112534827189,
+        "min": 1072294150513.0,
+        "max": 1209968718536.0
+      },
+      "bm_replay_wait_attribution_ns_total{stage=\"dispatch_to_receive\"}": {
+        "start": 332251497008.0,
+        "end": 370229925093.0,
+        "delta": 37978428085.0,
+        "per_second": 126608682.56380561,
+        "ms_per_advanced_slot": 43.753949406682025,
+        "min": 332251497008.0,
+        "max": 370229925093.0
+      },
+      "bm_replay_wait_attribution_observations_total{stage=\"completion_to_deschedule\"}": {
+        "start": 7547371.0,
+        "end": 8559353.0,
+        "delta": 1011982.0,
+        "per_second": 3373.6443096466596,
+        "ms_per_advanced_slot": null,
+        "min": 7547371.0,
+        "max": 8559353.0
+      },
+      "bm_replay_wait_attribution_observations_total{stage=\"dispatch_to_receive\"}": {
+        "start": 7547371.0,
+        "end": 8559353.0,
+        "delta": 1011982.0,
+        "per_second": 3373.6443096466596,
+        "ms_per_advanced_slot": null,
+        "min": 7547371.0,
+        "max": 8559353.0
+      },
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": {
+        "start": 493067819.0,
+        "end": 663302506.0,
+        "delta": 170234687.0,
+        "per_second": 567511.3619629897,
+        "ms_per_advanced_slot": 0.19612291129032258,
+        "min": 493067819.0,
+        "max": 663302506.0
+      },
+      "bm_stage_active{stage=\"gossip\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_tip_recent_voters": {
+        "start": 677.0,
+        "end": 678.0,
+        "delta": 1.0,
+        "per_second": 0.00333369991723831,
+        "ms_per_advanced_slot": null,
+        "min": 673.0,
+        "max": 679.0
+      },
+      "bm_tip_slot": {
+        "start": 446588731.0,
+        "end": 446589680.0,
+        "delta": 949.0,
+        "per_second": 3.1636812214591563,
+        "ms_per_advanced_slot": null,
+        "min": 446588731.0,
+        "max": 446589680.0
+      },
+      "bm_tip_slots_per_sec": {
+        "start": 3.158492235401677,
+        "end": 3.2067831830990747,
+        "delta": 0.04829094769739761,
+        "per_second": 0.000160987528342174,
+        "ms_per_advanced_slot": null,
+        "min": 3.111640385795887,
+        "max": 3.2092277429589404
+      },
+      "bm_tip_support_voters": {
+        "start": 16.0,
+        "end": 8.0,
+        "delta": -8.0,
+        "per_second": -0.02666959933790648,
+        "ms_per_advanced_slot": null,
+        "min": 4.0,
+        "max": 38.0
+      },
+      "bm_votelistener_drained_total": {
+        "start": 2431673.0,
+        "end": 2731645.0,
+        "delta": 299972.0,
+        "per_second": 1000.0166315738104,
+        "ms_per_advanced_slot": null,
+        "min": 2431673.0,
+        "max": 2731645.0
+      },
+      "bm_votelistener_heartbeat_total": {
+        "start": 20734.0,
+        "end": 23265.0,
+        "delta": 2531.0,
+        "per_second": 8.437594490530163,
+        "ms_per_advanced_slot": null,
+        "min": 20734.0,
+        "max": 23265.0
+      },
+      "bm_votelistener_parse_failed_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_votelistener_shadow_send_dropped_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_votelistener_sigverify_failed_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_votelistener_too_far_ahead_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0,
+        "per_second": 0.0,
+        "ms_per_advanced_slot": null,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "bm_votelistener_unauthorized_total": {
+        "start": 9545.0,
+        "end": 10701.0,
+        "delta": 1156.0,
+        "per_second": 3.8537571043274865,
+        "ms_per_advanced_slot": null,
+        "min": 9545.0,
+        "max": 10701.0
+      },
+      "bm_votelistener_unsupported_epoch_total": {
+        "start": 8747.0,
+        "end": 8751.0,
+        "delta": 4.0,
+        "per_second": 0.01333479966895324,
+        "ms_per_advanced_slot": null,
+        "min": 8747.0,
+        "max": 8751.0
+      }
+    },
+    "dispatch_to_receive_mean_us": 37.528758500645274,
+    "completion_to_deschedule_mean_us": 136.0444830273661
+  },
+  "cpu": {
+    "samples": 1917,
+    "period_ns": 39122448471,
+    "inclusive_categories": [
+      [
+        "svm_execution",
+        6979591746,
+        17.84037558685446
+      ],
+      [
+        "unresolved_leaf",
+        5530612173,
+        14.136671883150756
+      ],
+      [
+        "vote_evidence_all",
+        857142846,
+        2.190923317683881
+      ],
+      [
+        "locks",
+        755102031,
+        1.9300991131977048
+      ],
+      [
+        "vote_listener",
+        653061216,
+        1.6692749087115284
+      ],
+      [
+        "native_cache",
+        469387749,
+        1.1997913406364111
+      ],
+      [
+        "vote_tally_oracle",
+        102040815,
+        0.2608242044861763
+      ],
+      [
+        "shadow_vote_fork_choice",
+        102040815,
+        0.2608242044861763
+      ],
+      [
+        "jit",
+        102040815,
+        0.2608242044861763
+      ],
+      [
+        "pressure_reservation",
+        81632652,
+        0.20865936358894105
+      ],
+      [
+        "sort",
+        61224489,
+        0.1564945226917058
+      ],
+      [
+        "prune",
+        40816326,
+        0.10432968179447052
+      ],
+      [
+        "commitment",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "retained_release",
+        20408163,
+        0.05216484089723526
+      ]
+    ],
+    "warnings": "Warning:\n1 map information files for pre-existing threads were\nnot processed, if there are samples for addresses they\nwill not be resolved, you may find out which are these\nthreads by running with -v and redirecting the output\nto a file.\nThe time limit to process proc map is too short?\nIncrease it by --proc-map-timeout\n",
+    "exec_pool_percent": 38.7584767866458,
+    "gossip_threads_percent": 9.337506520605112,
+    "selected_inclusive_symbols": [
+      [
+        "do_futex ([kernel.kallsyms])",
+        612244890,
+        1.5649452269170578
+      ],
+      [
+        "__x64_sys_futex ([kernel.kallsyms])",
+        612244890,
+        1.5649452269170578
+      ],
+      [
+        "<&mut bm[dadb2d836f5f4b4d]::vote_listener::verify_tick_votes::{closure#0} as core[c0acaeba6ab4c2e0]::ops::function::FnMut<(&solana_transaction[eced4b17fdf92076]::Transaction,)>>::call_mut (bm)",
+        530612238,
+        1.356285863328117
+      ],
+      [
+        "std[6c98fd8553dbae28]::sys::backtrace::__rust_begin_short_backtrace::<bm[dadb2d836f5f4b4d]::vote_listener::spawn::{closure#0}, ()> (bm)",
+        469387749,
+        1.1997913406364111
+      ],
+      [
+        "<std[6c98fd8553dbae28]::thread::lifecycle::spawn_unchecked<bm[dadb2d836f5f4b4d]::vote_listener::spawn::{closure#0}, ()>::{closure#1} as core[c0acaeba6ab4c2e0]::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} (bm)",
+        469387749,
+        1.1997913406364111
+      ],
+      [
+        "__futex_wait ([kernel.kallsyms])",
+        408163260,
+        1.0432968179447053
+      ],
+      [
+        "futex_wait ([kernel.kallsyms])",
+        408163260,
+        1.0432968179447053
+      ],
+      [
+        "<alloc[12e961f32105355]::vec::Vec<(solana_address[8f226f88c7c375b1]::Address, u64, solana_hash[b668584c01d70b5e]::Hash, core[c0acaeba6ab4c2e0]::option::Option<u64>)> as alloc[12e961f32105355]::vec::spec_from_iter_nested::SpecFromIterNested<(solana_address[8f226f88c7c375b1]::Address, u64, solana_hash[b668584c01d70b5e]::Hash, core[c0acaeba6ab4c2e0]::option::Option<u64>), core[c0acaeba6ab4c2e0]::iter::adapters::filter_map::FilterMap<core[c0acaeba6ab4c2e0]::slice::iter::Iter<solana_transaction[eced4b17fdf92076]::Transaction>, bm[dadb2d836f5f4b4d]::vote_listener::verify_tick_votes::{closure#0}>>>::from_iter (bm)",
+        346938771,
+        0.8868022952529995
+      ],
+      [
+        "futex_wait_queue ([kernel.kallsyms])",
+        346938771,
+        0.8868022952529995
+      ],
+      [
+        "futex_wake ([kernel.kallsyms])",
+        204081630,
+        0.5216484089723527
+      ],
+      [
+        "<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>::new_internal (bm)",
+        183673467,
+        0.4694835680751174
+      ],
+      [
+        "<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>::new (bm)",
+        183673467,
+        0.4694835680751174
+      ],
+      [
+        "<solana_sbpf[f07d49c49fe2295e]::elf::Executable<solana_program_runtime[d837a9555a84034f]::invoke_context::InvokeContext>>::jit_compile (bm)",
+        102040815,
+        0.2608242044861763
+      ],
+      [
+        "<std[6c98fd8553dbae28]::sys::sync::condvar::futex::Condvar>::wait (bm)",
+        61224489,
+        0.1564945226917058
+      ],
+      [
+        "<alloc[12e961f32105355]::vec::Vec<(solana_address[8f226f88c7c375b1]::Address, u64, alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>)> as alloc[12e961f32105355]::vec::spec_from_iter::SpecFromIter<(solana_address[8f226f88c7c375b1]::Address, u64, alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>), core[c0acaeba6ab4c2e0]::iter::adapters::flatten::FlatMap<std[6c98fd8553dbae28]::collections::hash::map::Iter<solana_address[8f226f88c7c375b1]::Address, alloc[12e961f32105355]::vec::Vec<alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>>>, core[c0acaeba6ab4c2e0]::iter::adapters::filter_map::FilterMap<core[c0acaeba6ab4c2e0]::slice::iter::Iter<alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>>, <solana_program_runtime[d837a9555a84034f]::loaded_programs::ProgramCache<bm_replay[a6e33b861a3ef1e1]::driver::ForkAncestry>>::get_flattened_entries::{closure#0}::{closure#0}>, <solana_program_runtime[d837a9555a84034f]::loaded_programs::ProgramCache<bm_replay[a6e33b861a3ef1e1]::driver::ForkAncestry>>::get_flattened_entries::{closure#0}>>>::from_iter (bm)",
+        40816326,
+        0.10432968179447052
+      ],
+      [
+        "<solana_program_runtime[d837a9555a84034f]::loaded_programs::ProgramCache<bm_replay[a6e33b861a3ef1e1]::driver::ForkAncestry>>::extract (bm)",
+        40816326,
+        0.10432968179447052
+      ],
+      [
+        "<core[c0acaeba6ab4c2e0]::iter::adapters::rev::Rev<core[c0acaeba6ab4c2e0]::slice::iter::Iter<alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>>> as core[c0acaeba6ab4c2e0]::iter::traits::iterator::Iterator>::try_fold::<(), core[c0acaeba6ab4c2e0]::iter::adapters::filter::filter_try_fold<&alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>, (), core[c0acaeba6ab4c2e0]::ops::control_flow::ControlFlow<&alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>>, <solana_program_runtime[d837a9555a84034f]::loaded_programs::ProgramCache<bm_replay[a6e33b861a3ef1e1]::driver::ForkAncestry>>::prune::{closure#0}, core[c0acaeba6ab4c2e0]::iter::traits::iterator::Iterator::find::check<&alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>, &mut <solana_program_runtime[d837a9555a84034f]::loaded_programs::ProgramCache<bm_replay[a6e33b861a3ef1e1]::driver::ForkAncestry>>::prune::{closure#1}>::{closure#0}>::{closure#0}, core[c0acaeba6ab4c2e0]::ops::control_flow::ControlFlow<&alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>>> (bm)",
+        40816326,
+        0.10432968179447052
+      ],
+      [
+        "<alloc[12e961f32105355]::vec::Vec<alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>> as alloc[12e961f32105355]::vec::spec_from_iter::SpecFromIter<alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>, core[c0acaeba6ab4c2e0]::iter::adapters::cloned::Cloned<core[c0acaeba6ab4c2e0]::iter::adapters::filter::Filter<core[c0acaeba6ab4c2e0]::iter::adapters::filter::Filter<core[c0acaeba6ab4c2e0]::iter::adapters::rev::Rev<core[c0acaeba6ab4c2e0]::slice::iter::Iter<alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>>>, <solana_program_runtime[d837a9555a84034f]::loaded_programs::ProgramCache<bm_replay[a6e33b861a3ef1e1]::driver::ForkAncestry>>::prune::{closure#0}>, <solana_program_runtime[d837a9555a84034f]::loaded_programs::ProgramCache<bm_replay[a6e33b861a3ef1e1]::driver::ForkAncestry>>::prune::{closure#1}>>>>::from_iter (bm)",
+        40816326,
+        0.10432968179447052
+      ],
+      [
+        "<solana_program_runtime[d837a9555a84034f]::loaded_programs::ProgramCache<bm_replay[a6e33b861a3ef1e1]::driver::ForkAncestry>>::prune (bm)",
+        40816326,
+        0.10432968179447052
+      ],
+      [
+        "futex_q_lock ([kernel.kallsyms])",
+        40816326,
+        0.10432968179447052
+      ],
+      [
+        "futex_wait_setup ([kernel.kallsyms])",
+        40816326,
+        0.10432968179447052
+      ],
+      [
+        "<solana_program_runtime[d837a9555a84034f]::loaded_programs::ProgramCacheForTxBatch>::find (bm)",
+        40816326,
+        0.10432968179447052
+      ],
+      [
+        "<std[6c98fd8553dbae28]::sys::sync::rwlock::futex::RwLock>::read_contended (bm)",
+        40816326,
+        0.10432968179447052
+      ],
+      [
+        "<std[6c98fd8553dbae28]::sys::sync::mutex::futex::Mutex>::lock_contended (bm)",
+        40816326,
+        0.10432968179447052
+      ],
+      [
+        "<bm_replay[a6e33b861a3ef1e1]::commitment::CommitmentTracker>::reject_capacity (bm)",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "core[c0acaeba6ab4c2e0]::slice::sort::shared::smallsort::insert_tail::<u8, <[u8]>::sort_by_key<&str, <metrics[c9705bcd8106cbb0]::key::Key as core[c0acaeba6ab4c2e0]::cmp::PartialEq>::eq::{closure#1}>::{closure#0}> (bm)",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "<bm_replay[a6e33b861a3ef1e1]::commitment::CommitmentTracker>::observe_vote_with_outcome (bm)",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "<alloc[12e961f32105355]::vec::Vec<solana_program_runtime[d837a9555a84034f]::loaded_programs::ProgramToLoad>>::retain::<<solana_program_runtime[d837a9555a84034f]::loaded_programs::ProgramCache<bm_replay[a6e33b861a3ef1e1]::driver::ForkAncestry>>::extract::{closure#0}>::{closure#0} (bm)",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "<hashbrown[b5c94476ffc33875]::raw::RawTable<(solana_address[8f226f88c7c375b1]::Address, alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>)>>::reserve_rehash::<hashbrown[b5c94476ffc33875]::map::make_hasher<solana_address[8f226f88c7c375b1]::Address, alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>, std[6c98fd8553dbae28]::hash::random::RandomState>::{closure#0}> (bm)",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "<hashbrown[b5c94476ffc33875]::map::HashMap<solana_address[8f226f88c7c375b1]::Address, alloc[12e961f32105355]::sync::Arc<solana_program_runtime[d837a9555a84034f]::program_cache_entry::ProgramCacheEntry>, std[6c98fd8553dbae28]::hash::random::RandomState>>::insert (bm)",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "core[c0acaeba6ab4c2e0]::slice::sort::unstable::quicksort::quicksort::<(solana_address[8f226f88c7c375b1]::Address, solana_account[d8e494709f90612a]::AccountSharedData), <[(solana_address[8f226f88c7c375b1]::Address, solana_account[d8e494709f90612a]::AccountSharedData)]>::sort_unstable_by_key<solana_address[8f226f88c7c375b1]::Address, <bm_replay[a6e33b861a3ef1e1]::observer_root::ObserverRootWriter>::apply_authorized_root::{closure#9}::{closure#1}>::{closure#0}> (bm)",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "futex_wake_mark ([kernel.kallsyms])",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "<alloc[12e961f32105355]::sync::Arc<bm_replay[a6e33b861a3ef1e1]::overlay::RetainedReservation>>::drop_slow (bm)",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "core[c0acaeba6ab4c2e0]::slice::sort::shared::smallsort::small_sort_general::<bm_parity[9824e32d557c114a]::vendored::tower_selection::LockoutInterval, <[bm_parity[9824e32d557c114a]::vendored::tower_selection::LockoutInterval]>::sort_unstable_by_key<(solana_address[8f226f88c7c375b1]::Address, u64, u64), <bm_replay[a6e33b861a3ef1e1]::shadow::BankVoteLockouts>::collect::{closure#2}>::{closure#0}> (bm)",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "core[c0acaeba6ab4c2e0]::slice::sort::unstable::quicksort::quicksort::<bm_parity[9824e32d557c114a]::vendored::tower_selection::LockoutInterval, <[bm_parity[9824e32d557c114a]::vendored::tower_selection::LockoutInterval]>::sort_unstable_by_key<(solana_address[8f226f88c7c375b1]::Address, u64, u64), <bm_replay[a6e33b861a3ef1e1]::shadow::BankVoteLockouts>::collect::{closure#2}>::{closure#0}> (bm)",
+        20408163,
+        0.05216484089723526
+      ],
+      [
+        "<bm_replay[a6e33b861a3ef1e1]::overlay::RetainedBudget>::reserve_below_as (bm)",
+        20408163,
+        0.05216484089723526
+      ]
+    ],
+    "matched_census": {
+      "seconds": 15.000427718041465,
+      "sample_cpu_seconds": 30.795917967,
+      "proc_cpu_seconds": 34.5,
+      "ratio": 0.8926353033913044
+    }
+  },
+  "switch": {
+    "events": 375181,
+    "target_switchouts": 292120,
+    "target_threads": 114,
+    "trace_identified_additional_threads": 26,
+    "completed_running_ns": {
+      "bmReplayFeed": 1427483715,
+      "bmReplayExec06": 770238514,
+      "bmReplayExec07": 847769706,
+      "solBlockMShredR": 262536010,
+      "bmRepair": 1581821282,
+      "solMetricsAgent": 43676145,
+      "tokio-rt-worker": 9215280,
+      "solBlockMShredS": 827011958,
+      "solBlockMShredP": 165562448,
+      "solBlockMShredD": 942849652,
+      "solGossip": 228077067,
+      "solGossipRun00": 146073193,
+      "solGossipRun01": 107479309,
+      "solGossipRun05": 103718835,
+      "solGossipRun04": 93169432,
+      "solGossipRun02": 114807889,
+      "solGossipRun03": 110977867,
+      "solRspndrGossip": 161384918,
+      "solRcvrGossip": 50747855,
+      "solGossipConsum": 31746503,
+      "solGossipCons00": 288490057,
+      "solGossipCons03": 203559244,
+      "solGossipCons02": 210995468,
+      "bm-metrics-http": 5778170,
+      "solGossipCons04": 200752968,
+      "solGossipCons05": 215737017,
+      "solGossipCons01": 215317426,
+      "solGossipListen": 202817694,
+      "solGossipWork00": 48929125,
+      "solGossipWork02": 33719207,
+      "solGossipWork03": 30307450,
+      "solGossipWork05": 28358107,
+      "solGossipWork01": 37384851,
+      "solGossipWork04": 29790748,
+      "bmReplayExec03": 747571162,
+      "bmRepairSv00": 87596041,
+      "bmRepairSv02": 70205740,
+      "bmRepairSv03": 67690887,
+      "bmRepairSv01": 73206363,
+      "bmVoteListener": 623676118,
+      "bm-stream": 2009231,
+      "bmReadCacheEvic": 2153746,
+      "bmReplayExec00": 812466995,
+      "bmTipGossip": 47167494,
+      "bmReplayExec08": 714449267,
+      "bmReplayExec01": 702663662,
+      "bm-plugin-rpc": 2297188,
+      "bmReplayExec09": 790684172,
+      "bm": 159197,
+      "bmReplayExec04": 717106877,
+      "bmReplayExec05": 688204765,
+      "bmReplayExec02": 761705120,
+      "bmReplayStats": 29801417,
+      "bmReplayFlush": 330590662,
+      "bmReplayVerify0": 3889873879,
+      "solGossipMetr": 312408
+    },
+    "completed_offcpu_ns_by_switchout_state": {
+      "R": 6913682881,
+      "S": 655657375936,
+      "D": 8870254857,
+      "R+": 49694441
+    },
+    "inclusive_offcpu_stack_ns": {
+      "locks": 488423268710,
+      "futex_any": 488423268710,
+      "missing_stack": 9828726228,
+      "retained_release": 155042,
+      "native_scheduler": 4091896,
+      "svm_execution": 47781793,
+      "vote_evidence_all": 276281988,
+      "commitment": 352470,
+      "native_cache": 6014328,
+      "pressure_reservation": 442727,
+      "shadow_vote_fork_choice": 694415,
+      "sort": 707124,
+      "vote_listener": 275219689,
+      "jit": 2808962,
+      "prune": 20251,
+      "vote_tally_oracle": 15414
+    },
+    "warnings": "'trace' not valid for hardware events. Ignoring.\n'trace' not valid for software events. Ignoring.\n'trace' not valid for hardware-cache events. Ignoring.\n'trace' not valid for unknown events. Ignoring.\n'trace' not valid for unknown events. Ignoring.\n'trace' not valid for unknown events. Ignoring.\n'trace' not valid for unknown events. Ignoring.\nWarning:\n1 map information files for pre-existing threads were\nnot processed, if there are samples for addresses they\nwill not be resolved, you may find out which are these\nthreads by running with -v and redirecting the output\nto a file.\nThe time limit to process proc map is too short?\nIncrease it by --proc-map-timeout\n",
+    "limits": "Completed switch-out to switch-in intervals only. Without wakeups, S/D intervals include runnable delay. Overlapping thread time is not process wall.",
+    "top_futex_stacks": [
+      [
+        [
+          "solBlockMShredS",
+          "S",
+          "__schedule ([kernel.kallsyms])",
+          "schedule ([kernel.kallsyms])",
+          "futex_wait_queue ([kernel.kallsyms])",
+          "__futex_wait ([kernel.kallsyms])",
+          "futex_wait ([kernel.kallsyms])",
+          "do_futex ([kernel.kallsyms])",
+          "__x64_sys_futex ([kernel.kallsyms])",
+          "do_syscall_64 ([kernel.kallsyms])",
+          "entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])",
+          "[unknown] ([unknown])",
+          "<rayon_core[db8cc6e80d9ab9ab]::sleep::Sleep>::sleep::<<rayon_core[db8cc6e80d9ab9ab]::registry::WorkerThread>::wait_until_cold::{closure#0}> (bm)"
+        ],
+        37942562843
+      ],
+      [
+        [
+          "bmReplayVerify0",
+          "S",
+          "__schedule ([kernel.kallsyms])",
+          "schedule ([kernel.kallsyms])",
+          "futex_wait_queue ([kernel.kallsyms])",
+          "__futex_wait ([kernel.kallsyms])",
+          "futex_wait ([kernel.kallsyms])",
+          "do_futex ([kernel.kallsyms])",
+          "__x64_sys_futex ([kernel.kallsyms])",
+          "do_syscall_64 ([kernel.kallsyms])",
+          "entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])",
+          "[unknown] ([unknown])",
+          "<rayon_core[db8cc6e80d9ab9ab]::sleep::Sleep>::sleep::<<rayon_core[db8cc6e80d9ab9ab]::registry::WorkerThread>::wait_until_cold::{closure#0}> (bm)"
+        ],
+        29615054760
+      ],
+      [
+        [
+          "bm-plugin-rpc",
+          "S",
+          "__schedule ([kernel.kallsyms])",
+          "schedule ([kernel.kallsyms])",
+          "futex_wait_queue ([kernel.kallsyms])",
+          "__futex_wait ([kernel.kallsyms])",
+          "futex_wait ([kernel.kallsyms])",
+          "do_futex ([kernel.kallsyms])",
+          "__x64_sys_futex ([kernel.kallsyms])",
+          "do_syscall_64 ([kernel.kallsyms])",
+          "entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])",
+          "[unknown] ([unknown])"
+        ],
+        9857052349
+      ],
+      [
+        [
+          "bm-stream",
+          "S",
+          "__schedule ([kernel.kallsyms])",
+          "schedule ([kernel.kallsyms])",
+          "futex_wait_queue ([kernel.kallsyms])",
+          "__futex_wait ([kernel.kallsyms])",
+          "futex_wait ([kernel.kallsyms])",
+          "do_futex ([kernel.kallsyms])",
+          "__x64_sys_futex ([kernel.kallsyms])",
+          "do_syscall_64 ([kernel.kallsyms])",
+          "entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])",
+          "[unknown] ([unknown])"
+        ],
+        9855571893
+      ],
+      [
+        [
+          "solGossipRun05",
+          "S",
+          "__schedule ([kernel.kallsyms])",
+          "schedule ([kernel.kallsyms])",
+          "futex_wait_queue ([kernel.kallsyms])",
+          "__futex_wait ([kernel.kallsyms])",
+          "futex_wait ([kernel.kallsyms])",
+          "do_futex ([kernel.kallsyms])",
+          "__x64_sys_futex ([kernel.kallsyms])",
+          "do_syscall_64 ([kernel.kallsyms])",
+          "entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])",
+          "[unknown] ([unknown])",
+          "<rayon_core[db8cc6e80d9ab9ab]::sleep::Sleep>::sleep::<<rayon_core[db8cc6e80d9ab9ab]::registry::WorkerThread>::wait_until_cold::{closure#0}> (bm)"
+        ],
+        9777332915
+      ],
+      [
+        [
+          "solGossipRun04",
+          "S",
+          "__schedule ([kernel.kallsyms])",
+          "schedule ([kernel.kallsyms])",
+          "futex_wait_queue ([kernel.kallsyms])",
+          "__futex_wait ([kernel.kallsyms])",
+          "futex_wait ([kernel.kallsyms])",
+          "do_futex ([kernel.kallsyms])",
+          "__x64_sys_futex ([kernel.kallsyms])",
+          "do_syscall_64 ([kernel.kallsyms])",
+          "entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])",
+          "[unknown] ([unknown])",
+          "<rayon_core[db8cc6e80d9ab9ab]::sleep::Sleep>::sleep::<<rayon_core[db8cc6e80d9ab9ab]::registry::WorkerThread>::wait_until_cold::{closure#0}> (bm)"
+        ],
+        9769566820
+      ],
+      [
+        [
+          "solGossipRun03",
+          "S",
+          "__schedule ([kernel.kallsyms])",
+          "schedule ([kernel.kallsyms])",
+          "futex_wait_queue ([kernel.kallsyms])",
+          "__futex_wait ([kernel.kallsyms])",
+          "futex_wait ([kernel.kallsyms])",
+          "do_futex ([kernel.kallsyms])",
+          "__x64_sys_futex ([kernel.kallsyms])",
+          "do_syscall_64 ([kernel.kallsyms])",
+          "entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])",
+          "[unknown] ([unknown])",
+          "<rayon_core[db8cc6e80d9ab9ab]::sleep::Sleep>::sleep::<<rayon_core[db8cc6e80d9ab9ab]::registry::WorkerThread>::wait_until_cold::{closure#0}> (bm)"
+        ],
+        9760375459
+      ],
+      [
+        [
+          "bmRepairSv02",
+          "S",
+          "__schedule ([kernel.kallsyms])",
+          "schedule ([kernel.kallsyms])",
+          "futex_wait_queue ([kernel.kallsyms])",
+          "__futex_wait ([kernel.kallsyms])",
+          "futex_wait ([kernel.kallsyms])",
+          "do_futex ([kernel.kallsyms])",
+          "__x64_sys_futex ([kernel.kallsyms])",
+          "do_syscall_64 ([kernel.kallsyms])",
+          "entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])",
+          "[unknown] ([unknown])",
+          "<rayon_core[db8cc6e80d9ab9ab]::sleep::Sleep>::sleep::<<rayon_core[db8cc6e80d9ab9ab]::registry::WorkerThread>::wait_until_cold::{closure#0}> (bm)"
+        ],
+        9741178696
+      ]
+    ],
+    "vote_futex_stacks": [
+      [
+        [
+          "bmVoteListener",
+          "S",
+          "__schedule ([kernel.kallsyms])",
+          "schedule ([kernel.kallsyms])",
+          "futex_wait_queue ([kernel.kallsyms])",
+          "__futex_wait ([kernel.kallsyms])",
+          "futex_wait ([kernel.kallsyms])",
+          "do_futex ([kernel.kallsyms])",
+          "__x64_sys_futex ([kernel.kallsyms])",
+          "do_syscall_64 ([kernel.kallsyms])",
+          "entry_SYSCALL_64_after_hwframe ([kernel.kallsyms])",
+          "[unknown] ([unknown])",
+          "std[6c98fd8553dbae28]::sys::backtrace::__rust_begin_short_backtrace::<bm[dadb2d836f5f4b4d]::vote_listener::spawn::{closure#0}, ()> (bm)",
+          "[unknown] ([unknown])"
+        ],
+        268969842
+      ]
+    ],
+    "resolved_user_futex_ns": 462401832496,
+    "rayon_parking_futex_ns": 299490969924,
+    "job_receive_futex_ns": 0,
+    "exec_pool_futex_ns": 80783085299,
+    "futex_ns_by_thread": {
+      "bm-plugin-rpc": 9857052349,
+      "solGossipRun05": 9777494749,
+      "bmReplayFlush": 8129224445,
+      "solGossipListen": 9519677452,
+      "solGossipConsum": 9670256179,
+      "solRspndrGossip": 9569592794,
+      "bmVoteListener": 9291785221,
+      "bmReplayExec00": 7923240244,
+      "solGossipWork02": 9602703773,
+      "bm-stream": 9855571893,
+      "solGossipCons02": 9398559655,
+      "bmRepairSv00": 9809747104,
+      "solBlockMShredD": 9010948217,
+      "solGossipCons05": 9424959803,
+      "bmReplayExec09": 7728066963,
+      "solGossipRun01": 9709030718,
+      "solGossipMetr": 366233,
+      "bmReplayStats": 8633863358,
+      "bmReplayExec02": 7931492767,
+      "solGossipWork04": 9546286087,
+      "solGossipCons03": 9395247263,
+      "bmReplayExec04": 7941778469,
+      "bmReplayExec01": 8172602917,
+      "solGossipRun03": 9761512500,
+      "bmRepair": 266632364,
+      "solBlockMShredS": 47704666054,
+      "solGossipRun02": 9736561815,
+      "bmRepairSv01": 9801633951,
+      "solGossipWork00": 9643098345,
+      "bmReplayFeed": 15407400477,
+      "bmReplayExec03": 8329735842,
+      "bmRepairSv02": 9854587255,
+      "solGossipCons01": 9346322820,
+      "solGossipRun00": 9711561994,
+      "solBlockMShredP": 9676972565,
+      "solGossipCons00": 9328018895,
+      "bmReplayExec06": 8247676329,
+      "solGossipRun04": 9770183245,
+      "bmReplayVerify0": 30966522848,
+      "solGossip": 287272194,
+      "bmReplayExec08": 8207986369,
+      "bm": 8000368623,
+      "bmReplayExec07": 8026824068,
+      "solGossipWork05": 9653937026,
+      "bmTipGossip": 588110,
+      "solGossipWork03": 9644493217,
+      "solGossipCons04": 9439368222,
+      "bmReplayExec05": 8273681331,
+      "bmRepairSv03": 9851536304,
+      "solGossipWork01": 9584577294
+    }
+  }
+}

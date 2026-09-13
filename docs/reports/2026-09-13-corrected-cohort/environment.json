@@ -1,0 +1,8 @@
+{
+  "HOME": "/home/bm",
+  "USER": "bm",
+  "LOGNAME": "bm",
+  "PATH": "/home/bm/.cargo/bin:/usr/local/bin:/usr/bin:/bin",
+  "LANG": "C.UTF-8",
+  "CARGO_BUILD_JOBS": "4"
+}

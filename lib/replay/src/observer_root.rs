@@ -435,8 +435,9 @@ impl<'a> ObserverRootWriter<'a> {
                     .adopt_observer_root(root)
                     .map_err(RootWriteError::State)?;
                 // Computed hashes stop at the root. Successfully executed source
-                // votes are projected onto that rooted interval, matching the
-                // verified proof above; losing branches never enter the checkpoint.
+                // votes also reconcile older computed hashes still retained by
+                // the persistent oracle. Only this selected source lineage enters
+                // the checkpoint; the prior root is not a vote-age cutoff.
                 wall.enter(5);
                 for bank in &root_path {
                     if let Some(Reconcile::Mismatch {
@@ -456,7 +457,10 @@ impl<'a> ObserverRootWriter<'a> {
                 }
                 for bank in &source_path {
                     for &(voter, slot, hash) in bank.oracle_votes() {
-                        if slot >= prior.id.slot
+                        // Retention may have advanced while recording the root
+                        // path above. Rescanned source banks are safe: Oracle's
+                        // voter/hash cap and reconciled latch deduplicate intake.
+                        if slot >= self.oracle.floor()
                             && slot <= root.id.slot
                             && let Some(Reconcile::Mismatch {
                                 slot,
@@ -1067,6 +1071,8 @@ mod tests {
             let epoch_stakes = source.epoch_stakes(clock.epoch).unwrap().vote_stakes;
             let seed = if store.checkpoint_slot().is_some() {
                 DriverSeed::Resume(Box::new(ResumeSeed {
+                    tick_height: slot + 1,
+                    max_tick_height: slot + 1,
                     fee_governor: bincode::deserialize(
                         &store
                             .checkpoint_section(crate::fee_governor::CHECKPOINT_SECTION)
@@ -1095,6 +1101,8 @@ mod tests {
                 }))
             } else {
                 DriverSeed::Manifest(Box::new(BankHashSeed {
+                    tick_height: 2,
+                    max_tick_height: 2,
                     fee_governor: Default::default(),
                     snapshot_slot: 1,
                     accounts_lt_hash: self.lt_hash,
@@ -2296,12 +2304,21 @@ mod tests {
 
     #[test]
     fn tower_root_application_leads_cluster_finality_and_releases_the_span() {
+        rolling_root_application(false);
+    }
+
+    #[test]
+    fn applied_roots_keep_unfrozen_vote_admission_moving_past_bootstrap_horizon() {
+        rolling_root_application(true);
+    }
+
+    fn rolling_root_application(frontier_regression: bool) {
         // Split-root contract: after 31-lockout evictions the simulated
         // tower roots ahead of the (lagging) cluster supermajority root;
         // durability follows the tower root, the unrooted span collapses,
         // and the SERVED finalized pin stays at cluster finality until the
         // supermajority root itself advances onto the applied path.
-        let fixture = Fixture::new(1024);
+        let fixture = Fixture::new(32768);
         let (mut driver, worker, _) = fixture.open();
         let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
         let bridge = bm_bridge::Bridge::new();
@@ -2791,12 +2808,14 @@ mod tests {
             "rolling-root scratch bytes: {} -> {scratch_bytes}; all old delta views released",
             steady_bytes.unwrap()
         );
-        // Measure the actual replacement pass, excluding replay and disk flush.
-        // This one-voter fixture is a baseline, not a mainnet performance claim.
-        for bank_count in [32, 128] {
-            while chain.frozen.banks.len() < bank_count {
-                let slot = parent.id.slot + 1;
-                let vote = vote_chain(&mut mirror, &parent);
+        if frontier_regression {
+            // Advance the production feed/root coordinator beyond the bootstrap vote
+            // horizon. Skipped slots keep this a bounded fixture while exercising real
+            // shreds, SVM vote-account roots, durable application and retirement.
+            let initial_ceiling = 1 + 8192;
+            for _ in 0..34 {
+                let slot = parent.id.slot + 256;
+                let vote = fixture.vote_root(&parent, parent.parent_slot.unwrap());
                 parent = execute_slot(
                     &fixture,
                     &window,
@@ -2813,26 +2832,82 @@ mod tests {
                     &commitment,
                     &bridge,
                 );
-            }
-            let mut samples = Vec::new();
-            for _ in 0..3 {
-                let started = std::time::Instant::now();
-                writer
-                    .rebase_descendants(&mut chain.frozen, &mut forks)
-                    .unwrap();
-                samples.push(started.elapsed());
+                crate::feed::apply_cluster_roots(
+                    &mut writer,
+                    &bridge,
+                    &commitment,
+                    &mut chain,
+                    &mut forks,
+                    &mut shadow,
+                    &mut tower,
+                    None,
+                )
+                .unwrap();
                 parent = chain.frozen.banks[&(parent.id.slot, parent.hash)]
                     .state
                     .clone()
                     .unwrap();
-                assert_eq!(parent.accounts.depth, bank_count - 1);
-                assert_eq!(forks.bank_count(), bank_count);
             }
-            samples.sort_unstable();
-            eprintln!(
-                "rebase {bank_count} banks, one voter: median {:?}, samples {samples:?}",
-                samples[1]
-            );
+            assert!(writer.root().id.slot > initial_ceiling);
+            {
+                let mut tracker = commitment.lock().unwrap();
+                assert_eq!(tracker.applied_floor(), writer.root().id.slot);
+                let future = parent.id.slot + 1;
+                let hash = Hash::new_unique();
+                let (visible, outcome) =
+                    tracker.observe_vote_with_outcome(fixture.vote.pubkey(), future, hash);
+                assert!(
+                    outcome.counted,
+                    "unfrozen vote beyond bootstrap ceiling must reach tally"
+                );
+                assert_eq!(visible, None, "admission must not invent a frozen bank");
+                assert_eq!(tracker.confirmed_hash(future), Some(hash));
+                assert_eq!(tracker.pending_len(), 1);
+            }
+        } else {
+            // Measure the actual replacement pass, excluding replay and disk flush.
+            // This one-voter fixture is a baseline, not a mainnet performance claim.
+            for bank_count in [32, 128] {
+                while chain.frozen.banks.len() < bank_count {
+                    let slot = parent.id.slot + 1;
+                    let vote = vote_chain(&mut mirror, &parent);
+                    parent = execute_slot(
+                        &fixture,
+                        &window,
+                        &pool,
+                        &mut slots,
+                        &mut forks,
+                        &writer,
+                        &parent,
+                        slot,
+                        vec![vote],
+                        &mut chain,
+                        &mut shadow,
+                        &mut tower,
+                        &commitment,
+                        &bridge,
+                    );
+                }
+                let mut samples = Vec::new();
+                for _ in 0..3 {
+                    let started = std::time::Instant::now();
+                    writer
+                        .rebase_descendants(&mut chain.frozen, &mut forks)
+                        .unwrap();
+                    samples.push(started.elapsed());
+                    parent = chain.frozen.banks[&(parent.id.slot, parent.hash)]
+                        .state
+                        .clone()
+                        .unwrap();
+                    assert_eq!(parent.accounts.depth, bank_count - 1);
+                    assert_eq!(forks.bank_count(), bank_count);
+                }
+                samples.sort_unstable();
+                eprintln!(
+                    "rebase {bank_count} banks, one voter: median {:?}, samples {samples:?}",
+                    samples[1]
+                );
+            }
         }
         writer.finish().unwrap();
         let base = driver.store.base().clone();
@@ -3789,6 +3864,230 @@ mod tests {
                 AccountsStore::open(&fixture.dir.join("db")),
                 Err(bm_store::StoreError::FreshSnapshotRequired { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn late_executed_oracle_evidence_survives_root_advance() {
+        let fixture = Fixture::with_split_stake(1024, true);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        let s = fixture.execute(writer.driver(), &base, 2, vec![]);
+        let vote_s = |vote: &Keypair, parent: &FrozenBank| {
+            solana_vote::vote_transaction::new_tower_sync_transaction(
+                TowerSync::new_from_slot(s.id.slot, s.hash),
+                Hash::new_from_array(parent.bank_snapshot().unwrap().latest_blockhash().hash),
+                &fixture.node,
+                vote,
+                &fixture.voter,
+                None,
+            )
+        };
+        let partial = fixture.execute(
+            writer.driver(),
+            &s,
+            3,
+            vec![vote_s(fixture.other_vote.as_ref().unwrap(), &s)],
+        );
+        assert_eq!(
+            partial.oracle_votes(),
+            &[(fixture.other_vote.as_ref().unwrap().pubkey(), 2, s.hash)]
+        );
+        let evidence = CommitmentTracker::new(1, writer.driver().epoch_stake_catalog());
+        let tower = |source: &FrozenBank| RootAuthorization::Tower {
+            voted: (source.id.slot, source.hash),
+        };
+        writer
+            .apply_authorized_root(&s, &partial, &[], &evidence, tower(&partial))
+            .unwrap();
+        assert_eq!(writer.oracle.stats().matched, 0);
+        let next = fixture.execute(writer.driver(), &partial, 4, vec![]);
+        let sibling = fixture.execute(
+            writer.driver(),
+            &partial,
+            5,
+            vec![vote_s(&fixture.vote, &partial)],
+        );
+        assert_eq!(
+            sibling.oracle_votes(),
+            &[(fixture.vote.pubkey(), 2, s.hash)]
+        );
+        writer
+            .apply_authorized_root(
+                &partial,
+                &next,
+                std::slice::from_ref(&sibling),
+                &evidence,
+                tower(&next),
+            )
+            .unwrap();
+        assert_eq!(writer.root().id.slot, 3);
+        assert_eq!(
+            writer.oracle.stats().matched,
+            0,
+            "unselected sibling cannot complete S"
+        );
+        let late = fixture.execute(
+            writer.driver(),
+            &next,
+            5,
+            vec![vote_s(&fixture.vote, &next)],
+        );
+        assert_eq!(late.oracle_votes(), &[(fixture.vote.pubkey(), 2, s.hash)]);
+        let mut direct = Oracle::restore_with_catalog(
+            &writer.oracle.checkpoint_blob(),
+            3,
+            writer.driver().epoch_stake_catalog(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            direct.observe_cluster_vote(fixture.vote.pubkey(), 2, s.hash),
+            Some(Reconcile::Match(2))
+        );
+        let metrics = bm_metrics::Collector::default();
+        metrics::with_local_recorder(&metrics, || {
+            writer
+                .apply_authorized_root(
+                    &next,
+                    &late,
+                    std::slice::from_ref(&sibling),
+                    &evidence,
+                    tower(&late),
+                )
+                .unwrap();
+            assert_eq!(
+                writer.oracle.stats().matched,
+                1,
+                "production must accept retained late evidence below prior root"
+            );
+            let child = fixture.execute(writer.driver(), &late, 6, vec![]);
+            writer
+                .apply_authorized_root(&late, &child, &[], &evidence, tower(&child))
+                .unwrap();
+            assert_eq!(
+                writer.oracle.stats().matched,
+                1,
+                "rescanned source must not reconcile twice"
+            );
+            assert!(
+                !writer
+                    .apply_authorized_root(&late, &child, &[], &evidence, tower(&child))
+                    .unwrap()
+            );
+        });
+        assert!(metrics.render().contains(
+            "bm_bankhash_oracle_intake_total{outcome=\"duplicate_threshold_crossing\"} 1"
+        ));
+        writer.finish().unwrap();
+        drop((base, s, partial, next, sibling, late));
+        Fixture::persist_clean_shutdown(driver, worker);
+    }
+
+    #[test]
+    fn late_oracle_mismatch_is_terminal_and_below_floor_capture_is_rejected() {
+        for below_floor in [false, true] {
+            let fixture = Fixture::new(1024);
+            let (mut driver, worker, _) = fixture.open();
+            let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+            let base = writer.root().clone();
+            let s = fixture.execute(writer.driver(), &base, 2, vec![]);
+            let prior = fixture.execute(writer.driver(), &s, 3, vec![]);
+            let next = fixture.execute(writer.driver(), &prior, 4, vec![]);
+            let evidence = CommitmentTracker::new(1, writer.driver().epoch_stake_catalog());
+            let tower = |source: &FrozenBank| RootAuthorization::Tower {
+                voted: (source.id.slot, source.hash),
+            };
+            writer
+                .apply_authorized_root(
+                    &prior,
+                    &next,
+                    std::slice::from_ref(&s),
+                    &evidence,
+                    tower(&next),
+                )
+                .unwrap();
+            if below_floor {
+                // Isolate the production intake boundary without executing 8192
+                // banks. Actual expiry arithmetic is tested in oracle.rs.
+                writer.oracle = Oracle::new_with_catalog(3, writer.driver().epoch_stake_catalog());
+                writer.oracle.observe_computed(3, prior.hash);
+            }
+            let mut late = fixture.execute(writer.driver(), &next, 5, vec![]);
+            let cluster = Hash::new_unique();
+            // Deliberately corrupt the capture, not an executable bad-hash vote:
+            // native SVM would reject that transaction. S is below the transient
+            // lineage ledger's anchor, so only the persistent oracle detects it.
+            Arc::get_mut(&mut late)
+                .unwrap()
+                .inject_oracle_vote_for_test(fixture.vote.pubkey(), 2, cluster);
+            let before = writer.oracle.checkpoint_blob();
+            assert!(matches!(
+                writer.apply_authorized_root(
+                    &next,
+                    &late,
+                    &[],
+                    &evidence,
+                    RootAuthorization::Tower {
+                        voted: (999, Hash::default())
+                    },
+                ),
+                Err(RootWriteError::Invalid(_))
+            ));
+            assert_eq!(
+                writer.oracle.checkpoint_blob(),
+                before,
+                "authorization error must precede late intake"
+            );
+            let result = writer.apply_authorized_root(&next, &late, &[], &evidence, tower(&late));
+            assert_eq!(writer.driver().store.base().bank_slot(), 4);
+            assert_eq!(writer.driver().chain_head(), (4, next.hash));
+            if below_floor {
+                assert!(result.unwrap());
+                assert_eq!(writer.oracle.floor(), 3);
+                assert_eq!(writer.oracle.stats().mismatched, 0);
+                assert_eq!(writer.oracle.stats().cluster_disagreements, 0);
+                assert_eq!(
+                    writer.oracle.confirmed_cluster_pending(),
+                    0,
+                    "below-floor vote must not create a tally"
+                );
+                writer.finish().unwrap();
+                drop((base, s, prior, next, late));
+                Fixture::persist_clean_shutdown(driver, worker);
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, RootWriteError::BankHashMismatch { slot: 2, computed, cluster: actual }
+                    if computed == s.hash && actual == cluster)
+                );
+                assert_eq!(
+                    crate::feed::fatal_reason(&crate::feed::ReplayFeedError::RootWrite(error)),
+                    "bank_hash_mismatch"
+                );
+                assert_eq!(writer.oracle.stats().mismatched, 1);
+                assert!(matches!(
+                    writer.apply_authorized_root(&next, &late, &[], &evidence, tower(&late)),
+                    Err(RootWriteError::Failed)
+                ));
+                assert!(
+                    writer
+                        .driver()
+                        .store
+                        .base()
+                        .checkpoint_section(crate::oracle::CHECKPOINT_SECTION)
+                        .is_none()
+                );
+                assert!(writer.driver().store.base().persist_on_shutdown().is_err());
+                assert!(matches!(writer.finish(), Err(RootWriteError::Failed)));
+                drop((base, s, prior, next, late, driver));
+                worker.join().unwrap();
+                assert!(matches!(
+                    AccountsStore::open(&fixture.dir.join("db")),
+                    Err(bm_store::StoreError::FreshSnapshotRequired { .. })
+                ));
+            }
         }
     }
 

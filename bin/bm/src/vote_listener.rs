@@ -282,8 +282,8 @@ impl ForwardGate {
 }
 
 /// Feed every verified exact hash to the commitment tracker. Its own root,
-/// frozen-bank and capacity rules govern admission; no replay-distance gate
-/// filters live-tip confirmation evidence during catch-up. Returns the
+/// frozen-bank, bounded committed-frontier horizon and capacity rules govern
+/// admission (see `CommitmentTracker::observe_vote_with_outcome`). Returns the
 /// verified votes that pass the pinned forwarding gate
 /// (`cluster_info_vote_listener.rs:764-770`: `is_gossip_vote && is_new &&
 /// stake > 0`) — kernel-counted, not hash-capped, and exactly-once per

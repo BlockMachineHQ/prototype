@@ -35,7 +35,10 @@ def run(args):
 
 
 def stat(path):
-    text = path.read_text()
+    return parse_stat(path.read_text())
+
+
+def parse_stat(text):
     name = text[text.index('(')+1:text.rindex(')')]
     fields = text[text.rindex(')')+2:].split()
     return dict(comm=name, state=fields[0], ppid=int(fields[1]),

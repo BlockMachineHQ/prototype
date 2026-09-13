@@ -1,0 +1,57 @@
+{
+  "utc": "2026-09-13T02:13:56.982185+00:00",
+  "pid": 1767955,
+  "alive": true,
+  "revision": {
+    "code": 0,
+    "out": "a5769c786ac289a782082e81ac42f92b3ebc80c8\n",
+    "err": ""
+  },
+  "worktree": {
+    "code": 0,
+    "out": "",
+    "err": ""
+  },
+  "tmux": {
+    "code": 0,
+    "out": "0 %1 bash\n0 %26 htop\nbm-p1-night-a5769c-p1767955 %34 python3\nbm-p1-reuse-a5769c %33 make\n",
+    "err": ""
+  },
+  "exe": "/home/bm/prototype/target/release/bm",
+  "exe_stat": [
+    65027,
+    944133
+  ],
+  "checkout_exe_stat": [
+    65027,
+    944133
+  ],
+  "cmdline": "./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4294967296 ",
+  "stat": "1767955 (bm) S 1767953 1767939 1767939 34817 1767939 4194304 30549093 0 2159117 0 463130 60910 0 0 20 0 85 0 44692353 596036091904 5618537 18446744073709551615 94334325986304 94334348708016 140730209344672 0 0 0 0 3149824 17475 0 0 0 17 6 0 0 0 0 0 94334349932920 94334349977376 94335396147200 140730209353033 140730209353400 140730209353400 140730209353700 0\n",
+  "status": "State:\tS (sleeping)\nVmRSS:\t22475376 kB\nThreads:\t85",
+  "wait_env": [
+    "BM_REPLAY_WAIT_ATTRIBUTION=1"
+  ],
+  "meminfo": "MemTotal:       32864920 kB\nMemAvailable:   17669644 kB\nSwapFree:              0 kB",
+  "memory_events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n",
+  "pane": {
+    "code": 0,
+    "out": "2026-09-13T02:13:56.426157Z  INFO bm_replay::feed: cluster optimistically confir\nmed (exact hash >2/3) slot=446579169\n2026-09-13T02:13:56.426417Z  INFO bm_replay::feed: speculative sibling bank froz\nen slot=446579170 root=Boo42bzjxtP1pwYjJjaGfajvR9KR2TPG3mVMdbpW8ZUW hash=77urP4M\nbRHfXX2LQk7vyDkDns5p8iaNDmuyqEQJAAeV9 shadow_best=(446579170, 77urP4MbRHfXX2LQk7\nvyDkDns5p8iaNDmuyqEQJAAeV9) elapsed_ms=358 entries=1135\n2026-09-13T02:13:56.428554Z  INFO bm_replay::feed: applying root from=446579138\ntarget=446579139 supermajority=446579138 path_len=1 authorization=Tower { voted:\n (446579170, 77urP4MbRHfXX2LQk7vyDkDns5p8iaNDmuyqEQJAAeV9) } retained_bytes=4823\n269681\n2026-09-13T02:13:56.502197Z  INFO bm_replay::feed: replay feed window current_sl\not=446579139 buffered_slots=5048 next_replayable=446579140 completed_slots_seen=\n57 stale_sets=0 slots_replayed=24 entries_replayed=28533 transactions_replayed=2\n8008 execute_batches=28008 exec_groups=28008 staged_writes=80296 take_slot_ms=17\n8.147369 prepare_slot_ms=42.904032 sanitize_verify_ms=370.236299 vote_scan_ms=14\n.831153 execute_ms=7150.720846 execute_check_ms=249.092505 execute_svm_ms=14476.\n800009 svm_load_ms=4712.57003 load_fraction=0.32552567052596354 critical_path_da\ng_ms=6007.200132 dag_ceiling=2.4099080588114488 transaction_locks_ms=52.124797 d\nag_calc_ms=53.675777 realized_parallelism=2.024523166373932 execute_commit_ms=10\n24.887094 commit_collect_ms=189.476071 apply_writes_ms=327.180186 finalize_slot_\nms=335.114781 buffered_slots_dropped=0 tip_slot=446585943 frontier_stall_secs=0.\n075664634 replay_lag_slots=6804 replay_slots_per_sec=2.954841405279346 tip_slots\n_per_sec=3.2239162216320607 catchup_eta_seconds=inf catchup_progress_ratio=0.380\n10204081632654 bankhash_matched=16234 bankhash_mismatched=0 bankhash_cluster_onl\ny=0 bankhash_pending=12 bankhash_computed_pending=12 bankhash_confirmed_cluster_\npending=0 oracle_floor=446570948 bankhash_computed=16256 bankhash_reconciled=162\n34 bankhash_computed_unreconciled=10 oldest_unreconciled=446572355 oracle_reconc\niled_frontier=446579139\n2026-09-13T02:13:56.539597Z  WARN bm_replay::feed: block-cost admission rejected\n the slot (estimated-cost evidence mode) slot=446579171 signature=oAhPUzS7Lz7k3g\nhfeFLni3vAVzQVpeGpCShXV4hcELXA53ZMhrGfvbYWA9inocHFRYv7sQZR4SCVYAYhzfon95V class=\nWouldExceedBlockMaxLimit block_cost=74731011\n2026-09-13T02:13:56.750134Z  INFO solana_runtime::consensus::heaviest_subtree_fo\nrk_choice: marking fork starting at: (446579170, 77urP4MbRHfXX2LQk7vyDkDns5p8iaN\nDmuyqEQJAAeV9) valid candidate\n2026-09-13T02:13:56.751360Z  INFO bm_replay::feed: cluster optimistically confir\nmed (exact hash >2/3) slot=446579170\n2026-09-13T02:13:56.751604Z  INFO bm_replay::feed: speculative sibling bank froz\nen slot=446579171 root=6vZJR28aZkfngvd2NEQWVLDZoDpFUhHv972YMhjeAtEW hash=2woRd1K\nD1qhTfUNjHu2Ycg65Kh472Jrw8SXojCN6RZWY shadow_best=(446579171, 2woRd1KD1qhTfUNjHu\n2Ycg65Kh472Jrw8SXojCN6RZWY) elapsed_ms=233 entries=1155\n2026-09-13T02:13:56.753795Z  INFO bm_replay::feed: applying root from=446579139\ntarget=446579140 supermajority=446579139 path_len=1 authorization=Tower { voted:\n (446579171, 2woRd1KD1qhTfUNjHu2Ycg65Kh472Jrw8SXojCN6RZWY) } retained_bytes=4821\n164429\n2026-09-13T02:13:56.851910Z  WARN bm_replay::feed: block-cost admission rejected\n the slot (estimated-cost evidence mode) slot=446579172 signature=2cEXqPZsYB9zRF\n9F3mbWTaSYsD6FViKtFvpTvYD9GJs61k4QSm6pGEY6oGFXkTpZu4Tj2TRsKyV6egKoR9QCZgir class\n=WouldExceedBlockMaxLimit block_cost=74878812\n2026-09-13T02:13:57.009943Z  INFO solana_runtime::consensus::heaviest_subtree_fo\nrk_choice: marking fork starting at: (446579171, 2woRd1KD1qhTfUNjHu2Ycg65Kh472Jr\nw8SXojCN6RZWY) valid candidate\n2026-09-13T02:13:57.011212Z  INFO bm_replay::feed: cluster optimistically confir\nmed (exact hash >2/3) slot=446579171\n2026-09-13T02:13:57.011459Z  INFO bm_replay::feed: speculative sibling bank froz\nen slot=446579172 root=5TLv78bfQ1ykFHY3QQS6UwLEfJcasJfNtSpYrDLEvoGq hash=Cmd6y5j\nZKLc8aMmcnr7Pn72poRV7ue3Gxbyir3mmf3o4 shadow_best=(446579172, Cmd6y5jZKLc8aMmcnr\n7Pn72poRV7ue3Gxbyir3mmf3o4) elapsed_ms=169 entries=1305\n\n",
+    "err": ""
+  },
+  "log": "/home/bm/.blockmachine/logs/bm-20260913T014632Z.log",
+  "log_bytes": 9142887,
+  "log_tail": [
+    "\u001b[2m2026-09-13T02:13:56.751360Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mbm_replay::feed\u001b[0m\u001b[2m:\u001b[0m cluster optimistically confirmed (exact hash >2/3) \u001b[3mslot\u001b[0m\u001b[2m=\u001b[0m446579170",
+    "\u001b[2m2026-09-13T02:13:56.751604Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mbm_replay::feed\u001b[0m\u001b[2m:\u001b[0m speculative sibling bank frozen \u001b[3mslot\u001b[0m\u001b[2m=\u001b[0m446579171 \u001b[3mroot\u001b[0m\u001b[2m=\u001b[0m6vZJR28aZkfngvd2NEQWVLDZoDpFUhHv972YMhjeAtEW \u001b[3mhash\u001b[0m\u001b[2m=\u001b[0m2woRd1KD1qhTfUNjHu2Ycg65Kh472Jrw8SXojCN6RZWY \u001b[3mshadow_best\u001b[0m\u001b[2m=\u001b[0m(446579171, 2woRd1KD1qhTfUNjHu2Ycg65Kh472Jrw8SXojCN6RZWY) \u001b[3melapsed_ms\u001b[0m\u001b[2m=\u001b[0m233 \u001b[3mentries\u001b[0m\u001b[2m=\u001b[0m1155",
+    "\u001b[2m2026-09-13T02:13:56.753795Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mbm_replay::feed\u001b[0m\u001b[2m:\u001b[0m applying root \u001b[3mfrom\u001b[0m\u001b[2m=\u001b[0m446579139 \u001b[3mtarget\u001b[0m\u001b[2m=\u001b[0m446579140 \u001b[3msupermajority\u001b[0m\u001b[2m=\u001b[0m446579139 \u001b[3mpath_len\u001b[0m\u001b[2m=\u001b[0m1 \u001b[3mauthorization\u001b[0m\u001b[2m=\u001b[0mTower { voted: (446579171, 2woRd1KD1qhTfUNjHu2Ycg65Kh472Jrw8SXojCN6RZWY) } \u001b[3mretained_bytes\u001b[0m\u001b[2m=\u001b[0m4821164429",
+    "\u001b[2m2026-09-13T02:13:56.851910Z\u001b[0m \u001b[33m WARN\u001b[0m \u001b[2mbm_replay::feed\u001b[0m\u001b[2m:\u001b[0m block-cost admission rejected the slot (estimated-cost evidence mode) \u001b[3mslot\u001b[0m\u001b[2m=\u001b[0m446579172 \u001b[3msignature\u001b[0m\u001b[2m=\u001b[0m2cEXqPZsYB9zRF9F3mbWTaSYsD6FViKtFvpTvYD9GJs61k4QSm6pGEY6oGFXkTpZu4Tj2TRsKyV6egKoR9QCZgir \u001b[3mclass\u001b[0m\u001b[2m=\u001b[0mWouldExceedBlockMaxLimit \u001b[3mblock_cost\u001b[0m\u001b[2m=\u001b[0m74878812",
+    "\u001b[2m2026-09-13T02:13:57.009943Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2msolana_runtime::consensus::heaviest_subtree_fork_choice\u001b[0m\u001b[2m:\u001b[0m marking fork starting at: (446579171, 2woRd1KD1qhTfUNjHu2Ycg65Kh472Jrw8SXojCN6RZWY) valid candidate",
+    "\u001b[2m2026-09-13T02:13:57.011212Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mbm_replay::feed\u001b[0m\u001b[2m:\u001b[0m cluster optimistically confirmed (exact hash >2/3) \u001b[3mslot\u001b[0m\u001b[2m=\u001b[0m446579171",
+    "\u001b[2m2026-09-13T02:13:57.011459Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mbm_replay::feed\u001b[0m\u001b[2m:\u001b[0m speculative sibling bank frozen \u001b[3mslot\u001b[0m\u001b[2m=\u001b[0m446579172 \u001b[3mroot\u001b[0m\u001b[2m=\u001b[0m5TLv78bfQ1ykFHY3QQS6UwLEfJcasJfNtSpYrDLEvoGq \u001b[3mhash\u001b[0m\u001b[2m=\u001b[0mCmd6y5jZKLc8aMmcnr7Pn72poRV7ue3Gxbyir3mmf3o4 \u001b[3mshadow_best\u001b[0m\u001b[2m=\u001b[0m(446579172, Cmd6y5jZKLc8aMmcnr7Pn72poRV7ue3Gxbyir3mmf3o4) \u001b[3melapsed_ms\u001b[0m\u001b[2m=\u001b[0m169 \u001b[3mentries\u001b[0m\u001b[2m=\u001b[0m1305",
+    "\u001b[2m2026-09-13T02:13:57.014520Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mbm_replay::feed\u001b[0m\u001b[2m:\u001b[0m applying root \u001b[3mfrom\u001b[0m\u001b[2m=\u001b[0m446579140 \u001b[3mtarget\u001b[0m\u001b[2m=\u001b[0m446579141 \u001b[3msupermajority\u001b[0m\u001b[2m=\u001b[0m446579140 \u001b[3mpath_len\u001b[0m\u001b[2m=\u001b[0m1 \u001b[3mauthorization\u001b[0m\u001b[2m=\u001b[0mTower { voted: (446579172, Cmd6y5jZKLc8aMmcnr7Pn72poRV7ue3Gxbyir3mmf3o4) } \u001b[3mretained_bytes\u001b[0m\u001b[2m=\u001b[0m4824751025"
+  ],
+  "log_alerts": [],
+  "end_utc": "2026-09-13T02:13:57.126913+00:00",
+  "fatal_series": []
+}

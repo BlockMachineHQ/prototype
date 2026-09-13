@@ -424,8 +424,8 @@ struct SlotProfile {
     commit_collect_ns: u64,
     apply_writes_ns: u64,
     /// S5: wall time the feed thread spends in the dataflow dispatch loop
-    /// *excluding* the blocking `done_rx.recv()` (which is genuine parallel
-    /// handler time) — i.e. profile accumulation + `Scheduler::finish` +
+    /// *excluding* the blocking `done_rx.recv()` (waiting for a returned result,
+    /// not proof of handler activity) — profile accumulation + `Scheduler::finish` +
     /// `dispatch_runnable`. This is the residual feed-thread-serial cost after S2
     /// moved commit onto the handlers; `feed_dispatch_ns / execute_ns` is the
     /// fraction of the slot wall the single feed thread still serializes.
@@ -3073,7 +3073,7 @@ pub(crate) fn replay_slot(
     // fidelity gap — bm previously never checked the PoH chain or tick structure.
     // A verify failure is fatal, exactly as agave refuses to freeze an unverified
     // block.
-    let (ticks_per_slot, hashes_per_tick) = driver.tick_params(slot);
+    let tick_params = driver.tick_verification_params(slot);
     let poh_start_hash = exec_env.poh_start_hash();
     let mut svm_ns_by_transaction = vec![0u64; transaction_locks.len()];
     let cache_sample = crate::svm_metrics::CacheSample::new(
@@ -3090,11 +3090,9 @@ pub(crate) fn replay_slot(
         let verify_handle = scope.spawn(move || {
             verify_block(
                 slot,
-                parent_slot,
                 entries_ref,
                 &poh_start_hash,
-                ticks_per_slot,
-                hashes_per_tick,
+                tick_params,
                 &unverified,
                 pool,
             )
@@ -3193,6 +3191,7 @@ fn final_entry_hash(slot: Slot, entries: &[Entry]) -> Result<Hash, ReplayFeedErr
 
 /// One native transaction task handed to a handler.
 struct ExecJob {
+    dispatched: Option<Instant>,
     /// Dense transaction index, separate from original raw-entry coordinates.
     id: usize,
     task: Task,
@@ -3219,6 +3218,8 @@ struct TransactionDone {
 
 /// A handler's result and the identical native task handle.
 struct ExecDone {
+    dispatch_ns: u64,
+    completed: Option<Instant>,
     id: usize,
     task: Task,
     outcome: Result<TransactionDone, ExecFail>,
@@ -3335,6 +3336,7 @@ fn execute_slot_dataflow(
         )?;
     }
     let result = with_scheduler(exec_threads, charge, |sched| {
+        let mut waits = crate::wait_metrics::ExecutionWaits::default();
         for tx in entry_txs.into_iter().flatten() {
             sched.buffer(tx);
         }
@@ -3387,7 +3389,8 @@ fn execute_slot_dataflow(
                         let _lifetime = HandlerLifetimeGuard::new(lifetime_hook);
                         let _dispatch = tracing::dispatcher::set_default(&dispatch);
                         let _svm_timings = crate::svm_metrics::WorkerTimings::new();
-                    while let Ok(ExecJob { id, task, entry_index, transaction_index }) = job_rx.recv() {
+                    while let Ok(ExecJob { id, task, entry_index, transaction_index, dispatched }) = job_rx.recv() {
+                        let dispatch_ns = crate::wait_metrics::elapsed(dispatched);
                         // A handler runs on its own thread, outside the feed's
                         // outer catch_unwind, so catch SVM panics here and report
                         // them as fatal (never a silent skip). The handler both
@@ -3429,11 +3432,14 @@ fn execute_slot_dataflow(
                                 }
                             }
                         };
+                        // Reuse dispatch's opt-in decision: no second cached
+                        // environment flag load on each worker completion.
+                        let completed = dispatched.map(|_| Instant::now());
                         #[cfg(test)]
                         if let Some(hook) = &completion_hook {
                             hook(id, false);
                         }
-                        if done_tx.send(ExecDone { id, task, outcome }).is_err() {
+                        if done_tx.send(ExecDone { id, task, outcome, dispatch_ns, completed }).is_err() {
                             break;
                         }
                         #[cfg(test)]
@@ -3453,13 +3459,14 @@ fn execute_slot_dataflow(
             dispatch_runnable(sched, positions, &job_tx);
 
             while !sched.is_done() {
-                let ExecDone { id, task, outcome } =
+                let ExecDone { id, task, outcome, dispatch_ns, completed } =
                     done_rx.recv().expect("replay handler result channel");
                 // Everything from here to the next `recv` is feed-thread-serial work
                 // (S5): profile accumulation + finish + dispatch. The `recv` block
-                // itself is parallel handler time and is deliberately excluded.
+                // itself waits for a result; handler activity/readiness is unknown.
                 let dispatch_start = Instant::now();
                 sched.finish(task);
+                waits.record(dispatch_ns, completed);
                 let done = match outcome {
                     Ok(done) => done,
                     Err(ExecFail::Replay(error)) => {
@@ -3513,6 +3520,7 @@ fn execute_slot_dataflow(
         // reduction. bm-only precedence: shared faults > proven invalidity > pressure.
         for done in done_rx.try_iter() {
             sched.finish(done.task);
+            waits.record(done.dispatch_ns, done.completed);
             if let Err(ExecFail::Replay(error)) = done.outcome {
                 match error {
                     error @ ReplayFeedError::Transaction(_) => {
@@ -3620,6 +3628,7 @@ fn dispatch_runnable(
         let (entry_index, transaction_index) = positions[id];
         job_tx
             .send(ExecJob {
+                dispatched: crate::wait_metrics::start(),
                 id,
                 task,
                 entry_index,
@@ -3781,16 +3790,14 @@ fn sanitize_entry(
 #[allow(clippy::too_many_arguments)]
 fn verify_block(
     slot: Slot,
-    parent_slot: Slot,
     entries: &[Entry],
     poh_start_hash: &Hash,
-    ticks_per_slot: u64,
-    hashes_per_tick: Option<u64>,
+    tick_params: solana_entry::tick_verification::TickVerificationParams,
     unverified: &[UnverifiedSignatures],
     pool: &ThreadPool,
 ) -> Result<(), ReplayFeedError> {
     let mut wall = crate::wall_metrics::Wall::new("verify", crate::wall_metrics::VERIFY);
-    verify_ticks(slot, parent_slot, entries, ticks_per_slot, hashes_per_tick)?;
+    verify_native_ticks(tick_params, entries)?;
     wall.enter(1);
 
     // PoH entry-hash chain from the parent slot's blockhash (agave's block start
@@ -3815,58 +3822,26 @@ fn verify_block(
     Ok(())
 }
 
-/// Port of agave `verify_ticks` (ledger/src/blockstore_processor.rs:1090) on the
-/// **cumulative PoH tick-height** model — NOT "exactly `ticks_per_slot` per slot".
-/// PoH is continuous across cluster-SKIPPED slots: a block whose parent is several
-/// slots back (the skipped slots produced no block) carries the skipped slots'
-/// ticks too, so its `tick_count` is `(slot - parent_slot) * ticks_per_slot`, not
-/// `ticks_per_slot`. agave checks `bank.tick_height() + entries.tick_count()`
-/// against `bank.max_tick_height()`, where a frozen bank's tick height is
-/// `(slot + 1) * ticks_per_slot`. bm replays only COMPLETE slots, so `slot_full`
-/// is implicitly true. (agave's alpenglow-migration early return is not reachable
-/// on mainnet-beta and is intentionally omitted — see wip-replay-execute-path.md.)
-fn verify_ticks(
-    slot: Slot,
-    parent_slot: Slot,
+/// BM consumes whole completed slots; each new segment starts with the native
+/// ConfirmationProgress hash counter of zero. The protocol checks are shared
+/// with the production ledger caller, including their error precedence.
+fn verify_native_ticks(
+    params: solana_entry::tick_verification::TickVerificationParams,
     entries: &[Entry],
-    ticks_per_slot: u64,
-    hashes_per_tick: Option<u64>,
 ) -> Result<(), ReplayFeedError> {
-    let tick_count = entries.tick_count();
-    // Parent (frozen) tick height + this block's ticks, vs this slot's max —
-    // exactly agave's `next_bank_tick_height` vs `max_bank_tick_height`.
-    let slot_start_tick_height = parent_slot.saturating_add(1).saturating_mul(ticks_per_slot);
-    let max_tick_height = slot.saturating_add(1).saturating_mul(ticks_per_slot);
-    let next_tick_height = slot_start_tick_height.saturating_add(tick_count);
-
-    if next_tick_height > max_tick_height {
-        return Err(ReplayFeedError::BlockVerify {
-            slot,
-            reason: "too many ticks",
-        });
-    }
-    // slot_full is always true for a taken (complete) slot → too few ticks is fatal.
-    if next_tick_height < max_tick_height {
-        return Err(ReplayFeedError::BlockVerify {
-            slot,
-            reason: "too few ticks",
-        });
-    }
-    // next == max: the last entry must be a tick (TrailingEntry).
-    if entries.last().map(|e| !e.is_tick()).unwrap_or(false) {
-        return Err(ReplayFeedError::BlockVerify {
-            slot,
-            reason: "slot did not end with a tick",
-        });
-    }
-    let mut tick_hash_count = 0u64;
-    if !entries.verify_tick_hash_count(&mut tick_hash_count, hashes_per_tick.unwrap_or(0)) {
-        return Err(ReplayFeedError::BlockVerify {
-            slot,
-            reason: "invalid tick hash count",
-        });
-    }
-    Ok(())
+    use solana_entry::tick_verification::TickVerificationError;
+    solana_entry::tick_verification::verify_ticks(params, entries, true, &mut 0).map_err(|error| {
+        ReplayFeedError::BlockVerify {
+            slot: params.slot,
+            reason: match error {
+                TickVerificationError::TooManyTicks => "too many ticks",
+                TickVerificationError::TooFewTicks => "too few ticks",
+                TickVerificationError::TrailingEntry => "slot did not end with a tick",
+                TickVerificationError::InvalidLastTick => "slot was not marked full",
+                TickVerificationError::InvalidTickHashCount => "invalid tick hash count",
+            },
+        }
+    })
 }
 
 /// How a completion of an already-seen slot classifies against the first
@@ -4411,6 +4386,22 @@ mod tests {
         epoch_schedule: EpochSchedule,
         catalog_override: Option<bm_shred::EpochStakeCatalog>,
     ) -> (ReplayDriver, OverlayFlushWorker, std::path::PathBuf, Hash) {
+        replay_test_driver_with_tick_state(
+            accounts,
+            hashes_per_tick,
+            epoch_schedule,
+            catalog_override,
+            (2, 2),
+        )
+    }
+
+    fn replay_test_driver_with_tick_state(
+        accounts: &[(Pubkey, AccountSharedData)],
+        hashes_per_tick: u64,
+        epoch_schedule: EpochSchedule,
+        catalog_override: Option<bm_shred::EpochStakeCatalog>,
+        tick_state: (u64, u64),
+    ) -> (ReplayDriver, OverlayFlushWorker, std::path::PathBuf, Hash) {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
 
         let nanos = SystemTime::now()
@@ -4560,6 +4551,8 @@ mod tests {
             epoch_stake_catalog,
             Some(Arc::new(cache)),
             DriverSeed::Manifest(Box::new(BankHashSeed {
+                tick_height: tick_state.0,
+                max_tick_height: tick_state.1,
                 fee_governor: Default::default(),
                 snapshot_slot: 1,
                 accounts_lt_hash,
@@ -11108,14 +11101,11 @@ mod tests {
                 &driver,
             )
             .unwrap();
-            let (ticks_per_slot, hashes_per_tick) = driver.tick_params(2);
             verify_block(
                 2,
-                1,
                 &[entry, tick],
                 &blockhash,
-                ticks_per_slot,
-                hashes_per_tick,
+                driver.tick_verification_params(2),
                 &[signatures],
                 &pool,
             )
@@ -11293,11 +11283,74 @@ mod tests {
         (out, prev)
     }
 
+    // Complete-parent fixtures only. Production obtains actual state from the
+    // installed driver branch; incomplete-anchor coverage below uses that path.
+    fn verify_ticks(
+        slot: Slot,
+        parent_slot: Slot,
+        entries: &[Entry],
+        ticks_per_slot: u64,
+        hashes_per_tick: Option<u64>,
+    ) -> Result<(), ReplayFeedError> {
+        verify_native_ticks(
+            solana_entry::tick_verification::TickVerificationParams {
+                slot,
+                tick_height: (parent_slot + 1) * ticks_per_slot,
+                max_tick_height: (slot + 1) * ticks_per_slot,
+                hashes_per_tick,
+                alpenglow_ticks: false,
+            },
+            entries,
+        )
+    }
+
     #[test]
     fn verify_ticks_accepts_a_full_slot() {
         // Contiguous: slot 2, parent 1 → exactly ticks_per_slot ticks.
         let (entries, _) = tick_run(&Hash::default(), 64, 12_500);
         assert!(verify_ticks(2, 1, &entries, 64, Some(12_500)).is_ok());
+    }
+
+    #[test]
+    fn shared_ticks_preserve_incomplete_bootstrap_and_full_slot_error_order() {
+        for height in [1, 2] {
+            let (driver, worker, dir, poh) = replay_test_driver_with_tick_state(
+                &[],
+                4,
+                EpochSchedule::default(),
+                None,
+                (height, 2),
+            );
+            let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let entries = tick_run(&poh, 1, 4).0;
+            let result = replay_slot(2, 1, entries, &driver, &pool, &pool, 1, 0);
+            if height == 1 {
+                assert!(matches!(
+                    result,
+                    Err(ReplayFeedError::BlockVerify {
+                        reason: "too few ticks",
+                        ..
+                    })
+                ));
+                assert_eq!(driver.tick_verification_params(3).tick_height, 1);
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(driver.tick_verification_params(3).tick_height, 3);
+            }
+            // Count failure precedes both trailing entry and wrong hash count.
+            let mut bad = tick_run(&poh, 1, 3).0;
+            bad.push(Entry::new(&bad[0].hash, 1, vec![]).clone_with_dummy_tx());
+            assert!(matches!(
+                verify_native_ticks(driver.tick_verification_params(5), &bad),
+                Err(ReplayFeedError::BlockVerify {
+                    reason: "too few ticks",
+                    ..
+                })
+            ));
+            drop(driver);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -11314,7 +11367,20 @@ mod tests {
             }
             let timings = bm_metrics::Collector::default();
             let result = metrics::with_local_recorder(&timings, || {
-                verify_block(2, 1, &entries, &Hash::default(), 2, Some(4), &[], &pool)
+                verify_block(
+                    2,
+                    &entries,
+                    &Hash::default(),
+                    solana_entry::tick_verification::TickVerificationParams {
+                        slot: 2,
+                        tick_height: 4,
+                        max_tick_height: 6,
+                        hashes_per_tick: Some(4),
+                        alpenglow_ticks: false,
+                    },
+                    &[],
+                    &pool,
+                )
             });
             assert_eq!(result.is_ok(), failure == 0);
             let timings = timings.render();

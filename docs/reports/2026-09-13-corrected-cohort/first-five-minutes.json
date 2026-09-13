@@ -1,0 +1,82 @@
+{
+  "start": "2026-09-13T05:16:48.264374+00:00",
+  "end": "2026-09-13T05:21:48.385446+00:00",
+  "seconds_metrics_midpoints": 300.0554182099877,
+  "samples": 21,
+  "processed_slots_per_second": 4.012592097761771,
+  "tip_slots_per_second": 3.1794126754690444,
+  "processed_gap_start": 2005.0,
+  "processed_gap_end": 1755.0,
+  "metrics": {
+    "bm_replay_shadow_processed_slot": {
+      "start": 446618740.0,
+      "end": 446619944.0,
+      "delta": 1204.0
+    },
+    "bm_tip_slot": {
+      "start": 446620745.0,
+      "end": 446621699.0,
+      "delta": 954.0
+    },
+    "bm_replay_gossip_retained_entries": {
+      "start": 18791.0,
+      "end": 318245.0,
+      "delta": 299454.0
+    },
+    "bm_replay_gossip_capacity_dropped_total": {
+      "start": 0.0,
+      "end": 0.0,
+      "delta": 0.0
+    },
+    "bm_votelistener_drained_total": {
+      "start": 28919.0,
+      "end": 329547.0,
+      "delta": 300628.0
+    },
+    "bm_votelistener_shadow_send_dropped_total": {
+      "start": 0.0,
+      "end": 0.0,
+      "delta": 0.0
+    },
+    "bm_bankhash_computed_total": {
+      "start": 55699.0,
+      "end": 56879.0,
+      "delta": 1180.0
+    },
+    "bm_bankhash_matched_total": {
+      "start": 55620.0,
+      "end": 56800.0,
+      "delta": 1180.0
+    },
+    "bm_bankhash_computed_pending": {
+      "start": 12.0,
+      "end": 10.0,
+      "delta": -2.0
+    },
+    "bm_bankhash_computed_unreconciled_total": {
+      "start": 67.0,
+      "end": 69.0,
+      "delta": 2.0
+    },
+    "bm_bankhash_mismatched_total": {
+      "start": 0.0,
+      "end": 0.0,
+      "delta": 0.0
+    },
+    "bm_shred_prefetch_faults_total": {
+      "start": 0.0,
+      "end": 0.0,
+      "delta": 0.0
+    },
+    "bm_overlay_flush_error": {
+      "start": 0.0,
+      "end": 0.0,
+      "delta": 0.0
+    },
+    "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": {
+      "start": 13298347.0,
+      "end": 213492606.0,
+      "delta": 200194259.0
+    }
+  }
+}

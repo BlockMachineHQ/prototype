@@ -1,5 +1,12 @@
 # bm v0.1 project tracker
 
+**Combined replay/storage candidate (2026-09-13):** storage work is committed as
+`b1f5c9d`; branch `bm-replay-storage-integration` integrates night replay `fa1620f`
+with Agave `63bca54`. Combined local/Linux validation is in progress. Historical
+host results below describe their named revisions, not this combined candidate.
+D1's existing PID782212/executable identity was rechecked before integration;
+Linux validation is selected for a separate checkout, not the live executable.
+
 **Latest D1 storage state (2026-09-13,05:51 UTC):** explicit index and immutable
 payload preparation is deployed opt-in on d2a4fd4+source diff4b070556 (not a commit
 ID), PID782212/tmux `bm-base-io-4`. Combined configured budgets remain4GiB:
@@ -68,6 +75,297 @@ Full explicit-I/O implementation and same-input mechanism comparisons are pendin
 [candidate validation](docs/reports/2026-09-12-d1-storage-sync-candidate/README.md),
 [write shapes and live identity](docs/reports/2026-09-12-d1-storage-write-shape/README.md),
 [next-slice constraints](docs/design/storage-explicit-io.md).
+
+**Final verified handoff (2026-09-13,06:36 UTC):** A1 remains live/clean on
+`32329a2`, PID2822765; latest independent ~15min provider gap17→22, max96,
+1080 successful observations. P1 remains live/clean on `521cdab`, PID1830635,
+independent gap14231→14539 and still losing ground. A1 oracle coverage remains
+open:72880=72781 matched+91 age-outs+8 pending; age-outs are12 higher than the
+initial zero-new-cohort diagnostic endpoint. Mismatch/prefetch/flush0 on both.
+Oracle expiration diagnostics `2688966` passed local gate857/4 ignored and are
+published separately, not deployed. Both finite telemetry collectors and the
+supervised Yellowstone probe remain active; no perf was observed. Storage/page-
+fault work remains with the separate unmerged io_uring WIP.
+[Exact processes, paths, resources, provider evidence and deadlines](docs/reports/2026-09-13-final-host-handoff.md).
+
+**Latest supplied mainnet state (2026-09-13,06:20:59 UTC): bounded A1 near-tip
+progress succeeds, but later post-cohort oracle coverage fails.** At06:20:37,
+A1 selected446632924/BM gossip tip446632944 (gap20), P1 selected446618686/
+tip446632942 (gap14256); frozen32 each. At06:20:59 A1
+**69946 =69848 matched +86 age-outs +12 pending**, floor446624757,
+oldest pending446625674, mismatch0/disagreement0. Age-outs rose **79→86**
+after the05:59:40 floor446620691 endpoint: seven post-fix new-cohort expiries,
+not inherited pending. The earlier first2000-position zero-new-age-out result
+remains bounded to its endpoint. P1 55784=55705+67+12, floor446610495,
+mismatch0. Source is primary live-read tool output relayed by the operator;
+no preserved raw fixture or new integration host observation. The15-minute
+Yellowstone evidence remains valid through06:05; **no new provider interval
+verified at06:20**, only BM gossip. A newly diagnostic candidate is being
+prepared, not deployed. Coverage, attribution, sustained stability/RSS and P1
+catch-up remain unresolved. [Latest follow-up and counter boundaries](docs/reports/2026-09-13-post-cohort-followup.md).
+
+**Current supplied mainnet state (2026-09-13, as of06:05 UTC):** corrected A1
+`32329a2`/PID2822765 held a sampled Yellowstone gap9→19, maximum62, over the final
+15-minute window. P1 `521cdab`/PID1830635 still fails catch-up, ending gap14225.
+The separate A1 oracle diagnostic ended05:59:40: new cohort10192 computed=
+10179 matched+13 pending+0 new age-outs, after exactly2000 new-cohort slot-number
+positions became expiry-eligible. The persistent79 historical age-outs remain;
+they were not cleared or reclassified as matches. These are session bounded
+diagnostics, not user-specified numerical acceptance criteria or full MVP acceptance.
+Healthy A1 runtime/collector and supervised provider capture continue under their
+existing finite collection bounds; provider output grew through06:05 UTC.
+This is an evidence integration, with no new host observation. Longer-run
+stability, RSS, pending reconciliation and independent bankhash fidelity remain open.
+[Oracle accounting and source](docs/reports/2026-09-13-corrected-cohort/README.md);
+[independent tip comparison](docs/reports/2026-09-13-yellowstone-post-restart-thirty-minute.md);
+[earlier valid-tip evidence](docs/reports/2026-09-13-valid-tip-hold/README.md).
+[Final night report and exact handoff](docs/reports/2026-09-13-replay-night-summary.md).
+
+The dated entries below preserve earlier integration and observation state;
+their launch/deployment-pending language is superseded by the current entry.
+
+**A1 post-restart near-tip window measured (2026-09-13,06:05UTC):** supplied A1
+PID2822765/rev32329a followed an excluded restart/observation-loss interval; P1
+remains suppliedPID1830635/rev521cdab. Final15min:1092 successful observations,
+provider/P1/A1 within-leg pace3.196523/2.725763/3.183143 slots/s. A1 sampled
+gap1–62(p50=14,p95=46), ending19; P1 ending14225. Client rotated cleanly to
+leg2/PID13793; growing output through06:05UTC, nominal overall deadline12:50UTC.
+Separate oracle evidence is joined in the current entry; no bankhash proof.
+[Segmented rates, restart gap and provenance](docs/reports/2026-09-13-yellowstone-post-restart-thirty-minute.md).
+
+**Supervised mainnet comparison measured (2026-09-13,05:02UTC):** primary-launched
+TLS leg1 at locald1e3b34 grew throughout600.739s of read-only monitoring. All726
+observations in121 rounds succeeded. Provider processed/P1/A1 advancement over
+600.232s was3.1888/2.9189/3.1804 slots/s; P1 gap12482→12644(max12647), A1
+16→21(max67). A1 had107/121 samples within31 slots. Supplied P1 identity521cdab,
+A1a5769c; no host revalidation. Root/oracle age-out coverage remains unmeasured
+in that provider report; no bankhash proof.
+[Measured evidence](docs/reports/2026-09-13-yellowstone-supervised-ten-minute.md).
+
+**Historical local integration validation (2026-09-13; deployment superseded above):** verified
+base521cdab; integrated published acea77b and local Yellowstone branch tip
+d1e3b34f574dfeeb969406fb9222e32ca12e07e6. Runtime/tests/build/pins equal
+acea77b, whose full gate passed855 tests/4 ignored. Integration oracle28 and
+wait3 passed in each default-off/enabled mode, provenance5, profiler19 and
+supervisor10 passed; formatting passed. Full gate was not repeated for unchanged
+runtime. At that local validation, A1 deployment and live oracle coverage were
+pending; the supplied deployment update is above, with final coverage still open.
+[Integration scope and evidence](docs/reports/2026-09-13-oracle-supervisor-integration.md).
+
+**Earlier supplied host observations (2026-09-13, pre-deployment handoff):** P1
+PID1830635 on521cdab, reuse04:22 UTC, gap11187 and still below tip. A1
+PID2755473 ona5769c7 was near tip, validated only through04:10 UTC; current
+liveness is not inferred. These supersede the earlier session identities below.
+No host operations or new host measurements were performed by this integration.
+Sustained catch-up, RSS and oracle-coverage acceptance remain open.
+
+**Primary Yellowstone supervisor launch (2026-09-13, local manifest):**
+run_start04:50:15.160552 UTC, child_started04:50:15.162984 UTC/PID9189,
+two sources,8h total/1h legs/16 attempts/256MiB cap. Inspected event prefix has
+no leg_end or run_end; launch is established, current health, completed coverage
+and bankhash comparison are not. Secret inputs and raw leg contents were not read.
+This supersedes the earlier report's launch-pending status.
+
+**Late executed oracle evidence fixed (2026-09-13, local):** deterministic
+production-root-writer negative control on521cdab reproduced retained computed
+slot2 staying pending after root3 despite a successfully executed completing
+vote on the later selected lineage. Intake now uses the persistent oracle floor
+through the new root. Full local gate passed (855 tests,4 ignored); sibling
+exclusion, single crossing on rescan, floor rejection and terminal late mismatch
+with checkpoint refusal are covered. Retention remains8192 slots. Live oracle
+coverage and attribution of historical age-outs remain open.
+[Reproduction, production semantics and validation](docs/reports/2026-09-13-oracle-late-evidence.md).
+
+**Native sharing + bounded retirement integrated (2026-09-13, local):** combined
+`395ba27c13db6a69592baf6a469d3580cd8df188` merges9150ab5 andcad7ecc with
+unchanged candidate runtime/tests and75 immutable Agave63bca54 pins. Actual-parent
+tick state and native validation are shared; ordered retirement retains every
+root-slot sibling and final-owner charge semantics. Full combined gate passed:
+853 top-level tests,4 ignored (replay456/3, binary60/1). Focused tick9,
+retirement1 and explicit RAM-only benchmark1 passed. Deployment, sustained
+catch-up, RSS and oracle coverage remain open; no live speedup claimed.
+[Exact identity, source review and gate hashes](docs/reports/2026-09-13-native-retirement-integration.md).
+
+**Historical session source (2026-09-13, 02:48 UTC handoff):** A1 was on fixed
+`a5769c786ac289a782082e81ac42f92b3ebc80c8`, PID2755473, resumed02:48 UTC.
+First five minutes:3.945 processed slots/s, gain234 slots against tip, parked
+gossip8347→307724, one oracle age-out. P1 remains the same revision/PID1767955
+and is not at tip. These operator-supplied observations supersede earlier A1
+7e0679d/PID2689309 liveness; they are not observations of the native-sharing or
+retirement candidates. Sustained catch-up and oracle coverage remain open.
+This integration performs no host work. Earlier paired monitor evidence is
+preserved in [frontier live](docs/reports/2026-09-13-frontier-live/README.md).
+
+**P1 bounded vote-pressure profile (2026-09-13, 02:22–02:36 UTC):** clean
+`a5769c7`/PID1767955, wait attribution1. Completed five-minute meter2.894/s
+versus tip3.164/s; gap7009→7090, optional commitment rejects+107109.
+Earlier20s49Hz CPU: resolved vote evidence2.191%, reservation0.209%, native
+cache1.200%, execution pool38.758%, unresolved leaves14.137%; interior sampled/
+process CPU89.264%. Execution214.844ms/advanced slot; task dispatch37.529µs,
+completion136.044µs mean (overlapping).10s switch stacks identify Rayon parking,
+not commitment-lock ownership. Commitment/gossip charges667.85/201.33MB are not
+RSS. Initial meter aborted on decoder-created bytecode; artifact removed and full
+meter-only rerun passed.22 raw files hash-verified locally; samplers/perf exited,
+BM unchanged/live and checkout clean. No A1/D1 or storage profiling. Catch-up and
+readiness/lock attribution remain open.
+[CPU, wall boundaries, limitations and raw provenance](docs/reports/2026-09-13-vote-pressure-profile/README.md).
+
+**Production-shared native tick validation candidate (2026-09-13, local):**
+`night/replay-verification-import` from `a5769c7` imports published Agave
+`63bca54a15bd12de505a11aa6f0f5258356db537`. Ledger and BM call the same entry
+helper; actual manifest heights survive bootstrap and exact-parent restoration.
+Original-anchor clean resume preserves manifest identity/state; advanced applied
+roots derive completed heights from existing validated full-bank provenance.
+No checkpoint-format change or Alpenglow support expansion. Native entry28 and
+ledger335 passed (3 ignored); production check and Clippy passed. BM's immutable,
+no-override full gate passed:852 top-level tests,3 ignored, including replay455
+and binary60. Live integration/deployment and performance acceptance remain open.
+[Implementation, source review, tests and publication evidence](docs/reports/2026-09-13-shared-tick-validation.md).
+
+**RAM-only gossip retirement candidate (2026-09-13, local):** on parent a5769c,
+replaced FrozenBanks' gossip full scan with bounded ordered range extraction,
+preserving root-inclusive exact-hash/voter keys and RAII charge leases. Four-method
+alternating benchmark at 0/50k/200k/393216 entries passed; largest no/partial-expiry
+medians retain5.204/5.359ms versus range0.000333/0.154ms per root, zero range
+allocations. Empty costs negligible; full expiry roughly unchanged. Native already
+splits its separate cache; no useful helper extraction or budget migration.
+Range avoids split's possible retained-tree recount. Full local gate passed
+(replay455 passed,3 ignored). P1 vote-profile~2.2% CPU is not dominant-lock or
+root-cause evidence; live performance/catch-up acceptance remains open.
+[Absolute timings, allocation constraints, tradeoffs and validation](docs/reports/2026-09-13-evidence-retirement/README.md).
+
+**Frontier integrated for P1 deployment (2026-09-13, local):** merged candidate
+`ddfc803` after separate compact-evidence commit `001daee`. Only tracker/changelog
+conflicts required resolution, preserving both histories. All runtime/build/pin
+files equal the frontier candidate, whose full gate passed. Integration release
+frontier tests3 and wait tests3 passed in both default-off and enabled modes;
+formatting and source-identity checks passed. Full gate repetition was unnecessary
+for this documentation-only divergence. Deployment and restored-admission live
+cost/coverage remain pending. [Validation and handoff](docs/reports/2026-09-13-frontier-integration.md).
+
+**Applied-root vote frontier fixed (2026-09-13, local):** production-path
+regression advances real feed/SVM roots beyond the bootstrap+8192 ceiling and
+reproduces rejection of an unfrozen future vote. Applied-root notification now
+advances the committed frontier monotonically after successful root application;
+the bounded horizon and evidence retirement rules remain. Negative control
+failed, corrected tests and full local gate passed (replay454 passed,2 ignored).
+Agave remains930d26a. Sustained admission cost, live catch-up and oracle coverage
+remain unmeasured; no historical performance cause is claimed.
+[Proof, sequencing and risks](docs/reports/2026-09-13-replay-frontier-fix.md).
+
+**Fresh P1/A1 actual state (2026-09-13, agent evidence + operator handoff):**
+both old runs clean-stopped; reclaimed P1 **595.07 GiB**, A1 **579.01 GiB**
+(operator-reported lifecycle completion). Fresh clean `7e0679d` runs are now
+replaying: P1 PID **1734615**, A1 PID **2689309**, after image verification and
+bank-hash self-check. Both Linux gates passed **847 top-level tests, 3 ignored**;
+851 includes four nested subprocess results and is not a different gate count.
+Initial paired five-minute pace P1 3.362/s, A1 3.604/s shrank gaps; subsequent
+transition windows lost headroom. A1 later recovery is confounded by the fixed
+snapshot+8192 vote horizon; sustained catch-up, RSS and oracle coverage remain open.
+[Fresh bootstrap and evidence locations](docs/reports/2026-09-13-fresh-replay/README.md);
+[A1 transition and admission boundary](docs/reports/2026-09-13-a1-transition/README.md).
+Independent Yellowstone reference TLS connected at **01:06 UTC**, ongoing at
+operator handoff; primary secret was not supplied. Connection alone establishes
+no comparison result. This integration makes no host observation or change.
+
+**P1 transition profile (2026-09-13, 00:36–00:46 UTC):** verified7e0679d,
+PID1734615, wait attribution1. Ten-minute5s sampling measured2.235/s versus
+tip3.165/s, processed gap2574→3132. Execution313ms/advanced slot dominates
+feed cost; root flush barrier35ms, hot-lock acquisition0.194µs/flush. CPU pool/
+handlers45.6%, verification29.1%, identified JIT0.203%, unresolved leaves16.5%.
+Anonymous RSS+0.481GiB while total RSS fell; allocator ownership unresolved.
+3214 computed=3208 matched+6 pending, mismatch/age-out/flush errors0. Profilers
+and this sampler exited; final P1 checkout clean and binary unchanged. All294
+raw files locally hash-verified. Observer overhead/readiness/255 cause remain
+gaps; sustained catch-up fails this window. No A1/D1 observation in this task.
+[Costs, raw provenance and deviations](docs/reports/2026-09-13-p1-transition/README.md).
+
+**Historical integration-only blocker (2026-09-13, superseded by fresh evidence above):** operator
+requested fresh bootstrap and reclamation of old runtime data; neither was
+performed because SSH/network access is unavailable. No host work is being
+performed by this integration; current remote process/store state is unverified.
+Native account selection, wait attribution and profiling tools are integrated on
+`night/replay-integration`; combined local gate passed on `5860bed` (replay452
+passed,2 ignored), wait-enabled focused tests3 and profiler tests19 plus both
+self-tests passed. Product Agave remains `930d26a`. Live correctness, overhead,
+catch-up and RSS acceptance remain open. Historical observations below are dated
+evidence, not current liveness.
+[Combined validation and source review](docs/reports/2026-09-13-night-integration.md).
+Standalone Yellowstone probe is integrated at `a91f37f` (six unit/two subprocess
+tests passed separately); provider connectivity timed out, so no mainnet comparison
+is claimed. P1/A1 telemetry completion is unverified; D1 remains deferred.
+[Exact session, cleanup and collector handoff](docs/reports/2026-09-13-night-handoff.md).
+
+**Native account-selection integration (2026-09-13, local):** BM imports Bank's
+existing selector from published Agave `930d26a`; all75 Cargo patches/lock entries
+and source provenance now track that immutable revision. No-override focused
+write/real-SVM/rejection/stake9 and provenance5 tests passed. Full locked
+`make gate` passed:844 tests,3 ignored, including replay449 passed,2 ignored.
+Existing native loader suite passed; targeted cooperative panic reproduction
+not attempted. Performance acceptance remains open.
+[Evidence and commands](docs/reports/2026-09-13-native-account-selection.md).
+
+**Wait-attribution candidate (2026-09-13, local):** opt-in fixed-stage
+boundary sums cover execution dispatch/returned completion, flush service versus
+handoff/cleanup/ack, and sampled shared-overlay account sources. Exact readiness,
+historical degradation cause and RSS ownership remain unknown. Focused tests3
+passed; enabled replay suite450 passed,2 ignored; full local gate passed with
+default-off release replay450 passed,2 ignored. Default-off propagation costs were
+reviewed and hot-lock metric emission moved after lock release. Cold-build
+timeouts were followed by successful bounded reruns. Live overhead and runtime
+attribution remain unmeasured.
+[Metric boundaries and validation](docs/development/replay-wait-attribution.md).
+
+**Profiling lifecycle handoff (historical 2026-09-13, superseded above):** separate
+lifecycle agents were assigned P1/A1 stops for user-directed fresh bootstrap. The profiling
+observations below are historical, not current running-state assertions.
+Clean-stop/bootstrap completion and final collector status are not verified by
+this profiling workstream; no further host access was made during finalization.
+[Evidence retention and export gaps](docs/reports/2026-09-13-p1-a1-night-profiling/EVIDENCE.md).
+
+**P1/A1 profiling follow-up (historical 2026-09-12,22:35 UTC):** valid nonfinite metrics
+now make only their series unavailable; finite canary/baseline comparisons work.
+19 tests and both self-tests pass. Old-run20s CPU attempts failed perf255 with
+empty logs; no accepted CPU-stack attribution. Separate10s scheduler captures
+completed: handlers55.91%/52.16% of observed BM running time, all blocked time
+stack-unattributed. Raw perf remains root-owned on hosts; summaries exported.
+At that observation no perf remained; the same BM/telemetry PIDs and clean
+revisions were present. This does not describe the subsequent lifecycle handoff.
+[Comparison reports, scheduler attribution and blockers](docs/reports/2026-09-13-p1-a1-night-profiling/COMPARE-AND-SPARSE.md).
+
+**P1/A1 telemetry launch (historical 2026-09-12, 22:01 UTC):** independent eight-hour,
+15-second, 2-GiB collectors observed exact P1 PID295233/8f09ea1 and
+A1 PID1173544/f48f415; both clean checkouts and initial samples verified.
+Collectors exit on target end, without reattach. Live canaries exposed/fixed proc
+sysctl oversized-read ENOMEM;18 tests and both self-tests passed at launch.
+Raw collection succeeded; the initial comparison failure on infinite catch-up
+ETA was fixed in the follow-up above. Selected finite rates1.308/1.557 slots/s,
+increasing lag, were observational only. Perf was disabled at this launch.
+[Review, raw evidence, paths and handoff](docs/reports/2026-09-13-p1-a1-night-profiling/README.md).
+
+**Overnight profiling tools (2026-09-13, local):** standalone P1/A1-only finite
+raw metrics/proc/cgroup collection and explicit sparse CPU capture are implemented
+on `night/replay-profiling-tools`. Offline comparison retains interval/reset/
+missing-source quality and separate wall scopes; arbitrary CPU capture names are
+supported. Initial synthetic validation preceded the historical host observations
+above. Full-duration results and sustained collection overhead remain unmeasured.
+[Launch commands, evidence contract and limits](ops/profile-replay-night.md).
+**Bounded Yellowstone supervisor implementation (2026-09-13, local):** stdlib wrapper now
+supports independent legs across transient failures with8h/1h/16-attempt bounds,
+capped backoff,256MiB aggregate output cap and explicit observation discontinuity.
+Ten network-free tests passed; primary launch was pending at that report. Existing leg2
+prefix through03:43:09UTC has provider processed/finalized3.1721 slots/s over5min,
+but all2346 BM scrapes failed HTTP: BM rates/gaps unavailable. No terminal record
+in that prefix, no bankhash proof. [Implementation and evidence](docs/reports/2026-09-13-yellowstone-supervisor-and-leg2.md).
+
+**Yellowstone reference stopped early (2026-09-13, local):** operator-started
+eight-hour TLS capture ended at01:19:52UTC after798.640s with
+`provider_poll_failed`; the final round had four provider RPC errors and two BM
+HTTP errors. Output showed zero growth over60.003s at01:26–01:27UTC. Last
+five-minute recorded provider/P1/A1 advancement was3.1786/2.4223/4.8041 slots/s;
+P1 gap4166→4393, A1 gap1556→1068. These are historical observations, not current
+liveness or eight-hour acceptance; source identity is operator-supplied. No
+bankhash proof. [Read-only evidence](docs/reports/2026-09-13-yellowstone-reference-monitor.md).
 
 **D1 soak degraded (2026-09-12, 19:47 UTC):** same clean f9bb453/PID408418
 survives, but processed gap12464/reported lag12492. Bounded degraded profile

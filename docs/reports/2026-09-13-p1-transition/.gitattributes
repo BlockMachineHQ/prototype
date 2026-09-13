@@ -1,0 +1,2 @@
+# Preserve the hash-verified CSV's original CRLF evidence bytes.
+series.csv -text whitespace=cr-at-eol

@@ -1,0 +1,18 @@
+{
+  "checkpoint_slot": 446618690,
+  "new_cohort_start_slot": 446618691,
+  "cohort_plus_8192": 446626883,
+  "strictly_past_threshold": 446626884,
+  "first_root_application": "2026-09-13T05:16:40.620713Z  INFO bm_replay::feed: applying root from=446618690 target=446618691 supermajority=446618690 path_len=1 authorization=Tower { voted: (446618722, 9gn6ua9iTATZiSDjo7uu5exArhHcVd2GEsZKETa4rMo2) } retained_bytes=3533763202",
+  "first_feed_window": "2026-09-13T05:16:34.262613Z  INFO bm_replay::feed: replay feed window current_slot=446618690 buffered_slots=47 next_replayable=446618691 completed_slots_seen=47 stale_sets=0 slots_replayed=14 entries_replayed=16300 transactions_replayed=15723 execute_batches=14031 exec_groups=14031 staged_writes=49019 take_slot_ms=78.973356 prepare_slot_ms=17.131518 sanitize_verify_ms=388.979163 vote_scan_ms=8.66932 execute_ms=4564.147212 execute_check_ms=83.695559 execute_svm_ms=12779.946887 svm_load_ms=7222.550833 load_fraction=0.5651471713350321 critical_path_dag_ms=4353.903685 dag_ceiling=2.9352847034786897 transaction_locks_ms=17.908989 dag_calc_ms=18.906744 realized_parallelism=2.800073330982647 execute_commit_ms=553.63617 commit_collect_ms=84.452322 apply_writes_ms=156.803689 finalize_slot_ms=172.09055 buffered_slots_dropped=0 tip_slot=446620700 frontier_stall_secs=3.1229e-5 replay_lag_slots=2010 replay_slots_per_sec=1.204712833264957 tip_slots_per_sec=0.0 catchup_eta_seconds=1668.4474046421428 catchup_progress_ratio=0.0 bankhash_matched=55609 bankhash_mismatched=0 bankhash_cluster_only=0 bankhash_pending=12 bankhash_computed_pending=12 bankhash_confirmed_cluster_pending=0 oracle_floor=446610499 bankhash_computed=55688 bankhash_reconciled=55609 bankhash_computed_unreconciled=67 oldest_unreconciled=446611226 oracle_reconciled_frontier=446618690",
+  "rule": "Use oracle floor passing cohort slot; do not substitute wall time for slot progress. Start inferred from first durable root advancement; per-slot oracle acceptance not separately logged.",
+  "restored_computed": 55688,
+  "restored_matched": 55609,
+  "restored_pending": 12,
+  "restored_ageouts": 67,
+  "first_child_hash": "4sjuXCYasXJCk9osJcYhaFczuA1Dfd1kF6E4mHYBrUmd",
+  "first_child_frozen_utc": "2026-09-13T05:16:27.691687Z",
+  "parent_tick_verification": "Selected advanced checkpoint passed resume_tick_heights bank identity checks; completed parent height uses (446618690+1)*manifest ticks_per_slot. First child froze and root application advanced. Numeric tick heights are not logged.",
+  "window_end_oracle_floor": 446611690,
+  "new_cohort_retention_pass": false
+}

@@ -1,0 +1,65 @@
+[
+  {
+    "argv": [
+      "perf",
+      "version",
+      "--build-options"
+    ],
+    "rc": 0,
+    "stdout": "perf version 6.12.107\n                   aio: [ on  ]  # HAVE_AIO_SUPPORT\n                   bpf: [ on  ]  # HAVE_LIBBPF_SUPPORT\n         bpf_skeletons: [ OFF ]  # HAVE_BPF_SKEL\n            debuginfod: [ on  ]  # HAVE_DEBUGINFOD_SUPPORT\n                 dwarf: [ on  ]  # HAVE_DWARF_SUPPORT\n    dwarf_getlocations: [ on  ]  # HAVE_DWARF_GETLOCATIONS_SUPPORT\n          dwarf-unwind: [ on  ]  # HAVE_DWARF_UNWIND_SUPPORT\n              auxtrace: [ on  ]  # HAVE_AUXTRACE_SUPPORT\n              libaudit: [ OFF ]  # HAVE_LIBAUDIT_SUPPORT\n                libbfd: [ OFF ]  # HAVE_LIBBFD_SUPPORT\n           libcapstone: [ OFF ]  # HAVE_LIBCAPSTONE_SUPPORT\n             libcrypto: [ OFF ]  # HAVE_LIBCRYPTO_SUPPORT\n    libdw-dwarf-unwind: [ on  ]  # HAVE_DWARF_SUPPORT\n                libelf: [ on  ]  # HAVE_LIBELF_SUPPORT\n               libnuma: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n            libopencsd: [ on  ]  # HAVE_CSTRACE_SUPPORT\n               libperl: [ on  ]  # HAVE_LIBPERL_SUPPORT\n               libpfm4: [ OFF ]  # HAVE_LIBPFM\n             libpython: [ on  ]  # HAVE_LIBPYTHON_SUPPORT\n              libslang: [ on  ]  # HAVE_SLANG_SUPPORT\n         libtraceevent: [ on  ]  # HAVE_LIBTRACEEVENT\n             libunwind: [ on  ]  # HAVE_LIBUNWIND_SUPPORT\n                  lzma: [ on  ]  # HAVE_LZMA_SUPPORT\nnuma_num_possible_cpus: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n         syscall_table: [ on  ]  # HAVE_SYSCALL_TABLE_SUPPORT\n                  zlib: [ on  ]  # HAVE_ZLIB_SUPPORT\n                  zstd: [ on  ]  # HAVE_ZSTD_SUPPORT\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "perf",
+      "record",
+      "-h"
+    ],
+    "rc": 129,
+    "stdout": "",
+    "stderr": "\n Usage: perf record [<options>] [<command>]\n    or: perf record [<options>] -- <command> [<options>]\n\n    -a, --all-cpus        system-wide collection from all CPUs\n    -b, --branch-any      sample any taken branches\n    -B, --no-buildid      do not collect buildids in perf.data\n    -c, --count <n>       event period to sample\n    -C, --cpu <cpu>       list of cpus to monitor\n    -d, --data            Record the sample addresses\n    -D, --delay <ms>      ms to wait before starting measurement after program start (-1: start with events disabled), or ranges of time to enable events e.g. '-D 10-20,30-40'\n    -e, --event <event>   event selector. use 'perf list' to list available events\n    -F, --freq <freq or 'max'>\n                          profile at this frequency\n    -g                    enables call-graph recording\n    -G, --cgroup <name>   monitor event in cgroup name only\n    -I, --intr-regs[=<any register>]\n                          sample selected machine registers on interrupt, use '-I?' to list register names\n    -i, --no-inherit      child tasks do not inherit counters\n    -j, --branch-filter <branch filter mask>\n                          branch stack filter modes\n    -k, --clockid <clockid>\n                          clockid to use for events, see clock_gettime()\n    -m, --mmap-pages <pages[,pages]>\n                          number of mmap data pages and AUX area tracing mmap pages\n    -N, --no-buildid-cache\n                          do not update the buildid cache\n    -n, --no-samples      don't sample\n    -o, --output <file>   output file name\n    -P, --period          Record the sample period\n    -p, --pid <pid>       record events on existing process id\n    -q, --quiet           don't print any warnings or messages\n    -R, --raw-samples     collect raw sample records from all opened counters\n    -r, --realtime <n>    collect data with this RT SCHED_FIFO priority\n    -S, --snapshot[=<opts>]\n                          AUX area tracing Snapshot Mode\n    -s, --stat            per thread counts\n    -t, --tid <tid>       record events on existing thread id\n    -T, --timestamp       Record the sample timestamps\n    -u, --uid <user>      user to profile\n    -v, --verbose         be more verbose (show counter open errors, etc)\n    -W, --weight          sample by weight (on special events only)\n    -z, --compression-level[=<n>]\n                          Compress records using specified level (default: 1 - fastest compression, 22 - greatest compression)\n        --affinity <node|cpu>\n                          Set affinity mask of trace reading thread to NUMA node cpu mask or cpu of processed mmap buffer\n        --aio[=<n>]       Use <n> control blocks in asynchronous trace writing mode (default: 1, max: 4)\n        --all-cgroups     Record cgroup events\n        --all-kernel      Configure all used events to run in kernel space.\n        --all-user        Configure all used events to run in user space.\n        --aux-sample[=<opts>]\n                          sample AUX area\n        --buildid-all     Record build-id of all DSOs regardless of hits\n        --buildid-mmap    Record build-id in map events\n        --call-graph <record_mode[,record_size]>\n                          setup and enables call-graph (stack chain/backtrace):\n\n\t\t\t\trecord_mode:\tcall graph recording mode (fp|dwarf|lbr)\n\t\t\t\trecord_size:\tif record_mode is 'dwarf', max size of stack recording (<bytes>)\n\t\t\t\t\t\tdefault: 8192 (bytes)\n\n\t\t\t\tDefault: fp\n        --code-page-size  Record the sampled code address (ip) page size\n        --control <fd:ctl-fd[,ack-fd] or fifo:ctl-fifo[,ack-fifo]>\n                          Listen on ctl-fd descriptor for command to control measurement ('enable': enable events, 'disable': disable events,\n\t\t\t  'snapshot': AUX area tracing snapshot).\n\t\t\t  Optionally send control command completion ('ack\\n') to ack-fd descriptor.\n\t\t\t  Alternatively, ctl-fifo / ack-fifo will be opened and used as ctl-fd / ack-fd.\n        --data-page-size  Record the sampled data address data page size\n        --debuginfod[=<debuginfod urls>]\n                          Enable debuginfod data retrieval from DEBUGINFOD_URLS or specified urls\n        --dry-run         Parse options then exit\n        --exclude-perf    don't record events from perf itself\n        --filter <filter>\n                          event filter\n        --kcore           copy /proc/kcore\n        --kernel-callchains\n                          collect kernel callchains\n        --max-size <size>\n                          Limit the maximum size of the output file\n        --mmap-flush <number>\n                          Minimal number of bytes that is extracted from mmap data pages (default: 1)\n        --namespaces      Record namespaces events\n        --no-bpf-event    do not record bpf events\n        --no-buffering    collect data without buffering\n        --num-thread-synthesize <n>\n                          number of threads to run for event synthesis\n        --off-cpu         Enable off-cpu analysis\n                          (not built-in because no BUILD_BPF_SKEL=1)\n        --overwrite       use overwrite mode\n        --per-thread      use per-thread mmaps\n        --phys-data       Record the sample physical addresses\n        --proc-map-timeout <n>\n                          per thread proc mmap processing timeout in ms\n        --running-time    Record running/enabled time of read (:S) events\n        --sample-cpu      Record the sample cpu\n        --sample-identifier\n                          Record the sample identifier\n        --setup-filter <pin|unpin>\n                          BPF filter action\n        --strict-freq     Fail if the specified frequency can't be used\n        --switch-events   Record context switch events\n        --switch-max-files <n>\n                          Limit number of switch output generated files\n        --switch-output[=<signal or size[BKMG] or time[smhd]>]\n                          Switch output when receiving SIGUSR2 (signal) or cross a size or time threshold\n        --switch-output-event <switch output event>\n                          switch output event selector. use 'perf list' to list available events\n        --synth <no|all|task|mmap|cgroup>\n                          Fine-tune event synthesis: default=all\n        --tail-synthesize\n                          synthesize non-sample events at the end of output\n        --threads[=<spec>]\n                          write collected trace data into several data files using parallel threads\n        --timestamp-boundary\n                          Record timestamp boundary (time of first/last samples)\n        --timestamp-filename\n                          append timestamp to output filename\n        --transaction     sample transaction flags (special events only)\n        --user-callchains\n                          collect user callchains\n        --user-regs[=<any register>]\n                          sample selected machine registers in user space, use '--user-regs=?' to list register names\n        --vmlinux <file>  vmlinux pathname\n\n"
+  },
+  {
+    "argv": [
+      "uname",
+      "-a"
+    ],
+    "rc": 0,
+    "stdout": "Linux bm-eu-p1 6.12.107+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.107-1 (2026-08-29) x86_64 GNU/Linux\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "sudo",
+      "-n",
+      "sh",
+      "-c",
+      "ulimit -a; cat /proc/self/limits; cat /proc/sys/kernel/perf_event_paranoid /proc/sys/kernel/perf_event_mlock_kb /proc/sys/kernel/kptr_restrict; ls /sys/kernel/tracing/events/sched/"
+    ],
+    "rc": 0,
+    "stdout": "time(seconds)        unlimited\nfile(blocks)         unlimited\ndata(kbytes)         unlimited\nstack(kbytes)        8192\ncoredump(blocks)     0\nmemory(kbytes)       unlimited\nlocked memory(kbytes) 8192\nprocess              127990\nnofiles              1024\nvmemory(kbytes)      unlimited\nlocks                unlimited\nrtprio               0\nLimit                     Soft Limit           Hard Limit           Units     \nMax cpu time              unlimited            unlimited            seconds   \nMax file size             unlimited            unlimited            bytes     \nMax data size             unlimited            unlimited            bytes     \nMax stack size            8388608              unlimited            bytes     \nMax core file size        0                    0                    bytes     \nMax resident set          unlimited            unlimited            bytes     \nMax processes             127990               127990               processes \nMax open files            1024                 524288               files     \nMax locked memory         8388608              8388608              bytes     \nMax address space         unlimited            unlimited            bytes     \nMax file locks            unlimited            unlimited            locks     \nMax pending signals       127990               127990               signals   \nMax msgqueue size         819200               819200               bytes     \nMax nice priority         0                    0                    \nMax realtime priority     0                    0                    \nMax realtime timeout      unlimited            unlimited            us        \n1\n516\n0\nenable\nfilter\nsched_kthread_stop\nsched_kthread_stop_ret\nsched_kthread_work_execute_end\nsched_kthread_work_execute_start\nsched_kthread_work_queue_work\nsched_migrate_task\nsched_move_numa\nsched_pi_setprio\nsched_prepare_exec\nsched_process_exec\nsched_process_exit\nsched_process_fork\nsched_process_free\nsched_process_hang\nsched_process_wait\nsched_skip_vma_numa\nsched_stat_blocked\nsched_stat_iowait\nsched_stat_runtime\nsched_stat_sleep\nsched_stat_wait\nsched_stick_numa\nsched_swap_numa\nsched_switch\nsched_wait_task\nsched_wake_idle_without_ipi\nsched_wakeup\nsched_wakeup_new\nsched_waking\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "df",
+      "-h",
+      "/home/bm/.blockmachine/logs/p1-transition-20260913T0036Z"
+    ],
+    "rc": 0,
+    "stdout": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/vda3      1007G  593G  373G  62% /\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "tmux",
+      "list-panes",
+      "-a",
+      "-F",
+      "#{session_name} #{pane_pid} #{pane_current_command}"
+    ],
+    "rc": 0,
+    "stdout": "0 833660 bash\n0 674126 htop\nbm-mon-fresh7e0679d-p1734615-0009 1734822 python3\nbm-p1-fresh-7e0679d 1734599 make\n",
+    "stderr": ""
+  }
+]

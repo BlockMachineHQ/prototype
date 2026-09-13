@@ -389,7 +389,7 @@ struct FlushRequest {
     checkpoint: Option<Checkpoint>,
     /// Fatal-evidence FIFO barrier. A barrier carries no store mutation and is
     /// acknowledged only after every prior sealed-slot request has completed.
-    barrier: Option<Sender<()>>,
+    barrier: Option<Sender<Option<std::time::Instant>>>,
 }
 
 #[derive(Clone)]
@@ -467,11 +467,28 @@ impl OverlayInner {
         &self,
         pubkey: &Pubkey,
     ) -> StoreResult<(Option<OverlayAccount>, OverlayAccountLocation)> {
+        let sample = crate::wait_metrics::sample_start();
         // Hold the hot read guard through cache lookup/refill. Otherwise an old
         // base read can refill the cache after promotion and flush have installed
         // a newer value (or deleted the account), resurrecting stale state.
         let hot = self.writes.read().unwrap();
-        self.resolve_with_hot(&hot, pubkey, true)
+        let result = self.resolve_with_hot(&hot, pubkey, true);
+        drop(hot);
+        if sample.is_some() {
+            let stage = match &result {
+                Ok((_, OverlayAccountLocation::Hot)) => "read_hot_sample",
+                Ok((_, OverlayAccountLocation::HotTombstone)) => "read_hot_tombstone_sample",
+                Ok((_, OverlayAccountLocation::ReadCache)) => "read_cache_sample",
+                Ok((_, OverlayAccountLocation::Delta)) => "read_delta_sample",
+                Ok((_, OverlayAccountLocation::DeltaTombstone)) => "read_delta_tombstone_sample",
+                Ok((_, OverlayAccountLocation::Base)) => "read_base_sample",
+                Ok((_, OverlayAccountLocation::Absent)) => "read_absent_sample",
+                Ok(_) => "read_other_sample",
+                Err(_) => "read_error_sample",
+            };
+            crate::wait_metrics::observe(stage, sample);
+        }
+        result
     }
 
     /// Caller keeps hot read/write locked through resolution, even without W2.
@@ -1264,6 +1281,7 @@ impl OverlayStore {
     /// Drain all sealed-slot writes before reading the durable delta for a
     /// fatal-evidence artifact. Current unsealed writes remain in the hot tier.
     pub fn drain_for_fatal_evidence(&self) -> Result<()> {
+        let _wait = crate::wait_metrics::Timer::new("flush_barrier_roundtrip");
         self.check_flush_error()?;
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         self.flush_tx
@@ -1289,7 +1307,9 @@ impl OverlayStore {
         // Dropping the queue receiver does not drop buffered requests while
         // flush_tx lives. A queued done_tx therefore cannot signal worker exit.
         let result = crossbeam_channel::select! {
-            recv(done_rx) -> done => done.map_err(|_| OverlayError::FlushStopped),
+            recv(done_rx) -> done => done.map(|ack| {
+                crate::wait_metrics::observe("flush_ack_receive", ack);
+            }).map_err(|_| OverlayError::FlushStopped),
             recv(self.flush_stopped) -> _ => Err(OverlayError::FlushStopped),
         };
         self.check_flush_error()?;
@@ -1491,10 +1511,13 @@ fn run_flush_worker(inner: Arc<OverlayInner>, rx: Receiver<FlushRequest>) {
     // no periodic shrink/repack pass — capacity plateaus toward the live set.
     while let Ok(request) = rx.recv() {
         if let Some(done) = &request.barrier {
-            let _ = done.send(());
+            let _ = done.send(crate::wait_metrics::start());
             continue;
         }
-        if let Err(error) = flush_request(&inner, request) {
+        let service = crate::wait_metrics::Timer::new("flush_service");
+        let result = flush_request(&inner, request);
+        drop(service);
+        if let Err(error) = result {
             // Message first, flag second (Release pairs with the Acquire load
             // in check_flush_error's fast path).
             *inner.flush_error.lock().unwrap() = Some(error.to_string());
@@ -1523,6 +1546,7 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
             data: account.data(),
         })
         .collect();
+    let commit = crate::wait_metrics::Timer::new("flush_commit");
     let commit_start = std::time::Instant::now();
     inner.base.commit_slot(
         request.slot,
@@ -1534,11 +1558,15 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
         commit_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
         Ordering::Relaxed,
     );
+    drop(commit);
     if request.checkpoint.is_none() {
         counter!(OVERLAY_SLOTS_COMMITTED).increment(1);
         counter!(OVERLAY_ACCOUNTS_WRITTEN).increment(request.writes.len() as u64);
         complete_flush(inner, request.slot, &request.writes, &request.deletes);
     }
+    let _cleanup = crate::wait_metrics::Timer::new("flush_request_cleanup");
+    drop(writes);
+    drop(request);
     Ok(())
 }
 
@@ -1548,7 +1576,10 @@ fn complete_flush(
     writes: &[(Pubkey, AccountSharedData)],
     deletes: &[Pubkey],
 ) {
+    let handoff = crate::wait_metrics::Timer::new("flush_hot_handoff");
+    let lock_wait = crate::wait_metrics::start();
     let mut hot = inner.writes.write().unwrap();
+    let lock_ns = lock_wait.map(|start| crate::wait_metrics::elapsed(Some(start)));
     let mut seeded = 0u64;
     for (pubkey, _) in writes {
         let flushed = if matches!(hot.entries.get(pubkey), Some(HotEntry::Account(account)) if account.slot == slot)
@@ -1583,6 +1614,9 @@ fn complete_flush(
             .base_cache_seed
             .fetch_add(seeded, Ordering::Relaxed);
     }
+    drop(hot);
+    drop(handoff);
+    crate::wait_metrics::observe_elapsed("flush_hot_lock", lock_ns);
 }
 
 fn account_from_view(view: AccountView) -> OverlayAccount {
