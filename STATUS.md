@@ -1,5 +1,15 @@
 # bm v0.1 project tracker
 
+**Night summary — interim, final oracle hold pending (2026-09-13):** consolidated
+fresh startup, fixed-frontier A1 admission/near-tip evidence, native validation,
+profiling limits and the independent04:52–05:02 UTC Yellowstone comparison.
+A1 measured3.180420/s versus provider3.188767/s, gap16→21/max67; P1
+2.918870/s, gap12482→12644. These precede live oracle-fix acceptance. Operator
+reports A1 deployment in progress; new exact process identity and post-fix cohort
+resolution remain pending. No overall live speedup or complete coverage claimed.
+This docs-only summary performs no host work.
+[Interim result matrix, source provenance and missing evidence](docs/reports/2026-09-13-replay-night-summary.md).
+
 **Oracle + supervisor integration candidate (2026-09-13, local):** verified
 base521cdab; integrated published acea77b and local Yellowstone branch tip
 d1e3b34f574dfeeb969406fb9222e32ca12e07e6. Runtime/tests/build/pins equal

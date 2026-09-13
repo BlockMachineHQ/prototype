@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-13 (interim replay-night evidence summary)
+
+- Consolidated repository reports and preserved local A1 valid-admission,
+  Yellowstone ten-minute and native verification/SVM benchmark evidence on a
+  docs-only branch from32329a2. Recorded source-report hashes and transfer gaps.
+- Distinguished biased old A1 recovery, fixed-frontier near-tip progress and the
+  still-pending post-acea77b live oracle cohort. Kept operator-supplied retirement
+  timings explicitly separate from archived benchmark evidence; no overall live
+  speedup or final acceptance claimed.
+- [Interim report and exact missing evidence](docs/reports/2026-09-13-replay-night-summary.md).
+
 ## 2026-09-13 (oracle and bounded supervisor integration)
 
 - Integrated published oracle acea77b on verified521cdab and Yellowstone
