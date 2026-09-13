@@ -1,5 +1,29 @@
 # bm v0.1 project tracker
 
+**Current session source (2026-09-13, operator handoff):** A1 is now on fixed
+`a5769c786ac289a782082e81ac42f92b3ebc80c8`, PID2755473, resumed02:48 UTC.
+First five minutes:3.945 processed slots/s, gain234 slots against tip, parked
+gossip8347→307724, one oracle age-out. P1 remains the same revision/PID1767955
+and is not at tip. These operator-supplied observations supersede earlier A1
+7e0679d/PID2689309 liveness; they are not observations of the native-sharing or
+retirement candidates. Sustained catch-up and oracle coverage remain open.
+This integration performs no host work. Earlier paired monitor evidence is
+preserved in [frontier live](docs/reports/2026-09-13-frontier-live/README.md).
+
+**P1 bounded vote-pressure profile (2026-09-13, 02:22–02:36 UTC):** clean
+`a5769c7`/PID1767955, wait attribution1. Completed five-minute meter2.894/s
+versus tip3.164/s; gap7009→7090, optional commitment rejects+107109.
+Earlier20s49Hz CPU: resolved vote evidence2.191%, reservation0.209%, native
+cache1.200%, execution pool38.758%, unresolved leaves14.137%; interior sampled/
+process CPU89.264%. Execution214.844ms/advanced slot; task dispatch37.529µs,
+completion136.044µs mean (overlapping).10s switch stacks identify Rayon parking,
+not commitment-lock ownership. Commitment/gossip charges667.85/201.33MB are not
+RSS. Initial meter aborted on decoder-created bytecode; artifact removed and full
+meter-only rerun passed.22 raw files hash-verified locally; samplers/perf exited,
+BM unchanged/live and checkout clean. No A1/D1 or storage profiling. Catch-up and
+readiness/lock attribution remain open.
+[CPU, wall boundaries, limitations and raw provenance](docs/reports/2026-09-13-vote-pressure-profile/README.md).
+
 **Frontier integrated for P1 deployment (2026-09-13, local):** merged candidate
 `ddfc803` after separate compact-evidence commit `001daee`. Only tracker/changelog
 conflicts required resolution, preserving both histories. All runtime/build/pin

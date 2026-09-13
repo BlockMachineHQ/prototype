@@ -1,0 +1,2240 @@
+{
+  "p1": {
+    "seconds": 599.848231,
+    "identity_stable": true,
+    "gauges": {
+      "bm_bank_slot": [
+        446574967.0,
+        446574967.0
+      ],
+      "bm_tip_slot": [
+        446584616.0,
+        446586519.0
+      ],
+      "bm_ingest_live_tip_slot": [
+        446584617.0,
+        446586508.0
+      ],
+      "bm_replay_shadow_processed_slot": [
+        446578106.0,
+        446579666.0
+      ],
+      "bm_replay_executed_frontier": [
+        446578055.0,
+        446579603.0
+      ],
+      "bm_replay_lag_slots": [
+        6530.0,
+        6885.0
+      ],
+      "bm_replay_cluster_confirmed_tip": [
+        446578105.0,
+        446579665.0
+      ],
+      "bm_replay_cluster_finalized_tip": [
+        446578074.0,
+        446579634.0
+      ],
+      "bm_replay_applied_root_lead_slots": [
+        1.0,
+        1.0
+      ],
+      "bm_replay_oracle_reconciled_frontier": [
+        446578055.0,
+        446579603.0
+      ],
+      "bm_replay_frozen_bank_count": [
+        32.0,
+        32.0
+      ],
+      "bm_replay_frontier_stall_seconds": [
+        0.164558148,
+        0.114239274
+      ],
+      "bm_replay_gossip_retained_entries": [
+        393216.0,
+        393216.0
+      ],
+      "bm_replay_retained_bytes": [
+        4857529939.0,
+        4847788550.0
+      ],
+      "bm_bankhash_computed_pending": [
+        12.0,
+        12.0
+      ],
+      "bm_bankhash_oldest_unreconciled_slot": [
+        446570098.0,
+        446572355.0
+      ],
+      "bm_bankhash_oracle_floor_slot": [
+        446569864.0,
+        446571412.0
+      ],
+      "bm_overlay_flush_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "deltas": {
+      "bm_bankhash_cluster_disagreements_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_bankhash_cluster_only_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_bankhash_computed_pending": {
+        "start": 12.0,
+        "end": 12.0,
+        "delta": 0.0
+      },
+      "bm_bankhash_computed_total": {
+        "start": 15172.0,
+        "end": 16720.0,
+        "delta": 1548.0
+      },
+      "bm_bankhash_computed_unreconciled_total": {
+        "start": 9.0,
+        "end": 10.0,
+        "delta": 1.0
+      },
+      "bm_bankhash_confirmed_cluster_pending": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_bankhash_matched_total": {
+        "start": 15151.0,
+        "end": 16698.0,
+        "delta": 1547.0
+      },
+      "bm_bankhash_mismatched_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_bankhash_oldest_unreconciled_slot": {
+        "start": 446570098.0,
+        "end": 446572355.0,
+        "delta": 2257.0
+      },
+      "bm_bankhash_oracle_floor_slot": {
+        "start": 446569864.0,
+        "end": 446571412.0,
+        "delta": 1548.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"already_reconciled\"}": {
+        "start": 3595505.0,
+        "end": 5410820.0,
+        "delta": 1815315.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_threshold_crossing\"}": {
+        "start": 3098.0,
+        "end": 4657.0,
+        "delta": 1559.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_voter_hash\"}": {
+        "start": 833.0,
+        "end": 996.0,
+        "delta": 163.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"weighted_addition\"}": {
+        "start": 539618.0,
+        "end": 804813.0,
+        "delta": 265195.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"zero_stake\"}": {
+        "start": 1037.0,
+        "end": 1542.0,
+        "delta": 505.0
+      },
+      "bm_bankhash_pending": {
+        "start": 12.0,
+        "end": 12.0,
+        "delta": 0.0
+      },
+      "bm_bankhash_reconciled_total": {
+        "start": 15151.0,
+        "end": 16698.0,
+        "delta": 1547.0
+      },
+      "bm_replay_commitment_capacity_rejected_total{reason=\"optional_intake_headroom\",required=\"false\",ceiling=\"entries\"}": {
+        "start": 725690.0,
+        "end": 1321834.0,
+        "delta": 596144.0
+      },
+      "bm_replay_cost_admission_rejected_total": {
+        "start": 3136.0,
+        "end": 4696.0,
+        "delta": 1560.0
+      },
+      "bm_replay_gossip_capacity_dropped_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": {
+        "start": 736.0,
+        "end": 736.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": {
+        "start": 32456105.0,
+        "end": 27956996.0,
+        "delta": -4499109.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": {
+        "start": 630383772.0,
+        "end": 636584998.0,
+        "delta": 6201226.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": {
+        "start": 665060352.0,
+        "end": 665060352.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": {
+        "start": 5502976.0,
+        "end": 5525504.0,
+        "delta": 22528.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": {
+        "start": 11592.0,
+        "end": 11592.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": {
+        "start": 201326592.0,
+        "end": 201326592.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": {
+        "start": 25878144.0,
+        "end": 25878144.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": {
+        "start": 5689624.0,
+        "end": 5689624.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": {
+        "start": 618175566.0,
+        "end": 609533724.0,
+        "delta": -8641842.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": {
+        "start": 1807884288.0,
+        "end": 1807884288.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": {
+        "start": 865160192.0,
+        "end": 862336000.0,
+        "delta": -2824192.0
+      },
+      "bm_replay_slots_total": {
+        "start": 3115.0,
+        "end": 4663.0,
+        "delta": 1548.0
+      },
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"executed_failed\",error=\"other\"}": {
+        "start": 20351.0,
+        "end": 29534.0,
+        "delta": 9183.0
+      },
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"successful\",error=\"none\"}": {
+        "start": 2091777.0,
+        "end": 3133254.0,
+        "delta": 1041477.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"candidate\",outcome=\"frozen\"}": {
+        "start": 3135.0,
+        "end": 4695.0,
+        "delta": 1560.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"candidate\",outcome=\"no_work\"}": {
+        "start": 205.0,
+        "end": 205.0,
+        "delta": 0.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"parent\",outcome=\"ok\"}": {
+        "start": 3135.0,
+        "end": 4695.0,
+        "delta": 1560.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"applied\"}": {
+        "start": 3102.0,
+        "end": 4662.0,
+        "delta": 1560.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"no_target\"}": {
+        "start": 1074.0,
+        "end": 1464.0,
+        "delta": 390.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"root_write\",outcome=\"applied\"}": {
+        "start": 3102.0,
+        "end": 4662.0,
+        "delta": 1560.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"slot\",outcome=\"ok\"}": {
+        "start": 3136.0,
+        "end": 4695.0,
+        "delta": 1559.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"verify\",outcome=\"ok\"}": {
+        "start": 3136.0,
+        "end": 4695.0,
+        "delta": 1559.0
+      },
+      "bm_votelistener_drained_total": {
+        "start": 1132232.0,
+        "end": 1730718.0,
+        "delta": 598486.0
+      },
+      "bm_votelistener_heartbeat_total": {
+        "start": 9707.0,
+        "end": 14816.0,
+        "delta": 5109.0
+      },
+      "bm_votelistener_parse_failed_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_votelistener_shadow_send_dropped_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_votelistener_sigverify_failed_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_votelistener_too_far_ahead_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_votelistener_unauthorized_total": {
+        "start": 4460.0,
+        "end": 6787.0,
+        "delta": 2327.0
+      },
+      "bm_votelistener_unsupported_epoch_total": {
+        "start": 8726.0,
+        "end": 8739.0,
+        "delta": 13.0
+      }
+    },
+    "exclusive": {
+      "feed": {
+        "seconds": 600.071529815,
+        "stages": {
+          "candidate": {
+            "seconds": 458.283122629,
+            "percent": 76.37141571610424
+          },
+          "root": {
+            "seconds": 139.753732742,
+            "percent": 23.289512299489633
+          },
+          "maintenance": {
+            "seconds": 1.958569891,
+            "percent": 0.3263894042104981
+          },
+          "selection": {
+            "seconds": 0.043526695,
+            "percent": 0.0072535844207471615
+          },
+          "telemetry": {
+            "seconds": 0.021509367,
+            "percent": 0.003584467172877084
+          },
+          "completion": {
+            "seconds": 0.008609959,
+            "percent": 0.0014348221123995704
+          },
+          "supervision": {
+            "seconds": 0.001683584,
+            "percent": 0.00028056388552862076
+          },
+          "votes": {
+            "seconds": 0.000774948,
+            "percent": 0.00012914260408903482
+          },
+          "idle": {
+            "seconds": 0.0,
+            "percent": 0.0
+          }
+        }
+      },
+      "candidate": {
+        "seconds": 458.21068117100003,
+        "stages": {
+          "parent": {
+            "seconds": 431.07704862,
+            "percent": 94.07835005468283
+          },
+          "selection": {
+            "seconds": 23.708677956,
+            "percent": 5.174187100006107
+          },
+          "integration": {
+            "seconds": 3.424954595,
+            "percent": 0.7474628453110717
+          }
+        }
+      },
+      "parent": {
+        "seconds": 431.057340264,
+        "stages": {
+          "replay": {
+            "seconds": 424.727835936,
+            "percent": 98.53163286255061
+          },
+          "capture": {
+            "seconds": 4.440518942,
+            "percent": 1.0301457665192326
+          },
+          "save": {
+            "seconds": 1.378522309,
+            "percent": 0.3198002168703884
+          },
+          "restore": {
+            "seconds": 0.337585944,
+            "percent": 0.07831578596788222
+          },
+          "install": {
+            "seconds": 0.157284158,
+            "percent": 0.036487989719342605
+          },
+          "eligibility": {
+            "seconds": 0.011576482,
+            "percent": 0.002685601408135171
+          },
+          "finish": {
+            "seconds": 0.004016493,
+            "percent": 0.0009317769644150148
+          }
+        }
+      },
+      "slot": {
+        "seconds": 423.660573892,
+        "stages": {
+          "execute": {
+            "seconds": 378.997921024,
+            "percent": 89.45791616677897
+          },
+          "freeze": {
+            "seconds": 22.175747161,
+            "percent": 5.234319294165207
+          },
+          "sanitize": {
+            "seconds": 15.195421553,
+            "percent": 3.586697108349202
+          },
+          "admission": {
+            "seconds": 3.961133746,
+            "percent": 0.9349781381851634
+          },
+          "prepare": {
+            "seconds": 2.575250495,
+            "percent": 0.6078570095258583
+          },
+          "verify_join_tail": {
+            "seconds": 0.738845625,
+            "percent": 0.17439565315519479
+          },
+          "post_execute": {
+            "seconds": 0.016254288,
+            "percent": 0.0038366298404117157
+          }
+        }
+      },
+      "root": {
+        "seconds": 139.740483382,
+        "stages": {
+          "apply": {
+            "seconds": 91.602695083,
+            "percent": 65.55200960096246
+          },
+          "rebase": {
+            "seconds": 23.271082079,
+            "percent": 16.65307111854284
+          },
+          "retire": {
+            "seconds": 19.55172551,
+            "percent": 13.991454041669975
+          },
+          "resolve": {
+            "seconds": 5.090463343,
+            "percent": 3.642797863439839
+          },
+          "finish": {
+            "seconds": 0.148303143,
+            "percent": 0.10612754400927094
+          },
+          "publish": {
+            "seconds": 0.076214224,
+            "percent": 0.05453983137560634
+          }
+        }
+      },
+      "root_write": {
+        "seconds": 91.58737938600001,
+        "stages": {
+          "flush_barrier": {
+            "seconds": 62.070846778,
+            "percent": 67.77227080207092
+          },
+          "submit": {
+            "seconds": 14.896982304,
+            "percent": 16.265322147952126
+          },
+          "adopt": {
+            "seconds": 10.560467127,
+            "percent": 11.530482909105125
+          },
+          "oracle_proof": {
+            "seconds": 2.990897124,
+            "percent": 3.2656214688649414
+          },
+          "oracle": {
+            "seconds": 0.673530599,
+            "percent": 0.735396736444842
+          },
+          "validate": {
+            "seconds": 0.185012791,
+            "percent": 0.20200686190643527
+          },
+          "pin": {
+            "seconds": 0.113062225,
+            "percent": 0.12344738517246256
+          },
+          "finish": {
+            "seconds": 0.096580438,
+            "percent": 0.10545168848314403
+          }
+        }
+      },
+      "verify": {
+        "seconds": 130.20503463100002,
+        "stages": {
+          "poh": {
+            "seconds": 103.087809042,
+            "percent": 79.17344312694973
+          },
+          "signatures": {
+            "seconds": 27.103060357,
+            "percent": 20.8156776992609
+          },
+          "ticks": {
+            "seconds": 0.014165232,
+            "percent": 0.010879173789357799
+          }
+        }
+      }
+    },
+    "processed_per_sec": 2.600657832064191,
+    "tip_per_sec": 3.172469137447535,
+    "processed_gap": [
+      6510.0,
+      6853.0
+    ],
+    "shred_processed_gap": [
+      6511.0,
+      6842.0
+    ]
+  },
+  "a1": {
+    "seconds": 599.840089,
+    "identity_stable": true,
+    "gauges": {
+      "bm_bank_slot": [
+        446562972.0,
+        446562972.0
+      ],
+      "bm_tip_slot": [
+        446584615.0,
+        446586517.0
+      ],
+      "bm_ingest_live_tip_slot": [
+        446584604.0,
+        446586511.0
+      ],
+      "bm_replay_shadow_processed_slot": [
+        446584563.0,
+        446586461.0
+      ],
+      "bm_replay_executed_frontier": [
+        446584519.0,
+        446586421.0
+      ],
+      "bm_replay_lag_slots": [
+        80.0,
+        84.0
+      ],
+      "bm_replay_cluster_confirmed_tip": [
+        446584562.0,
+        446586460.0
+      ],
+      "bm_replay_cluster_finalized_tip": [
+        446584531.0,
+        446586429.0
+      ],
+      "bm_replay_applied_root_lead_slots": [
+        1.0,
+        1.0
+      ],
+      "bm_replay_oracle_reconciled_frontier": [
+        446584519.0,
+        446586421.0
+      ],
+      "bm_replay_frozen_bank_count": [
+        32.0,
+        32.0
+      ],
+      "bm_replay_frontier_stall_seconds": [
+        0.073672964,
+        0.070784668
+      ],
+      "bm_replay_gossip_retained_entries": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes": [
+        3971707628.0,
+        3919484413.0
+      ],
+      "bm_bankhash_computed_pending": [
+        11.0,
+        13.0
+      ],
+      "bm_bankhash_oldest_unreconciled_slot": [
+        446576603.0,
+        446578442.0
+      ],
+      "bm_bankhash_oracle_floor_slot": [
+        446576328.0,
+        446578230.0
+      ],
+      "bm_overlay_flush_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "deltas": {
+      "bm_bankhash_cluster_disagreements_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_bankhash_cluster_only_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_bankhash_computed_pending": {
+        "start": 11.0,
+        "end": 13.0,
+        "delta": 2.0
+      },
+      "bm_bankhash_computed_total": {
+        "start": 21536.0,
+        "end": 23438.0,
+        "delta": 1902.0
+      },
+      "bm_bankhash_computed_unreconciled_total": {
+        "start": 18.0,
+        "end": 21.0,
+        "delta": 3.0
+      },
+      "bm_bankhash_confirmed_cluster_pending": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_bankhash_matched_total": {
+        "start": 21507.0,
+        "end": 23404.0,
+        "delta": 1897.0
+      },
+      "bm_bankhash_mismatched_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_bankhash_oldest_unreconciled_slot": {
+        "start": 446576603.0,
+        "end": 446578442.0,
+        "delta": 1839.0
+      },
+      "bm_bankhash_oracle_floor_slot": {
+        "start": 446576328.0,
+        "end": 446578230.0,
+        "delta": 1902.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"already_reconciled\"}": {
+        "start": 24988452.0,
+        "end": 27198118.0,
+        "delta": 2209666.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_threshold_crossing\"}": {
+        "start": 21520.0,
+        "end": 23413.0,
+        "delta": 1893.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"duplicate_voter_hash\"}": {
+        "start": 4956.0,
+        "end": 5830.0,
+        "delta": 874.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"weighted_addition\"}": {
+        "start": 3703062.0,
+        "end": 4019887.0,
+        "delta": 316825.0
+      },
+      "bm_bankhash_oracle_intake_total{outcome=\"zero_stake\"}": {
+        "start": 6263.0,
+        "end": 6699.0,
+        "delta": 436.0
+      },
+      "bm_bankhash_pending": {
+        "start": 11.0,
+        "end": 13.0,
+        "delta": 2.0
+      },
+      "bm_bankhash_reconciled_total": {
+        "start": 21507.0,
+        "end": 23404.0,
+        "delta": 1897.0
+      },
+      "bm_replay_commitment_capacity_rejected_total{reason=\"optional_intake_headroom\",required=\"false\",ceiling=\"entries\"}": {
+        "start": 380340.0,
+        "end": 380340.0,
+        "delta": 0.0
+      },
+      "bm_replay_cost_admission_rejected_total": {
+        "start": 21579.0,
+        "end": 23476.0,
+        "delta": 1897.0
+      },
+      "bm_replay_gossip_capacity_dropped_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": {
+        "start": 736.0,
+        "end": 736.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": {
+        "start": 16467622.0,
+        "end": 16960595.0,
+        "delta": 492973.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": {
+        "start": 636427072.0,
+        "end": 636630144.0,
+        "delta": 203072.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": {
+        "start": 10808832.0,
+        "end": 10808832.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": {
+        "start": 5504512.0,
+        "end": 5511680.0,
+        "delta": 7168.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": {
+        "start": 11592.0,
+        "end": 11592.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": {
+        "start": 25878144.0,
+        "end": 25878144.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": {
+        "start": 5683096.0,
+        "end": 5672216.0,
+        "delta": -10880.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": {
+        "start": 622827206.0,
+        "end": 661268842.0,
+        "delta": 38441636.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": {
+        "start": 1807884288.0,
+        "end": 1807884288.0,
+        "delta": 0.0
+      },
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": {
+        "start": 840214528.0,
+        "end": 748857344.0,
+        "delta": -91357184.0
+      },
+      "bm_replay_slots_total": {
+        "start": 21566.0,
+        "end": 23468.0,
+        "delta": 1902.0
+      },
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"executed_failed\",error=\"other\"}": {
+        "start": 142105.0,
+        "end": 156026.0,
+        "delta": 13921.0
+      },
+      "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"successful\",error=\"none\"}": {
+        "start": 14389025.0,
+        "end": 15653901.0,
+        "delta": 1264876.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"candidate\",outcome=\"frozen\"}": {
+        "start": 21579.0,
+        "end": 23477.0,
+        "delta": 1898.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"candidate\",outcome=\"no_work\"}": {
+        "start": 15738.0,
+        "end": 22704.0,
+        "delta": 6966.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"parent\",outcome=\"ok\"}": {
+        "start": 21579.0,
+        "end": 23477.0,
+        "delta": 1898.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"applied\"}": {
+        "start": 21542.0,
+        "end": 23440.0,
+        "delta": 1898.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"no_target\"}": {
+        "start": 25105.0,
+        "end": 34287.0,
+        "delta": 9182.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"root_write\",outcome=\"applied\"}": {
+        "start": 21542.0,
+        "end": 23440.0,
+        "delta": 1898.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"slot\",outcome=\"ok\"}": {
+        "start": 21579.0,
+        "end": 23477.0,
+        "delta": 1898.0
+      },
+      "bm_replay_wall_attempts_total{scope=\"verify\",outcome=\"ok\"}": {
+        "start": 21580.0,
+        "end": 23478.0,
+        "delta": 1898.0
+      },
+      "bm_votelistener_drained_total": {
+        "start": 6271367.0,
+        "end": 6870669.0,
+        "delta": 599302.0
+      },
+      "bm_votelistener_heartbeat_total": {
+        "start": 55351.0,
+        "end": 60690.0,
+        "delta": 5339.0
+      },
+      "bm_votelistener_parse_failed_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_votelistener_shadow_send_dropped_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_votelistener_sigverify_failed_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_votelistener_too_far_ahead_total": {
+        "start": 0.0,
+        "end": 0.0,
+        "delta": 0.0
+      },
+      "bm_votelistener_unauthorized_total": {
+        "start": 24785.0,
+        "end": 27169.0,
+        "delta": 2384.0
+      },
+      "bm_votelistener_unsupported_epoch_total": {
+        "start": 8762.0,
+        "end": 8767.0,
+        "delta": 5.0
+      }
+    },
+    "exclusive": {
+      "feed": {
+        "seconds": 599.7718695919999,
+        "stages": {
+          "candidate": {
+            "seconds": 307.806540495,
+            "percent": 51.320603066027104
+          },
+          "idle": {
+            "seconds": 172.58748491,
+            "percent": 28.775521770870004
+          },
+          "root": {
+            "seconds": 117.187729681,
+            "percent": 19.538717239392703
+          },
+          "maintenance": {
+            "seconds": 1.764523589,
+            "percent": 0.29419912444382107
+          },
+          "selection": {
+            "seconds": 0.274346463,
+            "percent": 0.04574180232671241
+          },
+          "telemetry": {
+            "seconds": 0.070436514,
+            "percent": 0.011743884228500924
+          },
+          "votes": {
+            "seconds": 0.037764669,
+            "percent": 0.006296505540629931
+          },
+          "supervision": {
+            "seconds": 0.029317787,
+            "percent": 0.004888156395188004
+          },
+          "completion": {
+            "seconds": 0.013725484,
+            "percent": 0.002288450775348447
+          }
+        }
+      },
+      "candidate": {
+        "seconds": 307.76838449800005,
+        "stages": {
+          "parent": {
+            "seconds": 283.020827831,
+            "percent": 91.95903220944358
+          },
+          "selection": {
+            "seconds": 21.56440245,
+            "percent": 7.006698392745447
+          },
+          "integration": {
+            "seconds": 3.183154217,
+            "percent": 1.034269397810965
+          }
+        }
+      },
+      "parent": {
+        "seconds": 283.004872518,
+        "stages": {
+          "replay": {
+            "seconds": 276.458893865,
+            "percent": 97.68697316242013
+          },
+          "capture": {
+            "seconds": 4.565335142,
+            "percent": 1.613164855212742
+          },
+          "save": {
+            "seconds": 1.493258644,
+            "percent": 0.527644146446639
+          },
+          "restore": {
+            "seconds": 0.321198836,
+            "percent": 0.11349586780685932
+          },
+          "install": {
+            "seconds": 0.156845059,
+            "percent": 0.05542132812219484
+          },
+          "eligibility": {
+            "seconds": 0.005709218,
+            "percent": 0.002017356785840101
+          },
+          "finish": {
+            "seconds": 0.003631754,
+            "percent": 0.0012832832055812073
+          }
+        }
+      },
+      "slot": {
+        "seconds": 275.694838516,
+        "stages": {
+          "execute": {
+            "seconds": 229.380391021,
+            "percent": 83.20082895120572
+          },
+          "freeze": {
+            "seconds": 22.518649175,
+            "percent": 8.167961829177708
+          },
+          "sanitize": {
+            "seconds": 9.214714834,
+            "percent": 3.342360300831393
+          },
+          "verify_join_tail": {
+            "seconds": 9.139967034,
+            "percent": 3.3152477874443633
+          },
+          "admission": {
+            "seconds": 2.981900489,
+            "percent": 1.08159460113612
+          },
+          "prepare": {
+            "seconds": 2.44328151,
+            "percent": 0.8862267872520231
+          },
+          "post_execute": {
+            "seconds": 0.015934453,
+            "percent": 0.00577974295266875
+          }
+        }
+      },
+      "root": {
+        "seconds": 117.116829575,
+        "stages": {
+          "apply": {
+            "seconds": 91.372427385,
+            "percent": 78.01818723797194
+          },
+          "rebase": {
+            "seconds": 19.303683297,
+            "percent": 16.482416205297113
+          },
+          "resolve": {
+            "seconds": 6.051616891,
+            "percent": 5.167162493179196
+          },
+          "retire": {
+            "seconds": 0.240369928,
+            "percent": 0.20523944242024622
+          },
+          "finish": {
+            "seconds": 0.074962867,
+            "percent": 0.0640069128169106
+          },
+          "publish": {
+            "seconds": 0.073769207,
+            "percent": 0.06298770831459301
+          }
+        }
+      },
+      "root_write": {
+        "seconds": 91.356886758,
+        "stages": {
+          "flush_barrier": {
+            "seconds": 60.854275486,
+            "percent": 66.61159070273492
+          },
+          "submit": {
+            "seconds": 14.851171747,
+            "percent": 16.256214801123903
+          },
+          "adopt": {
+            "seconds": 11.455844886,
+            "percent": 12.539662079713795
+          },
+          "oracle_proof": {
+            "seconds": 3.106508686,
+            "percent": 3.400409970437141
+          },
+          "oracle": {
+            "seconds": 0.694245051,
+            "percent": 0.759926345606568
+          },
+          "validate": {
+            "seconds": 0.20159555,
+            "percent": 0.22066814791315834
+          },
+          "pin": {
+            "seconds": 0.105255204,
+            "percent": 0.11521321241913156
+          },
+          "finish": {
+            "seconds": 0.087990148,
+            "percent": 0.09631474005137858
+          }
+        }
+      },
+      "verify": {
+        "seconds": 145.245855592,
+        "stages": {
+          "poh": {
+            "seconds": 117.157737461,
+            "percent": 80.66167325978624
+          },
+          "signatures": {
+            "seconds": 28.075711357,
+            "percent": 19.329784827641156
+          },
+          "ticks": {
+            "seconds": 0.012406774,
+            "percent": 0.008541912572604483
+          }
+        }
+      }
+    },
+    "processed_per_sec": 3.164176644418976,
+    "tip_per_sec": 3.1708450883482047,
+    "processed_gap": [
+      52.0,
+      56.0
+    ],
+    "shred_processed_gap": [
+      41.0,
+      50.0
+    ]
+  },
+  "second_half": {
+    "p1": {
+      "seconds": 300.104074,
+      "identity_stable": true,
+      "gauges": {
+        "bm_bank_slot": [
+          446574967.0,
+          446574967.0
+        ],
+        "bm_tip_slot": [
+          446585565.0,
+          446586519.0
+        ],
+        "bm_ingest_live_tip_slot": [
+          446585555.0,
+          446586508.0
+        ],
+        "bm_replay_shadow_processed_slot": [
+          446578835.0,
+          446579666.0
+        ],
+        "bm_replay_executed_frontier": [
+          446578791.0,
+          446579603.0
+        ],
+        "bm_replay_lag_slots": [
+          6753.0,
+          6885.0
+        ],
+        "bm_replay_cluster_confirmed_tip": [
+          446578834.0,
+          446579665.0
+        ],
+        "bm_replay_cluster_finalized_tip": [
+          446578803.0,
+          446579634.0
+        ],
+        "bm_replay_applied_root_lead_slots": [
+          1.0,
+          1.0
+        ],
+        "bm_replay_oracle_reconciled_frontier": [
+          446578791.0,
+          446579603.0
+        ],
+        "bm_replay_frozen_bank_count": [
+          32.0,
+          32.0
+        ],
+        "bm_replay_frontier_stall_seconds": [
+          0.113434529,
+          0.114239274
+        ],
+        "bm_replay_gossip_retained_entries": [
+          393216.0,
+          393216.0
+        ],
+        "bm_replay_retained_bytes": [
+          4809385691.0,
+          4847788550.0
+        ],
+        "bm_bankhash_computed_pending": [
+          12.0,
+          12.0
+        ],
+        "bm_bankhash_oldest_unreconciled_slot": [
+          446572355.0,
+          446572355.0
+        ],
+        "bm_bankhash_oracle_floor_slot": [
+          446570600.0,
+          446571412.0
+        ],
+        "bm_overlay_flush_error": [
+          0.0,
+          0.0
+        ]
+      },
+      "deltas": {
+        "bm_bankhash_cluster_disagreements_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_cluster_only_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_computed_pending": {
+          "start": 12.0,
+          "end": 12.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_computed_total": {
+          "start": 15908.0,
+          "end": 16720.0,
+          "delta": 812.0
+        },
+        "bm_bankhash_computed_unreconciled_total": {
+          "start": 10.0,
+          "end": 10.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_confirmed_cluster_pending": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_matched_total": {
+          "start": 15886.0,
+          "end": 16698.0,
+          "delta": 812.0
+        },
+        "bm_bankhash_mismatched_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_oldest_unreconciled_slot": {
+          "start": 446572355.0,
+          "end": 446572355.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_oracle_floor_slot": {
+          "start": 446570600.0,
+          "end": 446571412.0,
+          "delta": 812.0
+        },
+        "bm_bankhash_oracle_intake_total{outcome=\"already_reconciled\"}": {
+          "start": 4443841.0,
+          "end": 5410820.0,
+          "delta": 966979.0
+        },
+        "bm_bankhash_oracle_intake_total{outcome=\"duplicate_threshold_crossing\"}": {
+          "start": 3826.0,
+          "end": 4657.0,
+          "delta": 831.0
+        },
+        "bm_bankhash_oracle_intake_total{outcome=\"duplicate_voter_hash\"}": {
+          "start": 996.0,
+          "end": 996.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_oracle_intake_total{outcome=\"weighted_addition\"}": {
+          "start": 663595.0,
+          "end": 804813.0,
+          "delta": 141218.0
+        },
+        "bm_bankhash_oracle_intake_total{outcome=\"zero_stake\"}": {
+          "start": 1297.0,
+          "end": 1542.0,
+          "delta": 245.0
+        },
+        "bm_bankhash_pending": {
+          "start": 12.0,
+          "end": 12.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_reconciled_total": {
+          "start": 15886.0,
+          "end": 16698.0,
+          "delta": 812.0
+        },
+        "bm_replay_commitment_capacity_rejected_total{reason=\"optional_intake_headroom\",required=\"false\",ceiling=\"entries\"}": {
+          "start": 1023862.0,
+          "end": 1321834.0,
+          "delta": 297972.0
+        },
+        "bm_replay_cost_admission_rejected_total": {
+          "start": 3865.0,
+          "end": 4696.0,
+          "delta": 831.0
+        },
+        "bm_replay_gossip_capacity_dropped_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": {
+          "start": 736.0,
+          "end": 736.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": {
+          "start": 20904719.0,
+          "end": 27956996.0,
+          "delta": 7052277.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": {
+          "start": 630692066.0,
+          "end": 636584998.0,
+          "delta": 5892932.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"commitment\"}": {
+          "start": 665060352.0,
+          "end": 665060352.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"evidence\"}": {
+          "start": 5491968.0,
+          "end": 5525504.0,
+          "delta": 33536.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": {
+          "start": 11592.0,
+          "end": 11592.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"gossip\"}": {
+          "start": 201326592.0,
+          "end": 201326592.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"other\"}": {
+          "start": 25878144.0,
+          "end": 25878144.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"registry\"}": {
+          "start": 5689624.0,
+          "end": 5689624.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": {
+          "start": 637486634.0,
+          "end": 609533724.0,
+          "delta": -27952910.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"selection\"}": {
+          "start": 1807884288.0,
+          "end": 1807884288.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": {
+          "start": 808958976.0,
+          "end": 862336000.0,
+          "delta": 53377024.0
+        },
+        "bm_replay_slots_total": {
+          "start": 3851.0,
+          "end": 4663.0,
+          "delta": 812.0
+        },
+        "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"executed_failed\",error=\"other\"}": {
+          "start": 24785.0,
+          "end": 29534.0,
+          "delta": 4749.0
+        },
+        "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"successful\",error=\"none\"}": {
+          "start": 2578482.0,
+          "end": 3133254.0,
+          "delta": 554772.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"candidate\",outcome=\"frozen\"}": {
+          "start": 3864.0,
+          "end": 4695.0,
+          "delta": 831.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"candidate\",outcome=\"no_work\"}": {
+          "start": 205.0,
+          "end": 205.0,
+          "delta": 0.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"parent\",outcome=\"ok\"}": {
+          "start": 3864.0,
+          "end": 4695.0,
+          "delta": 831.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"applied\"}": {
+          "start": 3831.0,
+          "end": 4662.0,
+          "delta": 831.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"no_target\"}": {
+          "start": 1256.0,
+          "end": 1464.0,
+          "delta": 208.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"root_write\",outcome=\"applied\"}": {
+          "start": 3831.0,
+          "end": 4662.0,
+          "delta": 831.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"slot\",outcome=\"ok\"}": {
+          "start": 3864.0,
+          "end": 4695.0,
+          "delta": 831.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"verify\",outcome=\"ok\"}": {
+          "start": 3865.0,
+          "end": 4695.0,
+          "delta": 830.0
+        },
+        "bm_votelistener_drained_total": {
+          "start": 1431587.0,
+          "end": 1730718.0,
+          "delta": 299131.0
+        },
+        "bm_votelistener_heartbeat_total": {
+          "start": 12279.0,
+          "end": 14816.0,
+          "delta": 2537.0
+        },
+        "bm_votelistener_parse_failed_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_votelistener_shadow_send_dropped_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_votelistener_sigverify_failed_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_votelistener_too_far_ahead_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_votelistener_unauthorized_total": {
+          "start": 5639.0,
+          "end": 6787.0,
+          "delta": 1148.0
+        },
+        "bm_votelistener_unsupported_epoch_total": {
+          "start": 8729.0,
+          "end": 8739.0,
+          "delta": 10.0
+        }
+      },
+      "exclusive": {
+        "feed": {
+          "seconds": 301.101072753,
+          "stages": {
+            "candidate": {
+              "seconds": 223.935869289,
+              "percent": 74.37232529314157
+            },
+            "root": {
+              "seconds": 76.071889578,
+              "percent": 25.2645694292838
+            },
+            "maintenance": {
+              "seconds": 1.048806722,
+              "percent": 0.34832380781996075
+            },
+            "selection": {
+              "seconds": 0.027819485,
+              "percent": 0.009239251373515016
+            },
+            "telemetry": {
+              "seconds": 0.010739248,
+              "percent": 0.0035666588304750567
+            },
+            "completion": {
+              "seconds": 0.004636331,
+              "percent": 0.0015397922556733255
+            },
+            "supervision": {
+              "seconds": 0.000919549,
+              "percent": 0.0003053954579412365
+            },
+            "votes": {
+              "seconds": 0.000392551,
+              "percent": 0.00013037183707479463
+            },
+            "idle": {
+              "seconds": 0.0,
+              "percent": 0.0
+            }
+          }
+        },
+        "candidate": {
+          "seconds": 223.412051727,
+          "stages": {
+            "parent": {
+              "seconds": 208.898478657,
+              "percent": 93.50367495495053
+            },
+            "selection": {
+              "seconds": 12.641056681,
+              "percent": 5.6581802921029665
+            },
+            "integration": {
+              "seconds": 1.872516389,
+              "percent": 0.838144752946513
+            }
+          }
+        },
+        "parent": {
+          "seconds": 208.887925408,
+          "stages": {
+            "replay": {
+              "seconds": 205.473348224,
+              "percent": 98.36535444672992
+            },
+            "capture": {
+              "seconds": 2.389341097,
+              "percent": 1.1438387797347012
+            },
+            "save": {
+              "seconds": 0.749152903,
+              "percent": 0.35863868222002504
+            },
+            "restore": {
+              "seconds": 0.181395805,
+              "percent": 0.08683881782333643
+            },
+            "install": {
+              "seconds": 0.086284137,
+              "percent": 0.04130642631998464
+            },
+            "eligibility": {
+              "seconds": 0.006285365,
+              "percent": 0.0030089652083639695
+            },
+            "finish": {
+              "seconds": 0.002117877,
+              "percent": 0.0010138819636718408
+            }
+          }
+        },
+        "slot": {
+          "seconds": 205.0645352,
+          "stages": {
+            "execute": {
+              "seconds": 181.475195722,
+              "percent": 88.4966264620095
+            },
+            "freeze": {
+              "seconds": 11.852707194,
+              "percent": 5.779988813004659
+            },
+            "sanitize": {
+              "seconds": 7.802710161,
+              "percent": 3.805002241557759
+            },
+            "admission": {
+              "seconds": 2.078928036,
+              "percent": 1.0137920893890384
+            },
+            "prepare": {
+              "seconds": 1.381910738,
+              "percent": 0.6738906543016903
+            },
+            "verify_join_tail": {
+              "seconds": 0.464412532,
+              "percent": 0.22647140401291582
+            },
+            "post_execute": {
+              "seconds": 0.008670817,
+              "percent": 0.004228335724431009
+            }
+          }
+        },
+        "root": {
+          "seconds": 75.95514855900001,
+          "stages": {
+            "apply": {
+              "seconds": 50.091711676,
+              "percent": 65.94906681946655
+            },
+            "rebase": {
+              "seconds": 12.577154145,
+              "percent": 16.55865913451593
+            },
+            "retire": {
+              "seconds": 10.459595072,
+              "percent": 13.770751911406318
+            },
+            "resolve": {
+              "seconds": 2.707336805,
+              "percent": 3.564388795707522
+            },
+            "finish": {
+              "seconds": 0.078042481,
+              "percent": 0.10274811185364031
+            },
+            "publish": {
+              "seconds": 0.04130838,
+              "percent": 0.054385227050030335
+            }
+          }
+        },
+        "root_write": {
+          "seconds": 50.083419681,
+          "stages": {
+            "flush_barrier": {
+              "seconds": 34.265544167,
+              "percent": 68.4169419445598
+            },
+            "submit": {
+              "seconds": 8.017034828,
+              "percent": 16.00736307357502
+            },
+            "adopt": {
+              "seconds": 5.622010194,
+              "percent": 11.225292182140679
+            },
+            "oracle_proof": {
+              "seconds": 1.605498995,
+              "percent": 3.2056497044850825
+            },
+            "oracle": {
+              "seconds": 0.357595751,
+              "percent": 0.714000268507344
+            },
+            "validate": {
+              "seconds": 0.101437383,
+              "percent": 0.20253685480363076
+            },
+            "pin": {
+              "seconds": 0.062956999,
+              "percent": 0.12570427379159935
+            },
+            "finish": {
+              "seconds": 0.051341364,
+              "percent": 0.10251169813685311
+            }
+          }
+        },
+        "verify": {
+          "seconds": 69.320267625,
+          "stages": {
+            "poh": {
+              "seconds": 54.902199989,
+              "percent": 79.20079057686702
+            },
+            "signatures": {
+              "seconds": 14.410768568,
+              "percent": 20.788679936952278
+            },
+            "ticks": {
+              "seconds": 0.007299068,
+              "percent": 0.010529486180701974
+            }
+          }
+        }
+      },
+      "processed_per_sec": 2.7690393833174016,
+      "tip_per_sec": 3.178897198176656,
+      "processed_gap": [
+        6730.0,
+        6853.0
+      ],
+      "shred_processed_gap": [
+        6720.0,
+        6842.0
+      ]
+    },
+    "a1": {
+      "seconds": 300.153978,
+      "identity_stable": true,
+      "gauges": {
+        "bm_bank_slot": [
+          446562972.0,
+          446562972.0
+        ],
+        "bm_tip_slot": [
+          446585565.0,
+          446586517.0
+        ],
+        "bm_ingest_live_tip_slot": [
+          446585557.0,
+          446586511.0
+        ],
+        "bm_replay_shadow_processed_slot": [
+          446585552.0,
+          446586461.0
+        ],
+        "bm_replay_executed_frontier": [
+          446585506.0,
+          446586421.0
+        ],
+        "bm_replay_lag_slots": [
+          47.0,
+          84.0
+        ],
+        "bm_replay_cluster_confirmed_tip": [
+          446585551.0,
+          446586460.0
+        ],
+        "bm_replay_cluster_finalized_tip": [
+          446585520.0,
+          446586429.0
+        ],
+        "bm_replay_applied_root_lead_slots": [
+          1.0,
+          1.0
+        ],
+        "bm_replay_oracle_reconciled_frontier": [
+          446585506.0,
+          446586421.0
+        ],
+        "bm_replay_frozen_bank_count": [
+          32.0,
+          32.0
+        ],
+        "bm_replay_frontier_stall_seconds": [
+          5.062901411,
+          0.070784668
+        ],
+        "bm_replay_gossip_retained_entries": [
+          527.0,
+          0.0
+        ],
+        "bm_replay_retained_bytes": [
+          3917217944.0,
+          3919484413.0
+        ],
+        "bm_bankhash_computed_pending": [
+          11.0,
+          13.0
+        ],
+        "bm_bankhash_oldest_unreconciled_slot": [
+          446578038.0,
+          446578442.0
+        ],
+        "bm_bankhash_oracle_floor_slot": [
+          446577315.0,
+          446578230.0
+        ],
+        "bm_overlay_flush_error": [
+          0.0,
+          0.0
+        ]
+      },
+      "deltas": {
+        "bm_bankhash_cluster_disagreements_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_cluster_only_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_computed_pending": {
+          "start": 11.0,
+          "end": 13.0,
+          "delta": 2.0
+        },
+        "bm_bankhash_computed_total": {
+          "start": 22523.0,
+          "end": 23438.0,
+          "delta": 915.0
+        },
+        "bm_bankhash_computed_unreconciled_total": {
+          "start": 20.0,
+          "end": 21.0,
+          "delta": 1.0
+        },
+        "bm_bankhash_confirmed_cluster_pending": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_matched_total": {
+          "start": 22492.0,
+          "end": 23404.0,
+          "delta": 912.0
+        },
+        "bm_bankhash_mismatched_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_bankhash_oldest_unreconciled_slot": {
+          "start": 446578038.0,
+          "end": 446578442.0,
+          "delta": 404.0
+        },
+        "bm_bankhash_oracle_floor_slot": {
+          "start": 446577315.0,
+          "end": 446578230.0,
+          "delta": 915.0
+        },
+        "bm_bankhash_oracle_intake_total{outcome=\"already_reconciled\"}": {
+          "start": 26139579.0,
+          "end": 27198118.0,
+          "delta": 1058539.0
+        },
+        "bm_bankhash_oracle_intake_total{outcome=\"duplicate_threshold_crossing\"}": {
+          "start": 22507.0,
+          "end": 23413.0,
+          "delta": 906.0
+        },
+        "bm_bankhash_oracle_intake_total{outcome=\"duplicate_voter_hash\"}": {
+          "start": 5328.0,
+          "end": 5830.0,
+          "delta": 502.0
+        },
+        "bm_bankhash_oracle_intake_total{outcome=\"weighted_addition\"}": {
+          "start": 3869034.0,
+          "end": 4019887.0,
+          "delta": 150853.0
+        },
+        "bm_bankhash_oracle_intake_total{outcome=\"zero_stake\"}": {
+          "start": 6525.0,
+          "end": 6699.0,
+          "delta": 174.0
+        },
+        "bm_bankhash_pending": {
+          "start": 11.0,
+          "end": 13.0,
+          "delta": 2.0
+        },
+        "bm_bankhash_reconciled_total": {
+          "start": 22492.0,
+          "end": 23404.0,
+          "delta": 912.0
+        },
+        "bm_replay_commitment_capacity_rejected_total{reason=\"optional_intake_headroom\",required=\"false\",ceiling=\"entries\"}": {
+          "start": 380340.0,
+          "end": 380340.0,
+          "delta": 0.0
+        },
+        "bm_replay_cost_admission_rejected_total": {
+          "start": 22568.0,
+          "end": 23476.0,
+          "delta": 908.0
+        },
+        "bm_replay_gossip_capacity_dropped_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": {
+          "start": 736.0,
+          "end": 736.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": {
+          "start": 20240664.0,
+          "end": 16960595.0,
+          "delta": -3280069.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": {
+          "start": 635162058.0,
+          "end": 636630144.0,
+          "delta": 1468086.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"commitment\"}": {
+          "start": 11158016.0,
+          "end": 10808832.0,
+          "delta": -349184.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"evidence\"}": {
+          "start": 5504512.0,
+          "end": 5511680.0,
+          "delta": 7168.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": {
+          "start": 11592.0,
+          "end": 11592.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"gossip\"}": {
+          "start": 269824.0,
+          "end": 0.0,
+          "delta": -269824.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"other\"}": {
+          "start": 25878144.0,
+          "end": 25878144.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"registry\"}": {
+          "start": 5684184.0,
+          "end": 5672216.0,
+          "delta": -11968.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": {
+          "start": 606564662.0,
+          "end": 661268842.0,
+          "delta": 54704180.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"selection\"}": {
+          "start": 1807884288.0,
+          "end": 1807884288.0,
+          "delta": 0.0
+        },
+        "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": {
+          "start": 798859264.0,
+          "end": 748857344.0,
+          "delta": -50001920.0
+        },
+        "bm_replay_slots_total": {
+          "start": 22553.0,
+          "end": 23468.0,
+          "delta": 915.0
+        },
+        "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"executed_failed\",error=\"other\"}": {
+          "start": 149178.0,
+          "end": 156026.0,
+          "delta": 6848.0
+        },
+        "bm_replay_vote_candidates_total{mode=\"speculative\",verdict=\"successful\",error=\"none\"}": {
+          "start": 15048467.0,
+          "end": 15653901.0,
+          "delta": 605434.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"candidate\",outcome=\"frozen\"}": {
+          "start": 22568.0,
+          "end": 23477.0,
+          "delta": 909.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"candidate\",outcome=\"no_work\"}": {
+          "start": 19350.0,
+          "end": 22704.0,
+          "delta": 3354.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"parent\",outcome=\"ok\"}": {
+          "start": 22568.0,
+          "end": 23477.0,
+          "delta": 909.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"applied\"}": {
+          "start": 22531.0,
+          "end": 23440.0,
+          "delta": 909.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"root\",outcome=\"no_target\"}": {
+          "start": 29867.0,
+          "end": 34287.0,
+          "delta": 4420.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"root_write\",outcome=\"applied\"}": {
+          "start": 22531.0,
+          "end": 23440.0,
+          "delta": 909.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"slot\",outcome=\"ok\"}": {
+          "start": 22568.0,
+          "end": 23477.0,
+          "delta": 909.0
+        },
+        "bm_replay_wall_attempts_total{scope=\"verify\",outcome=\"ok\"}": {
+          "start": 22569.0,
+          "end": 23478.0,
+          "delta": 909.0
+        },
+        "bm_votelistener_drained_total": {
+          "start": 6572480.0,
+          "end": 6870669.0,
+          "delta": 298189.0
+        },
+        "bm_votelistener_heartbeat_total": {
+          "start": 58031.0,
+          "end": 60690.0,
+          "delta": 2659.0
+        },
+        "bm_votelistener_parse_failed_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_votelistener_shadow_send_dropped_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_votelistener_sigverify_failed_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_votelistener_too_far_ahead_total": {
+          "start": 0.0,
+          "end": 0.0,
+          "delta": 0.0
+        },
+        "bm_votelistener_unauthorized_total": {
+          "start": 25986.0,
+          "end": 27169.0,
+          "delta": 1183.0
+        },
+        "bm_votelistener_unsupported_epoch_total": {
+          "start": 8765.0,
+          "end": 8767.0,
+          "delta": 2.0
+        }
+      },
+      "exclusive": {
+        "feed": {
+          "seconds": 300.069691164,
+          "stages": {
+            "candidate": {
+              "seconds": 157.782166526,
+              "percent": 52.58184054309096
+            },
+            "idle": {
+              "seconds": 83.086933789,
+              "percent": 27.689212284885407
+            },
+            "root": {
+              "seconds": 58.139232908,
+              "percent": 19.37524335845855
+            },
+            "maintenance": {
+              "seconds": 0.853664099,
+              "percent": 0.28448861185831614
+            },
+            "selection": {
+              "seconds": 0.133265598,
+              "percent": 0.044411549024844725
+            },
+            "telemetry": {
+              "seconds": 0.034917572,
+              "percent": 0.011636487465478865
+            },
+            "votes": {
+              "seconds": 0.018243093,
+              "percent": 0.006079618680991485
+            },
+            "supervision": {
+              "seconds": 0.014460788,
+              "percent": 0.004819143161012088
+            },
+            "completion": {
+              "seconds": 0.006806791,
+              "percent": 0.002268403374428049
+            }
+          }
+        },
+        "candidate": {
+          "seconds": 157.801955217,
+          "stages": {
+            "parent": {
+              "seconds": 146.015458019,
+              "percent": 92.53082942997005
+            },
+            "selection": {
+              "seconds": 10.227195125,
+              "percent": 6.481031943448458
+            },
+            "integration": {
+              "seconds": 1.559302073,
+              "percent": 0.988138626581489
+            }
+          }
+        },
+        "parent": {
+          "seconds": 146.00744909,
+          "stages": {
+            "replay": {
+              "seconds": 142.78767048,
+              "percent": 97.79478469758395
+            },
+            "capture": {
+              "seconds": 2.245339091,
+              "percent": 1.5378250253628891
+            },
+            "save": {
+              "seconds": 0.733074507,
+              "percent": 0.5020802099954009
+            },
+            "restore": {
+              "seconds": 0.159318597,
+              "percent": 0.10911675944820796
+            },
+            "install": {
+              "seconds": 0.077281146,
+              "percent": 0.052929591251445925
+            },
+            "eligibility": {
+              "seconds": 0.002926114,
+              "percent": 0.002004085420461201
+            },
+            "finish": {
+              "seconds": 0.001839155,
+              "percent": 0.0012596309376423202
+            }
+          }
+        },
+        "slot": {
+          "seconds": 142.420331412,
+          "stages": {
+            "execute": {
+              "seconds": 119.157356893,
+              "percent": 83.66597360898999
+            },
+            "freeze": {
+              "seconds": 11.070849289,
+              "percent": 7.773362959656192
+            },
+            "verify_join_tail": {
+              "seconds": 5.246644265,
+              "percent": 3.6839152198166634
+            },
+            "sanitize": {
+              "seconds": 4.296250977,
+              "percent": 3.0165994801483857
+            },
+            "admission": {
+              "seconds": 1.414586643,
+              "percent": 0.993247683792997
+            },
+            "prepare": {
+              "seconds": 1.226740585,
+              "percent": 0.861352148838377
+            },
+            "post_execute": {
+              "seconds": 0.00790276,
+              "percent": 0.0055488987573961875
+            }
+          }
+        },
+        "root": {
+          "seconds": 58.041046908,
+          "stages": {
+            "apply": {
+              "seconds": 45.381568456,
+              "percent": 78.18874895198505
+            },
+            "rebase": {
+              "seconds": 9.468582389,
+              "percent": 16.313596830891953
+            },
+            "resolve": {
+              "seconds": 2.998018268,
+              "percent": 5.165341474202067
+            },
+            "retire": {
+              "seconds": 0.117191019,
+              "percent": 0.20191058783925409
+            },
+            "finish": {
+              "seconds": 0.03820649,
+              "percent": 0.06582667273483289
+            },
+            "publish": {
+              "seconds": 0.037480286,
+              "percent": 0.06457548234684575
+            }
+          }
+        },
+        "root_write": {
+          "seconds": 45.373957702,
+          "stages": {
+            "flush_barrier": {
+              "seconds": 30.525317248,
+              "percent": 67.27497179875606
+            },
+            "submit": {
+              "seconds": 7.259006627,
+              "percent": 15.998178238439264
+            },
+            "adopt": {
+              "seconds": 5.536616882,
+              "percent": 12.20219077727918
+            },
+            "oracle_proof": {
+              "seconds": 1.523156578,
+              "percent": 3.3568960151185183
+            },
+            "oracle": {
+              "seconds": 0.336911704,
+              "percent": 0.7425221890775235
+            },
+            "validate": {
+              "seconds": 0.0985873,
+              "percent": 0.2172772775244476
+            },
+            "pin": {
+              "seconds": 0.052362234,
+              "percent": 0.11540151366979383
+            },
+            "finish": {
+              "seconds": 0.041999129,
+              "percent": 0.09256219013522102
+            }
+          }
+        },
+        "verify": {
+          "seconds": 70.071990797,
+          "stages": {
+            "poh": {
+              "seconds": 56.638796012,
+              "percent": 80.82943750818178
+            },
+            "signatures": {
+              "seconds": 13.426836756,
+              "percent": 19.161488924865605
+            },
+            "ticks": {
+              "seconds": 0.006358029,
+              "percent": 0.009073566952620687
+            }
+          }
+        }
+      },
+      "processed_per_sec": 3.028445620001078,
+      "tip_per_sec": 3.1717054238075097,
+      "processed_gap": [
+        13.0,
+        56.0
+      ],
+      "shred_processed_gap": [
+        5.0,
+        50.0
+      ]
+    }
+  }
+}

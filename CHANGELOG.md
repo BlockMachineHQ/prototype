@@ -1,5 +1,26 @@
 # bm — changelog
 
+## 2026-09-13 (compact monitor evidence and session handoff)
+
+- Preserved the earlier paired frontier monitor report, bounded endpoint evidence
+  and analysis, plus the P1 vote-pressure report and raw SHA-256 manifest.
+  Raw perf/decoded archives remain at their reported local/remote paths, ignored.
+- Updated STATUS's current session source to operator-reported fixed a5769c7
+  A1/PID2755473 after02:48 resume and unchanged P1/PID1767955, still below tip.
+  The first A1 window is observational; no candidate live speedup is claimed.
+
+## 2026-09-13 (P1 bounded vote-pressure profiling)
+
+- Captured exact a5769c7/PID1767955 with20s49Hz native CPU and10s scheduler
+  switch stacks; preserved22 raw files,160483062 bytes, with verified SHA-256s.
+- Completed fresh five-minute meter after the initial clean-checkout guard
+  detected decoder-created Python bytecode; removed only that artifact and
+  disabled bytecode writes. Final checkout/executable identity matched; BM live,
+  task profilers/samplers exited. No runtime change, A1/D1 or storage profiling.
+- Reported inclusive CPU weights separately from elapsed boundaries and futex
+  thread time; no commitment-mutex or native-readiness cause established.
+  [Measurements and limitations](docs/reports/2026-09-13-vote-pressure-profile/README.md).
+
 ## 2026-09-13 (frontier integration validation)
 
 - Integrated ddfc803 onto evidence commit001daee; resolved only STATUS/CHANGELOG,

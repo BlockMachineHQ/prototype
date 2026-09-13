@@ -1,0 +1,39 @@
+{
+  "utc": "2026-09-13T02:06:57.248145+00:00",
+  "pid": 2689309,
+  "alive": true,
+  "revision": {
+    "code": 0,
+    "out": "7e0679de99391b611533f61cf8c24039ea894aaf\n",
+    "err": ""
+  },
+  "worktree": {
+    "code": 0,
+    "out": "",
+    "err": ""
+  },
+  "tmux": {
+    "code": 0,
+    "out": "0 %0 bash\n0 %11 bash\nbm-a1-7e0679d-fresh %14 bash\nbm-mon-fresh7e0679d-p2689309-0009 %15 python3\n",
+    "err": ""
+  },
+  "exe": "/home/bm/prototype/target/release/bm",
+  "exe_stat": [
+    65027,
+    945607
+  ],
+  "checkout_exe_stat": [
+    65027,
+    945607
+  ],
+  "cmdline": "./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4294967296 --fresh-snapshot ",
+  "stat": "2689309 (bm) S 2689307 2689292 2689292 34816 2689292 4194304 217131710 0 4744866 0 2017123 465800 0 0 20 0 101 0 32580547 621822246912 12145467 18446744073709551615 94080092836736 94080115556976 140731205289168 0 0 0 0 3149824 17475 0 0 0 17 8 0 0 0 0 0 94080116781816 94080116826272 94080889688064 140731205295452 140731205295836 140731205295836 140731205296100 0\n",
+  "status": "State:\tS (sleeping)\nVmRSS:\t48583016 kB\nThreads:\t101",
+  "wait_env": [],
+  "pane": {
+    "code": 0,
+    "out": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+    "err": ""
+  },
+  "end_utc": "2026-09-13T02:06:57.342596+00:00"
+}
