@@ -1,5 +1,19 @@
 # bm — changelog
 
+## 2026-09-13 (selected-lineage late oracle evidence)
+
+- Reproduced the production `observer_root` prior-root cutoff dropping a real
+  successfully executed late vote that direct Oracle reconciliation accepts.
+- Changed only the persistent-oracle intake lower bound to its current retained
+  floor; preserved upper root bound, selected ancestry, ordered capture intake,
+  deduplication, retention and post-durable failure handling.
+- Added production-writer regressions for late match, sibling exclusion, one-shot
+  threshold crossing across rescans, below-floor rejection and typed terminal
+  late mismatch with checkpoint/reopen refusal. Full local `make gate` passed:
+  855 tests,4 ignored (replay458/3). Initial gate found three test-only Clippy
+  slice-clone warnings, fixed before the successful full rerun.
+- [Proof, limits and validation](docs/reports/2026-09-13-oracle-late-evidence.md).
+
 ## 2026-09-13 (combined native tick and retirement integration gate)
 
 - Preserved monitor evidence first at2fafbb8, then merged immutable tick consumer

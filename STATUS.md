@@ -1,5 +1,15 @@
 # bm v0.1 project tracker
 
+**Late executed oracle evidence fixed (2026-09-13, local):** deterministic
+production-root-writer negative control on521cdab reproduced retained computed
+slot2 staying pending after root3 despite a successfully executed completing
+vote on the later selected lineage. Intake now uses the persistent oracle floor
+through the new root. Full local gate passed (855 tests,4 ignored); sibling
+exclusion, single crossing on rescan, floor rejection and terminal late mismatch
+with checkpoint refusal are covered. Retention remains8192 slots. Live oracle
+coverage and attribution of historical age-outs remain open.
+[Reproduction, production semantics and validation](docs/reports/2026-09-13-oracle-late-evidence.md).
+
 **Native sharing + bounded retirement integrated (2026-09-13, local):** combined
 `395ba27c13db6a69592baf6a469d3580cd8df188` merges9150ab5 andcad7ecc with
 unchanged candidate runtime/tests and75 immutable Agave63bca54 pins. Actual-parent
