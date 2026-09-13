@@ -1,5 +1,17 @@
 # bm v0.1 project tracker
 
+**Final verified handoff (2026-09-13,06:36 UTC):** A1 remains live/clean on
+`32329a2`, PID2822765; latest independent ~15min provider gap17→22, max96,
+1080 successful observations. P1 remains live/clean on `521cdab`, PID1830635,
+independent gap14231→14539 and still losing ground. A1 oracle coverage remains
+open:72880=72781 matched+91 age-outs+8 pending; age-outs are12 higher than the
+initial zero-new-cohort diagnostic endpoint. Mismatch/prefetch/flush0 on both.
+Oracle expiration diagnostics `2688966` passed local gate857/4 ignored and are
+published separately, not deployed. Both finite telemetry collectors and the
+supervised Yellowstone probe remain active; no perf was observed. Storage/page-
+fault work remains with the separate unmerged io_uring WIP.
+[Exact processes, paths, resources, provider evidence and deadlines](docs/reports/2026-09-13-final-host-handoff.md).
+
 **Latest supplied mainnet state (2026-09-13,06:20:59 UTC): bounded A1 near-tip
 progress succeeds, but later post-cohort oracle coverage fails.** At06:20:37,
 A1 selected446632924/BM gossip tip446632944 (gap20), P1 selected446618686/

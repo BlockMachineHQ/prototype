@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-13 (final verified host and residual coverage handoff)
+
+- Reverified live executable hashes, clean revisions, collectors and mainnet
+  observation at06:36 UTC. A1 remains near tip; P1 remains behind. Preserved
+  independent provider prefix hashes, timing boundaries and exact run paths.
+- A1 age-outs rose to91:12 later new-cohort expirations beyond the initial
+  bounded zero-age-out endpoint. Updated summary without rewriting earlier
+  observations. Separately published diagnostic2688966 is locally gated but
+  not deployed; no expiration cause is claimed.
+- [Final host handoff](docs/reports/2026-09-13-final-host-handoff.md) and
+  [night report](docs/reports/2026-09-13-replay-night-summary.md).
+
 ## 2026-09-13 (06:20 post-cohort follow-up)
 
 - Integrated primary live-read tool output relayed by the operator, with no

@@ -3,7 +3,7 @@
 ## Executive summary
 
 **A1 on corrected `32329a2` succeeds in bounded sampled near-tip progress, but
-later post-cohort oracle coverage fails: seven additional age-outs by06:20:59.
+later post-cohort oracle coverage fails: twelve additional age-outs by06:36:33.
 P1 on older `521cdab` remains far behind.** The earlier05:59:40 zero-new-age-out
 diagnostic remains valid at its endpoint, not for the later run. This final night
 report supersedes interim0bc8b36 and its staged deployment supplement; the latest
@@ -12,6 +12,21 @@ It does not establish **complete oracle coverage, 48-hour acceptance or a promis
 to remain near tip indefinitely**.
 The near-tip/retention limits were our session's diagnostic criteria, not an
 explicit quantitative product gate imposed by the user.
+
+**Latest reverified handoff:** the independent06:20:20–06:35:16 window contains
+180 complete rounds/1080 successful observations. A1 gap17→22, max96, median15;
+3.169668/s versus provider3.175291/s. P1 gap14231→14539 at2.831308/s. At06:36:33,
+A1 accounting is72880=72781 matched+91 age-outs+8 pending; this is12 expirations
+above the earlier79 endpoint, not complete oracle coverage. Both exact processes,
+clean revisions, executable hashes and growing collectors were reverified.
+[Final live identity, measurements and finite collection deadlines](2026-09-13-final-host-handoff.md).
+
+Residual-expiration diagnostic **`2688966acca69a4c793e6466580478f45891fa6e`**
+is published on `night/oracle-late-evidence`, with857 tests passed/4 ignored.
+It reports bounded per-expiration candidate stake/count/denominator and floors;
+it changes no intake or retention. **Not deployed:** healthy A1 remains on the
+measured32329a2 runtime. The already-expired tallies cannot be reconstructed by
+future diagnostics. [Diagnostic candidate evidence](https://github.com/BlockMachineHQ/prototype/blob/2688966acca69a4c793e6466580478f45891fa6e/docs/reports/2026-09-13-oracle-expiration-diagnostics.md).
 
 **Independent Yellowstone:** 05:49:58.841979–06:05:00.083975 UTC, 182 complete
 rounds/**1092 successful observations**, no failed observations in that window.
@@ -80,7 +95,7 @@ Earlier full-map profiling perturbed cadence, and some old raw-perf exports are
 incomplete. These limitations remain recorded below rather than erased by the
 successful final observation.
 
-## Latest dated correction — 2026-09-13,06:20:59 UTC
+## Earlier dated correction — 2026-09-13,06:20:59 UTC
 
 Primary live-read tool output relayed in the operator handoff reports06:20:37
 A1 selected446632924/BM gossip tip446632944, **gap20**, and P1
@@ -118,14 +133,14 @@ provenance. The earlier dated observations below retain their original numbers.
 | Field | A1 corrected final run | P1 continuing older run |
 |---|---|---|
 | Revision | `32329a29c4ab5b6fc9c675f6402c6256fc03b764` | `521cdab59011d77f48fa49062e3ee1fe7b722673` |
-| PID / start ticks | 2822765 /34442445 | 1830635 /not supplied |
-| Running/checkout SHA-256 | `e174dcf03ffb31b8b52569f8ba3bbcadff3be7a21a3348bbd7ee26dd87983dd6` | Not supplied for this later P1 run |
-| Runtime tmux | `bm-a1-32329a2-reuse` | Exact later session name not supplied |
-| Run log under `/home/bm/.blockmachine/logs/` | `bm-20260913T051218Z.log` | Exact later log not supplied |
-| Collector | `bm-a1-mon-32329a2-p2822765`, PID2822799 | No new collector identity asserted |
+| PID / start ticks | 2822765 /34442445 | 1830635 /45629371 |
+| Running/checkout SHA-256 | `e174dcf03ffb31b8b52569f8ba3bbcadff3be7a21a3348bbd7ee26dd87983dd6` | `e0883e0d650d92418f7518d27ad301a79e394ad81a439bbbda2db7b3fa70746b` |
+| Runtime tmux | `bm-a1-32329a2-reuse` | `bm-p1-reuse-521cdab` |
+| Run log under `/home/bm/.blockmachine/logs/` | `bm-20260913T051218Z.log` | `bm-20260913T042242Z.log` |
+| Collector | `bm-a1-mon-32329a2-p2822765`, PID2822799 | `bm-p1-night-521cdab-p1830635`, PID1830668 |
 | Checkpoint / clean / resume | 446618690 /05:06:29 /05:15:34 | Reuse04:22 UTC, per earlier handoff |
 | First child / first root | 446618691 at05:16:27 /root milestone05:16:40 | — |
-| Last evidence | Independent identity06:00:24; same mapped process in Yellowstone through06:05 | Supplied unchanged identity in Yellowstone through06:05 |
+| Last evidence | Identity and health reverified06:36UTC; provider window through06:35 | Identity and health reverified06:36UTC; provider window through06:35 |
 
 Both use `/home/bm/prototype/target/release/bm`. A1's clean checkpoint→resume545s,
 →first child598s, →first root611s overlap; do not add them. Stop-request/drain/exit
