@@ -1,12 +1,14 @@
 # bm v0.1 project tracker
 
-**Combined replay/storage candidate (2026-09-13):** storage work is committed as
-`b1f5c9d`; branch `bm-replay-storage-integration` integrates night replay `fa1620f`
-with Agave `63bca54` and oracle expiry diagnostics `2688966`. Combined local/Linux
-validation is in progress. Historical
-host results below describe their named revisions, not this combined candidate.
-D1's existing PID782212/executable identity was rechecked before integration;
-Linux validation is selected for a separate checkout, not the live executable.
+**Combined replay/storage build validated (2026-09-13,12:01 UTC):** committed
+storage `b1f5c9d`, night replay `fa1620f` and oracle diagnostics `2688966` are
+combined at `10d03a5` on `bm-replay-storage-integration`, Agave `63bca54`.
+Local gate863 passed/4 ignored; isolated D1 gate871/4 (replay461/3, store55).
+Linux prefetch+wait-enabled SVM checks and local full wait-enabled replay passed.
+Both release binaries are built. D1's original PID782212/executable remains;
+the combined binary is in `/home/bm/prototype-replay-storage-integration`.
+Combined live performance/coverage acceptance remains open; storage stays opt-in.
+[Exact source, commands, binary hashes, build delays and handoff](docs/reports/2026-09-13-replay-storage-integration.md).
 
 **Latest D1 storage state (2026-09-13,05:51 UTC):** explicit index and immutable
 payload preparation is deployed opt-in on d2a4fd4+source diff4b070556 (not a commit

@@ -1,5 +1,18 @@
 # bm — changelog
 
+## 2026-09-13 (combined replay/storage local and Linux gates)
+
+- Committed storage as `b1f5c9d`, then merged night integration `fa1620f` and
+  oracle expiry diagnostics `2688966` on `bm-replay-storage-integration`.
+  Combined tested runtime is `10d03a5`; all native pins/provenance use63bca54.
+- Local full gate863 passed/4 ignored; wait-enabled replay461/3. Isolated D1
+  full gate871/4, including replay461/3 and store55; combined prefetch/SVM checks
+  and wait-focused tests passed. Both macOS and Linux release binaries built.
+- Cold two-job Linux validation was slow; a six-job release build completed
+  in1m52s while the original full gate continued to completion. Live D1 binary
+  remained unchanged. Combined live acceptance remains open.
+  [Source review, exact commands, hashes and handoff](docs/reports/2026-09-13-replay-storage-integration.md).
+
 ## 2026-09-13 (storage candidate committed for replay integration)
 
 - Preserved the opt-in index/payload preparation, required-root preparation,
