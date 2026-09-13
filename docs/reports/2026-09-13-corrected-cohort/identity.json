@@ -1,0 +1,28 @@
+{
+  "pid": 2822765,
+  "revision": "32329a29c4ab5b6fc9c675f6402c6256fc03b764",
+  "run_log": "/home/bm/.blockmachine/logs/bm-20260913T051218Z.log",
+  "wait_attribution": "unset",
+  "checkpoint_slot": 446618690,
+  "checkpoint_sha256": "1653a2436df279fd2a2c691b3c467938640fe723d54bc63b6e0afc5fe267e84e",
+  "binary_hash": "e174dcf03ffb31b8b52569f8ba3bbcadff3be7a21a3348bbd7ee26dd87983dd6  /proc/2822765/exe\ne174dcf03ffb31b8b52569f8ba3bbcadff3be7a21a3348bbd7ee26dd87983dd6  /home/bm/prototype/target/release/bm\n",
+  "cmdline": "./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4294967296 ",
+  "telemetry_command": [
+    "/usr/bin/python3",
+    "-B",
+    "/home/bm/prototype/ops/profile-replay-night.py",
+    "--pid",
+    "2822765",
+    "--expected-revision",
+    "32329a29c4ab5b6fc9c675f6402c6256fc03b764",
+    "--output",
+    "/home/bm/.blockmachine/logs/night-reuse-32329a2-20260913T0506Z/telemetry",
+    "--duration",
+    "28800",
+    "--interval",
+    "15",
+    "--budget-mib",
+    "2048"
+  ],
+  "telemetry_session": "bm-a1-mon-32329a2-p2822765"
+}

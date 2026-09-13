@@ -1,0 +1,188 @@
+{
+  "utc": "2026-09-13T06:00:24.502121+00:00",
+  "pid": 2822765,
+  "stat_start_ticks": "34442445",
+  "exe": "/home/bm/prototype/target/release/bm",
+  "sha256": "e174dcf03ffb31b8b52569f8ba3bbcadff3be7a21a3348bbd7ee26dd87983dd6",
+  "revision": "32329a29c4ab5b6fc9c675f6402c6256fc03b764",
+  "worktree": "",
+  "argv": [
+    "./target/release/bm",
+    "--ingress",
+    "jito",
+    "--ledger-dir",
+    "/home/bm/.blockmachine/ledger",
+    "--snapshot-archives-dir",
+    "/home/bm/.blockmachine/snapshots",
+    "--gossip-host",
+    "0.0.0.0:8002",
+    "--jito-bind",
+    "0.0.0.0:8001",
+    "--repair-port",
+    "9001",
+    "--metrics-bind",
+    "0.0.0.0:9100",
+    "--rpc-bind",
+    "0.0.0.0:8100",
+    "--stream-bind",
+    "0.0.0.0:8101",
+    "--shred-ram-slots",
+    "2048",
+    "--shred-ram-bytes",
+    "2147483648",
+    "--read-cache-bytes",
+    "4294967296",
+    ""
+  ],
+  "wait_env": [],
+  "tmux": "0 881364 bash /home/bm/prototype\n0 1279810 bash /home/bm/prototype\nbm-a1-32329a2-reuse 2822748 bash /home/bm/prototype\nbm-a1-mon-32329a2-p2822765 2822798 bash /home/bm/prototype",
+  "listener": "State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess                         \nLISTEN 0      128          0.0.0.0:9100      0.0.0.0:*    users:((\"bm\",pid=2822765,fd=5))",
+  "collectors": [
+    "2822798  881363 bash -c /usr/bin/python3 -B /home/bm/prototype/ops/profile-replay-night.py --pid 2822765 --expected-revision 32329a29c4ab5b6fc9c675f6402c6256fc03b764 --output /home/bm/.blockmachine/logs/night-reuse-32329a2-20260913T0506Z/telemetry --duration 28800 --interval 15 --budget-mib 2048 > /home/bm/.blockmachine/logs/night-reuse-32329a2-20260913T0506Z/telemetry-launch.log 2>&1",
+    "2822799 2822798 /usr/bin/python3 -B /home/bm/prototype/ops/profile-replay-night.py --pid 2822765 --expected-revision 32329a29c4ab5b6fc9c675f6402c6256fc03b764 --output /home/bm/.blockmachine/logs/night-reuse-32329a2-20260913T0506Z/telemetry --duration 28800 --interval 15 --budget-mib 2048"
+  ],
+  "collector_manifest": {
+    "schema": 1,
+    "status": "running",
+    "host": "bm-eu-a1",
+    "start_utc": "2026-09-13T05:12:48.060594+00:00",
+    "interval_seconds": 15.0,
+    "duration_seconds": 28800.0,
+    "budget_bytes": 2147483648,
+    "perf_enabled": false,
+    "perf_every_seconds": 3600,
+    "perf_seconds": 10,
+    "perf_max": 12,
+    "perf_file_limit_bytes": 33554432,
+    "samples": 0,
+    "missing_sources": 0,
+    "clock": "CLOCK_MONOTONIC",
+    "metrics_identity": "operator-selected local endpoint; not PID-authenticated",
+    "identity": {
+      "pid": 2822765,
+      "start_ticks": 34442445,
+      "executable": "/home/bm/prototype/target/release/bm",
+      "device": 65027,
+      "inode": 945784,
+      "executable_size": 43724640,
+      "executable_mtime_ns": 1789276285162641803,
+      "boot_id": "f8502a46-15f7-4aaa-9e4b-6b5c03872788"
+    },
+    "hz": 100,
+    "kernel": "6.12.107+deb13-amd64",
+    "tool_sha256": {
+      "profile-replay-night.py": "5fc281d1f7b41c510b169ee6e946b3cee25acaef5d5b741a5ea7e7c4f89cbd72",
+      "profile-replay-capture.py": "fb9555cb976496b206d7e8e62d3e06d3f23cf6b58da3d0a994c6fc245873c49f"
+    },
+    "checkout_revision": "32329a29c4ab5b6fc9c675f6402c6256fc03b764",
+    "revision_binding": "checkout assertion; exe inode match does not prove build revision",
+    "environment_available": true,
+    "environment": {}
+  },
+  "paths": {
+    "/home/bm/.blockmachine/logs/bm-20260913T051218Z.log": {
+      "bytes": 20967453,
+      "mtime": 1789279224.1872933
+    },
+    "/home/bm/.blockmachine/logs/night-reuse-32329a2-20260913T0506Z/telemetry/samples.jsonl": {
+      "bytes": 15239607,
+      "mtime": 1789279218.2829359
+    },
+    "/home/bm/.blockmachine/logs/night-reuse-32329a2-20260913T0506Z/corrected-cohort-v2.jsonl": {
+      "bytes": 843144,
+      "mtime": 1789279180.5166502
+    }
+  },
+  "metrics": {
+    "bm_bankhash_cluster_disagreements_total": 0.0,
+    "bm_bankhash_cluster_only_total": 0.0,
+    "bm_bankhash_computed_total": 66028.0,
+    "bm_bankhash_computed_unreconciled_total": 79.0,
+    "bm_bankhash_matched_total": 65935.0,
+    "bm_bankhash_mismatched_total": 0.0,
+    "bm_bankhash_oracle_intake_total{outcome=\"duplicate_voter_hash\"}": 2509.0,
+    "bm_bankhash_oracle_intake_total{outcome=\"weighted_addition\"}": 1777997.0,
+    "bm_bankhash_oracle_intake_total{outcome=\"zero_stake\"}": 3565.0,
+    "bm_bankhash_oracle_intake_total{outcome=\"already_reconciled\"}": 12355096.0,
+    "bm_bankhash_oracle_intake_total{outcome=\"duplicate_threshold_crossing\"}": 10332.0,
+    "bm_bankhash_reconciled_total": 65935.0,
+    "bm_replay_cluster_confirmed_total": 10361.0,
+    "bm_replay_shadow_hsf_transitions_total": 10377.0,
+    "bm_replay_shadow_processed_selected_total": 10377.0,
+    "bm_replay_shadow_switch_proof_total": 0.0,
+    "bm_replay_shadow_switch_refused_total": 0.0,
+    "bm_replay_shadow_veto_lockout_total": 0.0,
+    "bm_replay_shadow_veto_recent_total": 5169.0,
+    "bm_replay_shadow_veto_threshold_total": 43.0,
+    "bm_replay_shadow_veto_voted_total": 0.0,
+    "bm_shred_prefetch_faults_total": 0.0,
+    "bm_bankhash_computed_pending": 14.0,
+    "bm_bankhash_confirmed_cluster_pending": 0.0,
+    "bm_bankhash_oldest_unreconciled_slot": 446621442.0,
+    "bm_bankhash_oracle_floor_slot": 446620839.0,
+    "bm_bankhash_pending": 14.0,
+    "bm_overlay_flush_error": 0.0,
+    "bm_phase": 9.0,
+    "bm_replay_cluster_confirmed_lag_slots": 0.0,
+    "bm_replay_cluster_confirmed_pending": 0.0,
+    "bm_replay_cluster_confirmed_tip": 446629066.0,
+    "bm_replay_cluster_finalized_lag_slots": 32.0,
+    "bm_replay_cluster_finalized_tip": 446629035.0,
+    "bm_replay_frozen_bank_count": 32.0,
+    "bm_replay_shadow_hsf_best_slot": 446629067.0,
+    "bm_replay_shadow_processed_slot": 446629067.0,
+    "bm_tip_recent_voters": 677.0,
+    "bm_tip_slot": 446629074.0,
+    "bm_tip_slots_per_sec": 3.1661217432040183,
+    "bm_tip_support_stake_fraction": 0.036036519029941774,
+    "bm_tip_support_voters": 11.0
+  },
+  "log_tail_offset": 20443165,
+  "log_tail_errors": [],
+  "log_examples": {
+    "native": "2026-09-13T06:00:22.160520Z  INFO solana_runtime::consensus::heaviest_subtree_fork_choice: marking fork starting at: (446629066, 9MteUqZuAvJeGy323R8se8rSZxevnvRfnDRvAmRD53Re) valid candidate",
+    "frozen": "2026-09-13T06:00:22.161509Z  INFO bm_replay::feed: speculative sibling bank frozen slot=446629067 root=9YDtDSa84tEniFqcPLvHwKd446H6oAEvQfPMFz88iWkD hash=EMG27t2JUr7Mg7SQPsFVXy5j7LUb1jfWAskvCqLMPB6U shadow_best=(446629067, EMG27t2JUr7Mg7SQPsFVXy5j7LUb1jfWAskvCqLMPB6U) elapsed_ms=139 entries=1295",
+    "root": "2026-09-13T06:00:22.164078Z  INFO bm_replay::feed: applying root from=446629035 target=446629036 supermajority=446629035 path_len=1 authorization=Tower { voted: (446629067, EMG27t2JUr7Mg7SQPsFVXy5j7LUb1jfWAskvCqLMPB6U) } retained_bytes=3901379574",
+    "feed": "2026-09-13T06:00:21.107663Z  INFO bm_replay::feed: replay feed window current_slot=446629030 buffered_slots=37 next_replayable=446629031 completed_slots_seen=33 stale_sets=0 slots_replayed=48 entries_replayed=49320 transactions_replayed=48726 execute_batches=48726 exec_groups=48726 staged_writes=144625 take_slot_ms=230.967938 prepare_slot_ms=65.175092 sanitize_verify_ms=248.19129 vote_scan_ms=29.497406 execute_ms=4456.306612 execute_check_ms=340.873091 execute_svm_ms=14979.234715 svm_load_ms=4021.269281 load_fraction=0.268456256778803 critical_path_dag_ms=3535.07444 dag_ceiling=4.237318044991437 transaction_locks_ms=50.760904 dag_calc_ms=66.344053 realized_parallelism=3.3613563920094105 execute_commit_ms=1742.786376 commit_collect_ms=245.667463 apply_writes_ms=593.421668 finalize_slot_ms=587.668908 buffered_slots_dropped=0 tip_slot=446629064 frontier_stall_secs=0.046641011 replay_lag_slots=34 replay_slots_per_sec=3.436820701132106 tip_slots_per_sec=3.1661217432040183 catchup_eta_seconds=0.0 catchup_progress_ratio=0.996722575669944 bankhash_matched=65935 bankhash_mismatched=0 bankhash_cluster_only=0 bankhash_pending=14 bankhash_computed_pending=14 bankhash_confirmed_cluster_pending=0 oracle_floor=446620839 bankhash_computed=66028 bankhash_reconciled=65935 bankhash_computed_unreconciled=79 oldest_unreconciled=446621442 oracle_reconciled_frontier=446629030"
+  },
+  "sources": {
+    "oracle.rs": {
+      "sha256": "bee16750cdb4fcc277af92569680bb0edd72c028ee227f57082e425d7850672c",
+      "excerpts": [
+        {
+          "first": 566,
+          "last": 587,
+          "text": "    fn advance_retention(&mut self, executed: Slot) {\n        let new_floor = executed\n            .saturating_sub(RETENTION_SLOTS.saturating_sub(1))\n            .max(self.floor);\n        if new_floor <= self.floor {\n            return;\n        }\n        self.stats.computed_unreconciled += self\n            .computed\n            .keys()\n            .filter(|slot| **slot < new_floor)\n            .count() as u64;\n        for (slot, votes) in self.cluster.iter() {\n            if *slot < new_floor && votes.confirmed().is_some() && !self.reconciled.contains(slot) {\n                self.stats.cluster_only += 1;\n            }\n        }\n        self.cluster.retain(|slot, _| *slot >= new_floor);\n        self.computed.retain(|slot, _| *slot >= new_floor);\n        self.reconciled.retain(|slot| *slot >= new_floor);\n        self.floor = new_floor;\n    }"
+        }
+      ]
+    },
+    "observer_root.rs": {
+      "sha256": "0e107288430c01e471dc350429ea10c153b92119c06d6b90c8f470047652fdc1",
+      "excerpts": [
+        {
+          "first": 434,
+          "last": 482,
+          "text": "                self.driver\n                    .adopt_observer_root(root)\n                    .map_err(RootWriteError::State)?;\n                // Computed hashes stop at the root. Successfully executed source\n                // votes also reconcile older computed hashes still retained by\n                // the persistent oracle. Only this selected source lineage enters\n                // the checkpoint; the prior root is not a vote-age cutoff.\n                wall.enter(5);\n                for bank in &root_path {\n                    if let Some(Reconcile::Mismatch {\n                        slot,\n                        computed,\n                        cluster,\n                    }) = self.oracle.observe_computed(bank.id.slot, bank.hash)\n                    {\n                        metrics::counter!(crate::metrics::BANKHASH_MISMATCHED)\n                            .absolute(self.oracle.stats().mismatched);\n                        return Err(RootWriteError::BankHashMismatch {\n                            slot,\n                            computed,\n                            cluster,\n                        });\n                    }\n                }\n                for bank in &source_path {\n                    for &(voter, slot, hash) in bank.oracle_votes() {\n                        // Retention may have advanced while recording the root\n                        // path above. Rescanned source banks are safe: Oracle's\n                        // voter/hash cap and reconciled latch deduplicate intake.\n                        if slot >= self.oracle.floor()\n                            && slot <= root.id.slot\n                            && let Some(Reconcile::Mismatch {\n                                slot,\n                                computed,\n                                cluster,\n                            }) = self.oracle.observe_cluster_vote(voter, slot, hash)\n                        {\n                            metrics::counter!(crate::metrics::BANKHASH_MISMATCHED)\n                                .absolute(self.oracle.stats().mismatched);\n                            return Err(RootWriteError::BankHashMismatch {\n                                slot,\n                                computed,\n                                cluster,\n                            });\n                        }\n                    }\n                }\n                // Re-anchor the accepted root, bounding future account/cache depth.\n                wall.enter(6);"
+        }
+      ]
+    },
+    "driver.rs": {
+      "sha256": "e0f1183a358301085996251eb5b0578328d5c91f9428c449b86710d69e60b7aa",
+      "excerpts": []
+    },
+    "feed.rs": {
+      "sha256": "30e87b2c22836df9eb75991697665b03279d5cc3b77606c91645a7d678fa9507",
+      "excerpts": [
+        {
+          "first": 1488,
+          "last": 1499,
+          "text": "    tracing::info!(\n        from,\n        target,\n        supermajority,\n        path_len = path.len(),\n        authorization = ?authorization,\n        retained_bytes = writer.driver().store.retained_bytes(),\n        \"applying root\"\n    );\n    wall.enter(1);\n    writer.apply_authorized_root(&state, &source, &banks, &tracker, authorization)?;\n    wall.enter(2);"
+        }
+      ]
+    },
+    "shadow.rs": {
+      "sha256": "96e2f218549400f4a4204e2ac03232f7fd46ec59c6e17ed495af559fdf21c5d9",
+      "excerpts": []
+    }
+  }
+}

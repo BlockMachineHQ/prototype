@@ -1,5 +1,22 @@
 # bm — changelog
 
+## 2026-09-13 (compact live evidence integration)
+
+- Preserved corrected-cohort analysis, source, identity and raw hashes; raw843144
+  byte sampler output remains locally ignored. Corrected draft wording to session
+  bounded diagnostic, preserving numerical evidence and original draft digest.
+- Preserved a compact valid-tip report and original-source hash manifest from the
+  primary worktree using apply_patch; the full original artifacts remain intact.
+- Joined supplied06:05 mainnet identities and Yellowstone near-tip observations
+  with the separate05:59:40 oracle accounting. Historical79 age-outs remain;
+  new10192=10179 matched+13 pending with0 new age-outs across2000 expired slot
+  positions. P1 catch-up still fails. Healthy bounded collectors continue.
+- Local accounting/identity/source-hash checks, original valid-tip hashes,
+  JSON parsing, changed documentation links, staged size/credential-pattern
+  checks and diff whitespace checks passed. No full gate was repeated.
+- [Corrected cohort](docs/reports/2026-09-13-corrected-cohort/README.md) and
+  [historical valid-tip hold](docs/reports/2026-09-13-valid-tip-hold/README.md).
+
 ## 2026-09-13 (oracle and bounded supervisor integration)
 
 - Integrated published oracle acea77b on verified521cdab and Yellowstone

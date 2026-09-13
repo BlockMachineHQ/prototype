@@ -1,5 +1,23 @@
 # bm v0.1 project tracker
 
+**Current supplied mainnet state (2026-09-13, as of06:05 UTC):** corrected A1
+`32329a2`/PID2822765 held a sampled Yellowstone gap9→19, maximum62, over the final
+15-minute window. P1 `521cdab`/PID1830635 still fails catch-up, ending gap14225.
+The separate A1 oracle diagnostic ended05:59:40: new cohort10192 computed=
+10179 matched+13 pending+0 new age-outs, after exactly2000 new-cohort slot-number
+positions became expiry-eligible. The persistent79 historical age-outs remain;
+they were not cleared or reclassified as matches. These are session bounded
+diagnostics, not user-specified numerical acceptance criteria or full MVP acceptance.
+Healthy A1 runtime/collector and supervised provider capture continue under their
+existing finite collection bounds; provider output grew through06:05 UTC.
+This is an evidence integration, with no new host observation. Longer-run
+stability, RSS, pending reconciliation and independent bankhash fidelity remain open.
+[Oracle accounting and source](docs/reports/2026-09-13-corrected-cohort/README.md);
+[earlier valid-tip evidence](docs/reports/2026-09-13-valid-tip-hold/README.md).
+
+The dated entries below preserve earlier integration and observation state;
+their launch/deployment-pending language is superseded by the current entry.
+
 **Oracle + supervisor integration candidate (2026-09-13, local):** verified
 base521cdab; integrated published acea77b and local Yellowstone branch tip
 d1e3b34f574dfeeb969406fb9222e32ca12e07e6. Runtime/tests/build/pins equal
