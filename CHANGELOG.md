@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-13 (06:20 post-cohort follow-up)
+
+- Integrated primary live-read tool output relayed by the operator, with no
+  preserved raw fixture: A1 gossip gap20, P1 gap14256, frozen32 each.
+- A1 accounting69946=69848+86+12; age-outs79→86 after the earlier cohort floor
+  crossing establish seven later post-fix new-cohort expiries. Updated tracker
+  and night executive summary; preserved earlier dated evidence and endpoints.
+- Retained valid15-minute Yellowstone evidence through06:05; no new provider
+  interval verified at06:20. Newly diagnostic candidate being prepared, not deployed.
+- Documentation accounting, gaps, links and whitespace checked; no host/code work.
+  [Latest report](docs/reports/2026-09-13-post-cohort-followup.md).
+
 ## 2026-09-13 (published Yellowstone evidence merge)
 
 - Merged published6c0e86e on compact-evidence commit ecd53e9; supervisor d1e3b34

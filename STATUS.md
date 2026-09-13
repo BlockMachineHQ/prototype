@@ -1,5 +1,21 @@
 # bm v0.1 project tracker
 
+**Latest supplied mainnet state (2026-09-13,06:20:59 UTC): bounded A1 near-tip
+progress succeeds, but later post-cohort oracle coverage fails.** At06:20:37,
+A1 selected446632924/BM gossip tip446632944 (gap20), P1 selected446618686/
+tip446632942 (gap14256); frozen32 each. At06:20:59 A1
+**69946 =69848 matched +86 age-outs +12 pending**, floor446624757,
+oldest pending446625674, mismatch0/disagreement0. Age-outs rose **79→86**
+after the05:59:40 floor446620691 endpoint: seven post-fix new-cohort expiries,
+not inherited pending. The earlier first2000-position zero-new-age-out result
+remains bounded to its endpoint. P1 55784=55705+67+12, floor446610495,
+mismatch0. Source is primary live-read tool output relayed by the operator;
+no preserved raw fixture or new integration host observation. The15-minute
+Yellowstone evidence remains valid through06:05; **no new provider interval
+verified at06:20**, only BM gossip. A newly diagnostic candidate is being
+prepared, not deployed. Coverage, attribution, sustained stability/RSS and P1
+catch-up remain unresolved. [Latest follow-up and counter boundaries](docs/reports/2026-09-13-post-cohort-followup.md).
+
 **Current supplied mainnet state (2026-09-13, as of06:05 UTC):** corrected A1
 `32329a2`/PID2822765 held a sampled Yellowstone gap9→19, maximum62, over the final
 15-minute window. P1 `521cdab`/PID1830635 still fails catch-up, ending gap14225.

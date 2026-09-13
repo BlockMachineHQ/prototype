@@ -2,11 +2,14 @@
 
 ## Executive summary
 
-**A1 on corrected `32329a2` passed the bounded session diagnostics for sampled
-near-tip progress and new-cohort expiry coverage. P1 on older `521cdab` still
-loses ground.** This final night report supersedes interim0bc8b36 and its staged
-deployment supplement. It closes the pending observation, **not complete oracle
-coverage, 48-hour acceptance or a promise to remain near tip indefinitely**.
+**A1 on corrected `32329a2` succeeds in bounded sampled near-tip progress, but
+later post-cohort oracle coverage fails: seven additional age-outs by06:20:59.
+P1 on older `521cdab` remains far behind.** The earlier05:59:40 zero-new-age-out
+diagnostic remains valid at its endpoint, not for the later run. This final night
+report supersedes interim0bc8b36 and its staged deployment supplement; the latest
+dated correction below supersedes any blanket zero-new-age-out interpretation.
+It does not establish **complete oracle coverage, 48-hour acceptance or a promise
+to remain near tip indefinitely**.
 The near-tip/retention limits were our session's diagnostic criteria, not an
 explicit quantitative product gate imposed by the user.
 
@@ -77,12 +80,33 @@ Earlier full-map profiling perturbed cadence, and some old raw-perf exports are
 incomplete. These limitations remain recorded below rather than erased by the
 successful final observation.
 
+## Latest dated correction — 2026-09-13,06:20:59 UTC
+
+Primary live-read tool output relayed in the operator handoff reports06:20:37
+A1 selected446632924/BM gossip tip446632944, **gap20**, and P1
+selected446618686/tip446632942, **gap14256**; both frozen32. At06:20:59 A1
+**69946 =69848 matched +86 age-outs +12 pending**, floor446624757,
+oldest pending446625674, mismatch0/disagreement0. P1
+**55784 =55705 +67 +12**, floor446610495, mismatch0.
+
+Against05:59:40's79 age-outs and floor446620691, **seven later age-outs** are
+definitely after the new-cohort floor crossing; inherited pending had already
+expired. Their exact slots, expiry times and causes are not supplied. This is a
+later coverage failure, without rewriting the first2000-position bounded result.
+The source is primary tool output, **not a preserved raw fixture** or an independent
+read by this docs integrator. **No new provider interval was verified at06:20:**
+these later gaps use BM gossip; the15-minute Yellowstone result through06:05
+remains valid within its original window. A newly diagnostic candidate is being
+prepared, **not deployed**. See the
+[latest follow-up](2026-09-13-post-cohort-followup.md) for counter boundaries and
+provenance. The earlier dated observations below retain their original numbers.
+
 ## Final result matrix and source boundaries
 
 | Question | Established | Remaining limit |
 |---|---|---|
 | Corrected A1 near tip? | Yellowstone15min: gap9→19/max62;1092/1092 observations successful. Separate local diagnostic16m05s selected gap<128. | Sampled, temporally skewed gauges; no bound on between-scrape spikes or indefinite hold. Published executed-frontier gauge has different semantics and does not pass all-samples<128. |
-| New-cohort expiry coverage? | Floor446620691;[446618691,446620691) spans2000 positions; zero new/ambiguous age-outs. | Not2000 necessarily executed banks.13 pending at diagnostic endpoint; eventual outcome open. |
+| New-cohort expiry coverage? | At05:59:40, floor446620691;[446618691,446620691) spans2000 positions; zero new/ambiguous age-outs. Later06:20:59 counter86 versus79: seven post-cohort age-outs. | Later coverage fails; exact expired slots/causes unknown. Not2000 necessarily executed banks;12 pending at latest endpoint. |
 | Fidelity? | Local selected-root oracle comparisons; mismatch/flush/prefetch0 throughout369 scrapes; source checks restrict votes to successful native execution on selected ancestry. | Yellowstone provides no bankhash proof; no complete independent same-input Agave replay proof or contiguous lifetime coverage. |
 | P1 catches up? | No:521cdab/PID1830635, final independent2.725763/s, gap+422. | Process remains live; no single cause proven. |
 | Retirement optimization? | RAM-only controlled benchmark and supplied~2.2ms live stage reduction. | Overall live rate unchanged within supplied comparison; endpoints/normalization of that comparison remain unarchived here. |
@@ -198,10 +222,12 @@ were verified through GitHub's API. No broken cross-worktree hyperlinks are used
 | `prototype-night-profiling/docs/reports/2026-09-13-p1-a1-night-profiling/` | Full old summaries, raw/partial-transfer holdings and telemetry prefixes. |
 | `agave-night-verification/entry/benches/` and `agave-night-svm/svm/tests/call_overhead/` | Independent native benchmark code, scripts and dated raw/CSV/JSON outputs; published source links above. |
 
-**Open:** the13 diagnostic-endpoint pending hashes and later arrivals; sustained
+**Open:** attribution of the seven later post-cohort age-outs, the13 earlier
+diagnostic-endpoint pending hashes and later arrivals (12 pending at06:20:59); sustained
 RSS,48h/indefinite hold; P1 catch-up and its unresolved causes; exact live retirement
 comparison provenance; older backup completeness and profiler ownership/readiness
-limits. The bounded final result is established without asserting these closed.
+limits. Bounded near-tip success remains established; later oracle coverage fails
+as recorded in the latest dated correction above.
 Existing healthy BM processes remain ongoing in the source handoffs; leave A1
 running. This report neither stops a process nor selects a restart/cleanup.
 
