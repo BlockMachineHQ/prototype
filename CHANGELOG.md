@@ -21,6 +21,22 @@
   thread time; no commitment-mutex or native-readiness cause established.
   [Measurements and limitations](docs/reports/2026-09-13-vote-pressure-profile/README.md).
 
+## 2026-09-13 (shared native tick validation and actual parent state)
+
+- Replaced BM's tick-check port with the same `solana-entry` implementation used
+  by native ledger. Published Agave63bca54a preserves error order, counter mutation
+  and native BlockError mapping; no new production dependency edge.
+- Bootstrap carries actual manifest tick/max heights. Exact-parent branch state
+  captures/restores them, successful full-slot finalization establishes completed
+  child heights, and clean resume distinguishes the original manifest identity
+  from validated advanced applied roots without a new checkpoint format.
+- Native entry28/ledger335 tests passed (3 ignored), plus production check and
+  Clippy. BM provisional gate and immutable no-override `make gate` passed;
+  final852 top-level tests,3 ignored (replay455, binary60). Coverage includes
+  incomplete-anchor TooFewTicks, skipped/sibling parents, hash-error ordering and
+  real fresh/anchor/advanced clean restart. All75 lock changes are source-only.
+  [Detailed evidence and limits](docs/reports/2026-09-13-shared-tick-validation.md).
+
 ## 2026-09-13 (frontier integration validation)
 
 - Integrated ddfc803 onto evidence commit001daee; resolved only STATUS/CHANGELOG,

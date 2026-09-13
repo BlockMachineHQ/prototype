@@ -279,6 +279,9 @@ const CHAIN_RETAIN: Slot = 512;
 
 /// Manifest-derived inputs that enable bit-identical bank-hash tracking.
 pub struct BankHashSeed {
+    /// Actual snapshot bank state, not reconstructed from its slot identity.
+    pub tick_height: u64,
+    pub max_tick_height: u64,
     pub fee_governor: crate::fee_governor::FeeGovernorState,
     pub snapshot_slot: Slot,
     /// Frozen accounts lattice hash from the manifest — the accumulator seed.
@@ -337,6 +340,10 @@ pub struct BankHashSeed {
 /// `self_check` runs — it validates the manifest snapshot
 /// seed, which is irrelevant when seeding from a persisted checkpoint.
 pub struct ResumeSeed {
+    /// Actual manifest heights at the anchor; completed heights only for a
+    /// validated advanced clean checkpoint produced by full-bank replay.
+    pub tick_height: u64,
+    pub max_tick_height: u64,
     pub fee_governor: crate::fee_governor::FeeGovernorState,
     /// The durable checkpoint slot (== store `bank_slot`); replay resumes at its
     /// first child.
@@ -503,6 +510,8 @@ impl DriverSeed {
 /// Inherited frozen state. Slot-local fees, costs and hash scratch never inherit.
 #[derive(Clone)]
 struct FrozenBranchState {
+    tick_height: u64,
+    max_tick_height: u64,
     fee_governor: crate::fee_governor::FeeGovernorState,
     slot: Slot,
     execution: Option<(StatusBankId, Option<Slot>)>,
@@ -786,6 +795,8 @@ pub(crate) struct SpeculativeSnapshot {
 }
 
 struct BankHashState {
+    tick_height: u64,
+    max_tick_height: u64,
     fee_governor: crate::fee_governor::FeeGovernorState,
     /// Cumulative accounts lattice hash, mixed incrementally each slot.
     accumulator: AccountsLtHash,
@@ -2093,6 +2104,8 @@ impl ReplayDriver {
                 bank_hashes.insert(seed.snapshot_slot, seed.bank_hash);
                 let vote_timestamps = seed_vote_timestamps(&store, &bank_epoch_stakes);
                 BankHashState {
+                    tick_height: seed.tick_height,
+                    max_tick_height: seed.max_tick_height,
                     fee_governor: seed.fee_governor,
                     accumulator,
                     bank_hashes,
@@ -2125,6 +2138,8 @@ impl ReplayDriver {
                 );
                 let vote_timestamps = seed_vote_timestamps(&store, &bank_epoch_stakes);
                 BankHashState {
+                    tick_height: resume.tick_height,
+                    max_tick_height: resume.max_tick_height,
                     signature_count: resume.fee_governor.signature_count,
                     fee_governor: resume.fee_governor,
                     accumulator,
@@ -3258,6 +3273,34 @@ impl ReplayDriver {
                 .expect("enabled PoH hashing has a per-slot hash count")
         });
         (self.ticks_per_slot, hashes_per_tick)
+    }
+
+    /// Called after exact-parent branch installation. Child Bank inherits the
+    /// parent's actual height; its maximum is constructed with native checked
+    /// arithmetic. BM admits only full slots and refuses Alpenglow at bootstrap
+    /// and epoch preflight, so the resolved supported mode is Tower BFT.
+    pub(crate) fn tick_verification_params(
+        &self,
+        slot: Slot,
+    ) -> solana_entry::tick_verification::TickVerificationParams {
+        assert!(
+            !self
+                .epoch_ctx()
+                .feature_set
+                .is_active(&agave_feature_set::alpenglow::id()),
+            "Alpenglow tick verification is unsupported"
+        );
+        solana_entry::tick_verification::TickVerificationParams {
+            slot,
+            tick_height: lock_recover(&self.branch.bankhash).tick_height,
+            max_tick_height: slot
+                .checked_add(1)
+                .expect("max tick height addition overflowed")
+                .checked_mul(self.ticks_per_slot)
+                .expect("max tick height multiplication overflowed"),
+            hashes_per_tick: self.tick_params(slot).1,
+            alpenglow_ticks: false,
+        }
     }
 
     /// If `slot` is beyond the currently installed driver epoch, return its
@@ -5985,6 +6028,15 @@ impl ReplayDriver {
                 parent_slot,
             );
             bh.bank_hashes.insert(slot, bank_hash);
+            // The production feed joins successful full-slot tick/PoH/signature
+            // verification before finalization. This is the completed child's
+            // state, and is captured/restored with its exact frozen branch.
+            bh.max_tick_height = slot
+                .checked_add(1)
+                .expect("max tick height addition overflowed")
+                .checked_mul(self.ticks_per_slot)
+                .expect("max tick height multiplication overflowed");
+            bh.tick_height = bh.max_tick_height;
             bh.bank_hashes
                 .retain(|chained, _| *chained + CHAIN_RETAIN >= slot);
             changed
@@ -6213,6 +6265,8 @@ impl ReplayDriver {
             recent_blockhashes: self.branch.recent_blockhashes.lock().unwrap().clone(),
             sysvars: self.branch.sysvars.lock().unwrap().clone(),
             accumulator: bh.accumulator.clone(),
+            tick_height: bh.tick_height,
+            max_tick_height: bh.max_tick_height,
             bank_hashes: bh.bank_hashes.clone(),
             vote_timestamps: bh.vote_timestamps.clone(),
         }
@@ -6244,6 +6298,8 @@ impl ReplayDriver {
         bh.fee_governor = state.fee_governor;
         bh.leaders = state.leaders;
         bh.accumulator = state.accumulator;
+        bh.tick_height = state.tick_height;
+        bh.max_tick_height = state.max_tick_height;
         bh.bank_hashes = state.bank_hashes;
         bh.vote_timestamps = state.vote_timestamps;
     }
@@ -8944,6 +9000,8 @@ mod tests {
             epoch_stake_catalog,
             Some(cache.clone()),
             DriverSeed::Manifest(Box::new(BankHashSeed {
+                tick_height: 2,
+                max_tick_height: 2,
                 fee_governor: Default::default(),
                 snapshot_slot: 1,
                 accounts_lt_hash,
@@ -9937,6 +9995,42 @@ mod tests {
         let bank = child.bank.unwrap();
         assert_eq!(bank.hash, child.outcome);
         assert_eq!(bank.bank_snapshot().unwrap().slot(), 2);
+        assert_eq!(bank.state.tick_height, 3);
+        assert_eq!(parent.state.tick_height, 2);
+        // Both the produced child and the original anchor remain executable
+        // parents. A slot-global/current-height lookup would get one leg wrong.
+        for (exact_parent, slot, ticks) in [(&*bank.bank, 4, 2), (&*parent, 3, 2)] {
+            let metadata = CompletedSlotVersion {
+                slot,
+                parent_slot: exact_parent.id.slot,
+                parent_block_id: exact_parent.id.block_id,
+                block_id: Hash::new_unique(),
+                version_tag: Hash::new_unique(),
+            };
+            let result = driver
+                .with_frozen_parent(exact_parent, metadata, || -> Result<_, OverlayError> {
+                    assert_eq!(
+                        driver.tick_verification_params(slot).tick_height,
+                        exact_parent.state.tick_height
+                    );
+                    let entries = solana_entry::entry::create_ticks(
+                        ticks,
+                        1,
+                        driver.last_blockhash().unwrap(),
+                    );
+                    Ok(harness
+                        .replay(slot, exact_parent.id.slot, entries, &driver)
+                        .expect("exact-parent skipped-slot ticks")
+                        .computed_hash)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.bank.unwrap().state.tick_height, slot + 1);
+            assert_eq!(
+                driver.tick_verification_params(slot).tick_height,
+                parent.state.tick_height
+            );
+        }
         assert_eq!(driver.current_bank_id(), parent.id);
         assert_eq!(driver.chain_head(), (parent.id.slot, parent.hash));
         assert!(driver.retained_canonical_identity().is_none());

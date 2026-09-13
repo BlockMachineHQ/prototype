@@ -24,6 +24,18 @@ BM unchanged/live and checkout clean. No A1/D1 or storage profiling. Catch-up an
 readiness/lock attribution remain open.
 [CPU, wall boundaries, limitations and raw provenance](docs/reports/2026-09-13-vote-pressure-profile/README.md).
 
+**Production-shared native tick validation candidate (2026-09-13, local):**
+`night/replay-verification-import` from `a5769c7` imports published Agave
+`63bca54a15bd12de505a11aa6f0f5258356db537`. Ledger and BM call the same entry
+helper; actual manifest heights survive bootstrap and exact-parent restoration.
+Original-anchor clean resume preserves manifest identity/state; advanced applied
+roots derive completed heights from existing validated full-bank provenance.
+No checkpoint-format change or Alpenglow support expansion. Native entry28 and
+ledger335 passed (3 ignored); production check and Clippy passed. BM's immutable,
+no-override full gate passed:852 top-level tests,3 ignored, including replay455
+and binary60. Live integration/deployment and performance acceptance remain open.
+[Implementation, source review, tests and publication evidence](docs/reports/2026-09-13-shared-tick-validation.md).
+
 **Frontier integrated for P1 deployment (2026-09-13, local):** merged candidate
 `ddfc803` after separate compact-evidence commit `001daee`. Only tracker/changelog
 conflicts required resolution, preserving both histories. All runtime/build/pin
