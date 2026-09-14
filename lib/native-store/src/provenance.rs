@@ -1,4 +1,4 @@
-//! Finite, explicit transfer proof from an independent frozen native AccountsDb
+//! Fixture-only, explicit transfer proof from an independent frozen native AccountsDb
 //! Bank. BM files are a distinct representation, NOT the serialized snapshot's
 //! native storage inventory. This proof is captured before writing/perturbing BM
 //! acquisition output and is never reconstructed from that output's registry.

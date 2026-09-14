@@ -1,7 +1,10 @@
 # Native Bank → single-version bm-store experiment
 
-This is an isolated, genesis and pristine-snapshot experiment against Agave
-`d87c81640020fe23dd77db3d1848a20f39621fb9` on `bm-4.2.1-storage-boundary` in
+This is the paired-checkout harness for the production
+[`bm-native-store`](../../lib/native-store) implementation. The ordinary BM gate
+also runs these test files against its immutable Cargo dependency graph.
+Use Agave
+`54461e5b4249b019b07942d75a339608ce3ce740` on `bm-4.2.1-storage-boundary` in
 `../../../agave-storage-boundary`. Check out that exact revision from
 `https://github.com/BlockMachineHQ/agave.git` at the sibling path before running.
 Its own workspace and lockfile do not change BM's
@@ -62,9 +65,10 @@ derives/applies its exact ancestor path and invokes the barrier before
 publishing its root, including the initial genesis root. The external path has
 no AccountsDb instance. AccountsDb is instantiated only for test controls.
 
-There is one `AccountsStore`. `View::fresh` calls its public `record_fatal_exit`
-before any budget admission or native initialization, durably invalidating this
-disposable lifetime even if genesis never finishes. No checkpoint is fabricated.
+There is one `AccountsStore`. `View::fresh` calls `begin_runtime_session`
+before native initialization, durably marking the session dirty even if genesis
+never finishes. Native checkpoint/reopen and its acceptance limits are recorded
+in the [checkpoint report](../../docs/reports/2026-09-14-native-store-checkpoint.md).
 Before initial rooting, genesis account writes are
 RAM deltas. Each live view owns:
 
@@ -175,9 +179,8 @@ importing a replay dependency or reproducing replay root/oracle policy.
 * The fault is injected at the boundary before the second candidate slot's store
   call, after the first has genuinely mutated AccountsStore. It does not simulate
   a device failing midway through an individual `commit_slot` or power loss.
-* A successful root receipt is not a clean/crash-reusable checkpoint or an fsync
-  guarantee. This crate never publishes a clean checkpoint, even on success.
-  Stores are disposable temporary fixtures; dirty reopen must fail.
+* A successful root receipt is not a clean checkpoint or an fsync guarantee.
+  Only explicit native checkpoint publication permits reuse; dirty reopen fails.
 * Required native scan/snapshot/physical-maintenance capabilities remain outside
   this finite seam. The suite does not establish ALT/nonce/FeesOnly/reward parity.
   BankForks applies test-chosen roots; this experiment implements/exercises no
@@ -331,11 +334,12 @@ duplicate binding, release-mode `get` corruption, a checksummed middle jump samp
 within valid bounds, no sidecar repair, continuous locking, and a deterministic
 ordinary-runtime creation race before pristine lock acquisition.
 
-Checkpoint creation for attached Banks, reopen/restart, active partitioned-reward
-snapshot restoration, archive acquisition integration and production acceptance
-remain deferred. The epoch fixtures do not establish active-reward restoration or
-broad Alpenglow behavior. Native snapshot initialization writes are unsupported,
-not a deferred nonempty-delta path.
+The original attachment fixtures below predate native checkpoint/reopen testing.
+The [checkpoint report](../../docs/reports/2026-09-14-native-store-checkpoint.md)
+records the subsequent implementation and independent native restore controls.
+Current cutover and production acceptance boundaries belong in
+[`STATUS.md`](../../STATUS.md). Native snapshot initialization writes remain
+unsupported.
 
 Follow-up validation: **27 experiment tests passed (14 existing + 13 snapshot)**,
 strict all-target Clippy and formatting passed; focused store4 passed and full BM

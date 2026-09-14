@@ -1,5 +1,5 @@
 //! Scoped allocator accounting for registry fanout (no native background threads).
-use native_bank_store_experiment::{MAX_ACCOUNT_DATA, READ_SCRATCH_BYTES, View};
+use bm_native_store::{MAX_ACCOUNT_DATA, READ_SCRATCH_BYTES, View};
 use solana_accounts_db::external_backend::{BankIdentity, ExternalAccountBackend};
 use std::{
     alloc::{GlobalAlloc, Layout, System},

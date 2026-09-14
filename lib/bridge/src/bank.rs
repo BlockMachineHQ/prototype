@@ -64,12 +64,15 @@ pub struct BankBlockhash {
     pub last_valid_block_height: u64,
 }
 
+type BlockhashValidity = dyn Fn(&[u8; 32]) -> bool + Send + Sync;
+
 pub struct BankSnapshot {
     identity: BankIdentity,
     parent_slot: Option<u64>,
     block_height: u64,
     capitalization: u64,
-    blockhashes: Vec<BankBlockhash>,
+    latest_blockhash: BankBlockhash,
+    blockhash_validity: Arc<BlockhashValidity>,
     accounts: Arc<dyn BankAccountReader>,
 }
 
@@ -97,7 +100,34 @@ impl BankSnapshot {
         if blockhashes.is_empty() {
             return Err(BankError::Invalid("bank has no recent blockhash"));
         }
-        if blockhashes[0].last_valid_block_height < block_height {
+        Self::new_with_blockhash_validity(
+            identity,
+            parent_slot,
+            block_height,
+            capitalization,
+            blockhashes[0],
+            move |hash| {
+                blockhashes.iter().any(|entry| {
+                    &entry.hash == hash && block_height <= entry.last_valid_block_height
+                })
+            },
+            accounts,
+        )
+    }
+
+    /// Native-owned recency queries from the SAME frozen bank as the account
+    /// pin and metadata. The callback must retain that immutable lifetime; it
+    /// must not reselect a bank or query a live canonical recency window.
+    pub fn new_with_blockhash_validity(
+        identity: BankIdentity,
+        parent_slot: Option<u64>,
+        block_height: u64,
+        capitalization: u64,
+        latest_blockhash: BankBlockhash,
+        is_valid: impl Fn(&[u8; 32]) -> bool + Send + Sync + 'static,
+        accounts: Arc<dyn BankAccountReader>,
+    ) -> Result<Self, BankError> {
+        if latest_blockhash.last_valid_block_height < block_height {
             return Err(BankError::Invalid(
                 "bank's latest blockhash is already expired",
             ));
@@ -110,7 +140,8 @@ impl BankSnapshot {
             parent_slot,
             block_height,
             capitalization,
-            blockhashes,
+            latest_blockhash,
+            blockhash_validity: Arc::new(is_valid),
             accounts,
         })
     }
@@ -131,13 +162,11 @@ impl BankSnapshot {
         self.capitalization
     }
     pub fn latest_blockhash(&self) -> BankBlockhash {
-        self.blockhashes[0]
+        self.latest_blockhash
     }
 
     pub fn is_blockhash_valid(&self, hash: &[u8; 32]) -> bool {
-        self.blockhashes
-            .iter()
-            .any(|entry| &entry.hash == hash && self.block_height <= entry.last_valid_block_height)
+        (self.blockhash_validity)(hash)
     }
 
     pub fn account(&self, pubkey: &[u8; 32]) -> Result<Option<BridgeAccount>, AccountReadError> {

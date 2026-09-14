@@ -5,6 +5,7 @@ package.version = "0.1.0"
 package.edition = "2024"
 
 [workspace.dependencies]
+solana-genesis-config = "=4.0.0"
 bm-gossip = { path = "lib/gossip" }
 bm-metrics = { path = "lib/metrics" }
 # Sync-only bridge between the replayer substrate and the API plugins
@@ -24,6 +25,7 @@ bm-stream = { path = "fanout/stream" }
 # No rocksdb, no SST ingest — see docs/design/bm-accounts-store.md +
 # docs/design/bounded-slab-delta.md.
 bm-store = { path = "lib/store" }
+bm-native-store = { path = "lib/native-store" }
 # Shared pinned-Agave runtime consensus, adapted Tower selection and fixtures.
 bm-parity = { path = "lib/parity" }
 # SVM-direct replay layer: consumes decoded FEC sets, executes transactions
@@ -263,85 +265,87 @@ rocksdb = "=0.24.0"
 # consensus, checked Core-BPF migration and snapshot archive visitation as well
 # as `shred::recover`, native verified-program load receipts and capacity-sized
 # FIFO usage queues, shared schedule-next-task admission/dispatch primitive,
-# native Bank account-store selection and production-shared tick verification.
+# native Bank account-store selection, production-shared tick verification,
+# external account backends and native snapshot reconstruction.
 # Agave 4.1 moved the public shred `recover` into a
 # `Bank`-coupled `ShredRecoveryContext` and left only the internal
 # `merkle::recover`; bm has no `Bank`. The full agave monorepo set is patched to
 # one source so registry copies of the same 4.2.1 crates never duplicate. SDK
 # crates (solana-pubkey, solana-hash, …) are a separate repo and stay on crates.io.
 [patch.crates-io]
-agave-bls-cert-verify = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-cpu-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-feature-set = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-fs = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-io-uring = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-logger = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-precompiles = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-random = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-reserved-account-keys = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-snapshots = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-transaction-view = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-votor-messages = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-xdp = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-agave-xdp-ebpf = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-account-decoder = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-account-decoder-client-types = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-accounts-db = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-bloom = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-bpf-loader-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-bucket-map = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-builtins = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-builtins-default-costs = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-compute-budget = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-compute-budget-instruction = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-compute-budget-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-connection-cache = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-cost-model = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-download-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-entry = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-fee = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-genesis-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-gossip = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-lattice-hash = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-leader-schedule = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-ledger = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-measure = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-merkle-tree = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-metrics = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-net-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-perf = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-program-runtime = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-pubsub-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-quic-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-rayon-threadlimit = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-rpc-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-rpc-client-api = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-rpc-client-nonce-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-rpc-client-types = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-runtime = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-runtime-transaction = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-storage-bigtable = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-storage-proto = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-streamer = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-svm = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-svm-callback = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-svm-feature-set = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-svm-log-collector = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-svm-measure = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-svm-timings = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-svm-type-overrides = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-syscalls = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-system-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-tls-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-tpu-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-transaction-context = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-transaction-status = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-transaction-status-client-types = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-udp-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-unified-scheduler-logic = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-version = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-vote = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-vote-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-zk-elgamal-proof-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
-solana-zk-token-proof-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "63bca54a15bd12de505a11aa6f0f5258356db537" }
+solana-unified-scheduler-pool = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-bls-cert-verify = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-cpu-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-feature-set = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-fs = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-io-uring = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-logger = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-precompiles = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-random = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-reserved-account-keys = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-snapshots = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-transaction-view = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-votor-messages = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-xdp = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+agave-xdp-ebpf = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-account-decoder = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-account-decoder-client-types = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-accounts-db = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-bloom = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-bpf-loader-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-bucket-map = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-builtins = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-builtins-default-costs = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-compute-budget = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-compute-budget-instruction = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-compute-budget-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-connection-cache = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-cost-model = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-download-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-entry = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-fee = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-genesis-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-gossip = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-lattice-hash = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-leader-schedule = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-ledger = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-measure = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-merkle-tree = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-metrics = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-net-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-perf = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-program-runtime = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-pubsub-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-quic-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-rayon-threadlimit = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-rpc-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-rpc-client-api = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-rpc-client-nonce-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-rpc-client-types = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-runtime = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-runtime-transaction = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-storage-bigtable = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-storage-proto = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-streamer = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-svm = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-svm-callback = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-svm-feature-set = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-svm-log-collector = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-svm-measure = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-svm-timings = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-svm-type-overrides = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-syscalls = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-system-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-tls-utils = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-tpu-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-transaction-context = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-transaction-status = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-transaction-status-client-types = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-udp-client = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-unified-scheduler-logic = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-version = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-vote = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-vote-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-zk-elgamal-proof-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }
+solana-zk-token-proof-program = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "54461e5b4249b019b07942d75a339608ce3ce740" }

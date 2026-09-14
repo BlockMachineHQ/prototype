@@ -4,10 +4,21 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lib]
+name = "bm_native_store"
+
+[features]
+default = ["dev-context-only-utils"]
+dev-context-only-utils = []
+
 [workspace]
 resolver = "2"
 
 [dependencies]
+agave-fs = { path = "../../../agave-storage-boundary/fs", features = ["agave-unstable-api"] }
+agave-snapshots = { path = "../../../agave-storage-boundary/snapshots", features = ["agave-unstable-api"] }
+tempfile = "3.27.0"
+solana-hash = "=4.5.0"
 bm-store = { path = "../../lib/store" }
 solana-accounts-db = { path = "../../../agave-storage-boundary/accounts-db", features = ["agave-unstable-api"] }
 solana-account = "=4.3.1"

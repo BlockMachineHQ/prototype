@@ -1,5 +1,102 @@
 # bm — changelog
 
+## 2026-09-14 (native replayer integration gate, local)
+
+- Integrated exact original-shred export/admission, `NativeDriver`, native policy
+  inputs and the exclusively owned `NativeFeed` with the existing selected-lineage
+  oracle. Root and duplicate retirement coordinate native Bank ownership, exact
+  ledger purges and bounded evidence; checkpoint handoff returns matching native
+  root and oracle metadata. Native root application now prunes the program cache
+  before BankForks root publication, matching pinned Agave production ordering.
+- Review corrected speculative epoch publication, residual checkpoint ledger
+  metadata and the narrower native simple-vote oracle population. Regressions
+  preserve root-only stake authority, same-ledger child re-admission and successful
+  native-parser legacy/v0 oracle capture. Final focused review found no concrete
+  correctness blocker in these fixes or exact duplicate replacement.
+- Final `make gate` passed **955 top-level tests / 4 ignored**, including replay
+  **502 / 2 ignored**, formatting, workspace check, strict Clippy and production
+  release build. Four nested subprocess pass lines are excluded from that total.
+  The initial 120-second gate attempt was terminated during native snapshot tests;
+  the complete rerun used a longer tool deadline and passed.
+- Application live feed/bootstrap/shutdown adoption and old-engine deletion remain
+  open. No commits, deployment or host observations were made.
+  [Integration boundary and validation](docs/reports/2026-09-14-native-replayer-integration.md).
+
+## 2026-09-14 (explicit native duplicate replacement, local)
+
+- Added `NativeFeed`/`NativeDriver::propose_replacement` and
+  `retire_replacement`, with exact descendant-set revalidation, commitment
+  duplicate-hash authorization, confirmed-lineage and rooted-ledger refusal.
+  Native leaf retirement runs deepest first, followed by Exact ledger purge,
+  matching progress/capture/window retirement and a repair-refresh handoff.
+  Pending replacement inputs reserve bounded Bank admission positions; only the
+  selected parent/originals can replay and the frozen hash must match before
+  admission/publication. Stale root proposals refuse before oracle callbacks.
+- Preserved pinned Agave `54461e5` duplicate semantics: production
+  `core/src/consensus.rs:1033–1090` requires historical HSF invalid ancestry for
+  rollback; `core/src/replay_stage.rs:2018–2335` dumps executable ownership and
+  progress. No `split_off`, HSF history reset, Tower reset, Agave or native
+  coordinator changes. Native same-hash readmission collects fresh statistics;
+  the legacy selector's purged-key refusal remains strict.
+- Added exact native oracle capture retirement, refusing staged root
+  authorization and preserving persistent oracle bytes/evidence/accounting.
+  Seven regressions cover real native sibling replacement after branching
+  descendants, independently computed target hashes and actual commitment
+  votes, old external pins, stale plans/root proposals, rooted/confirmed
+  refusal, wrong-hash publication refusal and fresh same-hash BankId captures.
+- `cargo test --locked -p bm-replay --lib native_ -- --test-threads=2` passed54;
+  `shadow::tests` passed27. After the pending-position budget refinement,
+  `native_driver::tests` passed16 and the integrated `authorized_replacement`
+  regression passed1. Strict all-target replay Clippy and scoped rustfmt checks
+  passed. Initial attempts corrected a non-Copy test snapshot, an underfunded
+  fixture payer and an assertion expecting a second Tower vote at the same slot;
+  the production already-voted-slot refusal is preserved. No commits or host runs.
+
+## 2026-09-14 (native driver oracle-capture review fix, local)
+
+- `native_driver.rs` now captures oracle evidence through a separate bounded
+  `TransactionStatusSender`, concurrent with native execution and joins. Uses
+  pinned Agave `54461e5` success semantics and first-instruction vote parser;
+  preserves simple-vote-only commitment intake. Native transaction indexes order
+  retained votes; exclusive attempt ownership and the successful replay result
+  bind batches to the actual BankId, with native Freeze identity cross-checking.
+- Real TowerSync plus extra-instruction legacy/v0 fixtures reach the existing
+  oracle threshold without advancing commitment. Instruction-error, fees-only,
+  bad-PoH and bad-signature controls reject evidence. Drain controls cover bounds,
+  wrong slot/BankId, missing freeze, duplicate index and fresh-attempt isolation.
+- Local native-driver tests13 and broader `cargo test -p bm-replay native_ --lib`
+  tests47 passed; strict all-target replay Clippy passed. Initial fixture compile
+  errors and an underfunded transfer control were corrected before these passes.
+  No commits or remote runs.
+
+## 2026-09-14 (native bridge adapter, local)
+
+- Added `native_bridge::bank_snapshot` over the exact frozen external account
+  pin and a read-only native recency wrapper. Kept the old bridge snapshot
+  constructor and its validity semantics; no Agave changes or queue reconstruction.
+- Native bridge fixtures2, existing bridge tests29 and native-driver tests9
+  passed; strict replay/bridge all-target Clippy and scoped formatting passed.
+  [Details and corrected validation attempts](docs/reports/2026-09-14-native-bridge.md).
+
+## 2026-09-14 (native storage promotion and checkpoint integration, local)
+
+- Promoted the external account backend to `lib/native-store`; the paired harness
+  shares its source and the ordinary workspace gate runs all43 native fixtures.
+  Finite acquisition proof and fault injection remain development-feature APIs.
+- Added native Bank/status checkpoint serialization, clean-store reopen and a
+  consuming native replay root handoff that joins scheduler ownership. Dirty,
+  closed and failed lifetimes cannot publish another clean checkpoint; frozen
+  readers survive successful session closure.
+- Published the operator-approved Agave decoder seam in `f71c700` and production
+  metadata accessors in `54461e5`; updated production Cargo pins, lock and source
+  provenance to the latter. Native decoding, complete-file checks and snapshot
+  serialization remain shared with Agave production callers.
+- Final no-override `make gate` passed914 tests/4 ignored, including release build.
+  Real-entry restart, native pool teardown, failure refusal and repeated snapshot
+  checkpoint/epoch continuation are covered. Live feed/bootstrap cutover and
+  old-driver deletion remain incomplete.
+  [Evidence and corrections](docs/reports/2026-09-14-native-store-checkpoint.md).
+
 ## 2026-09-14 (native cutover branch and exact identities)
 
 - Committed the prior native replay/scheduler and metric retirement work as

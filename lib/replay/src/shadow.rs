@@ -32,6 +32,11 @@ use solana_epoch_schedule::EpochSchedule;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
+// Kept here during the focused native cutover; the crate-root export can move
+// to lib.rs when the coordinator adopts the adapter.
+#[path = "native_policy.rs"]
+pub mod native_policy;
+
 /// One gossip-listener tick's verified votes (voter, voted slot, attested
 /// bank hash). Production forwarding is admission-gated by the listener and
 /// feed (new positive-stake votes, slot/root bounds and retention capacity);
@@ -63,7 +68,10 @@ pub(crate) struct BankVoteLockouts {
 }
 
 impl BankVoteLockouts {
-    pub(crate) fn collect(bank_slot: Slot, accounts: &crate::stakes::ReplayVoteAccounts) -> Self {
+    pub(crate) fn collect(
+        bank_slot: Slot,
+        accounts: &solana_vote::vote_account::VoteAccountsHashMap,
+    ) -> Self {
         let mut result = Self {
             bank_slot,
             total_stake: 0,
@@ -124,6 +132,13 @@ impl BankVoteLockouts {
         result.replay_votes.sort_unstable();
         result.roots.sort_unstable_by_key(|root| root.voter);
         result
+    }
+
+    /// Production Bank cache, with the same projection as the temporary legacy
+    /// caller. The Arc is borrowed only during collection; no cache is rebuilt.
+    pub(crate) fn collect_native(bank: &solana_runtime::bank::Bank) -> Self {
+        assert!(bank.is_frozen(), "native vote capture before freeze");
+        Self::collect(bank.slot(), &bank.vote_accounts())
     }
 
     /// Epochs for these slots must be available before draining HSF dirty votes.
@@ -210,6 +225,20 @@ impl ShadowSelector {
                     .check_add_vote(voter, slot, Some(hash), false);
             }
         }
+    }
+
+    /// Native BankForks has already retired the old lifetime. Replaying identical
+    /// protocol bytes may recreate a historical key, but must collect fresh bank
+    /// statistics. Keep HSF invalid ancestry/weights/latest votes: production's
+    /// duplicate rollback relies on them, even after executable progress is gone.
+    /// The legacy multi-version admission contract above remains strict.
+    pub(crate) fn on_native_frozen_bank(&mut self, slot: Slot, hash: Hash, parent: SlotHashKey) {
+        if self.purged_progress.contains(&(slot, hash)) {
+            assert_eq!(self.hsf.ancestors((slot, hash)).first(), Some(&parent));
+            assert!(!self.bank_vote_stats.contains_key(&(slot, hash)));
+            self.purged_progress.remove(&(slot, hash));
+        }
+        self.on_frozen_bank(slot, hash, parent);
     }
 
     pub(crate) fn record_bank_vote_lockouts(

@@ -1,25 +1,28 @@
 //! Pristine acquisition output only; never import a previous runtime's delta.
 use super::*;
+#[cfg(feature = "dev-context-only-utils")]
 use bm_store::BaseRecord;
 use solana_accounts_db::{
-    accounts_db::AccountsDb, external_backend::VerifiedSnapshotImage,
-    partitioned_rewards::PartitionedEpochRewardsConfig,
+    external_backend::VerifiedSnapshotImage, partitioned_rewards::PartitionedEpochRewardsConfig,
 };
 use solana_genesis_config::GenesisConfig;
-use solana_lattice_hash::lt_hash::LtHash;
 use solana_runtime::{
     bank::Bank,
     runtime_config::RuntimeConfig,
     serde_snapshot::{self, SnapshotManifest, SnapshotStreams},
 };
 use std::io::{Read, Seek};
+#[cfg(feature = "dev-context-only-utils")]
+use {solana_accounts_db::accounts_db::AccountsDb, solana_lattice_hash::lt_hash::LtHash};
 
 // One accumulator, native per-account hashing scratch and traversal locals.
 // No per-winner location vector or per-AV accumulator. Mapped store metadata and
 // the independently budgeted acquisition proof are separate from scan scratch.
 pub const VERIFICATION_SCRATCH_BYTES: usize = 64 * 1024;
 
+#[cfg(feature = "dev-context-only-utils")]
 struct Borrowed<'a>(BaseRecord<'a>);
+#[cfg(feature = "dev-context-only-utils")]
 impl ReadableAccount for Borrowed<'_> {
     fn lamports(&self) -> u64 {
         self.0.lamports
@@ -38,6 +41,7 @@ impl ReadableAccount for Borrowed<'_> {
     }
 }
 
+#[cfg(feature = "dev-context-only-utils")]
 fn verify(
     disk: &AccountsStore,
     image: &VerifiedSnapshotImage,
@@ -103,6 +107,7 @@ impl View {
     /// Attach exclusively owned acquisition output (base + bootstrap metadata).
     /// Even an empty prior runtime is refused. The AccountsStore lock is retained
     /// continuously from its first open through verification, restore and use.
+    #[cfg(feature = "dev-context-only-utils")]
     pub fn pristine_snapshot(
         path: &Path,
         limit: usize,
@@ -115,7 +120,7 @@ impl View {
         }
         let disk = AccountsStore::open_pristine_snapshot(path)?;
         // Invalidate before verification as well as before native reconstruction.
-        disk.record_fatal_exit()?;
+        disk.begin_runtime_session()?;
         verify(&disk, image, source)?;
         let id = BankIdentity {
             slot: image.slot,
@@ -131,6 +136,7 @@ impl View {
                 root: None,
                 limit,
                 poisoned: false,
+                closed: false,
                 peak_reserved: VIEW_BYTES + VERIFICATION_SCRATCH_BYTES,
                 disk_reads: 0,
                 fail_slot: None,
@@ -159,7 +165,7 @@ impl View {
     ) -> BackendResult<Bank> {
         let image = {
             let mut i = self.inner.lock().unwrap();
-            i.healthy()?;
+            i.writable()?;
             if i.restore_attempted || i.snapshot.is_none() {
                 i.poisoned = true;
                 return Err("snapshot restore is one-shot and snapshot-only".into());
@@ -199,7 +205,7 @@ pub(super) fn initialize(
     i: &mut Inner,
     image: &VerifiedSnapshotImage,
 ) -> BackendResult<()> {
-    i.healthy()?;
+    i.writable()?;
     let expected = i.snapshot.as_ref().ok_or("not a snapshot view")?;
     if !i.restore_attempted
         || i.attached

@@ -1,5 +1,68 @@
 # bm v0.1 project tracker
 
+**Native replayer library integrated; application/legacy cutover still open
+(2026-09-14):** `NativeFeed` now owns exact original-shred admission, native Bank
+execution/verification, existing HSF/Tower selection, root-qualified commitment,
+executed-status oracle accounting, native storage rooting, ledger pruning,
+authorized duplicate replacement and consuming checkpoint-root/oracle handoff.
+The bridge adapter uses frozen external pins and native blockhash validity.
+Final local `make gate` passed **955 top-level tests, 4 ignored**, including
+**502 replay tests, 2 ignored**, strict Clippy and production release build.
+Real-shred fixtures continue through 100 slots with repeated roots and bounded
+ledger payloads; review fixes cover fork-local epochs, restart re-admission and
+non-simple/v0 executed oracle votes. Final focused review found no concrete blocker.
+`bin/bm` still calls the SVM-direct `spawn_feed` and legacy bootstrap/shutdown;
+those modules and dependencies have **not been removed**. Completing live repair
+projection, bridge/fanout publication and application lifecycle adoption remains
+necessary before deleting them. This is the replayer-first slice, not completion
+of all native wiring/legacy removal or a live/32-GB acceptance claim.
+[Integration, validation and remaining work](docs/reports/2026-09-14-native-replayer-integration.md).
+
+**Explicit native duplicate replacement validated locally (2026-09-14):** the
+native feed now accepts revalidated operator/policy replacement proposals bound
+to actual commitment duplicate-confirmed hashes, exact stale BankIds/descendants,
+replacement parent and original shreds. Retirement preserves rooted/confirmed
+history, HSF invalid ancestry/rollback votes and persistent oracle evidence;
+exact executable captures, progress, ledger and window versions retire together.
+Staged oracle roots refuse retirement. Replacement publication requires the
+authorized frozen hash, with repair refresh before replay. Seven new regressions
+cover branching retirement, old pins, stale proposals/lifetimes, refusal and
+fresh capture semantics. Local checks are recorded in `CHANGELOG.md`; live
+cutover and sustained resource acceptance remain open.
+
+**Native driver oracle-capture review fix (2026-09-14, local):** oracle votes now
+come from bounded, concurrently drained native transaction statuses, accepting
+every successfully executed pinned-parser vote, including non-simple legacy/v0
+transactions. Fresh serial attempt channels and native execution/verification
+completion bind slot-only batches to the exact returned frozen BankId; commitment
+still consumes only native simple-vote consensus notifications. Failed execution,
+fees-only, signature/PoH rejection and evidence overflow cannot publish captures.
+Native scheduler installation remains outside this driver. Validation is recorded
+in `CHANGELOG.md`; no live acceptance is claimed.
+
+**Native bridge adapter validated locally (2026-09-14):** exact frozen external
+account pins now adapt to bridge snapshots with native metadata and native-owned
+blockhash validity. The old bridge constructor remains compatible. Recency pins
+retain the native Bank and its resources for the serving snapshot lifetime;
+bounded serving-memory acceptance remains open. Live publication wiring and root
+account-write fanout are separate integration work.
+[Scope, validation and limitations](docs/reports/2026-09-14-native-bridge.md).
+
+**Native storage/checkpoint promoted; full cutover still unfinished (2026-09-14):**
+`bm-native-store` is now a production workspace crate, with its native replay,
+snapshot and backend fixtures included in the ordinary gate. Native Bank/status
+checkpointing and clean reopen work through existing production serializers;
+the replay coordinator has a consuming, scheduler-draining root handoff.
+Production Agave pins now use published `54461e5`, including the approved native
+snapshot decoder export and production metadata accessors. Final local
+`make gate` passed914 top-level tests/4 ignored, including43 native-store tests
+and the release build. Repeated full/incremental attachment checkpoint tests
+continue through145 against independently restored native AccountsDb controls.
+Archive acquisition still lacks native inventory/provenance integration;
+`main.rs`, live feed/root/oracle/bridge integration and old SVM-direct driver
+removal remain open. No live native cutover or32-GB acceptance is claimed.
+[Implementation, failed attempts, validation and next boundaries](docs/reports/2026-09-14-native-store-checkpoint.md).
+
 **Full native cutover authorized; branch started (2026-09-14):** operator
 approved native-only live replay, bootstrap and clean checkpoint/restart,
 required production Agave dependency updates, and old SVM-direct driver removal.

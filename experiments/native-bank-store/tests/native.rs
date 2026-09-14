@@ -1,5 +1,5 @@
 use agave_feature_set::FeatureSet;
-use native_bank_store_experiment::{MAX_ACCOUNT_DATA, READ_SCRATCH_BYTES, View};
+use bm_native_store::{MAX_ACCOUNT_DATA, READ_SCRATCH_BYTES, View};
 use solana_account::{AccountSharedData, ReadableAccount};
 use solana_accounts_db::{
     accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,

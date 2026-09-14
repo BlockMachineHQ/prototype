@@ -96,6 +96,9 @@ tracing = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
+bm-native-store = { workspace = true }
+solana-ledger = { workspace = true, features = ["dev-context-only-utils"] }
+solana-runtime = { workspace = true, features = ["dev-context-only-utils"] }
 # Existing workspace lockfile version; owns fixture directories through cleanup.
 tempfile = "=3.27.0"
 tracing-subscriber = { workspace = true }

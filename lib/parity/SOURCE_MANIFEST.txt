@@ -1,5 +1,5 @@
 # Original source origin: BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
-# Resolved revision: 63bca54a15bd12de505a11aa6f0f5258356db537
+# Resolved revision: 54461e5b4249b019b07942d75a339608ce3ce740
 # Original Tower source blob: e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
 # Current Tower source differs from origin only by removal of an unused import.
 # Original repair reference blob: 63f8ebcd75194b75c5a564e6c6d11786642ff27c core/src/repair/cluster_slot_state_verifier.rs
@@ -31,7 +31,7 @@ bacf6df020029b5a789242c2612feb0ea351933c runtime/src/lib.rs
 # Shared native Bank account-store selection and its focused tests.
 5072d95f59deaf2e71df5d9d3407a5cdb3fa205f runtime/src/account_saver.rs
 # Native Bank also explicitly disables optional program_load_cache in its config.
-a1840006504c8ab7e0e6e4924605cd6b75bd52ee runtime/src/bank.rs
+40d7ebc6a51225eb6f653886d097b051463bf81e runtime/src/bank.rs
 # Shared sysvar helpers and native rent collector adapter (current source).
 # Original Bank sysvar source blob: c8399cbecd396611e68f09c0089a9140defa98a8 runtime/src/bank.rs
 # Original rent collector blob: 4b8fcac4e1a0bbde7766a384a32a7ca1c7c23100 runtime/src/rent_collector.rs

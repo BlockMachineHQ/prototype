@@ -100,6 +100,15 @@ pub struct CompletedSlotVersion {
     pub block_id: Hash,
 }
 
+/// Owned, index-ordered original Merkle data shreds. No entry reserialization.
+/// Authentication of network input belongs to ingress; native admission must
+/// verify these signatures against the actual slot leader (including recovery).
+#[derive(Debug)]
+pub struct OriginalSlotShreds {
+    pub identity: CompletedSlotVersion,
+    pub shreds: Vec<Shred>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RepairTarget {
     pub slot: Slot,
@@ -194,6 +203,8 @@ enum RecordStatus {
 
 #[derive(Debug, Error)]
 pub enum WindowError {
+    #[error("slot {slot} original shred export exceeds byte budget {max_bytes}")]
+    ExportBudget { slot: Slot, max_bytes: usize },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("shred error: {0}")]
@@ -1156,6 +1167,32 @@ impl ShredWindow {
         slot: Slot,
         version_tag: Hash,
     ) -> Result<Option<(CompletedSlotVersion, Vec<Entry>)>> {
+        let Some(export) = self.export_slot_version(slot, version_tag, usize::MAX)? else {
+            return Ok(None);
+        };
+        let mut entries = Vec::new();
+        for range in export.shreds.split_inclusive(Shred::data_complete) {
+            let bytes = Shredder::deshred(range.iter().map(Shred::payload))
+                .map_err(|error| WindowError::Shred(error.to_string()))?;
+            entries.extend(
+                <WincodeVec<Entry, MaxDataShredsLen>>::deserialize(&bytes)
+                    .map_err(|error| WindowError::EntryDecode(error.to_string()))?,
+            );
+        }
+        Ok(Some((export.identity, entries)))
+    }
+
+    /// Non-consuming exact-version export, including shared sibling prefixes
+    /// and recovered data. Checks the complete actual FEC chain but does not
+    /// decode entries. Same absent/incomplete/ambiguous semantics as peek.
+    /// `max_bytes` bounds payload bytes before any payload copy or disk read;
+    /// protocol slot limits additionally bound count. It is not a total RSS cap.
+    pub fn export_slot_version(
+        &self,
+        slot: Slot,
+        version_tag: Hash,
+        max_bytes: usize,
+    ) -> Result<Option<OriginalSlotShreds>> {
         let invalid = |reason| WindowError::InvalidSlotVersion {
             slot,
             version_tag,
@@ -1173,21 +1210,52 @@ impl ShredWindow {
             if (primary && sibling.is_some()) || matches.next().is_some() {
                 return Err(WindowError::AmbiguousSlotVersion { slot, version_tag });
             }
+            let (taken, complete) = if primary {
+                (meta.taken, meta.is_complete())
+            } else if let Some(sibling) = sibling {
+                (sibling.taken, sibling.completed)
+            } else {
+                return Ok(None);
+            };
+            if taken {
+                return Ok(None);
+            }
+            if !complete {
+                return Err(WindowError::IncompleteSlot { slot });
+            }
+            let prefix_end = if primary {
+                u32::MAX
+            } else {
+                sibling.map_or(0, |s| s.first_index)
+            };
+            let mut bytes = 0usize;
+            let mut charge = |len: usize| -> Result<()> {
+                bytes = bytes
+                    .checked_add(len)
+                    .filter(|n| *n <= max_bytes)
+                    .ok_or(WindowError::ExportBudget { slot, max_bytes })?;
+                Ok(())
+            };
+            if !primary && let Some(sibling) = sibling {
+                for payload in &sibling.payloads {
+                    charge(payload.len())?;
+                }
+            }
+            match &meta.store {
+                SlotStore::Resident(map) => {
+                    for (_, payload) in map.range(..prefix_end) {
+                        charge(payload.len())?;
+                    }
+                }
+                SlotStore::Spilled(map) => {
+                    for (_, location) in map.range(..prefix_end) {
+                        charge(location.len as usize)?;
+                    }
+                }
+            }
             let (expected_parent, expected_last, first_index, mut payloads) = if primary {
-                if meta.taken {
-                    return Ok(None);
-                }
-                if !meta.is_complete() {
-                    return Err(WindowError::IncompleteSlot { slot });
-                }
                 (meta.parent_slot, meta.last_index, 0, Vec::new())
             } else if let Some(sibling) = sibling {
-                if sibling.taken {
-                    return Ok(None);
-                }
-                if !sibling.completed {
-                    return Err(WindowError::IncompleteSlot { slot });
-                }
                 (
                     sibling.parent_slot,
                     sibling.last_index,
@@ -1347,27 +1415,16 @@ impl ShredWindow {
         let block_id = last
             .merkle_root()
             .map_err(|error| WindowError::Shred(error.to_string()))?;
-        let mut entries = Vec::new();
-        // Data-completion boundaries belong to these bytes. In particular,
-        // primary-tail boundaries must not split a head-sharing sibling's tail.
-        for range in shreds.split_inclusive(Shred::data_complete) {
-            let bytes = Shredder::deshred(range.iter().map(Shred::payload))
-                .map_err(|error| WindowError::Shred(error.to_string()))?;
-            entries.extend(
-                <WincodeVec<Entry, MaxDataShredsLen>>::deserialize(&bytes)
-                    .map_err(|error| WindowError::EntryDecode(error.to_string()))?,
-            );
-        }
-        Ok(Some((
-            CompletedSlotVersion {
+        Ok(Some(OriginalSlotShreds {
+            identity: CompletedSlotVersion {
                 slot,
                 version_tag,
                 parent_slot,
                 parent_block_id,
                 block_id,
             },
-            entries,
-        )))
+            shreds,
+        }))
     }
 
     /// Take ONE version of a slot by its version identity (`SlotComplete`
@@ -4133,6 +4190,23 @@ mod tests {
     }
 
     #[test]
+    fn export_originals_preserves_recovered_signatures_and_bytes() {
+        let dir = temp_dir();
+        let (leader, data, coding, _) = build_shreds_with_coding(10, 9, true, 0);
+        let window = ShredWindow::open(&dir, ram_only(1024), 9).unwrap();
+        for shred in data.iter().skip(1).chain(coding.iter()) {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let export = window
+            .export_slot_version(10, data[0].merkle_root().unwrap(), 1_000_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(export.shreds, data);
+        assert!(export.shreds.iter().all(|s| s.verify(&leader.pubkey())));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn duplicate_shreds_are_not_appended_twice() {
         let dir = temp_dir();
         let (window, data, entries) = test_window_with_shreds(&dir, 11, 10, true, 0);
@@ -4613,6 +4687,14 @@ mod tests {
                     (&a, a_batches.as_slice(), a_tag),
                     (&b, b_batches.as_slice(), b_tag),
                 ] {
+                    let size = data.iter().map(|s| s.payload().len()).sum::<usize>();
+                    assert!(matches!(
+                        window.export_slot_version(20, tag, size - 1),
+                        Err(WindowError::ExportBudget { .. })
+                    ));
+                    let exported = window.export_slot_version(20, tag, size).unwrap().unwrap();
+                    assert_eq!(&exported.shreds, data);
+                    assert!(exported.shreds.iter().all(|s| s.verify(&keypair.pubkey())));
                     assert_eq!(
                         window.peek_slot_version(20, tag).unwrap(),
                         Some((

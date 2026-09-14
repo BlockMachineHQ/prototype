@@ -1,4 +1,5 @@
-//! SVM-direct replay layer.
+//! Replay integration. `native_feed` owns the native Bank path; the application's
+//! existing `feed` remains until its bootstrap and lifecycle callers migrate.
 
 pub(crate) type ReplayTransaction =
     solana_runtime_transaction::runtime_transaction::RuntimeTransaction<
@@ -13,8 +14,13 @@ pub mod fee_governor;
 pub mod feed;
 mod frozen_banks;
 pub mod metrics;
-/// Native Bank replay integration; the existing feed has not switched to it yet.
+/// Native Bank execution and root ownership used by `native_driver`.
 pub mod native;
+pub mod native_bridge;
+pub mod native_driver;
+pub mod native_feed;
+pub mod native_ingress;
+pub mod native_oracle;
 pub mod overlay;
 pub mod slot_params;
 pub mod stakes;

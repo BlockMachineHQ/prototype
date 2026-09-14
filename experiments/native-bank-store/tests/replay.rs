@@ -4,12 +4,13 @@
 mod native_replay;
 
 use agave_feature_set::FeatureSet;
-use native_bank_store_experiment::View;
+use bm_native_store::View;
 use native_replay::{FrozenBankIdentity, NativeReplay, NativeReplayError, ReplayNotifications};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_account::{AccountSharedData, ReadableAccount};
 use solana_accounts_db::{
-    accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING, partitioned_rewards::PartitionedEpochRewardsConfig,
+    accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING, external_backend::ExternalAccountBackend,
+    partitioned_rewards::PartitionedEpochRewardsConfig,
 };
 use solana_cluster_type::ClusterType;
 use solana_entry::entry::Entry;
@@ -50,6 +51,7 @@ struct Notifications {
 }
 
 struct Fixture {
+    genesis: solana_genesis_config::GenesisConfig,
     replay: NativeReplay,
     control: Arc<std::sync::RwLock<BankForks>>,
     ledger: Blockstore,
@@ -144,6 +146,7 @@ impl Fixture {
         }
         .unwrap();
         Self {
+            genesis,
             replay,
             control: BankForks::new_rw_arc(control),
             ledger: Blockstore::open(&dir.path().join("ledger")).unwrap(),
@@ -309,6 +312,162 @@ fn entries(child: &Bank, transactions: Vec<Transaction>) -> Vec<Entry> {
         hashes = hashes_per_tick;
     }
     result
+}
+
+#[test]
+fn checkpoint_handoff_drains_scheduler_and_refuses_unrooted_children() {
+    for scheduled in [false, true] {
+        let scheduler: Option<InstalledSchedulerPoolArc> = scheduled.then(|| {
+            DefaultSchedulerPool::new(Some(2), None, None, None, None) as InstalledSchedulerPoolArc
+        });
+        let weak = scheduler.as_ref().map(Arc::downgrade);
+        let mut f = Fixture::configured(
+            8,
+            tempfile::tempdir().unwrap(),
+            scheduler,
+            Notifications::default(),
+        );
+        f.scheduled = scheduled;
+        let bank = f.compare(f.child(0, 1), vec![f.transfer(0, 123)]);
+        f.replay
+            .apply_selected_bank(FrozenBankIdentity::of(&bank).unwrap(), None)
+            .unwrap();
+        let identity = FrozenBankIdentity::of(&bank).unwrap();
+        drop(bank);
+        let bank = f.replay.into_checkpoint_root(identity).unwrap();
+        assert!(weak.is_none_or(|weak| weak.upgrade().is_none()));
+        f.view
+            .checkpoint_native(&bank, &f.genesis, f._dir.path(), 16 * 1024 * 1024, vec![])
+            .unwrap();
+    }
+    let mut f = Fixture::new(8);
+    let root = FrozenBankIdentity::of(&f.replay.bank(0).unwrap()).unwrap();
+    f.compare(f.child(0, 1), vec![]);
+    assert!(matches!(
+        f.replay.into_checkpoint_root(root),
+        Err(NativeReplayError::InvalidRoot(0))
+    ));
+}
+
+#[test]
+fn native_checkpoint_reopens_exact_root_status_and_continues() {
+    let mut f = Fixture::new(8);
+    let transaction = f.transfer(0, 321);
+    let signature = transaction.signatures[0];
+    let bank = f.compare(f.child(0, 1), vec![transaction]);
+    f.replay
+        .apply_selected_bank(FrozenBankIdentity::of(&bank).unwrap(), None)
+        .unwrap();
+    let hash = bank.hash();
+    let status = bank.get_signature_status(&signature);
+    let account = bank.get_account_modified_slot(&f.recipient);
+    let identity = FrozenBankIdentity::of(&bank).unwrap();
+    drop(bank);
+    let Fixture {
+        replay,
+        view,
+        genesis,
+        control,
+        ledger,
+        pool,
+        mint,
+        leader,
+        vote,
+        recipient,
+        notifications,
+        scheduled,
+        _dir: dir,
+    } = f;
+    let bank = replay.into_checkpoint_root(identity).unwrap();
+    view.checkpoint_native(&bank, &genesis, dir.path(), 16 * 1024 * 1024, vec![])
+        .unwrap();
+    assert!(
+        view.fork_child(solana_accounts_db::external_backend::BankIdentity {
+            slot: 9,
+            bank_id: 99
+        })
+        .is_err()
+    );
+    drop(bank);
+    drop(view);
+    let (view, bank) = View::resume_native(
+        &dir.path().join("store"),
+        64 * 1024 * 1024,
+        &genesis,
+        &Default::default(),
+        PartitionedEpochRewardsConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(bank.hash(), hash);
+    assert_eq!(bank.get_signature_status(&signature), status);
+    assert_eq!(bank.get_account_modified_slot(&recipient), account);
+    assert_eq!(bank.bank_id(), 0);
+    let replay = NativeReplay::from_root(bank, NonZeroUsize::new(8).unwrap()).unwrap();
+    let mut f = Fixture {
+        replay,
+        view,
+        genesis,
+        control,
+        ledger,
+        pool,
+        mint,
+        leader,
+        vote,
+        recipient,
+        notifications,
+        scheduled,
+        _dir: dir,
+    };
+    let next = f.compare(f.child(1, 2), vec![f.transfer(1, 123)]);
+    f.replay
+        .apply_selected_bank(FrozenBankIdentity::of(&next).unwrap(), None)
+        .unwrap();
+    let next = f
+        .replay
+        .into_checkpoint_root(FrozenBankIdentity::of(&next).unwrap())
+        .unwrap();
+    f.view
+        .checkpoint_native(&next, &f.genesis, f._dir.path(), 16 * 1024 * 1024, vec![])
+        .unwrap();
+}
+
+#[test]
+fn native_checkpoint_failure_poison_and_dirty_refusal() {
+    let mut f = Fixture::new(8);
+    let bank = f.compare(f.child(0, 1), vec![f.transfer(0, 321)]);
+    f.replay
+        .apply_selected_bank(FrozenBankIdentity::of(&bank).unwrap(), None)
+        .unwrap();
+    assert!(
+        f.view
+            .checkpoint_native(&bank, &f.genesis, f._dir.path(), 1, vec![])
+            .is_err()
+    );
+    assert!(
+        f.view
+            .checkpoint_native(&bank, &f.genesis, f._dir.path(), 16 * 1024 * 1024, vec![])
+            .is_err()
+    );
+    let Fixture {
+        replay,
+        view,
+        genesis,
+        _dir: dir,
+        ..
+    } = f;
+    drop(bank);
+    drop(replay);
+    drop(view);
+    assert!(
+        View::resume_native(
+            &dir.path().join("store"),
+            64 * 1024 * 1024,
+            &genesis,
+            &Default::default(),
+            PartitionedEpochRewardsConfig::default()
+        )
+        .is_err()
+    );
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Native Bank replay over an already admitted native ledger.
 //!
-//! This is the first replacement slice for the SVM-direct driver. Agave's
+//! Agave's
 //! production `process_single_slot` owns entry/tick/signature verification,
 //! account locks, execution/commit, block identity and freeze. BankForks owns
 //! Bank lifetimes and applies the external account-backend root barrier when
@@ -9,8 +9,9 @@
 //! The caller supplies a frozen genesis/snapshot Bank, admitted Blockstore data,
 //! the real slot leader and shred version. This module neither admits network
 //! shreds nor selects consensus roots. Execution uses native Rayon replay or a
-//! caller-supplied native scheduler pool. The live BM feed, snapshot acquisition
-//! and checkpoint lifecycle are not wired to this coordinator yet. The Bank count
+//! caller-supplied native scheduler pool. `native_feed` integrates original-shred
+//! admission, selection, oracle and checkpoint-root handoff through `native_driver`;
+//! application bootstrap and live lifecycle adoption remain pending. The Bank count
 //! limit bounds the registry, not RSS or Banks pinned by readers/idle handlers;
 //! account-view bytes remain charged by the backend until final release.
 
@@ -167,6 +168,32 @@ impl NativeReplay {
     pub fn bank_exact(&self, identity: FrozenBankIdentity) -> Option<Arc<Bank>> {
         self.bank(identity.slot)
             .filter(|bank| FrozenBankIdentity::of(bank) == Some(identity))
+    }
+
+    /// End execution ownership before serializing a clean checkpoint. All
+    /// unrooted descendants must first retire; queued identities are revalidated.
+    /// Dropping BankForks joins its native pool before the frozen root is returned.
+    /// The consumed coordinator cannot admit work after checkpoint publication.
+    pub fn into_checkpoint_root(
+        self,
+        identity: FrozenBankIdentity,
+    ) -> Result<Arc<Bank>, NativeReplayError> {
+        if self.interrupted {
+            return Err(NativeReplayError::Interrupted);
+        }
+        let root = self
+            .bank_exact(identity)
+            .ok_or(NativeReplayError::Identity(identity.slot))?;
+        {
+            let forks = self.forks.read().unwrap();
+            if forks.root() != identity.slot
+                || forks.banks().keys().any(|slot| *slot > identity.slot)
+            {
+                return Err(NativeReplayError::InvalidRoot(identity.slot));
+            }
+        }
+        drop(self);
+        Ok(root)
     }
 
     /// Admit work only while its exact frozen parent is retained. Ledger metadata
@@ -419,6 +446,10 @@ impl NativeReplay {
             return Err(NativeReplayError::InvalidRoot(slot));
         }
         self.interrupted = true;
+        // Match native root_utils::set_bank_forks_root: prune deployments while
+        // the old ancestry is still available, before BankForks removes it.
+        // Every admitted Bank here has already drained its scheduler.
+        forks.prune_program_cache(slot);
         drop(forks.set_root(slot, None, highest_supermajority_root));
         self.interrupted = false;
         Ok(())

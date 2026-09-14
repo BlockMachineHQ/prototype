@@ -2,11 +2,11 @@ use agave_fs::io_setup::IoSetupState;
 #[path = "support/allocation.rs"]
 mod allocation;
 use agave_snapshots::{SnapshotArchiveKind, SnapshotKind};
+use bm_native_store::{SnapshotTransferProof, TransferFileIdentity, View};
 use bm_store::{
     AccountsStore, IndexEntry, accounts_dir, write_base_registry, write_base_shard_index,
     write_bootstrap_meta,
 };
-use native_bank_store_experiment::{SnapshotTransferProof, TransferFileIdentity, View};
 use solana_account::{Account, AccountSharedData, ReadableAccount, WritableAccount};
 use solana_accounts_db::{
     append_vec::AppendVec,
@@ -437,6 +437,116 @@ fn continuation(incremental: bool, last: Slot) {
 }
 
 #[test]
+fn attached_native_checkpoint_reopen_and_epoch_continuation() {
+    for incremental in [false, true] {
+        let f = Fixture::new(incremental);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        f.disk(&path);
+        let mut view = View::pristine_snapshot(&path, BUDGET, &f.image, &f.source).unwrap();
+        let mut native_directories = Vec::new();
+        let mut forks = BankForks::new_rw_arc(f.restore(&view).unwrap());
+        let mut control_forks = f.control_forks.clone();
+        let mut control = f.control.clone();
+        for slot in f.image.slot..=145 {
+            if slot > f.image.slot {
+                let parent = forks.read().unwrap().root_bank();
+                let e = Bank::new_from_parent(parent, leader(&control, slot), slot);
+                let c = Bank::new_from_parent(control.clone(), leader(&control, slot), slot);
+                for bank in [&e, &c] {
+                    bank.transfer(567 + slot, &f.mint, &f.old).unwrap();
+                    bank.freeze();
+                    Bank::calculate_and_set_block_id_for_dcou(bank);
+                }
+                forks.write().unwrap().insert(e);
+                drop(forks.write().unwrap().set_root(slot, None, None));
+                control_forks.write().unwrap().insert(c);
+                drop(control_forks.write().unwrap().set_root(slot, None, None));
+                control = control_forks.read().unwrap().root_bank();
+            }
+            let bank = forks.read().unwrap().root_bank();
+            compare(&bank, &control, f.winners.keys().copied());
+            if [f.image.slot, 32, 96, 145].contains(&slot) {
+                let pin = bank.frozen_external_account_pin().unwrap();
+                let account = pin.load(&f.old).unwrap();
+                drop(forks);
+                view.checkpoint_native(&bank, &f.genesis, dir.path(), 16 * 1024 * 1024, vec![])
+                    .unwrap();
+                // Closing mutation does not invalidate existing frozen readers.
+                assert_eq!(pin.load(&f.old).unwrap(), account);
+                drop(pin);
+                drop(bank);
+                drop(view);
+                let (resumed, bank) = View::resume_native(
+                    &path,
+                    BUDGET,
+                    &f.genesis,
+                    &RuntimeConfig::default(),
+                    PartitionedEpochRewardsConfig::default(),
+                )
+                .unwrap();
+                // Compare restart with an independently restored AccountsDb Bank.
+                // Active reward recalculation can rewrite an equal-content stake
+                // on the next child; the uninterrupted Bank is not that control.
+                let (native, native_dir) = restore_native_control(&control, &f.genesis);
+                native_directories.push(native_dir);
+                control_forks = BankForks::new_rw_arc(native);
+                control = control_forks.read().unwrap().root_bank();
+                compare(&bank, &control, f.winners.keys().copied());
+                view = resumed;
+                forks = BankForks::new_rw_arc(bank);
+            }
+        }
+        assert!(control.epoch() > 0);
+    }
+}
+
+fn restore_native_control(bank: &Bank, genesis: &GenesisConfig) -> (Bank, tempfile::TempDir) {
+    bank.force_flush_accounts_cache();
+    let directory = tempfile::tempdir().unwrap();
+    let accounts = directory.path().join("accounts");
+    fs::create_dir(&accounts).unwrap();
+    let storages = bank.get_snapshot_storages(None);
+    for storage in &storages {
+        fs::copy(
+            storage.accounts.path(),
+            accounts.join(format!("{}.{}", storage.slot(), storage.id())),
+        )
+        .unwrap();
+    }
+    let package = SnapshotPackage::new(
+        SnapshotKind::Archive(SnapshotArchiveKind::Full),
+        bank,
+        storages.clone(),
+        bank.status_cache.read().unwrap().root_slot_deltas(),
+    );
+    let info = solana_runtime::snapshot_utils::serialize_snapshot(
+        directory.path().join("snapshots"),
+        agave_snapshots::SnapshotVersion::V1_2_0,
+        package.bank_snapshot_package,
+        &storages,
+        true,
+        &IoSetupState::default(),
+    )
+    .unwrap();
+    let bank = solana_runtime::snapshot_bank_utils::bank_from_snapshot_dir(
+        &[accounts],
+        &info,
+        genesis,
+        &RuntimeConfig::default(),
+        None,
+        None,
+        None,
+        true,
+        solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
+        None,
+        Arc::default(),
+    )
+    .unwrap();
+    (bank, directory)
+}
+
+#[test]
 fn full_disk_snapshot_and_selected_root() {
     continuation(false, 4);
 }
@@ -626,7 +736,7 @@ fn native_written_oversized_base_account_is_refused() {
         .unwrap();
     *account = AccountSharedData::new(
         10_000_000,
-        native_bank_store_experiment::MAX_ACCOUNT_DATA + 1,
+        bm_native_store::MAX_ACCOUNT_DATA + 1,
         &solana_system_interface::program::id(),
     );
     let dir = tempfile::tempdir().unwrap();
@@ -749,7 +859,7 @@ fn index_key_rename_cannot_pass_actual_image_verification() {
 
 #[test]
 fn verification_is_preadmitted_and_scanner_has_constant_allocation_bounds() {
-    use native_bank_store_experiment::VERIFICATION_SCRATCH_BYTES;
+    use bm_native_store::VERIFICATION_SCRATCH_BYTES;
     let f = Fixture::with_extra_accounts(false, 20_000);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("image");

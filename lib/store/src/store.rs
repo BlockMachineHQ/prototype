@@ -321,7 +321,7 @@ impl AccountsStore {
 
         // Exclusive lock FIRST — everything after this may mutate the store.
         let lock = acquire_exclusive_lock(dir)?;
-        Self::open_locked(dir, lock, false)
+        Self::open_locked(dir, lock, false, false)
     }
 
     /// Open exclusively owned snapshot acquisition output, never a prior runtime.
@@ -331,6 +331,23 @@ impl AccountsStore {
     /// verify source provenance and visit_verified_base_winners before use.
     pub fn open_pristine_snapshot(dir: &Path) -> Result<Self> {
         Self::open_pristine_snapshot_before_lock(dir, || {})
+    }
+
+    /// Open an existing clean checkpoint without creating a runtime tree or
+    /// repairing snapshot indices. Classification uses the retained store lock.
+    pub fn open_clean_checkpoint(dir: &Path) -> Result<Self> {
+        let lock = acquire_exclusive_lock(dir)?;
+        if !dir.join(STATE_FILE).is_file()
+            || !meta_dir(dir).join(RESUME_MARKER_FILE).is_file()
+            || !meta_dir(dir).join("version").is_file()
+            || !delta_dir(dir).is_dir()
+        {
+            return Err(StoreError::FreshSnapshotRequired {
+                dir: dir.to_path_buf(),
+                reason: "required clean checkpoint artifacts are missing",
+            });
+        }
+        Self::open_locked(dir, lock, false, true)
     }
 
     fn open_pristine_snapshot_before_lock(dir: &Path, before_lock: impl FnOnce()) -> Result<Self> {
@@ -374,10 +391,10 @@ impl AccountsStore {
         // An I/O failure/crash before marking may leave only an empty delta;
         // pristine reattachment refuses it, but ordinary open need not do so.
         ensure_dirty(dir)?;
-        Self::open_locked(dir, lock, true)
+        Self::open_locked(dir, lock, true, true)
     }
 
-    fn open_locked(dir: &Path, lock: File, pristine: bool) -> Result<Self> {
+    fn open_locked(dir: &Path, lock: File, pristine: bool, strict_base: bool) -> Result<Self> {
         let prior_dirty = inspect_dirty(dir)?;
         if !pristine && prior_dirty == DirtyState::Unclean {
             return Err(StoreError::FreshSnapshotRequired {
@@ -413,7 +430,7 @@ impl AccountsStore {
         // Configuration failures are not corrupt-snapshot/rebuild diagnoses.
         let index_budget = prefetch_budget("BM_INDEX_PREFETCH_BYTES")?;
         let account_budget = prefetch_budget("BM_BASE_PREFETCH_BYTES")?;
-        let mut base = (if pristine {
+        let mut base = (if strict_base {
             Base::load_pristine(dir, account_budget != 0)
         } else {
             Base::load(dir, account_budget != 0)
@@ -482,7 +499,7 @@ impl AccountsStore {
             base_count,
             delta,
             bank_slot: AtomicU64::new(bank_slot),
-            refuse_persist: AtomicBool::new(pristine),
+            refuse_persist: AtomicBool::new(false),
             dirty_marked: AtomicBool::new(pristine),
             lifecycle: AtomicU8::new(0),
             persistence_gate: Mutex::new(()),
@@ -556,6 +573,31 @@ impl AccountsStore {
             }
         }
         Ok(())
+    }
+
+    /// Begin a writable runtime before any native in-memory account mutation.
+    /// Unlike a fatal-exit marker, this permits a later controlled checkpoint.
+    /// The existing store lock remains held throughout admission and use.
+    pub fn begin_runtime_session(&self) -> Result<()> {
+        let persistence = self.persistence_gate.lock().unwrap();
+        if self.lifecycle.load(Ordering::Acquire) != 0 {
+            return Err(StoreError::StoreClosed {
+                dir: self.dir.clone(),
+            });
+        }
+        if self.refuse_persist.load(Ordering::Acquire) {
+            return Err(StoreError::PersistenceRefused {
+                dir: self.dir.clone(),
+            });
+        }
+        let result = self.ensure_dirty_locked();
+        drop(persistence);
+        if result.is_err() {
+            // Use the existing fallback to invalidate an old checkpoint when
+            // creating the dirty marker itself failed. Never admit a runtime.
+            self.record_fatal_exit()?;
+        }
+        result
     }
 
     fn ensure_dirty_before_mutation(&self) -> Result<()> {
