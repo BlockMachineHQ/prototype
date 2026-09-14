@@ -31,8 +31,6 @@ use crossbeam_channel::Sender;
 use solana_clock::Slot;
 use tar::EntryType;
 
-use crate::manifest::parse_manifest_path;
-
 const LOG_EVERY_BYTES: u64 = 512 * 1024 * 1024;
 const LOG_EVERY_FILES: u64 = 500;
 /// bm operational restriction, not full native admission parity: Vec ingestion
@@ -64,8 +62,8 @@ pub(super) struct UnpackOutput {
 /// so a capture here fires minutes into a network stream, hours before the walk
 /// finishes — the spool bootstrap builds its leader schedule from it while the
 /// download continues. `try_send` on purpose: a capacity-1 channel makes the
-/// first capture win and later re-fires (peer retries, the incremental's
-/// manifest) no-ops; a dropped receiver is not an error.
+/// first capture win and later captures no-ops; a dropped receiver is not an
+/// error. Acquisition supplies this hook only for the full archive.
 pub(super) fn unpack_archive<R: Read>(
     reader: R,
     sink: &Sender<(Slot, u64, Vec<u8>)>,
@@ -267,9 +265,64 @@ fn parse_snapshot_slot(path: &std::path::Path) -> Option<Slot> {
     comps.next()?.as_os_str().to_str()?.parse().ok()
 }
 
+/// Exactly `snapshots/<slot>/<slot>`, comparing numeric slots like Agave.
+fn parse_manifest_path(path: &std::path::Path) -> Option<Slot> {
+    let mut comps = path.components();
+    if comps.next()?.as_os_str() != "snapshots" {
+        return None;
+    }
+    let slot = comps.next()?.as_os_str().to_str()?.parse::<Slot>().ok()?;
+    if comps.next()?.as_os_str().to_str()?.parse::<Slot>().ok()? != slot {
+        return None;
+    }
+    if comps.next().is_some() {
+        return None;
+    }
+    Some(slot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_path_requires_matching_leaf() {
+        use std::path::Path;
+        assert_eq!(
+            parse_manifest_path(Path::new("snapshots/123/123")),
+            Some(123)
+        );
+        assert_eq!(
+            parse_manifest_path(Path::new("snapshots/00123/123")),
+            Some(123)
+        );
+        for path in [
+            "snapshots/123/124",
+            "snapshots/123/123/extra",
+            "snapshots/123",
+            "snapshots/status_cache",
+            "accounts/123.0",
+        ] {
+            assert_eq!(parse_manifest_path(Path::new(path)), None, "{path}");
+        }
+    }
+
+    // Exercise the production scatter/join/refusal path even for intentionally
+    // malformed archives that cannot reach Bank decoding.
+    fn extract_failure(
+        path: &std::path::Path,
+        feed: impl FnOnce(
+            &Sender<(Slot, u64, Vec<u8>)>,
+        ) -> anyhow::Result<Vec<crate::acquisition::Archive>>,
+    ) -> anyhow::Result<crate::acquisition::Bootstrap> {
+        crate::acquisition::extract(
+            path,
+            &solana_genesis_config::GenesisConfig::default(),
+            &solana_runtime::runtime_config::RuntimeConfig::default(),
+            128 * 1024 * 1024,
+            feed,
+        )
+    }
 
     /// Build an in-memory `.tar.zst` from `(path, bytes)` entries.
     fn build_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -697,8 +750,9 @@ mod tests {
         append_entry(&mut tar, "unknown", EntryType::Regular, 0, b"");
         let raw = tar.into_inner().unwrap();
         let (mtx, mrx) = crossbeam_channel::bounded(1);
-        let result = crate::extract_attempt(dir.path(), |tx| {
-            unpack_tar(raw.as_slice(), tx, Some(&mtx), 32)
+        let result = extract_failure(dir.path(), |tx| {
+            unpack_tar(raw.as_slice(), tx, Some(&mtx), 32)?;
+            unreachable!("invalid entry must fail")
         });
         assert!(result.err().unwrap().to_string().contains("extra entry"));
         let (slot, bytes) = mrx.try_recv().unwrap();
@@ -709,6 +763,26 @@ mod tests {
             b"first"
         );
         assert!(!dir.path().join("db/meta/bank_slot").exists());
+    }
+
+    #[test]
+    fn feeder_unwind_joins_scatter_and_preserves_failed_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = std::panic::catch_unwind(|| {
+            let _ = extract_failure(dir.path(), |tx| {
+                tx.send((5, 0, b"first".to_vec())).unwrap();
+                panic!("injected feeder unwind")
+            });
+        });
+        assert!(failed.is_err());
+        // The queued write has completed before the unwind reaches the caller.
+        assert_eq!(
+            std::fs::read(dir.path().join("db/accounts/5.0")).unwrap(),
+            b"first"
+        );
+        assert!(!dir.path().join("db/state.bin").exists());
+        let retry = extract_failure(dir.path(), |_| panic!("must refuse before feeding"));
+        assert!(retry.err().unwrap().to_string().contains("requires absent"));
     }
 
     #[test]
@@ -724,7 +798,7 @@ mod tests {
                 ("snapshots/status_cache", b"status"),
                 (second, b"second"),
             ]);
-            let result = crate::extract_attempt(dir.path(), |tx| {
+            let result = extract_failure(dir.path(), |tx| {
                 unpack_tar(full.as_slice(), tx, None, 32)?;
                 unpack_archive(incremental.as_slice(), tx, None)?;
                 anyhow::bail!("secondary feeder failure")

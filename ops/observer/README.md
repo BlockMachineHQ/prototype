@@ -26,11 +26,15 @@ binary digest mismatch. The retained tmux pane is not a restart mechanism.
 ## Producer Contract
 
 **Strict processed/confirmed parity capture is not implemented or claimed.**
-The producer deliberately cannot satisfy `lib/parity/src/trace.rs`: it writes
+The producer deliberately cannot satisfy the commitment-bank capture contract
+owned by the production [BM producer and tests](../../bin/bm/src/bank_capture.rs)
+and [bridge collection tests](../../lib/bridge/tests/banks.rs): it writes
 `journal_begin` and `source_mutation`, never strict `begin`, `transition`, or
 `end`. A normal joined shutdown adds `validator_joined` with
 `strict_complete:false`, not a completion assertion. No converter to a strict
-trace is provided.
+trace is provided. The former parity parser tooling has been removed; the actual
+BM native Bank capture producer remains. See the
+[adapter contract](../../lib/bridge/ADAPTER.md#capture-producer).
 
 At initialization, before RPC/optimistic/commitment consumer startup, the patch
 holds BankForks, the cache and the optimistic pointer read locks and records:

@@ -1,10 +1,14 @@
 # Explicit-I/O account storage: measured starting point
 
-Status: operator-approved destination; opt-in index/payload preparation is
-implemented and measured, while full-engine implementation/acceptance remains open.
-Current progress/gates are owned by [STATUS.md](../../STATUS.md). This document
-records the design constraints established by source inspection and the D1 work,
-not a claim that an io_uring engine has been implemented or benchmarked.
+Status: historical explicit-I/O proposal and D1 measurements. The SVM-direct
+`StoreCallback` and replay-owned preparation integration below are superseded.
+Current storage is defined by `lib/store/src/`; native account views and root
+barriers by `lib/acc-seam/src/lib.rs`, with checkpointing in
+`lib/acc-seam/src/checkpoint.rs`. Native execution uses
+`lib/replay/src/execution.rs` and `driver.rs`. Current progress/gates are owned
+by [STATUS.md](../../STATUS.md). The constraints and revision-specific D1 work
+below do not establish a current io_uring engine or authorize repeating the
+historical experiments or host commands.
 
 ## Evidence that determines the next slice
 

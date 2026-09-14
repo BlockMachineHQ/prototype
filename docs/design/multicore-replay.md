@@ -1,8 +1,11 @@
 # Multicore replay
 
-> **Document class:** landed rationale and historical benchmark. Current scheduler
-> behavior comes from `lib/replay/src/scheduler.rs`, `feed.rs`, and tests. The
-> historical plan and performance figures are not current state or authorization.
+> **Document class:** superseded scheduler rationale and historical benchmark.
+> The BM scheduler, account callbacks and vote oracle below are removed; their
+> paths and symbols describe the historical implementation only. Current native
+> Agave scheduler installation and execution are integrated by
+> `lib/replay/src/driver.rs` and `lib/replay/src/execution.rs`, with feed lifecycle
+> in `lib/replay/src/feed.rs`. The plan and figures are not current state or authorization.
 >
 > **Status: LANDED** (merged to `wip`). The dependency-level parallel scheduler
 > shipped (`97609ac`), lifting execute parallelism ~2× → ~3.5× and replay to a

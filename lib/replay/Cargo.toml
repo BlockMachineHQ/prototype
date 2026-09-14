@@ -4,15 +4,14 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-bm-native-store = { workspace = true }
+bm-acc-seam = { workspace = true }
 bm-shred = { workspace = true }
 bm-bridge = { workspace = true }
 
-# Production consensus helpers, not a validator/service instance. See
-# ../parity/DEPENDENCIES.md for the deliberate build dependency cost.
+# Production consensus helpers, not a validator/service instance.
+# Deliberately accepts solana-core's build-time dependency graph.
 solana-core = { workspace = true }
 agave-feature-set = { workspace = true }
-agave-votor-messages = { workspace = true }
 solana-account = { workspace = true }
 solana-accounts-db = { workspace = true }
 solana-clock = { workspace = true }
@@ -38,6 +37,13 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+bm-acc-seam = { workspace = true, features = ["dev-context-only-utils"] }
+solana-bls-signatures = "=3.3.0"
+solana-cluster-type = "=3.1.0"
+solana-fee-calculator = { workspace = true }
+solana-rent = { workspace = true }
+solana-unified-scheduler-pool = { workspace = true, features = ["dev-context-only-utils"] }
+agave-votor-messages = { workspace = true }
 bm-store = { workspace = true }
 solana-svm = { workspace = true }
 solana-ledger = { workspace = true, features = ["dev-context-only-utils"] }

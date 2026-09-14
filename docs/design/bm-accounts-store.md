@@ -1,11 +1,16 @@
 # Fast-start account store: mmap base + append delta (replacing the rocksdb unpack)
 
-> **Status:** landed rationale plus historical plan. Current store layout,
-> schema, ordering, and failure behavior are defined only by `lib/store/src/`
-> and its tests. Historical implementation steps and host measurements below
-> are not current instructions, sizing guidance, or authorization.
+> **Status:** landed storage rationale plus superseded implementation plan.
+> Current store layout, schema, ordering, and failure behavior are defined by
+> `lib/store/src/` and its tests. Native account views and checkpointing belong
+> to `lib/acc-seam/`; bootstrap to `bin/bm/src/bootstrap.rs` and
+> `lib/snapshot/src/acquisition.rs::{Bootstrap, unpack, fetch_and_unpack}`.
+> Legacy snapshot reconstruction and BM overlays below are removed. Historical
+> paths, steps and measurements are not current instructions, sizing guidance,
+> or authorization. Local archive inputs are preserved; dirty/incompatible
+> stores are refused and preserved, not automatically replaced.
 >
-> **Tentative target extension (2026-08-31):**
+> **Historical target extension (2026-08-31; superseded):**
 > [`agave-observer-bank-parity.md`](agave-observer-bank-parity.md) preserves this
 > single-version durable store but proposes RAM-only copy-on-write observer banks
 > above it. Processed forks would never enter the store. Exact Agave-confirmed
@@ -14,7 +19,7 @@
 > historical non-goal of all fork machinery remains true for `bm-store` itself,
 > not for the proposed replay layer. The proposal is unapproved.
 >
-> **2026-08-16 schema-v10 `v0.1` baseline:** the current store is the
+> **Historical 2026-08-16 schema-v10 `v0.1` baseline:** that store is the
 > immutable snapshot append-vec base plus the bounded slab/free-list delta and one
 > checksummed clean-shutdown state file plus a tiny sentinel that distinguishes
 > a pristine extraction from a lost state file. There are no periodic generations,

@@ -2,15 +2,18 @@
 
 **Status:** landed rationale, not current implementation truth or authorization.
 Current behavior and limits are defined by `lib/shred/src/window.rs`,
-`lib/shred/src/repair.rs`, `lib/shred/src/decode.rs`, and their tests.
+`lib/shred/src/repair.rs`, `lib/shred/src/decode.rs`, and their tests. Current
+replay/window coordination lives in `lib/replay/src/live.rs` and `feed.rs`;
+admission and native repair selection in `ingress.rs` and `policy.rs`.
+The latch-era integration, vote oracle and old implementation references below
+are superseded; the 52% replay latch has been removed.
 
-> **Tentative target interaction (2026-08-31):**
+> **Historical target interaction (2026-08-31; superseded):**
 > [`agave-observer-bank-parity.md`](agave-observer-bank-parity.md) removes the
 > custom 52% replay gate and requires block identity plus multiple RAM-only
 > processed forks above the durable state. Zone-H/root anchoring, completion
 > ownership, repair targeting, and the memory budget will need redesign before
-> that proposal can land. The historical as-built behavior below remains current
-> until then.
+> that proposal can land. This records the then-proposed work, not current behavior.
 
 The design was implemented in `70fbede` and host-validated by the ~19 h
 2026-07-05 soak

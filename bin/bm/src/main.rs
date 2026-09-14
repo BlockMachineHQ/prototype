@@ -6,20 +6,18 @@
 static GLOBAL: jemallocator::Jemalloc = jemallocator::Jemalloc;
 
 mod bank_capture;
+mod bootstrap;
 #[cfg(test)]
 mod boundary_test;
 mod cli;
 mod metrics;
-mod native_bootstrap;
 mod shutdown;
 mod tip;
 
 use bm_replay::{
-    native_driver::{NativeDriverLimits, NativeExecution},
-    native_feed::NativeFeed,
-    native_live::{
-        NativeLive, NativeLiveInputs, NativeLiveLimits, NativeRootIngress, NativeWorkerGroup,
-    },
+    driver::{DriverLimits, Execution},
+    feed::Feed,
+    live::{Live, LiveInputs, LiveLimits, RootIngress, WorkerGroup},
 };
 use clap::Parser;
 use solana_signer::Signer;
@@ -85,13 +83,13 @@ fn main() -> Result<()> {
 
 fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Result<()> {
     // Verify independent network identity before even acquiring the store lock.
-    let (genesis, mut network) = native_bootstrap::prepare_genesis(&args, &stop)?;
-    if args.native_view_bytes == 0 {
-        return Err("--native-view-bytes must be positive".into());
+    let (genesis, mut network) = bootstrap::prepare_genesis(&args, &stop)?;
+    if args.account_view_bytes == 0 {
+        return Err("--account-view-bytes must be positive".into());
     }
     let _metrics = bm_metrics::install(args.metrics_bind)?;
     metrics::describe();
-    bm_replay::native_metrics::describe();
+    bm_replay::metrics::describe();
     bm_snapshot::metrics::describe();
     bm_shred::metrics::describe();
     metrics::init_stages();
@@ -99,8 +97,8 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
     let _lifecycle = bm_snapshot::lock_store_lifecycle(&extract_dir)?;
     let runtime = solana_runtime::runtime_config::RuntimeConfig::default();
     let (bootstrap, warm) =
-        native_bootstrap::acquire(&args, &genesis, &runtime, stop.clone(), &mut network)?;
-    let bm_snapshot::native::NativeBootstrap { backend, bank } = bootstrap;
+        bootstrap::acquire(&args, &genesis, &runtime, stop.clone(), &mut network)?;
+    let bm_snapshot::acquisition::Bootstrap { backend, bank } = bootstrap;
     let slot = bank.slot();
     metrics::set_bank_slot(slot);
     metrics::set_phase(metrics::Phase::InitReplay);
@@ -110,7 +108,7 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
         solana_shred_version::compute_shred_version(&genesis.hash(), Some(&bank.hard_forks()));
     let mut transport = match warm {
         Some(transport) => transport,
-        None => native_bootstrap::Transport::cold(&args, slot, &mut network)?,
+        None => bootstrap::Transport::cold(&args, slot, &mut network)?,
     };
     if transport.gossip().my_shred_version() != shred_version {
         return Err("gossip shred version differs from verified genesis/native hard forks".into());
@@ -130,7 +128,7 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
         .stage
         .as_ref()
         .expect("transport owns shred stage");
-    let ingress = NativeRootIngress::new(
+    let ingress = RootIngress::new(
         catalog.clone(),
         applied_root.clone(),
         stage.filter.clone(),
@@ -147,7 +145,7 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
     });
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(handlers.get())
-        .thread_name(|i| format!("bmNativeVerify{i}"))
+        .thread_name(|i| format!("bmReplayVerify{i}"))
         .build()?;
     // Blockstore is a session-local execution scratch database, never a resume
     // authority. Each run gets a new empty directory; prior stores are not opened
@@ -156,11 +154,11 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
         .prefix("native-ledger-")
         .tempdir_in(&args.ledger_dir)?;
     let ledger = solana_ledger::blockstore::Blockstore::open(ledger_scratch.path())?;
-    let mut feed = NativeFeed::new_with_execution(
+    let mut feed = Feed::new_with_execution(
         bank,
         ledger,
         Arc::new(transport.window.clone()),
-        NativeDriverLimits {
+        DriverLimits {
             banks: nz(512),
             slot_bytes: nz(SLOT_BYTES),
             ledger_payload_bytes: nz(1024 * 1024 * 1024),
@@ -169,7 +167,7 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
             epoch_contexts: nz(8),
         },
         args.identity.pubkey(),
-        NativeExecution::Unified { handlers },
+        Execution::Unified { handlers },
     )?;
     let bridge = bm_bridge::Bridge::new();
     feed.attach_bridge(bridge.clone(), backend.clone())?;
@@ -184,12 +182,12 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
         .transpose()?;
     let (gossip_tx, gossip_rx) = crossbeam_channel::bounded(1024);
     let (vote_lifetime, vote_stop) = crossbeam_channel::bounded(0);
-    // Construct first: NativeLive refreshes native leaders, admission and all
+    // Construct first: Live refreshes native leaders, admission and all
     // epoch contexts synchronously before either verified input reader starts.
-    let live = NativeLive::new(
+    let live = Live::new(
         feed,
         ingress,
-        NativeLiveInputs {
+        LiveInputs {
             completed: transport.completed.clone(),
             gossip: gossip_rx,
             replacements: crossbeam_channel::never(),
@@ -199,7 +197,7 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
             filter,
             shred_version,
         },
-        NativeLiveLimits {
+        LiveLimits {
             pending_versions: nz(131_072),
             events_per_tick: nz(EVENTS_PER_TICK),
             export_bytes: nz(SLOT_BYTES),
@@ -223,7 +221,7 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
     let mut cursor = solana_gossip::crds::Cursor::default();
     transport.threads.push((
         "verified gossip",
-        bm_replay::native_gossip::spawn(
+        bm_replay::gossip::spawn(
             move || cluster.get_votes(&mut cursor),
             catalog,
             applied_root,
@@ -250,7 +248,7 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
             )?,
         ));
     }
-    let mut workers = NativeWorkerGroup::new(
+    let mut workers = WorkerGroup::new(
         transport.stage.take().unwrap(),
         std::mem::take(&mut transport.threads),
         transport.exit.clone(),

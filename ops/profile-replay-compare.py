@@ -18,34 +18,8 @@ def sibling(name):
 
 
 capture = sibling('profile-replay-capture')
-SAMPLE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*(?:\{(?:[^"{}]|"(?:\\.|[^"\\])*")*\})?)\s+(\S+)(?:\s+(\S+))?$')
-LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
-SLOT = 'bm_replay_shadow_processed_slot'
-
-
-def parse_metrics(text):
-    result = {}
-    for line in text.splitlines():
-        if not line.strip() or line.startswith('#'):
-            continue
-        match = SAMPLE.fullmatch(line)
-        if not match or match[3] is not None:
-            raise ValueError('malformed_or_explicit_timestamp')
-        key, value = match[1], float(match[2])
-        # Prometheus permits NaN and +/-Inf. Preserve them here; interval
-        # accounting excludes only affected series, never unrelated measurements.
-        if '{' in key:
-            name, labels = key.split('{', 1)
-            pairs = LABEL.findall(labels[:-1])
-            if LABEL.sub('', labels[:-1]).replace(',', '').strip():
-                raise ValueError('malformed_labels')
-            if len({k for k, _ in pairs}) != len(pairs):
-                raise ValueError('duplicate_label')
-            key = name + '{' + ','.join(k + '="' + v + '"' for k, v in sorted(pairs)) + '}'
-        if key in result:
-            raise ValueError('duplicate_series')
-        result[key] = value
-    return result
+SLOT = capture.SLOT
+parse_metrics = capture.parse_metrics
 
 
 def midpoint(source):
@@ -93,6 +67,7 @@ def interval(a, b, expected_interval, hz):
                                            if (k in ma and not math.isfinite(ma[k]))
                                            or (k in mb and not math.isfinite(mb[k])))
         result['unavailable_series'] = sorted(set(result['missing_series']) | set(result['nonfinite_series']))
+        start, end = capture.processed_slot(ma), capture.processed_slot(mb)
         ma = {k: v for k, v in ma.items() if math.isfinite(v)}
         mb = {k: v for k, v in mb.items() if math.isfinite(v)}
         deltas = {k: mb[k]-ma[k] for k in ma.keys() & mb.keys() if k.split('{')[0].endswith('_total')}
@@ -101,18 +76,20 @@ def interval(a, b, expected_interval, hz):
             result['quality'].append('metrics:counter_reset')
             continue  # no bridging a detected exporter reset
         result['metric_deltas'] = deltas
-        if SLOT not in ma or SLOT not in mb:
+        if start is None or end is None:
+            result['unavailable_series'] = sorted(set(result['unavailable_series']) | {SLOT})
             result['quality'].append('metrics:processed_slot_missing')
             continue
-        advance = mb[SLOT] - ma[SLOT]
+        advance = end - start
         if advance < 0:
             result['quality'].append('metrics:processed_slot_regressed')
             result['metric_deltas'] = {}
             continue
         result.update(advanced=advance, slots_per_second=advance/seconds,
-                      processed_start=ma[SLOT], processed_end=mb[SLOT])
+                      processed_start=start, processed_end=end)
         for key, delta in deltas.items():
             if key.startswith('bm_replay_wall_stage_ns_total{'):
+                # Offline historical evidence only: this emitter is retired.
                 # Exact canonical label set retains scope/stage and any other
                 # dimensions. Never sum overlapping worker/feed/root scopes.
                 result['wall_ms_per_advanced_slot'][key] = delta / 1e6 / advance if advance > 0 else None
@@ -159,7 +136,8 @@ def summarize(directory):
                 unavailable_series=dict(unavailable),
                 valid_metrics_seconds=seconds, valid_metrics_intervals=len(good),
                 slots_per_second=sum(i['advanced'] for i in good)/seconds if seconds else None,
-                wall=wall, intervals=intervals)
+                wall=wall or None, intervals=intervals,
+                wall_status='offline_historical_evidence' if wall else 'unavailable_retired')
 
 
 def decode_cpu(path, metadata):

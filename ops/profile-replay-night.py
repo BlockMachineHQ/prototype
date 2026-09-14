@@ -29,7 +29,7 @@ PROC = Path('/proc')
 CGROUP = Path('/sys/fs/cgroup')
 SOURCE_LIMIT = 4 << 20
 RESERVE = 1 << 20
-ENV = tuple(k for k in capture.ALLOWED_ENV if k != 'BM_REPLAY_TIMELINE_DIR')
+ENV = capture.ALLOWED_ENV
 
 
 def utc():

@@ -32,7 +32,7 @@ STREAM_BIND  ?= 0.0.0.0:8101
 # ── Resource envelope (halved 2026-08-16 observed-safe profile) ─────
 SHRED_RAM_SLOTS  ?= 2048
 SHRED_RAM_BYTES  ?= 2147483648
-NATIVE_VIEW_BYTES ?= 4294967296
+ACCOUNT_VIEW_BYTES ?= 4294967296
 
 # ── Local state dirs (CLI defaults, overridable) ────────────────────
 LOGS_DIR     ?= ~/.blockmachine/logs
@@ -53,7 +53,7 @@ BM_FLAGS ?= --ingress jito \
 	--stream-bind $(STREAM_BIND) \
 	--shred-ram-slots $(SHRED_RAM_SLOTS) \
 	--shred-ram-bytes $(SHRED_RAM_BYTES) \
-	--native-view-bytes $(NATIVE_VIEW_BYTES)
+	--account-view-bytes $(ACCOUNT_VIEW_BYTES)
 # Ad-hoc passthrough for run, e.g. EXTRA_FLAGS="--identity <path>"
 EXTRA_FLAGS ?=
 
@@ -61,7 +61,7 @@ EXTRA_FLAGS ?=
 # escalates — a checkpoint stop can legitimately take tens of seconds.
 STOP_TIMEOUT ?= 900
 
-.PHONY: help all build run stop test clean fmt-check check clippy gate
+.PHONY: help all build run stop test clean fmt-check check clippy gate provenance
 
 help: ## show this help
 	@awk 'BEGIN { FS = ":.*## " } \
@@ -72,7 +72,10 @@ help: ## show this help
 ##@ Local
 all: build test ## build + test
 
-gate: fmt-check check clippy test build ## full release gate (STATUS.md)
+gate: fmt-check provenance check clippy test build ## full release gate (STATUS.md)
+
+provenance: ## verify pinned Agave resolution and working source hashes
+	python3 -B ops/check-source-provenance.py
 
 build: ## cargo build (release, locked)
 	cargo build --workspace --release --locked

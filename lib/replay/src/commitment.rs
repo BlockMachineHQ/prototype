@@ -47,7 +47,7 @@ impl CommitmentTracker {
             stats: Default::default(),
         }
     }
-    pub(crate) fn observe_native_confirmations(
+    pub(crate) fn observe_confirmations(
         &mut self,
         optimistic: Vec<(Slot, Hash)>,
         duplicate: Vec<(Slot, Hash)>,
@@ -170,7 +170,7 @@ mod tests {
         CommitmentTracker::new(0)
     }
     #[test]
-    fn native_root_aggregation_is_monotone_and_does_not_confirm() {
+    fn agave_root_aggregation_is_monotone_and_does_not_confirm() {
         let mut t = tracker();
         let hash = Hash::new_unique();
         assert_eq!(
@@ -182,14 +182,14 @@ mod tests {
         assert_eq!(t.confirmed_slot(), None);
     }
     #[test]
-    fn native_notifications_wait_for_freeze_and_detect_split_duplicate_confirmation() {
+    fn confirmation_notifications_wait_for_freeze_and_detect_split_duplicate_confirmation() {
         let mut t = tracker();
         let a = Hash::new_unique();
         let b = Hash::new_unique();
-        t.observe_native_confirmations(vec![(5, a)], vec![(5, a)]);
+        t.observe_confirmations(vec![(5, a)], vec![(5, a)]);
         assert_eq!(t.confirmed_slot(), None);
         assert_eq!(t.note_frozen(5), vec![5]);
-        t.observe_native_confirmations(vec![], vec![(5, b)]);
+        t.observe_confirmations(vec![], vec![(5, b)]);
         assert_eq!(t.conflicting_duplicate_confirmed(), Some((5, a, b)));
     }
 }

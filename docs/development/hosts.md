@@ -85,15 +85,15 @@ verification or live checkpoint publication.
 
 ## Data-state rules
 
-Reuse is clean-only. Read `lib/native-store/src/checkpoint.rs`,
-`bin/bm/src/native_bootstrap.rs`, `lib/store/src/store.rs` and the current
+Reuse is clean-only. Read `lib/acc-seam/src/checkpoint.rs`,
+`bin/bm/src/bootstrap.rs`, `lib/store/src/store.rs` and the current
 `Makefile` before operating a run.
 
 Native startup automatically acquires and caches missing mainnet genesis from
 RPC candidates, checking it before opening the account store. See the
 [startup defaults and overrides](../../README.md#local-build) and `bm --help`.
 The Makefile's current view-memory input is
-`NATIVE_VIEW_BYTES`, not the retired replay read-cache setting.
+`ACCOUNT_VIEW_BYTES` (`--account-view-bytes`), with a 4 GiB default.
 
 - `make run` no longer forces a fresh snapshot (`35d8c11`); the Makefile owns
   current flags. Reusing a clean checkpoint still requires an explicit task

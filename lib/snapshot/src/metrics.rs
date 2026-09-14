@@ -22,14 +22,6 @@ pub const EXTRACT_FILES: &str = "bm_extract_appendvecs_total";
 /// Accounts landed + scattered during phase A (cumulative, pre-dedup).
 pub const EXTRACT_ACCOUNTS: &str = "bm_extract_accounts_total";
 
-/// Accounts kept in the base index after the merge dedup (max-slot wins).
-pub const BASE_ACCOUNTS_KEPT: &str = "bm_base_accounts_kept";
-/// Append-vec files mmap'd as the immutable base.
-pub const BASE_APPENDVECS: &str = "bm_base_appendvecs";
-/// Wall time to mmap the base append-vecs at store open (ms). The 2026-06-30
-/// cold-start culprit before it was parallelized; also taxes every resume.
-pub const BASE_MMAP_MS: &str = "bm_base_mmap_ms";
-
 /// Register HELP/TYPE metadata. Call once, after the global recorder is
 /// installed (descriptions emitted before install are dropped).
 pub fn describe() {
@@ -48,17 +40,5 @@ pub fn describe() {
     describe_counter!(
         EXTRACT_ACCOUNTS,
         "Accounts landed + scattered in phase A (pre-dedup)"
-    );
-    describe_gauge!(
-        BASE_ACCOUNTS_KEPT,
-        "Accounts kept in the base index after merge dedup"
-    );
-    describe_gauge!(
-        BASE_APPENDVECS,
-        "Append-vec files mmap'd as the immutable base"
-    );
-    describe_gauge!(
-        BASE_MMAP_MS,
-        "Wall time to mmap the base append-vecs at store open (ms)"
     );
 }

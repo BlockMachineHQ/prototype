@@ -8,7 +8,9 @@ from collections import Counter, defaultdict
 from datetime import datetime
 import hashlib
 import html
+import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -24,6 +26,9 @@ STACK_NAME = 'switch-fp-124905'
 REPEAT_CPU = 'cpu-132056'
 HEADER = re.compile(r'^\s*(.*?)\s+(\d+)/(\d+)\s+(?:\[(\d+)\]\s+)?(\d+)\.(\d+):\s*(?:(\d+)\s+)?(cpu-clock|sched:\w+):\s*(.*)$')
 FRAME = re.compile(r'^\s+([0-9a-f]+)\s+(.*?)\s+\((.*)\)\s*$')
+_spec = importlib.util.spec_from_file_location('capture', Path(__file__).with_name('profile-replay-capture.py'))
+capture = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(capture)
 
 
 def role(name):
@@ -109,20 +114,25 @@ def demangle(events):
 def metrics_summary(meta,hz):
     a,b=meta['start'],meta['end']; ma,mb=a['metrics'],b['metrics']
     seconds=b['monotonic']-a['monotonic']
-    advance=mb['bm_replay_shadow_processed_slot']-ma['bm_replay_shadow_processed_slot']
+    start,end=capture.processed_slot(ma),capture.processed_slot(mb)
+    advance=end-start if start is not None and end is not None and end>=start else None
     def gap(m):
-        return max(m['bm_tip_slot'],m['bm_ingest_live_tip_slot'])-m['bm_replay_shadow_processed_slot']
+        slot=capture.processed_slot(m)
+        tips=[m.get(k) for k in ('bm_tip_slot','bm_ingest_live_tip_slot')]
+        return max(tips)-slot if slot is not None and all(v is not None and math.isfinite(v) and v>0 for v in tips) else None
     cpu=(sum(b['proc'][k]-a['proc'][k] for k in ('utime','stime')))/hz
     wall={}
     for key,value in mb.items():
-        if key.startswith('bm_replay_wall_stage_ns_total') and key in ma:
+        # Offline historical counter parsing only; no current emitter.
+        if key.startswith('bm_replay_wall_stage_ns_total') and key in ma and all(math.isfinite(v) for v in (value,ma[key])) and value>=ma[key]:
             labels=dict(re.findall(r'(\w+)="([^"]*)"',key))
-            wall.setdefault(labels['scope'],{})[labels['stage']]=(value-ma[key])/1e6/advance if advance>0 else None
+            wall.setdefault(labels['scope'],{})[labels['stage']]=(value-ma[key])/1e6/advance if advance is not None and advance>0 else None
     return dict(start=a['utc'],end=b['utc'],seconds=seconds,advanced=advance,
-                rate=advance/seconds,cpu_cores=cpu/seconds,gap_start=gap(ma),gap_end=gap(mb),
-                major_faults=b['proc']['majflt']-a['proc']['majflt'],wall_ms_per_advanced_slot=wall,
-                mismatch_delta=mb.get('bm_bankhash_mismatched_total',0)-ma.get('bm_bankhash_mismatched_total',0),
-                unreconciled_delta=mb.get('bm_bankhash_computed_unreconciled_total',0)-ma.get('bm_bankhash_computed_unreconciled_total',0))
+                rate=advance/seconds if advance is not None and seconds>0 else None,
+                cpu_cores=cpu/seconds if seconds>0 else None,gap_start=gap(ma),gap_end=gap(mb),
+                major_faults=b['proc']['majflt']-a['proc']['majflt'],wall_ms_per_advanced_slot=wall or None,
+                wall_status='offline_historical_evidence' if wall else 'unavailable_retired',
+                oracle_status='unavailable_retired')
 
 
 def cpu_profile(events,observations,checkpoints=None,hz=100):
@@ -470,7 +480,10 @@ def render(directory, quiet=False, final_only=False):
         if frames[0]==worker_role: handler_wait[frames[1]]+=weight
     baselines=[]
     for name,r in sorted(data['envelopes'].items(),key=lambda x:x[1]['start']):
-        baselines.append(f'<tr><th>{name}</th><td>{r["start"][11:19]}–{r["end"][11:19]}</td><td>{r["rate"]:.3f}</td><td>{r["cpu_cores"]:.3f}</td><td>{r["gap_end"]-r["gap_start"]:+.0f}</td></tr>')
+        def display(value, fmt):
+            return format(value, fmt) if value is not None else 'Unavailable'
+        gap_change=r['gap_end']-r['gap_start'] if r['gap_end'] is not None and r['gap_start'] is not None else None
+        baselines.append(f'<tr><th>{name}</th><td>{r["start"][11:19]}–{r["end"][11:19]}</td><td>{display(r["rate"], ".3f")}</td><td>{display(r["cpu_cores"], ".3f")}</td><td>{display(gap_change, "+.0f")}</td></tr>')
     worker_states=sched['roles'].get(worker_role,{})
     worker_total=sum(worker_states.values())
     quality=dict(cpu_samples=cpu['samples'],cpu_sample_span_s=(cpu['last_ns']-cpu['first_ns'])/1e9,

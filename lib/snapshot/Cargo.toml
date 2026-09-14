@@ -4,31 +4,19 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-solana-fee-calculator = { workspace = true }
 agave-snapshots = { workspace = true }
 bm-gossip = { workspace = true }
-bm-metrics = { workspace = true }
 bm-store = { workspace = true }
-bm-native-store = { workspace = true }
+bm-acc-seam = { workspace = true }
 solana-genesis-config = { workspace = true }
 solana-runtime = { workspace = true }
 
 solana-clock = { workspace = true }
-solana-account = { workspace = true }
 solana-accounts-db = { workspace = true, features = ["agave-unstable-api"] }
 solana-hash = { workspace = true }
-solana-instruction = { workspace = true }
-solana-lattice-hash = { workspace = true }
 solana-pubkey = { workspace = true }
-solana-sdk-ids = { workspace = true }
-solana-slot-history = { workspace = true }
-solana-stake-interface = { workspace = true }
-solana-transaction-error = { workspace = true }
-solana-vote = { workspace = true }
 
 anyhow = { workspace = true }
-bincode = { workspace = true }
-blake3 = { workspace = true }
 bs58 = { workspace = true }
 bytemuck = { workspace = true }
 crossbeam-channel = { workspace = true }
@@ -37,14 +25,12 @@ metrics = { workspace = true }
 tar = { workspace = true }
 tracing = { workspace = true }
 ureq = { workspace = true }
-wincode = { workspace = true }
 zstd = { workspace = true }
 rayon = { workspace = true }
-serde = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+bm-metrics = { workspace = true }
 solana-runtime = { workspace = true, features = ["dev-context-only-utils"] }
 agave-fs = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-vote-program = { workspace = true }
 tempfile = "3"

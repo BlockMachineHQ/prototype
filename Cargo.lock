@@ -1230,10 +1230,10 @@ dependencies = [
  "agave-feature-set",
  "agave-snapshots",
  "bincode",
+ "bm-acc-seam",
  "bm-bridge",
  "bm-gossip",
  "bm-metrics",
- "bm-native-store",
  "bm-plugin-rpc",
  "bm-replay",
  "bm-shred",
@@ -1274,18 +1274,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "bm-acc-seam"
+version = "0.1.0"
+dependencies = [
+ "agave-feature-set",
+ "agave-fs",
+ "agave-snapshots",
+ "agave-votor-messages",
+ "bincode",
+ "bm-acc-seam",
+ "bm-store",
+ "solana-account 4.3.1",
+ "solana-accounts-db",
+ "solana-bls-signatures",
+ "solana-clock",
+ "solana-cluster-type",
+ "solana-fee-calculator",
+ "solana-genesis-config",
+ "solana-hash 4.4.0",
+ "solana-keypair",
+ "solana-lattice-hash",
+ "solana-leader-schedule",
+ "solana-pubkey 4.2.0",
+ "solana-rent",
+ "solana-runtime",
+ "solana-signer",
+ "solana-system-interface 3.2.0",
+ "solana-system-transaction",
+ "tempfile",
+]
+
+[[package]]
 name = "bm-bridge"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
-]
-
-[[package]]
-name = "bm-carve"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1306,76 +1329,6 @@ version = "0.1.0"
 dependencies = [
  "metrics",
  "tracing",
-]
-
-[[package]]
-name = "bm-native-store"
-version = "0.1.0"
-dependencies = [
- "agave-feature-set",
- "agave-fs",
- "agave-snapshots",
- "agave-votor-messages",
- "bincode",
- "bm-native-store",
- "bm-store",
- "crossbeam-channel",
- "rayon",
- "solana-account 4.3.1",
- "solana-accounts-db",
- "solana-bls-signatures",
- "solana-clock",
- "solana-cluster-type",
- "solana-entry",
- "solana-fee-calculator",
- "solana-genesis-config",
- "solana-hash 4.4.0",
- "solana-keypair",
- "solana-lattice-hash",
- "solana-leader-schedule",
- "solana-ledger",
- "solana-pubkey 4.2.0",
- "solana-rent",
- "solana-runtime",
- "solana-signer",
- "solana-svm-timings",
- "solana-system-interface 3.2.0",
- "solana-system-transaction",
- "solana-transaction",
- "solana-unified-scheduler-pool",
- "solana-vote",
- "solana-vote-program",
- "tempfile",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "bm-parity"
-version = "0.1.0"
-dependencies = [
- "ahash 0.8.12",
- "bm-carve",
- "bm-shred",
- "protosol",
- "serde",
- "serde_json",
- "solana-clock",
- "solana-entry",
- "solana-epoch-schedule",
- "solana-gossip",
- "solana-hash 4.4.0",
- "solana-instruction",
- "solana-keypair",
- "solana-ledger",
- "solana-message",
- "solana-pubkey 4.2.0",
- "solana-runtime",
- "solana-signer",
- "solana-transaction",
- "solana-vote",
- "solana-vote-interface",
- "solana-vote-program",
- "wincode",
 ]
 
 [[package]]
@@ -1401,8 +1354,8 @@ dependencies = [
  "agave-feature-set",
  "agave-votor-messages",
  "ahash 0.8.12",
+ "bm-acc-seam",
  "bm-bridge",
- "bm-native-store",
  "bm-shred",
  "bm-store",
  "crossbeam-channel",
@@ -1410,9 +1363,12 @@ dependencies = [
  "rayon",
  "solana-account 4.3.1",
  "solana-accounts-db",
+ "solana-bls-signatures",
  "solana-clock",
+ "solana-cluster-type",
  "solana-core",
  "solana-entry",
+ "solana-fee-calculator",
  "solana-genesis-config",
  "solana-hash 4.4.0",
  "solana-instruction",
@@ -1422,6 +1378,7 @@ dependencies = [
  "solana-message",
  "solana-perf",
  "solana-pubkey 4.2.0",
+ "solana-rent",
  "solana-runtime",
  "solana-sanitize",
  "solana-sdk-ids",
@@ -1478,11 +1435,9 @@ dependencies = [
  "agave-fs",
  "agave-snapshots",
  "anyhow",
- "bincode",
- "blake3",
+ "bm-acc-seam",
  "bm-gossip",
  "bm-metrics",
- "bm-native-store",
  "bm-store",
  "bs58",
  "bytemuck",
@@ -1491,28 +1446,16 @@ dependencies = [
  "metrics",
  "rayon",
  "rustix",
- "serde",
- "solana-account 4.3.1",
  "solana-accounts-db",
  "solana-clock",
- "solana-fee-calculator",
  "solana-genesis-config",
  "solana-hash 4.4.0",
- "solana-instruction",
- "solana-lattice-hash",
  "solana-pubkey 4.2.0",
  "solana-runtime",
- "solana-sdk-ids",
- "solana-slot-history",
- "solana-stake-interface",
- "solana-transaction-error",
- "solana-vote",
- "solana-vote-program",
  "tar",
  "tempfile",
  "tracing",
  "ureq",
- "wincode",
  "zstd",
 ]
 
@@ -1542,7 +1485,7 @@ dependencies = [
  "base64 0.22.1",
  "bm-bridge",
  "bs58",
- "prost 0.14.4",
+ "prost",
  "prost-types",
  "tokio",
  "tokio-stream",
@@ -4952,22 +4895,12 @@ dependencies = [
 
 [[package]]
 name = "prost"
-version = "0.11.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b82eaa1d779e9a4bc1c3217db8ffbeabaae1dca241bf70183242128d48681cd"
-dependencies = [
- "bytes",
- "prost-derive 0.11.9",
-]
-
-[[package]]
-name = "prost"
 version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "528ac67416ff8646872a3c02cad9cc4ee5dc9f9540c9b10771855c95cb2e5ae1"
 dependencies = [
  "bytes",
- "prost-derive 0.14.4",
+ "prost-derive",
 ]
 
 [[package]]
@@ -4982,26 +4915,13 @@ dependencies = [
  "multimap",
  "petgraph",
  "prettyplease",
- "prost 0.14.4",
+ "prost",
  "prost-types",
  "pulldown-cmark",
  "pulldown-cmark-to-cmark",
  "regex",
  "syn 2.0.119",
  "tempfile",
-]
-
-[[package]]
-name = "prost-derive"
-version = "0.11.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5d2d8d10f3c6ded6da8b05b5fb3b8a5082514344d56c9f871412d29b4e075b4"
-dependencies = [
- "anyhow",
- "itertools 0.10.5",
- "proc-macro2",
- "quote",
- "syn 1.0.109",
 ]
 
 [[package]]
@@ -5023,7 +4943,7 @@ version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f94967dc7688f3054c7fac87473ffae4cc4c3904800e2d9f5b857246d8963b0a"
 dependencies = [
- "prost 0.14.4",
+ "prost",
 ]
 
 [[package]]
@@ -5053,15 +4973,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e36c2f31e0a47f9280fb347ef5e461ffcd2c52dd520d8e216b52f93b0b0d7d6"
 dependencies = [
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "protosol"
-version = "9.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e19fd23beba10243272008acfa690c6cda43efed0fd23e3fa9c9dc6e1a989848"
-dependencies = [
- "prost 0.11.9",
 ]
 
 [[package]]
@@ -7343,8 +7254,6 @@ dependencies = [
  "lazy-lru",
  "log",
  "num-traits",
- "prost 0.11.9",
- "protosol",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
  "rayon",
@@ -7594,7 +7503,7 @@ dependencies = [
  "mockall",
  "num_cpus",
  "num_enum",
- "prost 0.14.4",
+ "prost",
  "qualifier_attr",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
@@ -8871,7 +8780,7 @@ dependencies = [
  "http 1.5.0",
  "hyper-util",
  "log",
- "prost 0.14.4",
+ "prost",
  "prost-types",
  "serde",
  "smpl_jwt",
@@ -8899,7 +8808,7 @@ version = "4.2.1"
 source = "git+https://github.com/BlockMachineHQ/agave.git?rev=ff6499c63276476a4a4d378132b67b5897243e77#ff6499c63276476a4a4d378132b67b5897243e77"
 dependencies = [
  "bs58",
- "prost 0.14.4",
+ "prost",
  "protobuf-src",
  "serde",
  "solana-account-decoder",
@@ -10463,7 +10372,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "50849f68853be452acf590cde0b146665b8d507b3b8af17261df47e02c209ea0"
 dependencies = [
  "bytes",
- "prost 0.14.4",
+ "prost",
  "tonic",
 ]
 

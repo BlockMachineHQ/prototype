@@ -111,16 +111,19 @@ and patches must not change as a side effect of another task.
 | Runtime lifecycle and shutdown | `bin/bm/src/main.rs` |
 | Bootstrap phase/stage definitions | `lib/metrics/src/lib.rs` |
 | Metric definitions and emission | `bin/bm/src/metrics.rs`, `lib/*/src/metrics.rs`, the emitting module |
-| Tip estimator and verified gossip votes | `bin/bm/src/tip.rs`, `lib/replay/src/native_gossip.rs` |
-| Native commitment and publication adapter | pinned Agave `core/src/cluster_info_vote_listener.rs`, `runtime/src/consensus/commitment.rs`; `lib/replay/src/commitment.rs`, `native_bridge.rs` |
-| Native fork/Tower root selection | pinned Agave `core/src/consensus/`; `lib/replay/src/native_policy.rs` |
-| Replay scheduling, execution and lifecycle | `lib/replay/src/native.rs`, `native_driver.rs`, `native_feed.rs`, `native_live.rs`; pinned Agave ledger/runtime |
-| Native bank hashes and confirmation/duplicate checks | pinned Agave Bank and `core/src/repair/cluster_slot_state_verifier.rs`; `lib/replay/src/native_policy.rs`, `native_gossip.rs` |
-| Persistence/restart contract | `lib/native-store/src/checkpoint.rs`, `lib/store/src/store.rs`, `bin/bm/src/native_bootstrap.rs`, `main.rs` |
-| Snapshot discovery/extract | `lib/snapshot/src/native.rs`, `bin/bm/src/native_bootstrap.rs` |
+| Tip estimator and verified gossip votes | `bin/bm/src/tip.rs`, `lib/replay/src/gossip.rs` |
+| Native commitment and publication adapter | pinned Agave `core/src/cluster_info_vote_listener.rs`, `runtime/src/consensus/commitment.rs`; `lib/replay/src/commitment.rs`, `lib/replay/src/bridge.rs` |
+| Native fork/Tower root selection | pinned Agave `core/src/consensus/`; `lib/replay/src/policy.rs` |
+| Replay scheduling, execution and lifecycle | `lib/replay/src/execution.rs`, `lib/replay/src/driver.rs`, `lib/replay/src/feed.rs`, `lib/replay/src/live.rs`, `lib/replay/src/notifications.rs`; pinned Agave ledger/runtime |
+| Native bank hashes and confirmation/duplicate checks | pinned Agave Bank and `core/src/repair/cluster_slot_state_verifier.rs`; `lib/replay/src/policy.rs`, `lib/replay/src/gossip.rs` |
+| Account backend and persistence/restart contract | `lib/acc-seam/src/lib.rs`, `lib/acc-seam/src/checkpoint.rs` (`checkpoint_root`, `resume_checkpoint`, `resume_checkpoint_checked`), `lib/store/src/store.rs`, `bin/bm/src/bootstrap.rs`, `bin/bm/src/main.rs` |
+| Genesis acquisition and verification | `bin/bm/src/bootstrap.rs`, `bin/bm/src/cli.rs`, `bin/bm/src/boundary_test.rs`; pinned Agave genesis helpers |
+| Snapshot discovery/extract | `lib/snapshot/src/lib.rs`, `lib/snapshot/src/acquisition.rs` (`Bootstrap`, `unpack`, `fetch_and_unpack`), `bin/bm/src/bootstrap.rs` |
 | Shred/FEC/window/completion and repair | `lib/shred/src/window.rs`, `decode.rs`, `repair.rs` |
-| Epoch transitions and native ingress authority | pinned Agave Bank; `lib/replay/src/native_live.rs` |
+| Epoch transitions and native ingress authority | pinned Agave Bank; `lib/replay/src/live.rs`, `lib/replay/src/ingress.rs` |
 | Rust dependencies and Agave patch | `Cargo.toml`, `Cargo.lock` |
+| Production Agave source provenance | `ops/check-source-provenance.py`, `ops/agave-source-manifest.txt`, Makefile `provenance` target |
+| Commitment-bank capture contract | `bin/bm/src/bank_capture.rs` producer and tests; `lib/bridge/src/bank.rs`, `lib/bridge/tests/banks.rs`; native adapter `lib/replay/src/bridge.rs` |
 | Product dashboard | `ops/grafana/bm-dashboard.json` |
 | P1/A1 firewall | `ops/hosts/nftables.conf` |
 | Remote-host procedure and machine facts | `docs/development/hosts.md`, `docs/machines/bm-eu-p1.md`, `docs/machines/bm-eu-a1.md` |

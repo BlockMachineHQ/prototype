@@ -1,8 +1,8 @@
 //! Executable acquisition/compatibility seams with actual native Banks and store
 //! commits. Replay's own real-shred fixtures cover execution and epoch transitions.
 use super::*;
-use bm_native_store::View;
-use bm_replay::native_live::NativeLiveWorkers;
+use bm_acc_seam::View;
+use bm_replay::live::LiveWorkers;
 use solana_hash::Hash;
 use solana_runtime::{bank::Bank, bank_forks::BankForks, runtime_config::RuntimeConfig};
 use std::path::Path;
@@ -78,7 +78,7 @@ fn archive(bank: &Bank, base: Option<u64>, directory: &Path) {
 }
 
 #[test]
-fn cli_local_archive_restores_actual_native_bank_then_clean_resumes() {
+fn cli_local_archive_restores_bank_then_clean_resumes() {
     let dir = tempfile::tempdir().unwrap();
     let validator = solana_runtime::genesis_utils::ValidatorVoteKeypairs::new_rand();
     let genesis = solana_runtime::genesis_utils::create_genesis_config_with_vote_accounts(
@@ -121,7 +121,7 @@ fn cli_local_archive_restores_actual_native_bank_then_clean_resumes() {
     let args = args(dir.path(), &genesis);
     let extract = dir.path().join("extracted");
     let _lock = bm_snapshot::lock_store_lifecycle(&extract).unwrap();
-    let (fresh, spool) = native_bootstrap::acquire(
+    let (fresh, spool) = bootstrap::acquire(
         &args,
         &genesis,
         &RuntimeConfig::default(),
@@ -137,12 +137,12 @@ fn cli_local_archive_restores_actual_native_bank_then_clean_resumes() {
     assert!(!extract.join("db/stake-capture.bin").exists());
     // Use the production native serializer after native BankForks has rooted
     // the restored Bank; its contents, not a reconstructed seed, survive resume.
-    let native = BankForks::new_rw_arc(fresh.bank);
-    let bank = native.read().unwrap().root_bank();
-    drop(native);
+    let forks = BankForks::new_rw_arc(fresh.bank);
+    let bank = forks.read().unwrap().root_bank();
+    drop(forks);
     fresh
         .backend
-        .checkpoint_native(
+        .checkpoint_root(
             &bank,
             &genesis,
             dir.path(),
@@ -152,7 +152,7 @@ fn cli_local_archive_restores_actual_native_bank_then_clean_resumes() {
         .unwrap();
     drop(bank);
     drop(fresh.backend);
-    let (resumed, _) = native_bootstrap::acquire(
+    let (resumed, _) = bootstrap::acquire(
         &args,
         &genesis,
         &RuntimeConfig::default(),
@@ -216,7 +216,7 @@ fn args(directory: &Path, genesis: &solana_genesis_config::GenesisConfig) -> cli
         directory.to_str().unwrap(),
         "--expected-genesis-hash",
         &genesis.hash().to_string(),
-        "--native-view-bytes",
+        "--account-view-bytes",
         &BUDGET.to_string(),
         "--snapshot-archives-dir",
         directory.join("archives").to_str().unwrap(),
@@ -228,7 +228,7 @@ struct Workers {
     joined: usize,
     fail_join: bool,
 }
-impl NativeLiveWorkers for Workers {
+impl LiveWorkers for Workers {
     fn check(&self) -> std::result::Result<(), String> {
         Ok(())
     }
@@ -242,15 +242,12 @@ impl NativeLiveWorkers for Workers {
     }
 }
 
-fn shutdown_native(
+fn joined_shutdown(
     directory: &Path,
     backend: Arc<View>,
     bank: Bank,
     fail_join: bool,
-) -> std::result::Result<
-    bm_replay::native_live::NativeLiveCheckpoint,
-    bm_replay::native_feed::NativeFeedError,
-> {
+) -> std::result::Result<bm_replay::live::JoinedCheckpoint, bm_replay::feed::FeedError> {
     let slot = bank.slot();
     let catalog = bm_shred::EpochStakeCatalog::new(bank.epoch_schedule().clone());
     let window = Arc::new(
@@ -264,11 +261,11 @@ fn shutdown_native(
         )
         .unwrap(),
     );
-    let mut feed = NativeFeed::new_with_execution(
+    let mut feed = Feed::new_with_execution(
         bank,
         solana_ledger::blockstore::Blockstore::open(&directory.join("ledger")).unwrap(),
         window,
-        NativeDriverLimits {
+        DriverLimits {
             banks: nz(8),
             slot_bytes: nz(SLOT_BYTES),
             ledger_payload_bytes: nz(SLOT_BYTES),
@@ -277,13 +274,13 @@ fn shutdown_native(
             epoch_contexts: nz(8),
         },
         solana_pubkey::Pubkey::new_unique(),
-        NativeExecution::Unified { handlers: nz(1) },
+        Execution::Unified { handlers: nz(1) },
     )
     .unwrap();
     feed.attach_bridge(bm_bridge::Bridge::new(), backend)
         .unwrap();
     let filter = bm_shred::ShredFilterState::new(1);
-    let ingress = NativeRootIngress::new(
+    let ingress = RootIngress::new(
         catalog,
         Arc::new(AtomicU64::new(slot)),
         filter.clone(),
@@ -291,10 +288,10 @@ fn shutdown_native(
     );
     let (_complete_tx, complete_rx) = crossbeam_channel::bounded(1);
     let (_gossip_tx, gossip_rx) = crossbeam_channel::bounded(1);
-    let live = NativeLive::new(
+    let live = Live::new(
         feed,
         ingress,
-        NativeLiveInputs {
+        LiveInputs {
             completed: complete_rx,
             gossip: gossip_rx,
             replacements: crossbeam_channel::never(),
@@ -304,7 +301,7 @@ fn shutdown_native(
             filter,
             shred_version: 1,
         },
-        NativeLiveLimits {
+        LiveLimits {
             pending_versions: nz(16),
             events_per_tick: nz(16),
             export_bytes: nz(SLOT_BYTES),
@@ -328,22 +325,21 @@ fn shutdown_native(
 }
 
 #[test]
-fn native_joined_shutdown_resumes_through_executable_acquisition() {
+fn joined_shutdown_resumes_through_executable_acquisition() {
     let dir = tempfile::tempdir().unwrap();
     let extract = dir.path().join("extracted");
     let _lock = bm_snapshot::lock_store_lifecycle(&extract).unwrap();
     let (backend, bank, genesis) = fixture(&extract.join("db"));
     let identity = (bank.slot(), bank.hash(), bank.block_id());
-    let checkpoint = shutdown_native(dir.path(), backend.clone(), bank, false).unwrap();
+    let checkpoint = joined_shutdown(dir.path(), backend.clone(), bank, false).unwrap();
     checkpoint
         .persist(&backend, &genesis, dir.path(), CHECKPOINT_BYTES)
         .unwrap();
     drop(backend);
     let args = args(dir.path(), &genesis);
     let verified =
-        native_bootstrap::load_genesis(&args.genesis_directory(), args.expected_genesis_hash)
-            .unwrap();
-    let (bootstrap, spool) = native_bootstrap::acquire(
+        bootstrap::load_genesis(&args.genesis_directory(), args.expected_genesis_hash).unwrap();
+    let (bootstrap, spool) = bootstrap::acquire(
         &args,
         &verified,
         &RuntimeConfig::default(),
@@ -371,17 +367,17 @@ fn worker_join_failure_cannot_clean_checkpoint_or_resume() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("extracted/db");
     let (backend, bank, genesis) = fixture(&path);
-    assert!(shutdown_native(dir.path(), backend.clone(), bank, true).is_err());
+    assert!(joined_shutdown(dir.path(), backend.clone(), bank, true).is_err());
     drop(backend);
     assert!(path.join("delta/dirty").exists());
     assert!(
-        View::resume_native_checked(
+        View::resume_checkpoint_checked(
             &path,
             BUDGET,
             &genesis,
             &RuntimeConfig::default(),
             Default::default(),
-            native_bootstrap::validate_checkpoint
+            bootstrap::validate_checkpoint
         )
         .is_err()
     );
@@ -406,19 +402,19 @@ fn old_application_contract_refusal_preserves_clean_checkpoint_bytes() {
             })
             .unwrap_or_default();
         backend
-            .checkpoint_native(&bank, &genesis, dir.path(), CHECKPOINT_BYTES, sections)
+            .checkpoint_root(&bank, &genesis, dir.path(), CHECKPOINT_BYTES, sections)
             .unwrap();
         drop(bank);
         drop(backend);
         let before = std::fs::read(path.join("state.bin")).unwrap();
         assert!(
-            View::resume_native_checked(
+            View::resume_checkpoint_checked(
                 &path,
                 BUDGET,
                 &genesis,
                 &RuntimeConfig::default(),
                 Default::default(),
-                native_bootstrap::validate_checkpoint
+                bootstrap::validate_checkpoint
             )
             .is_err()
         );
@@ -468,13 +464,13 @@ fn legacy_svm_checkpoint_is_refused_without_dirtying_or_replacement() {
     drop(store);
     let state = std::fs::read(path.join("state.bin")).unwrap();
     assert!(
-        View::resume_native_checked(
+        View::resume_checkpoint_checked(
             &path,
             BUDGET,
             &solana_genesis_config::GenesisConfig::default(),
             &RuntimeConfig::default(),
             Default::default(),
-            native_bootstrap::validate_checkpoint,
+            bootstrap::validate_checkpoint,
         )
         .is_err()
     );
@@ -484,7 +480,7 @@ fn legacy_svm_checkpoint_is_refused_without_dirtying_or_replacement() {
 
 #[test]
 fn acquisition_never_replaces_existing_or_interrupted_output() {
-    use native_bootstrap::{Acquisition, select};
+    use bootstrap::{Acquisition, select};
     let dir = tempfile::tempdir().unwrap();
     let extract = dir.path().join("extracted");
     let archives = dir.path().join("archives");

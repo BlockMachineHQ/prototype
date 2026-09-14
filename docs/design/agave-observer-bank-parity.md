@@ -1,5 +1,22 @@
 # Agave processed and confirmed observer-bank parity
 
+> **Superseded implementation plan:** this document preserves the observer-bank
+> design and its revision-specific execution record. Its BM-local observer banks,
+> adapted Tower, vendored parity harness, parser tooling and vote oracle have
+> been replaced or removed. Old file inventories and commands below refer only
+> to that design; they are not current source pointers or operational authority.
+> Current native Agave integration lives in `lib/replay/src/execution.rs`,
+> `driver.rs`, `policy.rs`, `commitment.rs`, `feed.rs`, `live.rs`, and `bridge.rs`.
+> Account views/checkpoints belong to `lib/acc-seam/`. Native local roots and
+> published finalized commitment are distinct; the former BM oracle gates are
+> retired. Current acceptance belongs to `STATUS.md`.
+>
+> The actual commitment-bank capture producer remains in
+> [`bin/bm/src/bank_capture.rs`](../../bin/bm/src/bank_capture.rs), with collection
+> semantics in [`lib/bridge/src/bank.rs`](../../lib/bridge/src/bank.rs) and
+> [`lib/bridge/tests/banks.rs`](../../lib/bridge/tests/banks.rs). It is not a
+> vote-oracle capture. These production owners define the current contract.
+
 > **Status: revision-2 design rationale with execution state; not runtime
 > authorization.** Revision 2 (2026-08-31) folds in a three-agent design audit
 > (bm-code audit, pinned-Agave audit, adversarial review) and records the
@@ -63,10 +80,13 @@ RPC stack.
 
 The removed custom 52% subtree gate was a local replay-selection rule, not
 Agave's bank lifecycle or `confirmed` commitment. It is not an active parity
-baseline. Current algorithm coverage and its limits are defined by the
-[`bm-parity` harness](../../lib/parity/src/lib.rs) and
-[source-cut contract](../../lib/parity/DEPENDENCIES.md); runtime selection and
-publication are defined by [`feed.rs`](../../lib/replay/src/feed.rs).
+baseline. The historical `bm-parity` harness and source-cut contract are removed.
+Current production source provenance is checked by `ops/check-source-provenance.py`
+and `ops/agave-source-manifest.txt`; source identity does not establish independent
+execution parity. Runtime selection and publication are defined by
+[`policy.rs`](../../lib/replay/src/policy.rs),
+[`feed.rs`](../../lib/replay/src/feed.rs), and
+[`bridge.rs`](../../lib/replay/src/bridge.rs).
 
 Agave instead executes and freezes competing banks above a root. It selects one
 node-local bank for `processed`, tracks exact-hash cluster votes independently

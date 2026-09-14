@@ -1,5 +1,15 @@
 # Agave Runtime Exports and bm Imports
 
+> **Superseded phased integration plan:** native Bank replay now owns the
+> protocol operations formerly implemented by BM. Current integration is in
+> `lib/replay/src/execution.rs`, `driver.rs`, `policy.rs`, `feed.rs`, and `live.rs`;
+> account storage/checkpointing is in `lib/acc-seam/`, and application bootstrap
+> is in `bin/bm/src/bootstrap.rs`. `Cargo.toml`/`Cargo.lock` own pins;
+> `ops/check-source-provenance.py` plus `ops/agave-source-manifest.txt` own the
+> production provenance check. Phases, branch/worktree instructions, old paths
+> and oracle gates below are historical rationale, not current authorization or
+> acceptance requirements. Current gates belong to `STATUS.md`.
+
 ## Decision and Scope
 
 The operator approved this full paired-branch plan on 2026-09-09. Its objective

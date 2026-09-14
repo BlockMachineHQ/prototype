@@ -12,23 +12,21 @@ by `STATUS.md` and its linked integration report.
 1. Construct `Arc<BankSnapshot>` from ONE frozen bank: `BankIdentity` is its
    computed bank hash, `parent_slot` is its actual parent (not slot minus one),
    and height, capitalization, recency and accounts all come from that bank.
-   Implement `BankAccountReader` over `Arc<FrozenAccountView>` for retained
-   execution or an exactly registered `PinnedOverlayReader` for the bootstrap
-   root. Do not use `OverlayReader`, `OverlayStore`, or a mutable store fallback.
-   Preserve the underlying retention charges and tombstones for the whole pin's
-   lifetime.
-2. Supply `Vec<BankBlockhash>` newest-first from that bank's full recency window.
-   Pinned Agave `runtime/src/bank.rs::get_blockhash_last_valid_block_height`
-   uses bank height + bank max processing age - hash age, and
-   `is_blockhash_valid` checks hash age <= bank max processing age. Use actual
-   queue ages and bank-local limits, including restored snapshot queue ages;
-   never infer registration slots from height or invent a seed hash.
+   `lib/replay/src/bridge.rs::bank_snapshot` consumes the driver's exact
+   `BankProjection`; its `BankAccountReader` wraps Agave's
+   `FrozenExternalAccountPin` over `bm_acc_seam` account views. Preserve the
+   underlying account-view lifetime, including old-reader values and tombstones.
+2. Use `BankSnapshot::new_with_blockhash_validity` with the projected latest
+   blockhash and native last-valid height. The validity closure retains native
+   Bank recency and delegates validity to Agave rather than reconstructing a
+   queue or inferring registration slots from height.
 3. In `bin/bm/src/main.rs`, after validated bootstrap/restart and before plugins
-   spawn, explicitly publish the bootstrap bank for all three `Commitment`
-   values with `bridge.publish_bank(level, bank.clone(), None)?`. Watermark writes
-   remain as substrate diagnostics. Failure to obtain an exact pin must fail startup,
-   not expose a fabricated or mutable bank.
-4. In `lib/replay/src/feed.rs`, call
+   spawn, `Feed::attach_bridge` constructs the feed-owned `BankPublisher` in
+   `lib/replay/src/bridge.rs`. It publishes the bootstrap root for all three
+   `Commitment` values with `bridge.publish_bank(level, bank.clone(), None)?`.
+   Watermark writes remain as substrate diagnostics. Failure to obtain an exact
+   pin must fail startup, not expose a fabricated or mutable bank.
+4. The feed-owned publisher in `lib/replay/src/bridge.rs` calls
    `bridge.publish_bank(Commitment::Processed, selected_bank, None)?` at every
    actual resolved selection change. Resolve the exact retained `(slot, hash)`
    selected by the HSF/Tower processing policy, not merely the latest freeze.
@@ -43,13 +41,18 @@ by `STATUS.md` and its linked integration report.
    evidence is available. The attested hash may differ; its slot must match.
    `None` is explicit for bootstrap/root-derived confirmation, not fabricated
    attestation. Cover pending-confirmation freeze and new-root pointer paths.
+   Same-slot evidence can update attestation but retains the existing confirmed
+   Bank pin; the native optimistic tracker advances only on a greater slot.
    Serialize tracker decision and publication in the owning coordinator so a
    delayed vote-listener callback cannot overwrite a newer selection.
-6. In root application, publish the exact immutable applied-root bank via
-   `publish_bank(Commitment::Finalized, rooted_bank, None)?` at the authorized
-   root boundary. Do not pin today's overlay while labeling it an older root.
+6. Publish the exact immutable finalized selection returned by the driver via
+   `publish_bank(Commitment::Finalized, bank, None)?` when it advances. Native
+   local root application and published finalized commitment are distinct;
+   neither a root proposal nor today's account state can stand in for that pin.
    Keep `publish_account_updates` and `Rooted` notifications on actual rooted
-   ancestry at root cadence. Bank publication never emits account batches.
+   ancestry, using the account seam's budgeted root-update receipt only after
+   successful root application and repair refresh. Bank publication itself
+   never emits account batches.
 
 Confirmed/root lifecycle notifications remain separate explicit feed events.
 With `interslot_updates`, stream additionally forwards `WindowComplete` and
@@ -60,9 +63,14 @@ remain compatibility deviations from Agave.
 
 ## Capture Producer
 
-No `bm-parity` dependency or NDJSON serializer is added to the bridge. The
-producer in `bin/bm/src/bank_capture.rs` serializes the strict contract owned by
-[`lib/parity/src/trace.rs`](../parity/src/trace.rs), using the following API:
+The production producer and serialization tests in
+[`bin/bm/src/bank_capture.rs`](../../bin/bm/src/bank_capture.rs) own the NDJSON
+contract. Collection and ordering are defined by
+[`src/bank.rs`](src/bank.rs) and [`tests/banks.rs`](tests/banks.rs); the native
+Bank adapter and its tests live in
+[`lib/replay/src/bridge.rs`](../replay/src/bridge.rs). The former parity parser
+tooling is removed. This commitment-bank producer remains supported and is
+distinct from the retired executed-vote oracle. It uses the following API:
 
 1. Call `bridge.start_bank_capture(capacity)` at the declared logical window
    start, after real processed AND confirmed banks exist. This atomically

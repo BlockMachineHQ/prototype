@@ -13,7 +13,6 @@ pub mod receiver;
 pub mod repair;
 pub mod sigverify;
 pub mod socket;
-pub mod vote_tally;
 pub mod window;
 
 pub use epoch::{EpochStakeCatalog, EpochStakeContext, EpochStakeError, EpochStakeRecord};

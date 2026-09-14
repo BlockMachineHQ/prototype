@@ -1,8 +1,18 @@
 # Replay metrics: Phase 1 accounting and aggregation
 
-**Document class:** current metric semantics and local validation plan. Rust
-emission sites and tests are authoritative; [STATUS](../../STATUS.md) owns
-throughput and acceptance gates. This is the operator-approved Phase 1 scope
+**Document class:** superseded SVM-direct instrumentation design and validation
+record. The wall-stage, SVM aggregation, native-cache sample series and overhead
+harness below were retired with that engine; they are not current metric APIs
+or validation commands. Current native replay boundary definitions and emission
+helpers live in [`lib/replay/src/metrics.rs`](../../lib/replay/src/metrics.rs),
+with callers in `driver.rs`, `bridge.rs`, and `live.rs`. Current names use
+`bm_replay_*`, replacing the cutover's `bm_native_*` prefix. Native execution,
+root application, commitment publication and checkpoint receipt remain distinct.
+[STATUS](../../STATUS.md) owns throughput and acceptance gates.
+
+## Historical Phase 1 contract
+
+This was the operator-approved Phase 1 scope
 from the metrics research handoff `ses_f74820fb7ffexOI5b4BDzALiC2`. That session's
 full transcript was unavailable to the implementation toolset; the operator's
 explicit Phase 1 requirements supplied the implementation contract.

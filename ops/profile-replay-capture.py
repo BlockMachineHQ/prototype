@@ -9,6 +9,7 @@ import argparse
 import hashlib
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -20,13 +21,52 @@ from concurrent.futures import ThreadPoolExecutor
 BASE = Path('/home/bm/.blockmachine/logs')
 EXE = Path('/home/bm/prototype/target/release/bm')
 EXPECTED_PHASE = 9
-ALLOWED_ENV = ('BM_CACHE_ABSENCE', 'BM_DURABLE_READAHEAD',
+ALLOWED_ENV = ('ACCOUNT_VIEW_BYTES', 'REPLAY_EXEC_THREADS',
                'BM_STORAGE_WRITE_TRACE',
                'BM_INDEX_PREFETCH_BYTES',
-               'BM_BASE_PREFETCH_BYTES',
-               'BM_FLUSH_SEED_TIMING', 'BM_PROGRAM_CACHE_MULTIPLIER',
-               'BM_EXPERIMENTAL_BYTE_CACHE_RANKING', 'BM_REPLAY_TIMELINE_SLOTS',
-               'BM_REPLAY_TIMELINE_SKIP', 'BM_REPLAY_TIMELINE_DIR')
+               'BM_BASE_PREFETCH_BYTES')
+SLOT = 'bm_replay_published_slot{commitment="processed"}'
+SAMPLE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*(?:\{(?:[^"{}]|"(?:\\.|[^"\\])*")*\})?)\s+(\S+)(?:\s+(\S+))?$')
+LABELS = re.compile(r'\s*([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\[\\"n]|[^"\\\n])*)"\s*(?:,\s*|$)')
+
+
+def parse_metrics(text):
+    """Direct exporter exposition; canonical labels, no duplicate series/timestamps."""
+    result = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        match = SAMPLE.fullmatch(line)
+        if not match or match[3] is not None:
+            raise ValueError('malformed_or_explicit_timestamp')
+        key, value = match[1], float(match[2])
+        if '{' in key:
+            name, labels = key.split('{', 1)
+            labels = labels[:-1]
+            pairs, pos = {}, 0
+            while pos < len(labels):
+                label = LABELS.match(labels, pos)
+                if not label or label[1] in pairs:
+                    raise ValueError('malformed_or_duplicate_labels')
+                pairs[label[1]] = label[2]
+                pos = label.end()
+            key = name + '{' + ','.join(k + '="' + v + '"' for k, v in sorted(pairs.items())) + '}'
+        if key in result:
+            raise ValueError('duplicate_series')
+        result[key] = value
+    return result
+
+
+def processed_slot(metrics):
+    value = metrics.get(SLOT)
+    if value is None or not math.isfinite(value) or not 0 <= value <= 9007199254740991 or value != int(value):
+        return None
+    # Never select among additional process/instance dimensions.
+    if any(k.startswith('bm_replay_published_slot{') and k != SLOT
+           and 'commitment="processed"' in k for k in metrics):
+        return None
+    return value
 
 
 def run(args):
@@ -60,12 +100,12 @@ def snapshot(pid):
     p = Path('/proc')/str(pid)
     metrics = {}
     with urllib.request.urlopen('http://127.0.0.1:9100/metrics', timeout=4) as stream:
-        for line in stream.read(4 << 20).decode().splitlines():
-            if line and not line.startswith('#'):
-                key, value = line.rsplit(' ', 1)
-                if key == 'bm_phase' or key.startswith(('bm_fatal', 'bm_replay_', 'bm_overlay_', 'bm_bankhash_', 'bm_tip_', 'bm_ingest_live_tip')):
-                    metrics[key] = float(value)
-    if metrics.get('bm_phase') != EXPECTED_PHASE or any(v for k,v in metrics.items() if k.startswith('bm_fatal') or k in ('bm_bankhash_mismatched_total','bm_overlay_flush_error')):
+        body = stream.read((4 << 20) + 1)
+        if len(body) > 4 << 20:
+            raise ValueError('source_size_limit')
+        metrics = {k: v for k, v in parse_metrics(body.decode()).items()
+                   if k == 'bm_phase' or k.startswith(('bm_fatal', 'bm_replay_', 'bm_tip_', 'bm_ingest_live_tip'))}
+    if metrics.get('bm_phase') != EXPECTED_PHASE or any(v for k,v in metrics.items() if k.startswith('bm_fatal')):
         raise RuntimeError('Target is not in the selected healthy phase; stop profiling')
     return dict(utc=datetime.now(timezone.utc).isoformat(), monotonic=time.monotonic(),
                  pid=pid, proc=stat(p/'stat'), threads=threads(pid), metrics=metrics,

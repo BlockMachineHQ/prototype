@@ -14,7 +14,7 @@ agave-snapshots = { workspace = true }
 bm-bridge = { workspace = true }
 bm-gossip = { workspace = true }
 bm-metrics = { workspace = true }
-bm-native-store = { workspace = true }
+bm-acc-seam = { workspace = true }
 bm-plugin-rpc = { workspace = true }
 bm-replay = { workspace = true }
 bm-shred = { workspace = true }

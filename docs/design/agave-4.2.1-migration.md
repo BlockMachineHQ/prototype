@@ -1,5 +1,14 @@
 # Agave 4.2.1 migration
 
+> **Superseded migration plan:** the source-export-only fork restriction and
+> executed-vote-oracle gates below belong to the original migration, not the
+> current native Bank replayer. `Cargo.toml` and `Cargo.lock` own dependency
+> identity; `ops/check-source-provenance.py` and `ops/agave-source-manifest.txt`
+> check production source provenance. Current execution/policy owners are
+> `lib/replay/src/execution.rs` and `lib/replay/src/policy.rs`; bootstrap is
+> `bin/bm/src/bootstrap.rs`. `STATUS.md` owns current acceptance. Historical
+> paths, phase instructions and pins below are not current implementation instructions.
+
 ## Decision
 
 Migrate bm from its pinned Agave 4.1.2 fork to Agave 4.2.1 before resolving the

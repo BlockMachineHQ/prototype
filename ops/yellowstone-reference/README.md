@@ -171,10 +171,13 @@ values are JSON null. `kind` is `run_start`, `transport_warning`, `connect`,
   evidence remains a separate capture requirement. A blockhash is not a bank hash.
   This probe performs no bank-hash validation or replay-output fidelity check;
   hash validation here means only response encoding and secret-output filtering.
-- `bm_processed.slot` reads exactly the unlabeled
-  `bm_replay_shadow_processed_slot` gauge. The emitter in
-  `lib/replay/src/feed.rs::emit_shadow_metrics` uses the shadow tower's last voted
-  slot. Duplicate/labeled samples are ambiguous and rejected, not aggregated.
+- `bm_processed.slot` reads exactly
+  `bm_replay_published_slot{commitment="processed"}`. The emitter in
+  `lib/replay/src/metrics.rs` records successful bridge Bank publication,
+  including bootstrap. Processed can regress and stops updating when serving
+  stops. Confirmed/finalized series are not substituted. Missing, duplicate,
+  malformed or extra-label processed samples are rejected, not aggregated.
+  The retired shadow gauge in historical evidence is never a runtime fallback.
   Scientific notation is accepted; fractional, negative, nonfinite or inexactly
   representable large values are rejected. Explicit exposition timestamps are
   rejected because this parser expects the direct BM exporter format.

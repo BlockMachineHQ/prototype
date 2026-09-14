@@ -2,7 +2,7 @@
 
 Import **[bm-dashboard.json](bm-dashboard.json)** into Grafana and select the
 Prometheus datasource and one bm instance. UID `bm-substrate` is preserved.
-This local export is dashboard revision **26**; changing it does not publish it.
+This local export is dashboard revision **27**; changing it does not publish it.
 
 ## Reading order
 
@@ -28,10 +28,10 @@ only facade metric updates plus the bridge's atomic stopped-serving check.
 
 | Family | Meaning and emission boundary |
 |---|---|
-| `bm_native_executed_slots_total` | One per successful native execution, verification, identity and notification fence completion, before subsequent consensus admission. Branch/replacement work counts; vote selection/reset does not. Absent before first success. |
-| `bm_native_applied_root_slot` | Slot after successful native storage/BankForks root application, before later catalog/repair refresh. Absent before first application. Neither a root proposal, cluster finality nor a clean checkpoint receipt. |
-| `bm_native_published_slot{commitment="processed\|confirmed\|finalized"}` | Actual successful bridge Bank publication, including bootstrap. Processed may regress. Confirmed never substitutes a higher attested candidate for the served Bank. Processed/confirmed stop updating when serving is stopped; finalized can continue. Three fixed label values. |
-| `bm_native_checkpoint_success` | Last returned consuming persistence result: 1 only after backend clean commit succeeds; 0 on returned preflight/backend error. No sample for authorization alone. Absent before a result; no invented success/error on panic. |
+| `bm_replay_executed_slots_total` | One per successful native execution, verification, identity and notification fence completion, before subsequent consensus admission. Branch/replacement work counts; vote selection/reset does not. Absent before first success. |
+| `bm_replay_applied_root_slot` | Slot after successful native storage/BankForks root application, before later catalog/repair refresh. Absent before first application. Neither a root proposal, cluster finality nor a clean checkpoint receipt. |
+| `bm_replay_published_slot{commitment="processed\|confirmed\|finalized"}` | Actual successful bridge Bank publication, including bootstrap. Processed may regress. Confirmed never substitutes a higher attested candidate for the served Bank. Processed/confirmed stop updating when serving is stopped; finalized can continue. Three fixed label values. |
+| `bm_replay_checkpoint_success` | Last returned consuming persistence result: 1 only after backend clean commit succeeds; 0 on returned preflight/backend error. No sample for authorization alone. Absent before a result; no invented success/error on panic. |
 
 The landing row plots actual publication/root slots, their **signed distance to
 the gossip-tip proxy**, executed work/s and the last persistence result. Positive
@@ -46,9 +46,9 @@ insufficient to establish progress or durability.
 The former SVM/overlay, scheduling, oracle, modeled catch-up and fidelity views
 remain retired. **Confirmation is not executed-vote oracle verification.**
 
-Native bootstrap shares download and extraction counters but bypasses the old
-snapshot entrypoints that emitted base-account count, base append-vec count and
-mmap duration; those declaration-only views are removed too. Shred-window bytes
+Bootstrap shares download and extraction counters. The legacy base-account
+count, base append-vec count and mmap duration emitters and declarations are
+deleted. Shred-window bytes
 remain useful BM storage telemetry, but are not account-store memory or RSS.
 Complete payloads are not necessarily ready to replay. Repair responses and
 completions are not a joined request cohort or proof of a replay unblock.
@@ -82,7 +82,8 @@ panel IDs, supplemental panels, row layout and emitter-backed coverage index.
 It rejects missing emitter references rather than silently dropping them during
 regeneration. Its lightweight scan resolves unambiguous constants and the
 inspected native gossip rejection match, excludes test modules (including ones
-before production code) and excludes legacy snapshot entrypoints. This is not
+before production code). The former snapshot entrypoint exclusion is removed
+now that its legacy emitters are deleted. This is not
 a Rust call-graph proof; inspect new emitters and their native callers too.
 
 ```sh

@@ -2,7 +2,10 @@
 
 > **Document class:** landed rationale plus historical plan. Current allocator,
 > schema, metrics, and failure behavior come from `lib/store/src/` and its tests.
-> Acceptance criteria below do not authorize a host run.
+> Native account-view/root/checkpoint integration comes from `lib/acc-seam/`
+> and `lib/replay/src/live.rs`. The BM replay/oracle and COW-era paths below
+> are historical, not current implementation owners. Acceptance criteria below
+> do not authorize a host run.
 >
 > **2026-08-16 schema-v10 `v0.1` baseline:** the bounded slab/free-list
 > allocator remains because append-only churn previously reached 419 GB. Crash

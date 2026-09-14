@@ -24,7 +24,7 @@ compare = load('profile-replay-compare')
 
 
 def row(t, slot, count, identity=1):
-    raw = (f'bm_replay_shadow_processed_slot {slot}\n'
+    raw = (f'{compare.SLOT} {slot}\n'
            f'bm_replay_wall_stage_ns_total{{stage="execute",scope="feed"}} {count}\n'
            f'bm_replay_wall_stage_ns_total{{scope="worker",stage="execute"}} {count*3}\n')
     return dict(utc=str(t), identity=identity, sources={'metrics': dict(
@@ -67,7 +67,7 @@ class QualityTests(unittest.TestCase):
 
     def test_missing_series_not_zero(self):
         a, b = row(0, 10, 1), row(10, 20, 2)
-        b['sources']['metrics']['raw'] = 'bm_replay_shadow_processed_slot 20\n'
+        b['sources']['metrics']['raw'] = f'{compare.SLOT} 20\n'
         result = compare.interval(a, b, 10, 100)
         self.assertEqual(len(result['missing_series']), 2)
         self.assertEqual(result['wall_ms_per_advanced_slot'], {})
@@ -108,10 +108,10 @@ class QualityTests(unittest.TestCase):
         self.assertNotIn('bad_total', result['metric_deltas'])
         self.assertEqual(a['sources']['metrics']['raw'], original)
         json.dumps(result, allow_nan=False)
-        b['sources']['metrics']['raw'] = 'bm_replay_shadow_processed_slot NaN\n'
+        b['sources']['metrics']['raw'] = f'{compare.SLOT} NaN\n'
         result = compare.interval(a, b, 10, 100)
         self.assertNotIn('advanced', result)
-        self.assertIn('bm_replay_shadow_processed_slot', result['unavailable_series'])
+        self.assertIn(compare.SLOT, result['unavailable_series'])
 
     def test_partial_record_does_not_bridge(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -135,12 +135,72 @@ class QualityTests(unittest.TestCase):
             out = Path(tmp)
             (out / 'manifest.json').write_text(json.dumps(dict(interval_seconds=10, hz=100)))
             rows = [row(0, 10, 0), row(10, 20, 100000000), row(20, 120, 200000000)]
-            rows[2]['sources']['metrics']['raw'] = 'bm_replay_shadow_processed_slot 120\n'
+            rows[2]['sources']['metrics']['raw'] = f'{compare.SLOT} 120\n'
             (out / 'samples.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
             result = compare.summarize(out)
             self.assertEqual(result['slots_per_second'], 5.5)
             self.assertEqual(sorted(v['ms_per_advanced_slot'] for v in result['wall'].values()), [10, 30])
             self.assertTrue(all(v['advanced'] == 10 for v in result['wall'].values()))
+
+
+    def test_current_publication_and_unavailable_retired_measurements(self):
+        a, b = row(0, 10, 0), row(10, 20, 0)
+        for r, slot in ((a, 10), (b, 20)):
+            r['sources']['metrics']['raw'] = (
+                f'{compare.SLOT} {slot}\n'
+                'bm_replay_published_slot{commitment="confirmed"} 999\n'
+                'bm_replay_published_slot{commitment="finalized"} 888\n')
+        self.assertEqual(compare.interval(a, b, 10, 100)['advanced'], 10)
+        for raw in (
+            'bm_replay_shadow_processed_slot 30\n',
+            'bm_replay_published_slot{commitment="confirmed"} 30\n',
+            '',
+            *(f'{compare.SLOT} {v}\n' for v in ('NaN', '+Inf', '-1', '1.5', '9007199254740992')),
+            f'{compare.SLOT} 30\n{compare.SLOT} 31\n',
+            f'{compare.SLOT} 30 123\n',
+            f'{compare.SLOT} 30\nbm_replay_published_slot{{host="x",commitment="processed"}} 31\n',
+            f'{compare.SLOT} 30\nbm_replay_published_slot{{host="x",commitment="processed"}} NaN\n',
+        ):
+            with self.subTest(raw=raw):
+                b['sources']['metrics']['raw'] = raw
+                self.assertNotIn('advanced', compare.interval(a, b, 10, 100))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / 'manifest.json').write_text(json.dumps(dict(interval_seconds=10, hz=100)))
+            b['sources']['metrics']['raw'] = f'{compare.SLOT} 20\n'
+            (out / 'samples.jsonl').write_text(json.dumps(a) + '\n' + json.dumps(b) + '\n')
+            summary = compare.summarize(out)
+            self.assertIsNone(summary['wall'])
+            self.assertEqual(summary['wall_status'], 'unavailable_retired')
+
+    def test_malformed_labels_rejected(self):
+        for labels in ('a="1"b="2"', 'a="1",,b="2"', 'a="1",a="2"', 'a="bad\\q"'):
+            with self.subTest(labels=labels), self.assertRaises(ValueError):
+                compare.parse_metrics(f'x{{{labels}}} 1')
+
+    def test_analyzer_does_not_invent_oracle_or_missing_publication(self):
+        analyzer = load('profile-replay-analyze')
+        def endpoint(t, metrics):
+            return dict(utc=str(t), monotonic=t, metrics=metrics,
+                        proc=dict(utime=0, stime=0, majflt=0))
+        meta = dict(start=endpoint(0, {}), end=endpoint(10, {}))
+        result = analyzer.metrics_summary(meta, 100)
+        self.assertIsNone(result['rate'])
+        self.assertIsNone(result['gap_end'])
+        self.assertIsNone(result['wall_ms_per_advanced_slot'])
+        self.assertEqual(result['oracle_status'], 'unavailable_retired')
+        self.assertNotIn('mismatch_delta', result)
+        meta['start']['metrics'] = {compare.SLOT: 10}
+        meta['end']['metrics'] = {compare.SLOT: 20}
+        self.assertEqual(analyzer.metrics_summary(meta, 100)['rate'], 1)
+
+    def test_current_environment_allowlist(self):
+        self.assertIn('ACCOUNT_VIEW_BYTES', night.ENV)
+        for retired in ('NATIVE_VIEW_BYTES', 'BM_CACHE_ABSENCE', 'BM_DURABLE_READAHEAD',
+                        'BM_FLUSH_SEED_TIMING', 'BM_PROGRAM_CACHE_MULTIPLIER',
+                        'BM_EXPERIMENTAL_BYTE_CACHE_RANKING', 'BM_REPLAY_TIMELINE_SLOTS',
+                        'BM_REPLAY_WAIT_ATTRIBUTION'):
+            self.assertNotIn(retired, night.ENV)
 
 
 class SafetyTests(unittest.TestCase):
@@ -235,7 +295,7 @@ class SafetyTests(unittest.TestCase):
             now[0] += seconds
         patches = [patch.object(night.socket, 'gethostname', return_value='bm-eu-p1'),
                    patch.object(night, 'identity', return_value={'pid': 42}),
-                   patch.object(night, 'verify'), patch.object(night, 'bounded_read', return_value='SECRET=hidden\0BM_CACHE_ABSENCE=1\0BM_DURABLE_READAHEAD=secret\0'),
+                   patch.object(night, 'verify'), patch.object(night, 'bounded_read', return_value='SECRET=hidden\0ACCOUNT_VIEW_BYTES=4294967296\0BM_STORAGE_WRITE_TRACE=secret\0BM_CACHE_ABSENCE=1\0NATIVE_VIEW_BYTES=123\0'),
                    patch.object(night.subprocess, 'check_output', side_effect=['abc', b'']),
                    patch.object(night, 'sample', side_effect=failure, return_value=row(0, 1, 1)),
                    patch.object(night.time, 'monotonic', side_effect=lambda: now[0]),
@@ -253,7 +313,10 @@ class SafetyTests(unittest.TestCase):
             code, meta, out = self.run_fake(tmp)
             self.assertEqual(code, 0)
             self.assertEqual(meta['samples'], 2)
-            self.assertEqual(meta['environment']['BM_CACHE_ABSENCE'], '1')
+            self.assertEqual(meta['environment']['ACCOUNT_VIEW_BYTES'], '4294967296')
+            self.assertEqual(meta['environment']['BM_STORAGE_WRITE_TRACE'], '<non-numeric omitted>')
+            self.assertNotIn('BM_CACHE_ABSENCE', meta['environment'])
+            self.assertNotIn('NATIVE_VIEW_BYTES', meta['environment'])
             self.assertNotIn('hidden', (out / 'manifest.json').read_text())
             self.assertNotIn('secret', (out / 'manifest.json').read_text())
 

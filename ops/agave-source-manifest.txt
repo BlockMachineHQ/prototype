@@ -1,0 +1,76 @@
+# Check: python3 ops/check-source-provenance.py (Python 3.11+, Cargo, rustc, Git).
+# Original source origin: BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
+# Resolved revision: ff6499c63276476a4a4d378132b67b5897243e77
+# Original Tower source blob: e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
+# Current Tower source also shares the switch constant and exposes native vote state.
+# Original repair reference blob: 63f8ebcd75194b75c5a564e6c6d11786642ff27c core/src/repair/cluster_slot_state_verifier.rs
+# Current repair reference exposes its production state-transition entrypoint.
+# Complete copies were deleted: runtime bodies and core reexports are identified
+# separately below. Core adapter hashes are NOT implementation-body comparisons.
+# Git blob SHA-1 (not a local adapted-file hash), exact source path.
+# Shared decoded metadata/epoch-stake reconstruction and production restore callers.
+866e34b542bede45a0f4a319e55c5e95142c0826 runtime/src/serde_snapshot.rs
+cddfd9db7829c99d2dba47acaea39870cd61d223 runtime/src/serde_snapshot/external_snapshot.rs
+f5c01f54dafa12fe6d13b98bb937ebdd5abc2bed runtime/src/bank/external_snapshot_tests.rs
+2aac77078820a1dcade1eafce9d91fc168c558d1 core/src/consensus.rs
+218dd2a57f8fcdcd87675711e85b2cd944658209 core/src/consensus/fork_choice.rs
+12505c091e69170a1bdc1218630c205dc03679bf core/src/consensus/heaviest_subtree_fork_choice.rs
+0cca15b739d73aa2ea15525e9b86884581b72d1f core/src/consensus/latest_validator_votes_for_frozen_banks.rs
+c919b72750f039f27d488c1d0f743a70beefa7a2 core/src/consensus/progress_map.rs
+a4583c9487e8611873fc1a7e5c7bf9d9c2f82a9b core/src/consensus/tower_vote_state.rs
+39eeaa4613fce39647a10e84f5745cdd1defe217 core/src/consensus/tree_diff.rs
+96accfdb9558d6677ab58616388501b4ed1ccbc3 core/src/consensus/vote_stake_tracker.rs
+c628736e4a16297a5e3abf98fc54406f0ab79698 core/src/repair/cluster_slot_state_verifier.rs
+7bd6c19e4cd23dfbd00a8ace948153267c525d57 core/src/unfrozen_gossip_verified_vote_hashes.rs
+e6e900318719479c02e5f9de783f6b52013dd77b runtime/src/consensus/mod.rs
+05fb6a88c7587dc2164abc45707abdeb5180a753 runtime/src/consensus/commitment.rs
+543a1d618a8d0eb751e0aca01b400a683333721d runtime/src/consensus/confirmation.rs
+c712d881fb6016f5bff0e23e801d614d6a054bda core/src/cluster_info_vote_listener.rs
+fb4e24208b906a7f6d74cdd9f32118141ae90ba8 core/src/commitment_service.rs
+3f216bf667c37d44b05acd2a9a9cdd509f829be7 core/src/replay_stage.rs
+5772f534e22b454144edefcea57c2d65ff725191 runtime/src/consensus/heaviest_subtree_fork_choice.rs
+00b07d6fd905ae2a68d176b6f13d1a3aebd943a1 runtime/src/consensus/latest_validator_votes_for_frozen_banks.rs
+920a23e8cd98d2ebf933aa31bae675498cc8f05f runtime/src/consensus/tower_vote_state.rs
+dc6980d625637dba9c6de86cbe0459d3b1e94b14 runtime/src/consensus/tree_diff.rs
+09a78409022f21ca09a414b6df33182ad012a122 runtime/src/consensus/vote_stake_tracker.rs
+9fc40658d4276e96ef88ed0e8c439bf1e8ea9fed runtime/src/consensus/unfrozen_gossip_verified_vote_hashes.rs
+781bb3d72203702288c037db0fc4e4aa3705cf07 runtime/src/commitment.rs
+e7ce137a5b655465b362736be968be86b3960b2f runtime/src/epoch_stakes.rs
+# Shared Core-BPF implementation, Bank rent adapter and public export surface.
+bacf6df020029b5a789242c2612feb0ea351933c runtime/src/lib.rs
+# Shared native Bank account-store selection and its focused tests.
+5072d95f59deaf2e71df5d9d3407a5cdb3fa205f runtime/src/account_saver.rs
+# Native Bank also explicitly disables optional program_load_cache in its config.
+7d744e9d0c07f0a5d3920e2a442140d3b4877534 runtime/src/bank.rs
+# Shared sysvar helpers and native rent collector adapter (current source).
+# Original Bank sysvar source blob: c8399cbecd396611e68f09c0089a9140defa98a8 runtime/src/bank.rs
+# Original rent collector blob: 4b8fcac4e1a0bbde7766a384a32a7ca1c7c23100 runtime/src/rent_collector.rs
+0b8eb26ebe679721a12d5e835b010328202e3395 runtime/src/sysvar_updates.rs
+bf022374992efb13deca13b9a841bcc0a32a0794 runtime/src/rent_collector.rs
+0c9058192547db315c295a9cdb890adad4241765 runtime/src/bank/builtins/core_bpf_migration/error.rs
+1bc0d0ab057e76c11dc9c81468bd667bbfd47538 runtime/src/bank/builtins/core_bpf_migration/mod.rs
+a926beb8a0445a4083e1cc15a200ae235b0e032e runtime/src/bank/builtins/core_bpf_migration/source_buffer.rs
+678d5ab75ce120d92995c7409b1a19319df8160f runtime/src/bank/builtins/core_bpf_migration/target_bpf_v2.rs
+63211d7f634a08190538413d78659dd590fce576 runtime/src/bank/builtins/core_bpf_migration/target_builtin.rs
+a90b99f096923184ea45252d322468f690687e4c runtime/src/bank/builtins/core_bpf_migration/target_core_bpf.rs
+e6a74c60dce6634e869196e99f837cc8ced8f2ff runtime/tests/core_bpf_exports.rs
+# Shared snapshot visitor implementation and external consumer contract tests.
+c6a9b1d4ef6739899f4c65c2fd047dfb0e11b077 snapshots/src/hardened_unpack.rs
+fc5199514486a9fd24c7f6332b5fed9d50d751ae snapshots/tests/validated_visitor.rs
+# Native-issued weak receipts, authoritative resolution, cooperative insertion,
+# statistics self-merge guard, and the existing SHA-256 dependency edge.
+7ae06d5382b9a02bd237bce552c5ff6a84535613 svm/src/program_loader.rs
+1d0563c523b3138a5d70e017c077f6142e9b24e0 svm/src/transaction_processor.rs
+af6f24b45e5c742c7dcaa69079f2f0489569a83f program-runtime/src/program_metrics.rs
+8d8fbe8bac1edc0b8c849887cc41459a94d5da9b svm/Cargo.toml
+# Shared schedule-next-task primitive and FIFO capacity constructor, native pool
+# caller, and external consumer contract tests.
+a8e336e9dffd47b93d66ec8ce9ecd7bf822836dc unified-scheduler-logic/src/lib.rs
+0273b811a92adffdd629a43136c2b04c7c93205b unified-scheduler-pool/src/lib.rs
+5fe1fb4ca24fa6ab50cebdfb9801a9014409e3da unified-scheduler-logic/tests/schedule_next_task.rs
+# Unconditional preexisting-lock batch check.
+558bbee054f69dd53fa4bdde7a39ad18242fc332 accounts-db/src/account_locks.rs
+# Shared tick validation, entry export and production ledger error adapter.
+8d13853c228667e9421d494070926318916625c3 entry/src/lib.rs
+a4a61bf5c2294916075eb3bc1fe49f91f6da30b0 entry/src/tick_verification.rs
+47f6a5fe751d20d521ac218a65ac68b6c13e7c4d ledger/src/blockstore_processor.rs

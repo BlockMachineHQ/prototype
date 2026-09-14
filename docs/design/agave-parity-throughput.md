@@ -1,7 +1,12 @@
 # Replay throughput: the agave-faithful path to 5 slots/s
 
-Current wall-accounting and SVM aggregation semantics/validation live in
-[Replay metrics](replay-metrics.md).
+**Superseded implementation:** the SVM-direct executor, BM scheduler and vote
+oracle discussed below are removed. Native execution and scheduling now belong
+to pinned Agave, integrated by `lib/replay/src/execution.rs` and `driver.rs`;
+current boundary metrics live in `lib/replay/src/metrics.rs`. The old
+wall-accounting/SVM aggregation contract is preserved as history in
+[Replay metrics](replay-metrics.md). All old paths, selectors and metrics below
+refer to the measured revisions, not callable current code.
 
 > **Document class:** historical measurements and optimization rationale. Current
 > execution behavior and metrics come from `lib/replay/src/` and tests; current
@@ -566,8 +571,8 @@ changing code — the bottleneck shifts as each side is tuned.
 The single-chain measurements above are revision-specific evidence, not an
 active BM-vs-Agave selection baseline. The custom subtree gate is removed;
 current replay/root selection lives in [`feed.rs`](../../lib/replay/src/feed.rs)
-and [`observer_root.rs`](../../lib/replay/src/observer_root.rs). The
-[source-cut contract](../../lib/parity/DEPENDENCIES.md) defines algorithm
-coverage, and [`STATUS.md`](../../STATUS.md) owns current restart and runtime
+and [`policy.rs`](../../lib/replay/src/policy.rs). Production source identity is
+checked by `ops/check-source-provenance.py` against `ops/agave-source-manifest.txt`;
+this is not algorithm coverage. [`STATUS.md`](../../STATUS.md) owns current restart and runtime
 acceptance gates. Do not infer a safe parent reanchor or checkpoint reuse policy
 from the historical throughput analysis.

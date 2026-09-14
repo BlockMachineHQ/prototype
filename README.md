@@ -137,6 +137,10 @@ Override the cache with `--genesis-dir` / `GENESIS_DIR`. For another network,
 set `--expected-genesis-hash` / `EXPECTED_GENESIS_HASH` along with its gossip
 entrypoints. Existing invalid genesis is refused and preserved.
 
+Bounded account-view memory is configured with `--account-view-bytes` /
+`ACCOUNT_VIEW_BYTES` (also the Makefile input), with the same 4 GiB default.
+The backend is `bm-acc-seam` (`bm_acc_seam`) in `lib/acc-seam/`.
+
 **Reuse is clean-only.** A compatible native-checks application checkpoint can
 resume. Legacy SVM-direct and oracle-contract checkpoints are incompatible.
 Dirty, interrupted or mismatched stores are preserved and refused; selecting
@@ -163,6 +167,8 @@ native published commitment slots and durable root are different measurements.
 Gossip-tip gaps are not independent verification, and asynchronously sampled
 gauges are not an aligned latency measurement. The dashboard exposes actual
 native execution, publication and checkpoint boundaries.
+Replay boundary series use `bm_replay_*`; their definitions and emission helpers
+are in `lib/replay/src/metrics.rs`.
 
 ## Workspace layout
 
@@ -172,7 +178,7 @@ lib/gossip/         ClusterInfo + GossipService wrapper
 lib/snapshot/       discover / fetch / unpack a snapshot into the store base
 lib/store/          mmap AccountsStore: snapshot append-vec base + bounded slab/free-list delta
 lib/shred/          TVU substrate + FEC + repair + frontier-anchored resident shred ring
-lib/native-store/   native external account backend, read pins, checkpoint/restore
+lib/acc-seam/       native external account backend, read pins, checkpoint/restore
 lib/replay/         native replay/consensus integration and BM lifetime/transport adapters
 lib/metrics/        Prometheus recorder + std-only HTTP responder
 lib/bridge/         commitment-aware view and subscription handoff
@@ -189,6 +195,11 @@ The retired snapshot-free `shred-probe` / `fork-probe` diagnostics and
 are summarized in [`docs/archive/reception-probe.md`](docs/archive/reception-probe.md).
 
 See [`CLAUDE.md`](CLAUDE.md) for the code source map and agent policy.
+
+Production Agave source provenance is checked by `make provenance` using
+[`ops/check-source-provenance.py`](ops/check-source-provenance.py) and
+[`ops/agave-source-manifest.txt`](ops/agave-source-manifest.txt). This verifies
+dependency identity and selected source blobs, not protocol equivalence.
 
 ## Documentation
 

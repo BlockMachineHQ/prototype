@@ -85,8 +85,11 @@ lifecycle because the legacy collector assumes healthy short windows and sudo.
   Disk failure, SIGKILL or power loss cannot guarantee final metadata; `starting`
   / `running` with no final timestamp means **incomplete**, not successful.
 - Environment persistence is a fixed allowlist inherited from the short
-  collector, further restricted to numeric values; timeline directory is
-  excluded. No BM cmdline, full environment, credentials, supplied URLs, or
+  collector, further restricted to numeric values. Current options include
+  `ACCOUNT_VIEW_BYTES` (CLI default 4 GiB, replacing `NATIVE_VIEW_BYTES` with
+  the same default), `REPLAY_EXEC_THREADS` and the storage trace/prefetch knobs.
+  Retired cache/overlay/timeline settings are not collected. An absent setting
+  is not synthesized as zero or as its CLI default. No BM cmdline, full environment, credentials, supplied URLs, or
   exception input text is persisted. Perf inherits only PATH and LC_ALL.
   Raw metrics and mmap/symbol evidence retain their normal labels/paths.
 
@@ -108,9 +111,18 @@ including failed preflight sessions. It retains every interval's missing/reset/
 gap/parse quality. Metric rates use metrics read midpoints; proc CPU uses proc
 read midpoints and the recorded tick rate. It never subtracts monotonic times
 across machines. Summaries weight by covered seconds and advanced slots, not an
-unweighted average of rates. Wall series retain **all** canonical labels,
+unweighted average of rates. Advancement uses exactly
+`bm_replay_published_slot{commitment="processed"}`; confirmed/finalized and
+retired shadow gauges are never fallbacks. Missing, ambiguous or invalid
+publication measurements are unavailable. Processed advancement can regress
+and is not successful execution work or contiguous coverage.
+
+Wall-stage and executed-vote oracle emitters are retired. Missing wall results
+are JSON null with `unavailable_retired` status; oracle checks are unavailable,
+not zero mismatches. Historical wall parsing exists only in offline analysis
+of saved evidence. No historical files are rewritten. Wall series retain **all** canonical labels,
 especially `scope`/`stage`; scope totals are not added together. The underlying
-wall counters include failed attempts, and verification overlaps execution.
+historical wall counters include failed attempts, and verification overlaps execution.
 Per-advanced-slot normalization is not per-executed-slot latency or a critical
 path. Per-series wall denominators include only intervals with that series.
 

@@ -7,7 +7,8 @@ use yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcClient, GeyserGrpcClien
 use yellowstone_grpc_proto::prelude::CommitmentLevel;
 
 const HOST: &str = "lunar-aurora-8275.mainnet.rpcpool.com";
-const METRIC: &str = "bm_replay_shadow_processed_slot";
+const METRIC: &str = "bm_replay_published_slot";
+const PROCESSED: &str = "bm_replay_published_slot{commitment=\"processed\"}";
 const BODY_LIMIT: usize = 4 * 1024 * 1024;
 type SafeResult<T> = Result<T, &'static str>;
 
@@ -292,14 +293,17 @@ fn metric_slot(body: &str) -> SafeResult<u64> {
         if name != METRIC {
             continue;
         }
-        // BM emits this gauge without labels. Do not guess which labeled series
-        // or duplicate belongs to the selected process.
-        if found.is_some() || line.starts_with(&format!("{METRIC}{{")) {
-            return Err("ambiguous_metric");
-        }
         let parts: Vec<_> = line.split_whitespace().collect();
         if parts.len() != 2 {
             return Err("invalid_metric");
+        }
+        // Direct exporter format has one fixed commitment label. Refuse extra
+        // labels or malformed selectors rather than choosing a process/series.
+        if parts[0] != PROCESSED
+            && parts[0] != format!("{METRIC}{{commitment=\"confirmed\"}}")
+            && parts[0] != format!("{METRIC}{{commitment=\"finalized\"}}")
+        {
+            return Err("ambiguous_metric");
         }
         let value = parts[1].parse::<f64>().map_err(|_| "invalid_metric")?;
         if !value.is_finite()
@@ -309,7 +313,11 @@ fn metric_slot(body: &str) -> SafeResult<u64> {
         {
             return Err("invalid_metric");
         }
-        found = Some(value as u64);
+        if parts[0] == PROCESSED {
+            if found.replace(value as u64).is_some() {
+                return Err("ambiguous_metric");
+            }
+        }
     }
     found.ok_or("missing_metric")
 }
@@ -570,20 +578,43 @@ mod tests {
     #[test]
     fn metric_missing_ambiguous_invalid_and_scientific() {
         assert_eq!(
-            metric_slot(&format!("# HELP {METRIC} hi\n{METRIC} 4.46e8\n")),
+            metric_slot(&format!("# HELP {METRIC} hi\n{PROCESSED} 4.46e8\n{METRIC}{{commitment=\"confirmed\"}} 445000000\n{METRIC}{{commitment=\"finalized\"}} 444000000\n")),
             Ok(446000000)
         );
         assert_eq!(metric_slot("unrelated 1"), Err("missing_metric"));
         for v in ["NaN", "+Inf", "-1", "1.5", "9007199254740992", "secret"] {
-            assert_eq!(metric_slot(&format!("{METRIC} {v}")), Err("invalid_metric"));
+            assert_eq!(
+                metric_slot(&format!("{PROCESSED} {v}")),
+                Err("invalid_metric")
+            );
         }
         assert_eq!(
-            metric_slot(&format!("{METRIC} 1\n{METRIC} 2")),
+            metric_slot(&format!("{PROCESSED} 1\n{PROCESSED} 2")),
             Err("ambiguous_metric")
         );
         assert_eq!(
             metric_slot(&format!("{METRIC}{{host=\"x\"}} 1")),
             Err("ambiguous_metric")
+        );
+        for selector in [
+            METRIC.to_string(),
+            format!("{METRIC}{{commitment=\"processed\",host=\"x\"}}"),
+            format!("{METRIC}{{commitment=\"processed\",commitment=\"processed\"}}"),
+            format!("{METRIC}{{commitment=\"processed}}"),
+        ] {
+            assert!(metric_slot(&format!("{selector} 1")).is_err());
+        }
+        assert_eq!(
+            metric_slot(&format!("{PROCESSED} 1 123")),
+            Err("invalid_metric")
+        );
+        assert_eq!(
+            metric_slot(&format!("{METRIC}{{commitment=\"confirmed\"}} 1")),
+            Err("missing_metric")
+        );
+        assert_eq!(
+            metric_slot("bm_replay_shadow_processed_slot 123"),
+            Err("missing_metric")
         );
     }
 

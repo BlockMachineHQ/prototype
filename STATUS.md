@@ -1,5 +1,22 @@
 # bm v0.1 project tracker
 
+**Post-cutover cleanup locally gated (2026-09-15):** one Agave-backed replay
+path remains under `lib/replay/src/{execution,driver,feed,live}.rs`.
+`bm-acc-seam` owns Agave account-backend views, root handoff and snapshot/checkpoint
+integration; `bm-store` retains the unchanged low-level database. Experimental,
+carve/parity, orphaned vote-tally and old snapshot reconstruction implementations
+are removed. Unique storage/replay/snapshot safety coverage now lives with its
+production owner. Source provenance is checked by `make provenance` and `make gate`.
+Use `--account-view-bytes` / `ACCOUNT_VIEW_BYTES` (unchanged 4-GiB default).
+Replay boundary metrics use `bm_replay_*`; active consumers/dashboard are updated.
+Full local gate passed **368 tests, 2 ignored**, strict Clippy and release build.
+Agave identity, checkpoint encoding, resource defaults and the two genesis commits
+through `92497a6` are preserved. Rust source shrank **54,253 → 44,400 lines**,
+including relocated tests. No cleanup blocker remains; Linux/live cutover,
+sustained catch-up, 32-GB serving and network timing gates remain open. No remote
+host or runtime-store operations were performed.
+[Audit, coverage decisions and actual validation](docs/reports/2026-09-15-post-cutover-cleanup.md).
+
 **Genesis peer fallback/error fix locally gated (2026-09-15):** operator startup
 log at `2026-09-14T20:37:58Z` showed acquisition exhausting its candidates after
 Agave masked a download failure as missing staged `genesis.bin`. The underlying

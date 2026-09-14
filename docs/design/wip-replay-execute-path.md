@@ -1,8 +1,11 @@
 # Replay execute-path overhaul: make replay never the bottleneck, then 1:1 agave
 
-> **Document class:** landed/history record. Current execution paths, selectors,
-> metrics, and failure semantics come from `lib/replay/src/` and tests. Historical
-> phases below are not current work or authorization.
+> **Document class:** superseded SVM-direct implementation/history record.
+> The BM executor, preparation/harvest/DAG paths and vote oracle described below
+> are removed. Native Agave execution and scheduling are integrated in
+> `lib/replay/src/execution.rs` and `lib/replay/src/driver.rs`; current metrics
+> live in `lib/replay/src/metrics.rs`. Old paths and symbols below are historical
+> references, and the phases are not current work or authorization.
 >
 > **Status: S1+S2+S3+S5+F3 LANDED on `wip` and soaked** (~19 h / 170 k slots,
 > zero mismatches among oracle-reconciled slots; held the then-5-second-sampled
@@ -11,7 +14,7 @@
 > The verified gossip-vote supplement landed at `b5ea3ca` and is now in `wip`
 > ([launch smoke](../reports/2026-07-14-verified-gossip-vote-smoke.md)), but raw,
 > execution-unverified descendant-block harvest remains the catch-up source, so
-> P0-2 remains open. **Current runtime on `wip`/`wip-core`:** the promoted
+> P0-2 remains open. **Historical runtime on `wip`/`wip-core`:** the promoted
 > safe-core cleanup retains bounded harvest and entry-DAG workers
 > with automatic inline fallbacks, prune-safe re-harvest, completed-slot
 > immutability, and T4 `limit_to_load_programs=false`. Cross-slot prep, BSP,

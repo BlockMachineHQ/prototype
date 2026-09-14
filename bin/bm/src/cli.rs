@@ -313,15 +313,16 @@ pub struct CliArgs {
     )]
     pub replay_exec_threads: usize,
 
-    /// Native account-view budget, including retained fork writes and restore
+    /// Account-view budget, including retained fork writes and restore
     /// scratch. Must be positive. This is not a whole-process RSS limit.
     #[arg(
         long,
-        env = "NATIVE_VIEW_BYTES",
+        env = "ACCOUNT_VIEW_BYTES",
         help_heading = "TVU",
-        default_value_t = 4 * 1024 * 1024 * 1024
+        default_value_t = 4 * 1024 * 1024 * 1024,
+        value_parser = parse_account_view_bytes
     )]
-    pub native_view_bytes: usize,
+    pub account_view_bytes: usize,
 
     // ---- Spool bootstrap (parallel snapshot+TVU). On the network-fetch path,
     //      TVU spools live turbine into the shred window while the snapshot
@@ -383,6 +384,10 @@ pub struct CliArgs {
 
 pub fn parse_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
     Ok(expand_tilde(s))
+}
+
+fn parse_account_view_bytes(s: &str) -> Result<usize, std::num::ParseIntError> {
+    s.parse::<std::num::NonZeroUsize>().map(|bytes| bytes.get())
 }
 
 pub fn parse_addr(s: &str) -> Result<SocketAddr, std::io::Error> {
@@ -475,6 +480,85 @@ mod tests {
         ];
         args.extend(extra.iter().map(|s| (*s).to_string()));
         CliArgs::try_parse_from(args)
+    }
+
+    #[test]
+    fn account_view_cli_accepts_positive_bytes_and_rejects_retired_or_invalid_input() {
+        assert_eq!(
+            parse(&[]).unwrap().account_view_bytes,
+            4 * 1024 * 1024 * 1024
+        );
+        for bytes in ["1", "67108864", &usize::MAX.to_string()] {
+            assert_eq!(
+                parse(&["--account-view-bytes", bytes])
+                    .unwrap()
+                    .account_view_bytes,
+                bytes.parse::<usize>().unwrap()
+            );
+        }
+        for bytes in ["0", "-1", "4GiB", "18446744073709551616"] {
+            assert!(parse(&["--account-view-bytes", bytes]).is_err(), "{bytes}");
+        }
+        assert!(parse(&["--account-view-bytes"]).is_err());
+        assert_eq!(
+            parse(&["--native-view-bytes", "67108864"])
+                .unwrap_err()
+                .kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
+    fn account_view_environment_contract() {
+        // Isolated child processes avoid mutating the multithreaded test runner's
+        // environment and exercise Clap's real env parsing and CLI precedence.
+        const CASE: &str = "BM_TEST_ACCOUNT_VIEW_CASE";
+        if let Ok(case) = std::env::var(CASE) {
+            match case.as_str() {
+                "current" => assert_eq!(parse(&[]).unwrap().account_view_bytes, 67108864),
+                "retired" => assert_eq!(
+                    parse(&[]).unwrap().account_view_bytes,
+                    4 * 1024 * 1024 * 1024
+                ),
+                "invalid" => assert!(parse(&[]).is_err()),
+                "override" => assert_eq!(
+                    parse(&["--account-view-bytes", "1"])
+                        .unwrap()
+                        .account_view_bytes,
+                    1
+                ),
+                _ => panic!("unexpected case {case}"),
+            }
+            return;
+        }
+        for (case, current) in [
+            ("current", Some("67108864")),
+            ("retired", None),
+            ("invalid", Some("0")),
+            ("invalid", Some("invalid")),
+            ("override", Some("67108864")),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "cli::tests::account_view_environment_contract",
+                    "--nocapture",
+                ])
+                .env(CASE, case)
+                .env_remove("ACCOUNT_VIEW_BYTES")
+                .env("NATIVE_VIEW_BYTES", "invalid-retired-input");
+            if let Some(value) = current {
+                child.env("ACCOUNT_VIEW_BYTES", value);
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{case}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]

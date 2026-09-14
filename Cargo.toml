@@ -28,9 +28,7 @@ bm-stream = { path = "fanout/stream" }
 # No rocksdb, no SST ingest — see docs/design/bm-accounts-store.md +
 # docs/design/bounded-slab-delta.md.
 bm-store = { path = "lib/store" }
-bm-native-store = { path = "lib/native-store" }
-# Pinned-Agave source provenance, native public contracts and diagnostic fixtures.
-bm-parity = { path = "lib/parity" }
+bm-acc-seam = { path = "lib/acc-seam" }
 # Native Bank/ledger/consensus integration over BM original shreds and external
 # account storage. Current validation and remaining recovery limits: STATUS.md.
 bm-replay = { path = "lib/replay" }
@@ -92,9 +90,6 @@ agave-votor-messages = { version = "=4.2.1", features = ["agave-unstable-api"] }
 # This intentionally accepts solana-core's build-time dependency graph.
 solana-core = { git = "https://github.com/BlockMachineHQ/agave.git", rev = "ff6499c63276476a4a4d378132b67b5897243e77", features = ["agave-unstable-api"] }
 solana-entry = "=4.2.1"
-# Sysvar pubkey constants (CLOCK_ID, EPOCH_SCHEDULE_ID) + EpochSchedule layout
-# used by bin/bm's leader-schedule bootstrap. At the versions the rest of the
-# 4.2.1 stack resolves.
 solana-sdk-ids = "=3.1.0"
 solana-sanitize = "=3.0.1"
 solana-epoch-schedule = "=3.2.0"
@@ -103,47 +98,20 @@ solana-account = "=4.3.1"
 solana-clock = { version = "=3.1.1", features = ["serde"] }
 # Native leader schedules supply SlotLeader identities and ingress verification.
 solana-leader-schedule = { version = "=4.2.1", features = ["agave-unstable-api"] }
-# `VoteAccount::try_from(AccountSharedData)` and `VoteAccountsHashMap` —
-# inputs to `LeaderSchedule::new`. Same gate.
 solana-vote = { version = "=4.2.1", features = ["agave-unstable-api"] }
 # One native Agave runtime stack for production integration and focused fixtures.
 # Each member declares its own required subset; workspace entries do not make
 # these direct dependencies of every member.
 agave-feature-set = "=4.2.1"
 agave-snapshots = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-syscalls = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-svm = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-svm-callback = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-svm-feature-set = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-svm-timings = { version = "=4.2.1", features = ["agave-unstable-api"] }
-# This type boundary moved to the Solana SDK repository in Agave 4.2.1.
-solana-svm-transaction = "=4.2.0"
-solana-svm-type-overrides = "=4.2.1"
-solana-program-runtime = { version = "=4.2.1", features = ["agave-unstable-api"] }
 # Consensus, rewards, stakes and slot parameters, without dev-context utilities.
 solana-runtime = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-runtime-transaction = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-unified-scheduler-logic = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-unified-scheduler-pool = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-transaction-context = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-compute-budget = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-compute-budget-instruction = { version = "=4.2.1", features = ["agave-unstable-api"] }
-# Native cost accounting types used by runtime contract fixtures.
-solana-cost-model = { version = "=4.2.1", features = ["agave-unstable-api"] }
 # External backend interfaces and native account-lock contract fixtures.
 solana-accounts-db = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-fee = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-builtins = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-system-program = "=4.2.1"
 solana-vote-program = "=4.2.1"
-solana-bpf-loader-program = "=4.2.1"
-solana-compute-budget-program = "=4.2.1"
-solana-zk-token-proof-program = "=4.2.1"
-solana-zk-elgamal-proof-program = "=4.2.1"
-# Reserved-account and precompile types for native contract fixtures.
-agave-reserved-account-keys = "=4.2.1"
-agave-precompiles = { version = "=4.2.1", features = ["agave-unstable-api"] }
-solana-precompile-error = "=3.0.0"
 
 # SDK types for native integration, bootstrap, transport and fixtures.
 solana-message = "=4.2.4"
@@ -151,42 +119,15 @@ solana-instruction = "=3.4.0"
 solana-system-interface = "=3.2.0"
 solana-system-transaction = "=4.0.0"
 solana-rent = "=4.3.0"
-solana-fee-structure = "=3.0.0"
 solana-fee-calculator = { version = "=3.2.2", features = ["serde"] }
 solana-transaction = "=4.1.5"
 solana-transaction-error = "=3.3.1"
-solana-address-lookup-table-interface = { version = "=3.1.0", features = ["bincode", "bytemuck"] }
-# Durable-nonce public contract types; production checking belongs to Bank.
-solana-nonce = "=3.2.0"
-solana-nonce-account = "=4.1.0"
 
 # Native snapshot/account hashing and epoch-boundary contract types.
 solana-lattice-hash = { version = "=4.2.1", features = ["agave-unstable-api"] }
-# Native hard-fork identity and LastRestartSlot types.
-solana-hard-forks = "=3.1.1"
-solana-last-restart-slot = { version = "=3.1.0", features = ["serde"] }
 # Hash implementations shared with native storage verification and diagnostics.
 blake3 = "1.8.3"
 solana-sha256-hasher = "=3.1.0"
-# Native feature-account and Core-BPF public contract fixtures.
-solana-feature-gate-interface = "=4.0.0"
-solana-loader-v3-interface = { version = "=7.0.0", features = ["bincode"] }
-solana-inflation = "=3.1.1"
-solana-epoch-rewards-hasher = "=3.1.0"
-solana-epoch-rewards = "=3.1.0"
-solana-slot-hashes = "=3.1.0"
-solana-slot-history = "=3.1.0"
-solana-sysvar = "=4.1.0"
-# StakeStateV2 + Delegation. We bincode-deserialize stake-account data from
-# the snapshot to recover (voter_pubkey, stake) tuples and aggregate per
-# vote account. `serde` feature enables the serde derive on StakeStateV2.
-# Don't enable `bincode` — that pulls solana-cpi/system-interface bumps we
-# don't need (we deserialize via `bincode::deserialize` directly).
-solana-stake-interface = { version = "=4.3.0", features = ["serde"] }
-# `SlotPubkeys = HashMap<Slot, Pubkey, BuildNoHashHasher<Slot>>` —
-# `solana_ledger::sigverify_shreds::verify_shreds` wants exactly this type,
-# so we construct it the same way agave does. Already in tree transitively.
-solana-nohash-hasher = "=0.2.1"
 # Sigverify thread pool + the lazy-lru cache type re-exported by
 # `solana_ledger::sigverify_shreds::LruCache`. Both already in tree.
 rayon = "=1.12.0"
@@ -232,10 +173,6 @@ socket2 = "0.6.3"
 # ureq is a real blocking client, no tokio. Snapshot URLs are plain HTTP
 # (RPC :8899/:18899), so TLS features are off.
 ureq = { version = "2", default-features = false }
-
-# Native Blockstore uses RocksDB as session-local replay scratch; BM account
-# persistence remains mmap base+delta. Keep one native RocksDB resolution.
-rocksdb = "=0.24.0"
 
 # bm 4.2.1 migration patch — build the Agave monorepo stack from BlockMachineHQ's
 # fork (pinned by immutable rev) which exports the timestamp

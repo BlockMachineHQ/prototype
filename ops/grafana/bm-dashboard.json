@@ -139,7 +139,7 @@
   "timezone": "",
   "title": "BM metrics",
   "uid": "bm-substrate",
-  "version": 26,
+  "version": 27,
   "weekStart": "",
   "panels": [
     {
@@ -204,7 +204,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max(bm_native_published_slot{instance=\"$instance\",commitment=\"processed\"})",
+          "expr": "max(bm_replay_published_slot{instance=\"$instance\",commitment=\"processed\"})",
           "legendFormat": "processed"
         },
         {
@@ -214,7 +214,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max(bm_native_published_slot{instance=\"$instance\",commitment=\"confirmed\"})",
+          "expr": "max(bm_replay_published_slot{instance=\"$instance\",commitment=\"confirmed\"})",
           "legendFormat": "confirmed"
         },
         {
@@ -224,7 +224,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max(bm_native_published_slot{instance=\"$instance\",commitment=\"finalized\"})",
+          "expr": "max(bm_replay_published_slot{instance=\"$instance\",commitment=\"finalized\"})",
           "legendFormat": "finalized"
         },
         {
@@ -234,7 +234,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max(bm_native_applied_root_slot{instance=\"$instance\"})",
+          "expr": "max(bm_replay_applied_root_slot{instance=\"$instance\"})",
           "legendFormat": "applied durable root"
         }
       ],
@@ -296,7 +296,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "(max(bm_tip_slot{instance=\"$instance\"}) > 0) - max(bm_native_published_slot{instance=\"$instance\",commitment=\"processed\"})",
+          "expr": "(max(bm_tip_slot{instance=\"$instance\"}) > 0) - max(bm_replay_published_slot{instance=\"$instance\",commitment=\"processed\"})",
           "legendFormat": "processed"
         },
         {
@@ -306,7 +306,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "(max(bm_tip_slot{instance=\"$instance\"}) > 0) - max(bm_native_published_slot{instance=\"$instance\",commitment=\"confirmed\"})",
+          "expr": "(max(bm_tip_slot{instance=\"$instance\"}) > 0) - max(bm_replay_published_slot{instance=\"$instance\",commitment=\"confirmed\"})",
           "legendFormat": "confirmed"
         },
         {
@@ -316,7 +316,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "(max(bm_tip_slot{instance=\"$instance\"}) > 0) - max(bm_native_published_slot{instance=\"$instance\",commitment=\"finalized\"})",
+          "expr": "(max(bm_tip_slot{instance=\"$instance\"}) > 0) - max(bm_replay_published_slot{instance=\"$instance\",commitment=\"finalized\"})",
           "legendFormat": "finalized"
         },
         {
@@ -326,7 +326,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "(max(bm_tip_slot{instance=\"$instance\"}) > 0) - max(bm_native_applied_root_slot{instance=\"$instance\"})",
+          "expr": "(max(bm_tip_slot{instance=\"$instance\"}) > 0) - max(bm_replay_applied_root_slot{instance=\"$instance\"})",
           "legendFormat": "applied durable root"
         }
       ],
@@ -388,7 +388,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(bm_native_executed_slots_total{instance=\"$instance\"}[$window]))",
+          "expr": "sum(rate(bm_replay_executed_slots_total{instance=\"$instance\"}[$window]))",
           "legendFormat": "executed slots/s"
         }
       ],
@@ -455,7 +455,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max(bm_native_checkpoint_success{instance=\"$instance\"})",
+          "expr": "max(bm_replay_checkpoint_success{instance=\"$instance\"})",
           "legendFormat": "last result",
           "instant": true
         }

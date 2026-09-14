@@ -1,5 +1,36 @@
 # bm — changelog
 
+## 2026-09-15 (post-cutover workspace, naming and test cleanup)
+
+- Removed `experiments/`, `lib/carve/`, `lib/parity/`, their offline binaries and
+  fixtures, and the uncalled shred vote tally. Renamed the production account
+  integration to `lib/acc-seam` / `bm-acc-seam`; low-level `bm-store` is unchanged.
+- Renamed the sole replay modules/types and executable bootstrap by responsibility.
+  Removed the old snapshot reconstruction APIs while retaining BM discovery,
+  streaming extraction, scatter/merge, integrity checks and Agave Bank restore.
+- Consolidated unique experiment tests into acc-seam and replay, using production
+  archive attachment and public replay APIs. Removed transfer-proof scaffolding,
+  redundant continuations and repeated upstream algorithm checks. Merged the
+  retired standalone bank-capture harness's producer assertions into executable
+  tests. Retained allocation, partial-write, lifetime, shutdown and independent
+  AccountsDb controls.
+- Renamed the account-view CLI/environment setting and four replay metric families;
+  updated dashboard v27, profiler and Yellowstone consumers. Added lightweight
+  production source provenance to `make gate`; pruned 39 unused workspace dependency
+  declarations and the conformance-only dependency edge. Agave patches and all
+  surviving external package identities are unchanged; persistence bytes and
+  the latest genesis acquisition/fallback behavior are preserved.
+- Actual local validation: `make gate` passed **368 tests, 2 ignored**, formatting,
+  all-target check, strict Clippy, source provenance and release build. Additional
+  checks passed: provenance regressions 4; profiler tests 23 and two self-tests;
+  Yellowstone supervisor 10 and Rust 6 unit/2 CLI; dashboard 129 queries/99 metric
+  families including PromQL parsing. Initial manifest-integration and private-test
+  API compile failures were fixed before these passes.
+- Net Rust reduction **9,853 lines (18.16%)**, accounting for relocated tests;
+  separately removed 9,134 lockfile lines and 3,721 fixture-data lines. No remote
+  hosts or runtime stores touched. Detailed methodology and remaining acceptance
+  boundaries: [cleanup report](docs/reports/2026-09-15-post-cutover-cleanup.md).
+
 ## 2026-09-15 (genesis download diagnostics and gossip fallback, local)
 
 - Fixed the operator-reported missing staged `genesis.bin` failure: call pinned

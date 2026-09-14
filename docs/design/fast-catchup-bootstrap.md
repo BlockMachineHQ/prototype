@@ -1,8 +1,14 @@
 # Plan: parallel bootstrap — spool turbine during snapshot download for fast catch-up
 
 > **Document class:** partially superseded historical plan. Current bootstrap is
-> defined by `bin/bm/src/main.rs` and `lib/snapshot/src/`. Historical commands,
-> host assumptions, and experiment steps below are not a runbook or authorization.
+> defined by `bin/bm/src/bootstrap.rs` and
+> `lib/snapshot/src/acquisition.rs::{Bootstrap, unpack, fetch_and_unpack}`;
+> native Bank attachment lives in `lib/acc-seam/src/snapshot.rs`. Legacy BM
+> snapshot reconstruction is removed. Missing genesis is now acquired from RPC
+> candidates and verified before store admission; see the
+> [current startup contract](../../README.md#local-build). The old zero-RPC
+> claim below describes its dated revision only. Historical paths, commands,
+> host assumptions, and experiment steps are not a runbook or authorization.
 >
 **Branch:** `spike-shred-recv`
 **Status:** PARTIALLY LANDED / SUPERSEDED — preserved as history. Turbine
@@ -25,7 +31,7 @@ before the accounts section in the tar) and builds the sigverify schedule from
 the manifest's frozen epoch stakes (the §3-item-3 "swap to the manifest
 schedule" hand-off, moved to the start of the spool); the live tip comes from
 the gossip vote-tip proxy. `bm` makes zero RPC calls; `lib/rpc` is deleted.
-**As built now:** network fetch is a streaming fetch/extract pipeline. Its
+**Historical as-built pipeline (2026-07-13):** network fetch is a streaming fetch/extract pipeline. Its
 mid-stream manifest hook starts the spool while fetch and extract continue, and
 the same gossip service remains alive through that overlap and hand-off. The
 serial phase description and the full-RPC/30 s schedule-refresh design below are

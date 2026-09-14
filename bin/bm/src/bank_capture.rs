@@ -295,8 +295,8 @@ fn timestamp(time: SystemTime) -> io::Result<String> {
     ))
 }
 
-// The binary has no serde_json dependency. This is JSON string escaping only;
-// field sets/types above are fixed by lib/parity/src/trace.rs, not Debug output.
+// The production binary has no serde_json dependency. This is JSON string
+// escaping only; producer tests below validate field types and publication order.
 fn quoted(value: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(value.len() + 2);
@@ -495,10 +495,16 @@ mod tests {
             let bridge = seeded();
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("capture.ndjson");
-            let handle = start(&bridge, &config(path.clone())).unwrap().unwrap();
+            let mut config = config(path.clone());
+            let window = "window-\"\\\n\t\0\u{007f}\u{2028}";
+            config.window_id = Some(window.into());
+            let handle = start(&bridge, &config).unwrap().unwrap();
             handle.check().unwrap();
             publish(&bridge, Commitment::Processed, 10, 3);
+            publish(&bridge, Commitment::Processed, 7, 4);
             publish(&bridge, Commitment::Processed, 10, 1);
+            publish(&bridge, Commitment::Processed, 10, 1); // unchanged identity
+            publish(&bridge, Commitment::Finalized, 6, 6); // outside capture schema
             publish(&bridge, Commitment::Confirmed, 11, 4);
             match mode {
                 0 => handle.finish(true).unwrap(),
@@ -508,8 +514,22 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             assert_eq!(text.contains("\"type\":\"end\""), mode == 0);
             if mode == 0 {
-                assert!(text.ends_with("\"seq\":4}\n"));
-                assert_eq!(text.lines().count(), 5);
+                assert!(text.ends_with("\"seq\":5}\n"));
+                let rows: Vec<serde_json::Value> = text
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(rows.len(), 6);
+                assert_eq!(rows[0]["window_id"], window);
+                assert_eq!(rows[0]["initial"]["processed"]["slot"], 10);
+                assert_eq!(rows[0]["initial"]["confirmed"]["slot"], 9);
+                for (index, row) in rows[1..].iter().enumerate() {
+                    assert_eq!(row["seq"], index as u64 + 1);
+                }
+                assert_eq!(rows[1]["slot"], 10);
+                assert_eq!(rows[2]["slot"], 7);
+                assert_eq!(rows[3]["slot"], 10);
+                assert_ne!(rows[1]["bank_hash"], rows[3]["bank_hash"]);
             }
             assert!(
                 bridge.start_bank_capture(1).is_ok(),

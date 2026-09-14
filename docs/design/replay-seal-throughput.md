@@ -1,10 +1,13 @@
 # Replay seal throughput: the T-line (measure, then port what agave ships)
 
-> **Document class:** historical measurement and implementation rationale.
-> Current replay/seal behavior and metrics come from `lib/replay/src/`; current
+> **Document class:** superseded SVM-direct measurement and implementation rationale.
+> The executor, harvest/DAG workers, vote oracle and stage metrics below are
+> removed; paths and symbols below identify historical code. Current native
+> execution and scheduling come from `lib/replay/src/execution.rs` and
+> `lib/replay/src/driver.rs`; boundary metrics from `lib/replay/src/metrics.rs`; current
 > state comes from `STATUS.md`; remote-machine rules come from `CLAUDE.md`.
 >
-> **Current status:** the safe-core cleanup is promoted through `wip-core` into
+> **Historical safe-core status (2026-07-14):** the cleanup is promoted through `wip-core` into
 > `wip`. It retires and deletes cross-slot prep, the BSP
 > executor, tx-DAG measurement, schedule-level measurement, and all associated
 > selectors/metrics. The entry-granularity dataflow executor is the only replay
