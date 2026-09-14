@@ -1,5 +1,32 @@
 # bm — changelog
 
+## 2026-09-15 (native incremental archive inventory compatibility, local)
+
+- Reproduced the operator's post-merge interval error by correcting archive
+  fixtures to serialize all native storages before filtering incremental files,
+  matching pinned Agave `ff6499c632` `archive_snapshot_package` ordering.
+- `View::pristine_archive` now excludes incremental metadata entries at/below the
+  full slot from expected archive inventory. Future-slot rejection includes
+  archive kind, snapshot/full slots and offending storage slot/id. Exact landed
+  file and account-image verification remain enforced.
+- Acquisition coverage asserts both pre-base and exact-base metadata references;
+  local and loopback HTTP restore/checkpoint paths pass with production-order
+  archives. Added missing incremental-file rejection and full/incremental
+  future-storage rejection before opening output. Account-seam snapshot fixtures
+  now also serialize the complete native inventory.
+- Validation: corrected fixture failed with the original runtime error before the
+  fix, then passed. Initial new-test compile errors (SlotLeader and seekable
+  decoder input) and fixture setup failures (unrooted future storage and absent
+  exact-base storage) were corrected. Final `make gate` passed **369 tests,
+  2 ignored**, formatting, provenance, all-target check, strict Clippy and release
+  build. Its first attempt stopped at the existing genesis loopback peer's
+  `read_line` timeout (`WouldBlock` at `genesis_test.rs:38`); focused retry and the
+  subsequent complete gate passed without changes to that test.
+- No dependency changes or host/runtime-store operations. The original archive
+  and running revision were not supplied, so this is deterministic local
+  compatibility evidence, not a live retry result. Current incident state belongs
+  in `STATUS.md`.
+
 ## 2026-09-15 (post-cutover workspace, naming and test cleanup)
 
 - Removed `experiments/`, `lib/carve/`, `lib/parity/`, their offline binaries and

@@ -1,5 +1,19 @@
 # bm v0.1 project tracker
 
+**Incremental archive inventory fix locally gated (2026-09-15):** operator log
+through `2026-09-14T20:58:42Z` ended after merge with `native archive storage slot
+outside supported snapshot interval`. Production-order fixtures reproduce that
+error: Agave serializes storage metadata before pruning incremental archive files
+at/below the full slot; BM incorrectly rejected those metadata references. The
+verifier now selects archived inventory using that native boundary and retains
+future-slot and exact file/account-image rejection. Full local `make gate` passed
+**369 tests, 2 ignored**, including local/loopback acquisition and checkpoint
+restore. Initial gate hit a genesis loopback read timeout; focused retry and the
+subsequent full gate passed (details in `CHANGELOG.md`). Exact incident archive,
+offending slot and running revision remain unknown from the excerpt; live retry
+is unverified. No remote host or existing runtime store was operated; failed
+extraction output remains outside clean reuse.
+
 **Post-cutover cleanup locally gated (2026-09-15):** one Agave-backed replay
 path remains under `lib/replay/src/{execution,driver,feed,live}.rs`.
 `bm-acc-seam` owns Agave account-backend views, root handoff and snapshot/checkpoint

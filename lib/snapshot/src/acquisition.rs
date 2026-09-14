@@ -312,7 +312,9 @@ mod tests {
         let package = SnapshotPackage::new(
             SnapshotKind::Archive(kind),
             bank,
-            bank.get_snapshot_storages(base),
+            // Production serializes all storages before pruning incremental
+            // archive files (Agave archive_snapshot_package).
+            bank.get_snapshot_storages(None),
             bank.status_cache.read().unwrap().root_slot_deltas(),
         );
         let temporary = tempfile::tempdir().unwrap();
@@ -355,6 +357,9 @@ mod tests {
         tar.append_path_with_name(snapshot.join("status_cache"), "snapshots/status_cache")
             .unwrap();
         for storage in package.snapshot_storages {
+            if base.is_some_and(|base| storage.slot() <= base) {
+                continue;
+            }
             let mut header = tar::Header::new_gnu();
             header.set_mode(0o600);
             header.set_size(storage.accounts.len() as u64);
@@ -540,6 +545,12 @@ mod tests {
             let schedule =
                 solana_runtime::leader_schedule_utils::leader_schedule(0, &root).unwrap();
             let full = Bank::new_from_parent(root.clone(), schedule.get_slot_leader_at_index(3), 3);
+            full.transfer(
+                123,
+                &genesis.mint_keypair,
+                &solana_pubkey::Pubkey::new_unique(),
+            )
+            .unwrap();
             full.freeze();
             Bank::calculate_and_set_block_id_for_dcou(&full);
             forks.write().unwrap().insert(full);
@@ -559,6 +570,25 @@ mod tests {
                     Some(3),
                     directory.path(),
                 ));
+                // Prove the fixture includes both old and exact-base metadata,
+                // while the tar writer above archives only slots after base.
+                let decoder =
+                    zstd::stream::read::Decoder::new(File::open(&paths[1]).unwrap()).unwrap();
+                let mut tar = tar::Archive::new(decoder);
+                let mut checked = false;
+                for entry in tar.entries().unwrap() {
+                    let mut entry = entry.unwrap();
+                    if entry.path().unwrap() == Path::new("snapshots/7/7") {
+                        let mut bytes = Vec::new();
+                        entry.read_to_end(&mut bytes).unwrap();
+                        let decoded =
+                            decode_snapshot_file(&mut BufReader::new(Cursor::new(bytes))).unwrap();
+                        assert!(decoded.storage_entries().any(|(slot, _, _)| slot < 3));
+                        assert!(decoded.storage_entries().any(|(slot, _, _)| slot == 3));
+                        checked = true;
+                    }
+                }
+                assert!(checked);
             }
             let extract = directory.path().join("extracted");
             let _lock = crate::lock_store_lifecycle(&extract).unwrap();
@@ -619,6 +649,7 @@ mod tests {
                     "corrupt-status",
                     "corrupt-manifest",
                     "tampered-winner",
+                    "missing-storage",
                 ] {
                     let bad = directory.path().join(mode);
                     fs::create_dir(&bad).unwrap();
@@ -635,6 +666,9 @@ mod tests {
                         }
                         if mode == "corrupt-manifest" && path == Path::new("snapshots/7/7") {
                             return Some(vec![0xff]);
+                        }
+                        if mode == "missing-storage" && path.starts_with("accounts") {
+                            return None;
                         }
                         if mode == "tampered-winner" && path.starts_with("accounts") && !tampered {
                             let mut offset = 0;
@@ -655,6 +689,7 @@ mod tests {
                         "missing-status" => "missing snapshots/status_cache",
                         "full-status" | "corrupt-status" => "native Bank restoration",
                         "corrupt-manifest" => "decode native bank file",
+                        "missing-storage" => "native archive verification",
                         _ => {
                             assert!(tampered);
                             "archive account image differs"

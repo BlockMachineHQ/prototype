@@ -41,8 +41,10 @@ impl View {
     /// Attach actual archive extraction using production-decoded native inventory.
     /// Acquisition supplies independently selected archive identities and the
     /// incremental filename's base slot. No live AccountsDb/conversion proof is
-    /// required. One storage per slot and nonoverlapping full/incremental slots
-    /// are deliberate supported-input restrictions shared with BM extraction.
+    /// required. One storage per slot and nonoverlapping full/incremental archive
+    /// files are supported-input restrictions shared with BM extraction. Native
+    /// incremental metadata can also reference storages at/below the full slot;
+    /// Agave excludes those files from the archive after serializing metadata.
     /// `limit` includes inventory verification scratch; native decoded Bank fields
     /// and mapped base metadata remain caller-owned resource costs.
     pub fn pristine_archive(
@@ -100,10 +102,22 @@ impl View {
             std::iter::once((full, None)).chain(incremental.map(|inc| (inc, Some(full.slot()))))
         {
             for (slot, id, len) in decoded.storage_entries() {
-                if slot > decoded.slot() || floor.is_some_and(|base| slot <= base) {
-                    return Err(
-                        "native archive storage slot outside supported snapshot interval".into(),
-                    );
+                if slot > decoded.slot() {
+                    let kind = if floor.is_some() {
+                        "incremental"
+                    } else {
+                        "full"
+                    };
+                    return Err(format!(
+                        "native archive storage slot outside supported snapshot interval: \
+                         archive={kind} snapshot_slot={} full_slot={} storage_slot={slot} storage_id={id}",
+                        decoded.slot(), full.slot(),
+                    ).into());
+                }
+                // Match Agave archive_snapshot_package: the serialized inventory
+                // precedes pruning the incremental archive to slots above base.
+                if floor.is_some_and(|base| slot <= base) {
+                    continue;
                 }
                 inventory.push(bm_store::BaseFile {
                     slot,

@@ -65,7 +65,8 @@ fn serialize_with(
     let mut package = SnapshotPackage::new(
         SnapshotKind::Archive(kind),
         bank,
-        bank.get_snapshot_storages(base),
+        // Native archive creation prunes files only after serializing metadata.
+        bank.get_snapshot_storages(None),
         bank.status_cache.read().unwrap().root_slot_deltas(),
     );
     mutate(&mut package);
@@ -600,6 +601,64 @@ fn full_disk_snapshot_epoch_continuation_145() {
 #[test]
 fn incremental_disk_snapshot_epoch_continuation_145() {
     continuation(true, 145);
+}
+
+#[test]
+fn archive_inventory_rejects_future_storage_slots() {
+    for incremental in [false, true] {
+        let f = Fixture::new(incremental);
+        let future_slot = f.control.slot() + 1;
+        let future = Bank::new_from_parent(
+            f.control.clone(),
+            leader(&f.control, future_slot),
+            future_slot,
+        );
+        future.freeze();
+        future.squash();
+        future.force_flush_accounts_cache();
+        let storages = future.get_snapshot_storages(Some(f.control.slot()));
+        assert!(!storages.is_empty());
+        let (bytes, _, _) = serialize_with(&f.control, incremental.then_some(3), |package| {
+            package.snapshot_storages.extend(storages);
+        });
+        let decode = |bytes: &[u8]| {
+            solana_runtime::serde_snapshot::decode_snapshot_file(&mut BufReader::new(Cursor::new(
+                bytes,
+            )))
+            .unwrap()
+        };
+        let full = decode(if incremental { &f.full } else { &bytes });
+        let inc = incremental.then(|| decode(&bytes));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unopened");
+        let error = View::pristine_archive(
+            &path,
+            BUDGET,
+            &full,
+            inc.as_ref(),
+            f.manifest,
+            incremental.then_some(3),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("outside supported snapshot interval"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("storage_slot={future_slot}")),
+            "{error}"
+        );
+        assert!(
+            error.contains(if incremental {
+                "archive=incremental"
+            } else {
+                "archive=full"
+            }),
+            "{error}"
+        );
+        assert!(!path.exists());
+    }
 }
 
 #[test]
