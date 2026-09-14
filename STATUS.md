@@ -1,5 +1,18 @@
 # bm v0.1 project tracker
 
+**Native archive acquisition validated locally (2026-09-14):** baseline native
+integration is committed at `d532e29`. The continuation adds native local and
+discovery-selected streaming acquisition over BM scatter/merge, with production
+inventory decoding and landed file/winner provenance verification. Native Bank
+restore, checkpoint/reopen and child execution pass finite fixtures; loopback
+HTTP full/incremental acquisition also passes. Native extraction omits legacy
+stake capture and refuses existing/failed output. Full local `make gate` passed,
+followed by focused checks for the extended network/base-pairing fixture. The
+executable still uses legacy bootstrap/feed/shutdown: genesis input, live repair/
+publication and lifecycle adoption, then legacy deletion, remain open. No live
+or 32-GB acceptance.
+[Scope, checks and remaining integration](docs/reports/2026-09-14-native-archive-acquisition.md).
+
 **Native replayer library integrated; application/legacy cutover still open
 (2026-09-14):** `NativeFeed` now owns exact original-shred admission, native Bank
 execution/verification, existing HSF/Tower selection, root-qualified commitment,

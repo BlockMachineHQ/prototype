@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-14 (native archive acquisition continuation, local)
+
+- Committed the existing native feed/store/checkpoint integration as `d532e29`.
+- Added native local and streaming full/incremental acquisition, production
+  inventory verification and Bank restoration over BM scatter/merge. The native
+  path constructs no AccountsDb and no legacy stake capture.
+- Bound registry identities, logical lengths and latest winner locations to
+  native metadata; verify account LT hash, capitalization and data length.
+  Refuse existing extraction output and preserve failed acquisition.
+- Local `make gate` passed (format/check/strict Clippy/release tests/build).
+  Native-store archive tests: 3 passed. Extended named-archive fixture including
+  loopback streaming and wrong-base refusal: 1 passed; subsequent snapshot
+  all-target strict Clippy passed. Application adoption/legacy removal are open.
+- Evidence: [native archive acquisition](docs/reports/2026-09-14-native-archive-acquisition.md).
+
 ## 2026-09-14 (native replayer integration gate, local)
 
 - Integrated exact original-shred export/admission, `NativeDriver`, native policy

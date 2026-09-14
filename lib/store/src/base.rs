@@ -278,6 +278,14 @@ pub struct BaseRecord<'a> {
     pub data: &'a [u8],
 }
 
+/// Native snapshot inventory identity and logical (not allocated) file length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseFile {
+    pub slot: u64,
+    pub id: u64,
+    pub len: usize,
+}
+
 pub(crate) struct Base {
     append_vecs: Vec<BaseAppendVec>,
     shards: Vec<ShardIndex>,
@@ -857,6 +865,101 @@ impl Base {
     ) -> Result<()> {
         for (index, av) in self.append_vecs.iter().enumerate() {
             visit(index, av.modification_slot, av.file_id)?;
+        }
+        Ok(())
+    }
+
+    /// Validate acquisition provenance without a per-account scratch index.
+    /// Inventory is sorted by slot, with one storage per slot (the acquisition
+    /// pipeline's supported-input restriction). The caller separately verifies
+    /// the live winner hash/capitalization against the native snapshot.
+    pub(crate) fn verify_inventory(&self, inventory: &[BaseFile], max_data: usize) -> Result<()> {
+        let corrupt = |message: &str| StoreError::Corrupt(message.into());
+        if inventory.len() != self.append_vecs.len()
+            || inventory
+                .windows(2)
+                .any(|pair| pair[0].slot >= pair[1].slot)
+        {
+            return Err(corrupt(
+                "snapshot inventory count/order/slot uniqueness mismatch",
+            ));
+        }
+        // Registry order need not be slot order. Reject repeated registry slots
+        // by checking each inventory identity has exactly one mapped source.
+        // The registry itself is small relative to accounts; no winner-sized map.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut matched = 0u64;
+        for (av_index, av) in self.append_vecs.iter().enumerate() {
+            let index = inventory
+                .binary_search_by_key(&av.modification_slot, |file| file.slot)
+                .map_err(|_| corrupt("snapshot registry slot absent from native inventory"))?;
+            let file = inventory[index];
+            if !seen.insert(index) || file.id != av.file_id || file.len > av.mmap.len() {
+                return Err(corrupt(
+                    "snapshot registry identity or file length mismatch",
+                ));
+            }
+            let bytes = &av.mmap[..file.len];
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let record = appendvec::parse_at(bytes, offset).map_err(&corrupt)?;
+                if record.data.len() > max_data || bytes[offset + 96] > 1 {
+                    return Err(corrupt("invalid snapshot account length/executable"));
+                }
+                if record.lamports == 0
+                    && (!record.data.is_empty()
+                        || record.executable
+                        || record.rent_epoch != 0
+                        || record.owner != [0; 32])
+                {
+                    return Err(corrupt("noncanonical snapshot tombstone"));
+                }
+                if record.lamports == 0 && record.pubkey == [0; 32] {
+                    return Err(corrupt("snapshot inventory includes unused file tail"));
+                }
+                if let Some(winner) = self.lookup(&record.pubkey) {
+                    let source = (file.slot, file.id, offset as u64);
+                    let winner_file = self
+                        .append_vecs
+                        .get(winner.av_index as usize)
+                        .ok_or_else(|| corrupt("snapshot winner file out of range"))?;
+                    let selected = (
+                        winner_file.modification_slot,
+                        winner_file.file_id,
+                        winner.offset,
+                    );
+                    if selected < source {
+                        return Err(corrupt("snapshot index selected a stale account version"));
+                    }
+                    if winner.av_index as usize == av_index && winner.offset == offset as u64 {
+                        if record.lamports == 0 {
+                            return Err(corrupt("snapshot index selected a tombstone"));
+                        }
+                        matched += 1;
+                    }
+                }
+                offset = offset
+                    .checked_add(appendvec::STORE_META_OVERHEAD)
+                    .and_then(|end| end.checked_add(record.data.len()))
+                    .and_then(|end| end.checked_add(7))
+                    .map(|end| end & !7)
+                    .ok_or_else(|| corrupt("snapshot record offset overflow"))?;
+            }
+            let aligned_len = file
+                .len
+                .checked_add(7)
+                .map(|len| len & !7)
+                .ok_or_else(|| corrupt("snapshot file length overflow"))?;
+            if offset != aligned_len {
+                return Err(corrupt(
+                    "snapshot record boundary differs from inventory length",
+                ));
+            }
+        }
+        if matched != self.count {
+            return Err(corrupt(
+                "snapshot index contains a non-record or out-of-inventory locator",
+            ));
         }
         Ok(())
     }

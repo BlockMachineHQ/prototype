@@ -5,6 +5,7 @@ mod fetch;
 pub mod manifest;
 mod merge;
 pub mod metrics;
+pub mod native;
 mod stake_capture;
 pub mod status_cache;
 pub mod status_codec;

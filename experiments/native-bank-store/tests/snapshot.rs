@@ -546,6 +546,183 @@ fn restore_native_control(bank: &Bank, genesis: &GenesisConfig) -> (Bank, tempfi
     (bank, directory)
 }
 
+/// Land the actual native storage inventory, rather than the separate converted
+/// batch image used by the older transfer-proof fixtures.
+fn archive_disk(f: &Fixture, path: &Path) -> Vec<(Slot, IndexEntry)> {
+    let accounts = accounts_dir(path).unwrap();
+    let mut storages = f.control.get_snapshot_storages(None);
+    storages.sort_by_key(|storage| (storage.slot(), storage.id()));
+    let mut registry = vec![];
+    let mut winners = BTreeMap::new();
+    let mut locations = vec![];
+    for (index, storage) in storages.iter().enumerate() {
+        let name = format!("{}.{}", storage.slot(), storage.id());
+        fs::copy(storage.accounts.path(), accounts.join(&name)).unwrap();
+        let (av, _) =
+            AppendVec::new_from_file(accounts.join(&name), storage.accounts.len()).unwrap();
+        av.disable_remove_on_drop();
+        av.scan_accounts_stored_meta_for_store_tool(|account| {
+            let entry = IndexEntry {
+                pubkey: account.pubkey().to_bytes(),
+                av_index: index as u32,
+                _pad: 0,
+                offset: account.offset() as u64,
+            };
+            locations.push((storage.slot(), entry));
+            winners.insert(entry.pubkey, (account.lamports(), entry));
+        })
+        .unwrap();
+        registry.push(name);
+    }
+    for shard in 0..=255u8 {
+        let entries: Vec<_> = winners
+            .values()
+            .filter(|(lamports, entry)| *lamports != 0 && entry.pubkey[0] == shard)
+            .map(|(_, entry)| *entry)
+            .collect();
+        write_base_shard_index(path, shard, &entries).unwrap();
+    }
+    write_base_registry(path, &registry).unwrap();
+    write_bootstrap_meta(path, f.image.slot).unwrap();
+    locations
+}
+
+fn attach_archive(
+    f: &Fixture,
+    path: &Path,
+    budget: usize,
+) -> Result<Arc<View>, Box<dyn std::error::Error + Send + Sync>> {
+    use solana_runtime::serde_snapshot::decode_snapshot_file;
+    let full = decode_snapshot_file(&mut BufReader::new(Cursor::new(&f.full)))?;
+    let incremental = f
+        .incremental
+        .as_ref()
+        .map(|bytes| decode_snapshot_file(&mut BufReader::new(Cursor::new(bytes))))
+        .transpose()?;
+    View::pristine_archive(
+        path,
+        budget,
+        &full,
+        incremental.as_ref(),
+        f.manifest,
+        f.incremental.as_ref().map(|_| 3),
+    )
+}
+
+#[test]
+fn native_archive_inventory_attach_checkpoint_and_continue() {
+    for incremental in [false, true] {
+        let f = Fixture::new(incremental);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        archive_disk(&f, &path);
+        let view = attach_archive(&f, &path, BUDGET).unwrap();
+        let bank = f.restore(&view).unwrap();
+        let (control, _source) = restore_native_control(&f.control, &f.genesis);
+        compare(&bank, &control, f.winners.keys().copied());
+        let forks = BankForks::new_rw_arc(bank);
+        let root = forks.read().unwrap().root_bank();
+        drop(forks);
+        view.checkpoint_native(&root, &f.genesis, dir.path(), BUDGET, vec![])
+            .unwrap();
+        drop(root);
+        drop(view);
+        let (view, bank) = View::resume_native(
+            &path,
+            BUDGET,
+            &f.genesis,
+            &RuntimeConfig::default(),
+            PartitionedEpochRewardsConfig::default(),
+        )
+        .unwrap();
+        compare(&bank, &control, f.winners.keys().copied());
+        let slot = bank.slot() + 1;
+        let forks = BankForks::new_rw_arc(bank);
+        let control_forks = BankForks::new_rw_arc(control);
+        let parent = forks.read().unwrap().root_bank();
+        let control = control_forks.read().unwrap().root_bank();
+        let child = Bank::new_from_parent(parent, leader(&control, slot), slot);
+        let expected = Bank::new_from_parent(control, leader(&child, slot), slot);
+        let to = Pubkey::new_unique();
+        child.transfer(42, &f.mint, &to).unwrap();
+        expected.transfer(42, &f.mint, &to).unwrap();
+        child.freeze();
+        expected.freeze();
+        compare(&child, &expected, [to]);
+        drop(child);
+        drop(view);
+    }
+}
+
+#[test]
+fn native_archive_inventory_rejects_stale_equal_content_and_missing_files() {
+    let f = Fixture::new(true);
+    for corruption in ["stale", "missing", "length"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let locations = archive_disk(&f, &path);
+        match corruption {
+            "stale" => {
+                let old = locations
+                    .iter()
+                    .rfind(|(slot, entry)| *slot < 7 && entry.pubkey == f.rewritten.to_bytes())
+                    .unwrap()
+                    .1;
+                let shard = f.rewritten.to_bytes()[0];
+                let mut entries = read_index(&path, shard);
+                *entries
+                    .iter_mut()
+                    .find(|entry| entry.pubkey == old.pubkey)
+                    .unwrap() = old;
+                write_base_shard_index(&path, shard, &entries).unwrap();
+            }
+            "missing" => {
+                let registry: Vec<String> = archive_registry(&path);
+                write_base_registry(&path, &registry[..registry.len() - 1]).unwrap();
+            }
+            "length" => {
+                let registry = archive_registry(&path);
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .open(path.join("accounts").join(&registry[0]))
+                    .unwrap();
+                file.set_len(1).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            attach_archive(&f, &path, BUDGET).is_err(),
+            "accepted {corruption}"
+        );
+        assert!(AccountsStore::open_pristine_snapshot(&path).is_err());
+    }
+}
+
+fn archive_registry(path: &Path) -> Vec<String> {
+    // Registry is supplied by native storage names in archive_disk; read names
+    // from the directory here so this fixture needs no new codec dependency.
+    let mut names: Vec<_> = fs::read_dir(path.join("accounts"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort_by_key(|name| {
+        let (slot, id) = name.split_once('.').unwrap();
+        (slot.parse::<u64>().unwrap(), id.parse::<u64>().unwrap())
+    });
+    names
+}
+
+#[test]
+fn native_archive_inventory_budget_refuses_before_store_open() {
+    let f = Fixture::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    archive_disk(&f, &path);
+    assert!(attach_archive(&f, &path, bm_native_store::VERIFICATION_SCRATCH_BYTES).is_err());
+    assert!(!path.join("delta").exists());
+    assert!(attach_archive(&f, &path, BUDGET).is_ok());
+}
+
 #[test]
 fn full_disk_snapshot_and_selected_root() {
     continuation(false, 4);

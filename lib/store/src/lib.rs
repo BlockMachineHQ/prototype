@@ -27,7 +27,7 @@ mod index_io;
 mod store;
 mod write_trace;
 
-pub use base::{BaseRecord, IndexEntry};
+pub use base::{BaseFile, BaseRecord, IndexEntry};
 pub use error::{Result, StoreError};
 pub use store::{
     AccountLocation, AccountView, AccountWrite, AccountsStore, Checkpoint, DeltaAccountIndexEntry,

@@ -9,6 +9,9 @@ agave-snapshots = { workspace = true }
 bm-gossip = { workspace = true }
 bm-metrics = { workspace = true }
 bm-store = { workspace = true }
+bm-native-store = { workspace = true }
+solana-genesis-config = { workspace = true }
+solana-runtime = { workspace = true }
 
 solana-clock = { workspace = true }
 solana-account = { workspace = true }
@@ -41,5 +44,7 @@ serde = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+solana-runtime = { workspace = true, features = ["dev-context-only-utils"] }
+agave-fs = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-vote-program = { workspace = true }
 tempfile = "3"

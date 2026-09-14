@@ -72,7 +72,7 @@ pub(super) struct Store {
     accounts_dir: PathBuf,
     registry: Vec<String>,
     storage_slots: HashSet<Slot>,
-    capture: CaptureWriter,
+    capture: Option<CaptureWriter>,
     stake_owner: [u8; 32],
 }
 
@@ -81,6 +81,18 @@ impl Store {
         rows_dir: &Path,
         accounts_dir: &Path,
         db_dir: &Path,
+    ) -> anyhow::Result<Self> {
+        Self::init_with_capture(rows_dir, accounts_dir, Some(db_dir))
+    }
+
+    pub(super) fn init_native(rows_dir: &Path, accounts_dir: &Path) -> anyhow::Result<Self> {
+        Self::init_with_capture(rows_dir, accounts_dir, None)
+    }
+
+    fn init_with_capture(
+        rows_dir: &Path,
+        accounts_dir: &Path,
+        capture_dir: Option<&Path>,
     ) -> anyhow::Result<Self> {
         fs::create_dir_all(rows_dir)?;
         fs::create_dir_all(accounts_dir)?;
@@ -105,7 +117,7 @@ impl Store {
             accounts_dir: accounts_dir.to_path_buf(),
             registry: Vec::new(),
             storage_slots: HashSet::new(),
-            capture: CaptureWriter::create(db_dir)?,
+            capture: capture_dir.map(CaptureWriter::create).transpose()?,
             stake_owner: solana_sdk_ids::stake::id().to_bytes(),
         })
     }
@@ -142,7 +154,9 @@ impl Store {
             w.flush()
                 .with_context(|| format!("flush shard_{:03}.row.tmp", i))?;
         }
-        self.capture.finalize()?;
+        if let Some(capture) = self.capture {
+            capture.finalize()?;
+        }
 
         let secs = start.elapsed().as_secs().max(1);
         tracing::info!(
@@ -245,12 +259,13 @@ impl Store {
             // sequential scatter.
             if bytes::read_pubkey(buf, off + OWNER_OFFSET)
                 .is_some_and(|owner| owner == self.stake_owner)
+                && let Some(capture) = &mut self.capture
             {
                 let rent_epoch = bytes::read_u64_le(buf, off + RENT_EPOCH_OFFSET)
                     .ok_or_else(|| anyhow::anyhow!("av {slot}.{av_id}: short rent_epoch"))?;
                 let executable = buf[off + EXECUTABLE_OFFSET] != 0;
                 let data_start = off + STORE_META_OVERHEAD;
-                self.capture
+                capture
                     .append(
                         pubkey,
                         slot,

@@ -1381,12 +1381,14 @@ dependencies = [
 name = "bm-snapshot"
 version = "0.1.0"
 dependencies = [
+ "agave-fs",
  "agave-snapshots",
  "anyhow",
  "bincode",
  "blake3",
  "bm-gossip",
  "bm-metrics",
+ "bm-native-store",
  "bm-store",
  "bs58",
  "bytemuck",
@@ -1400,10 +1402,12 @@ dependencies = [
  "solana-accounts-db",
  "solana-clock",
  "solana-fee-calculator",
+ "solana-genesis-config",
  "solana-hash",
  "solana-instruction",
  "solana-lattice-hash",
  "solana-pubkey 4.2.0",
+ "solana-runtime",
  "solana-sdk-ids",
  "solana-slot-history",
  "solana-stake-interface",

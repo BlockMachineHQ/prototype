@@ -845,6 +845,21 @@ impl AccountsStore {
             .visit_file_identities(visit)
     }
 
+    /// Bind every source file and live winner locator to a sorted native archive
+    /// inventory. Call after visit_verified_base_winners validates lookup shape.
+    /// Scratch scales with file count, never account count; caller budgets files.
+    /// Account-image hashing remains required to detect omitted live winners.
+    pub fn verify_base_inventory(
+        &self,
+        inventory: &[crate::BaseFile],
+        max_account_data: usize,
+    ) -> Result<()> {
+        self.base
+            .as_ref()
+            .ok_or_else(|| StoreError::Corrupt("missing snapshot base".into()))?
+            .verify_inventory(inventory, max_account_data)
+    }
+
     /// Apply one canonical slot. Any write failure leaves the process dirty and
     /// is fatal; dirty stores are never reopened, so no rollback machinery is
     /// needed inside the store.
