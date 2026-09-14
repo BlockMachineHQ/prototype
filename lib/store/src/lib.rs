@@ -1,8 +1,8 @@
-//! `bm-store` — single-version `AccountsStore` over an immutable mmap'd
-//! snapshot append-vec base plus a bounded slab/free-list delta. No rocksdb:
-//! bm's confirmation-gated linear fork choice never reorgs, so one version per
-//! pubkey is enough (see `docs/design/bm-accounts-store.md` and
-//! `docs/design/bounded-slab-delta.md`).
+//! `bm-store` — single-version rooted `AccountsStore` over an immutable snapshot
+//! AppendVec base plus a mmap-backed slab/free-list delta. Competing Bank writes
+//! and historical account views belong to replay's RAM layer. Linux explicit
+//! base mode uses io_uring/O_DIRECT instead of base mappings; see
+//! `docs/design/storage-explicit-io.md`.
 //!
 //! - `base` (immutable): the landed snapshot append-vecs + a per-shard sorted
 //!   `(pubkey -> av_index, offset)` index, memory-mapped read-only.

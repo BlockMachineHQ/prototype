@@ -1752,7 +1752,8 @@ mod tests {
     }
 
     // The store's base_round_trip_through_landed_appendvec fixture, reduced to
-    // supplied keys. An invalid index offset injects a read error before staging.
+    // supplied keys. An invalid payload length injects a demand-read error before
+    // staging, after either backend has validated the index at open.
     fn landed_base(
         accounts: &[(Pubkey, AccountSharedData)],
         corrupt: Option<Pubkey>,
@@ -1764,7 +1765,12 @@ mod tests {
         for (key, account) in accounts {
             let offset = av.len() as u64;
             av.extend_from_slice(&0u64.to_le_bytes());
-            av.extend_from_slice(&(account.data().len() as u64).to_le_bytes());
+            let declared_len = if corrupt == Some(*key) {
+                u64::MAX
+            } else {
+                account.data().len() as u64
+            };
+            av.extend_from_slice(&declared_len.to_le_bytes());
             av.extend_from_slice(key.as_ref());
             av.extend_from_slice(&account.lamports().to_le_bytes());
             av.extend_from_slice(&account.rent_epoch().to_le_bytes());
@@ -1780,11 +1786,7 @@ mod tests {
                     pubkey: key.to_bytes(),
                     av_index: 0,
                     _pad: 0,
-                    offset: if corrupt == Some(*key) {
-                        u64::MAX
-                    } else {
-                        offset
-                    },
+                    offset,
                 });
         }
         std::fs::write(accounts_dir.join("100.0"), av).unwrap();
@@ -2272,7 +2274,14 @@ mod tests {
                 .is_none(),
             "preflight must not refill W2"
         );
-        assert_account(pin.get(&a).unwrap(), Some((&old, 100)));
+        if base.account_prefetch_enabled() {
+            assert!(
+                pin.get(&a).is_err(),
+                "failed direct reader remains terminal even for a valid key"
+            );
+        } else {
+            assert_account(pin.get(&a).unwrap(), Some((&old, 100)));
+        }
         assert!(pin.get(&bad).is_err(), "store errors are not saved absence");
         drop(pin);
         drop(overlay);

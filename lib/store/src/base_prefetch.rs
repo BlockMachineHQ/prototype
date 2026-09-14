@@ -11,14 +11,36 @@ pub(super) struct AccountPrefetch {
     names: Vec<String>,
     directory: PathBuf,
     pub(super) enabled: bool,
+    // The configured scratch allowance covers one preparation/demand operation,
+    // not one allocation per concurrent replay worker.
+    scratch_gate: std::sync::Mutex<()>,
 }
 
 impl AccountPrefetch {
+    pub(super) fn metadata(&self) -> Result<Vec<BaseAppendVec>> {
+        self.names
+            .par_iter()
+            .map(|name| {
+                let slot = append_vec_slot(name)?;
+                let len = usize::try_from(std::fs::metadata(self.directory.join(name))?.len())
+                    .map_err(|_| invalid("appendvec size overflow"))?;
+                if len == 0 {
+                    return Err(invalid("empty appendvec").into());
+                }
+                Ok(BaseAppendVec {
+                    mmap: None,
+                    len,
+                    modification_slot: slot,
+                })
+            })
+            .collect()
+    }
     pub(super) fn new(names: Vec<String>, directory: PathBuf) -> Self {
         Self {
             names,
             directory,
             enabled: false,
+            scratch_gate: std::sync::Mutex::new(()),
         }
     }
 
@@ -94,6 +116,109 @@ fn decode(plan: &AccountPlan, bytes: &[u8]) -> io::Result<AccountView> {
 }
 
 impl Base {
+    /// Required immutable payload read. Metadata and body travel through the
+    /// same ring; no optional lookahead limit or mmap fallback applies.
+    pub(super) fn read_account(&self, key: Pubkey, entry: IndexEntry) -> Result<AccountView> {
+        self.read_account_at(entry.av_index, entry.offset, Some(key))
+    }
+
+    pub(super) fn read_account_at(
+        &self,
+        file: u32,
+        record_offset: u64,
+        expected: Option<Pubkey>,
+    ) -> Result<AccountView> {
+        let config = self
+            .account_prefetch
+            .as_ref()
+            .expect("configured account reader");
+        let _scratch = config
+            .scratch_gate
+            .lock()
+            .map_err(|_| io::Error::other("account I/O scratch mutex poisoned"))?;
+        let reader = self.index_io.as_ref().expect("configured index reader");
+        reader.check_health()?;
+        let av = self
+            .append_vecs
+            .get(file as usize)
+            .ok_or_else(|| invalid("base av_index out of range"))?;
+        let offset = record_offset / ALIGN as u64 * ALIGN as u64;
+        let leading = (record_offset - offset) as usize;
+        let header_end = leading + appendvec::STORE_META_OVERHEAD;
+        let header_len = header_end.div_ceil(ALIGN) * ALIGN;
+        let mut plan = AccountPlan {
+            key: expected.unwrap_or_default(),
+            file,
+            offset,
+            leading,
+            file_size: av.len,
+            slot: av.modification_slot,
+        };
+        let mut data = Vec::new();
+        let mut needed = 0;
+        let mut copied = 0;
+        reader.read_ranges(
+            &[RangeRead {
+                file: FileKey::Account(plan.file),
+                offset,
+                len: header_len,
+                minimum: header_end,
+            }],
+            |file| config.open(file),
+            |_, bytes| {
+                let actual =
+                    Pubkey::new_from_array(bytes[leading + 16..leading + 48].try_into().unwrap());
+                if expected.is_some_and(|key| key != actual) {
+                    return Err(invalid("base index points at a different account"));
+                }
+                plan.key = actual;
+                needed = leading
+                    .checked_add(appendvec::record_size(bytes, leading).map_err(invalid)?)
+                    .ok_or_else(|| invalid("account size overflow"))?;
+                if offset
+                    .checked_add(needed as u64)
+                    .is_none_or(|end| end > plan.file_size as u64)
+                {
+                    return Err(invalid("account data exceeds snapshot file"));
+                }
+                if needed > MAX_RECORD {
+                    return Err(invalid("account exceeds bounded direct-read scratch"));
+                }
+                data.resize(needed, 0);
+                copied = bytes.len().min(needed);
+                data[..copied].copy_from_slice(&bytes[..copied]);
+                Ok(())
+            },
+        )?;
+        // A short header read is legal only at EOF, where the validated record
+        // is already complete. Otherwise copied is aligned for the next batch.
+        while copied < needed {
+            let mut requests = Vec::with_capacity(WIDTH);
+            let start = copied;
+            let aligned = needed.div_ceil(ALIGN) * ALIGN;
+            for position in (start..aligned).step_by(MAX_READ).take(WIDTH) {
+                requests.push(RangeRead {
+                    file: FileKey::Account(plan.file),
+                    offset: offset + position as u64,
+                    len: (aligned - position).min(MAX_READ),
+                    minimum: (needed - position).min(MAX_READ),
+                });
+            }
+            reader.read_ranges(
+                &requests,
+                |file| config.open(file),
+                |id, bytes| {
+                    let position = start + id * MAX_READ;
+                    let len = bytes.len().min(needed - position);
+                    data[position..position + len].copy_from_slice(&bytes[..len]);
+                    Ok(())
+                },
+            )?;
+            copied = (start + requests.len() * MAX_READ).min(needed);
+        }
+        Ok(decode(&plan, &data)?)
+    }
+
     pub(crate) fn prefetch_accounts<'a>(
         &self,
         keys: impl IntoIterator<Item = &'a Pubkey>,
@@ -114,6 +239,10 @@ impl Base {
         let mut remaining = MAX_CALL_BYTES;
         let mut keys = keys.into_iter();
         loop {
+            let scratch = config
+                .scratch_gate
+                .lock()
+                .map_err(|_| io::Error::other("account I/O scratch mutex poisoned"))?;
             let mut chunk = Vec::with_capacity(WIDTH);
             for key in keys.by_ref().take(WIDTH) {
                 if !chunk.contains(key) {
@@ -151,7 +280,7 @@ impl Base {
                     file: entry.av_index,
                     offset,
                     leading,
-                    file_size: av.mmap.len(),
+                    file_size: av.len,
                     slot: av.modification_slot,
                 });
                 requests.push(RangeRead {
@@ -195,6 +324,7 @@ impl Base {
                 },
             )?;
             // Publication is outside the reader mutex, preserving lock order.
+            drop(scratch);
             for view in ready {
                 consume(view);
             }
@@ -203,6 +333,10 @@ impl Base {
                     continue;
                 }
                 remaining -= aligned;
+                let scratch = config
+                    .scratch_gate
+                    .lock()
+                    .map_err(|_| io::Error::other("account I/O scratch mutex poisoned"))?;
                 let mut data = vec![0; aligned];
                 let mut position = 0;
                 while position < aligned {
@@ -229,7 +363,10 @@ impl Base {
                     )?;
                     position = offsets.last().unwrap() + reads.last().unwrap().len;
                 }
-                consume(decode(&plan, &data)?);
+                let view = decode(&plan, &data)?;
+                drop(data);
+                drop(scratch);
+                consume(view);
             }
         }
         Ok(())

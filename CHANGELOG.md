@@ -1,5 +1,19 @@
 # bm — changelog
 
+## 2026-09-14 (explicit immutable base, mmap delta)
+
+- Implemented no-base-mmap Linux open, required index/payload reads, scans and
+  verification using the existing io_uring/O_DIRECT transport. Identical index
+  windows share reads; sequential scans batch32 windows. Required location errors
+  now propagate through root membership and stake-capture restoration.
+- Preserved delta slabs, rooted visibility, dependency pins and checkpoint layout.
+  Scratch ownership is serialized and publication remains outside I/O locks.
+- Orb Debian full gate passed with Rust1.98.1; explicit-mode replay and snapshot
+  suites passed. Initial missing-tool/toolchain failures and negative-fixture
+  adjustments are recorded in the [report](docs/reports/2026-09-14-base-direct-io.md).
+- D1 baseline and bounded CPU/fault capture completed before deployment; no
+  candidate speedup or 32-GB acceptance is claimed.
+
 ## 2026-09-13 (selective delta reuse and cache accounting integration)
 
 - Ported same-placement delta reuse from `84ee9ba` onto the combined storage/replay

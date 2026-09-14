@@ -1901,8 +1901,18 @@ fn build_replay_stakes_cache(
     let cache = bm_replay::ReplayStakesCache::from_seed(seed, false, |pubkey| {
         if let Some(account) = captured.get(pubkey) {
             let expected = (account.av_index, account.offset);
-            if store.base_location(pubkey) == Some(expected) {
-                return Some(account.to_account_shared_data());
+            match store.base_location(pubkey) {
+                Ok(Some(location)) if location == expected => {
+                    return Some(account.to_account_shared_data());
+                }
+                Err(error) => {
+                    let mut first = load_error.lock().unwrap();
+                    if first.is_none() {
+                        *first = Some(format!("read immutable base location {pubkey}: {error}"));
+                    }
+                    return None;
+                }
+                _ => {}
             }
             capture_fallbacks.fetch_add(1, Ordering::Relaxed);
         }

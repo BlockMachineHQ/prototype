@@ -1,5 +1,21 @@
 # bm v0.1 project tracker
 
+**Explicit-base / mmap-delta hybrid (2026-09-14):** operator selected a new
+`bm-base-direct-io` worktree from integration6473117. Linux payload mode now opens
+without base mappings and uses io_uring/O_DIRECT for index/payload demand reads,
+preparation, root membership, owner scans and winner verification. Delta slabs
+remain mmap-backed. Orb Debian `bm` full gate passed on Rust1.98.1 (store60/1
+ignored, replay463/3); explicit-mode replay463/3 and snapshot57+16 passed after
+updating demand-error fixtures for early index validation and terminal ring failure.
+The 32-GB target and runtime performance remain unproved; winner-offset inventory
+still scales with snapshot size and cold-open index scanning adds work.
+Operator approved commit/push, D1 clean-stop, gate and same-clean-checkpoint resume
+with128MiB index +128MiB payload +3.75GiB account cache. D1 baseline remains
+6473117/PID1092630: latest five-minute3.145/s, gap609→600, mismatch0/new age-out1;
+earlier current delta10.91GB live/14.63GB capacity. Deployment/perf comparison is
+pending. [Design](docs/design/storage-explicit-io.md),
+[implementation, validation and D1 evidence](docs/reports/2026-09-14-base-direct-io.md).
+
 **Selective catch-up performance integration validated locally (2026-09-13):**
 patch on `52b171f` in `bm-replay-storage-integration` imports same-placement delta
 reuse from `84ee9ba` and shard-locked cache accounting from `c640bf4`. Current

@@ -356,17 +356,18 @@ impl AccountsStore {
         // Configuration failures are not corrupt-snapshot/rebuild diagnoses.
         let index_budget = prefetch_budget("BM_INDEX_PREFETCH_BYTES")?;
         let account_budget = prefetch_budget("BM_BASE_PREFETCH_BYTES")?;
-        let mut base = Base::load(dir, account_budget != 0).map_err(|error| {
+        let base = Base::load_configured(dir, index_budget, account_budget).map_err(|error| {
+            // Ring/filesystem/configuration failures do not authorize rebuilding
+            // an otherwise clean snapshot. Preserve their original diagnostics.
+            if !matches!(error, StoreError::Corrupt(_) | StoreError::Malformed { .. }) {
+                return error;
+            }
             tracing::error!(%error, "snapshot base is not reusable");
             StoreError::FreshSnapshotRequired {
                 dir: dir.to_path_buf(),
                 reason: "snapshot base is incomplete or corrupt",
             }
         })?;
-        if let Some(base) = &mut base {
-            base.configure_index_io(dir, index_budget)?;
-            base.configure_account_io(account_budget)?;
-        }
         let base_count = base.as_ref().map_or(0, Base::count);
 
         let state_path = dir.join(STATE_FILE);
@@ -516,8 +517,8 @@ impl AccountsStore {
         self.len() == 0
     }
 
-    fn base_contains(&self, pubkey: &Pubkey) -> bool {
-        self.base.as_ref().is_some_and(|b| b.contains(pubkey))
+    fn base_contains(&self, pubkey: &Pubkey) -> Result<bool> {
+        self.base.as_ref().map_or(Ok(false), |b| b.contains(pubkey))
     }
 
     pub fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {
@@ -590,8 +591,10 @@ impl AccountsStore {
     }
 
     /// Base-only index location for validating extraction-time captured bytes.
-    pub fn base_location(&self, pubkey: &Pubkey) -> Option<(u32, u64)> {
-        self.base.as_ref().and_then(|base| base.locate(pubkey))
+    pub fn base_location(&self, pubkey: &Pubkey) -> Result<Option<(u32, u64)>> {
+        self.base
+            .as_ref()
+            .map_or(Ok(None), |base| base.locate(pubkey))
     }
 
     /// Read the immutable snapshot version without consulting the delta.
@@ -744,12 +747,12 @@ impl AccountsStore {
             )?;
         }
         for pubkey in deletes {
-            self.apply_delete(pubkey);
+            self.apply_delete(pubkey)?;
         }
         let mut encoded = Vec::new();
         for write in writes {
             if write.lamports == 0 {
-                self.apply_delete(&write.pubkey);
+                self.apply_delete(&write.pubkey)?;
                 continue;
             }
             encode::write_record(
@@ -764,7 +767,7 @@ impl AccountsStore {
             let prev = self.delta.put(write.pubkey.as_array(), &encoded)?;
             let present_before = match prev {
                 Some(live) => live,
-                None => self.base_contains(&write.pubkey),
+                None => self.base_contains(&write.pubkey)?,
             };
             if !present_before {
                 self.delta.add_extra_len(1);
@@ -799,13 +802,14 @@ impl AccountsStore {
         Ok(())
     }
 
-    fn apply_delete(&self, pubkey: &Pubkey) {
-        let base_contains = self.base_contains(pubkey);
+    fn apply_delete(&self, pubkey: &Pubkey) -> Result<()> {
+        let base_contains = self.base_contains(pubkey)?;
         let previous = self.delta.delete(pubkey.as_array(), base_contains);
         let present_before = previous.unwrap_or(base_contains);
         if present_before {
             self.delta.add_extra_len(-1);
         }
+        Ok(())
     }
 
     /// Bounded-delta storage stats for the metrics cadence. The bounded
@@ -1564,6 +1568,30 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn direct_base_open_scan_fold_and_reopen_without_mappings() {
+        const CHILD: &str = "BM_TEST_DIRECT_BASE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store::tests::direct_base_open_scan_fold_and_reopen_without_mappings",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("BM_INDEX_PREFETCH_BYTES", (8 << 20).to_string())
+                .env("BM_BASE_PREFETCH_BYTES", (64 << 20).to_string())
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        base_round_trip(false, false);
+        fold_base_winners_visits_every_indexed_winner_once();
+        accounts_by_owner_overlays_delta_and_skips_tombstones();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn prefetched_index_preserves_values_absence_delta_and_clean_reopen() {
         base_round_trip(true, false);
     }
@@ -1668,6 +1696,19 @@ mod tests {
         assert!(store.get(&missing).unwrap().is_none());
         assert_eq!(store.bank_slot(), 100);
         assert_eq!(store.len(), 1500);
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("BM_TEST_DIRECT_BASE_CHILD").is_some() {
+            let maps = fs::read_to_string("/proc/self/maps").unwrap();
+            for line in maps
+                .lines()
+                .filter(|line| line.contains(dir.path().to_str().unwrap()))
+            {
+                assert!(
+                    !line.contains("/accounts/") && !line.contains("/base/"),
+                    "unexpected base mapping: {line}"
+                );
+            }
+        }
         for (pk, lam, _off) in &planned {
             let view = store
                 .get(&Pubkey::new_from_array(*pk))

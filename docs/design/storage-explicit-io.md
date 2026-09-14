@@ -1,10 +1,59 @@
 # Explicit-I/O account storage: measured starting point
 
-Status: operator-approved destination; opt-in index/payload preparation is
-implemented and measured, while full-engine implementation/acceptance remains open.
+Status: operator selected the hybrid on 2026-09-14: explicit immutable-base I/O,
+with the mutable single-version delta retained on mmap. The new branch
+`bm-base-direct-io` starts at integration revision `6473117`. Runtime performance
+acceptance remains open.
 Current progress/gates are owned by [STATUS.md](../../STATUS.md). This document
 records the design constraints established by source inspection and the D1 work,
-not a claim that an io_uring engine has been implemented or benchmarked.
+not a claim of sustained catch-up or a measured 32-GB memory envelope.
+
+## Implemented hybrid
+
+On Linux, nonzero `BM_BASE_PREFETCH_BYTES` together with a valid
+`BM_INDEX_PREFETCH_BYTES` selects an explicit base at open. Historical environment
+names remain, but payload mode now covers demand reads, owner scans and winner
+verification too. It constructs no snapshot index or AppendVec mmap. Zero payload
+budget retains the original mapped payload path; a nonzero index budget alone
+uses explicit index demand reads while retaining mapped payloads.
+
+- Open stats the registry files and reconstructs sparse jump samples from a full,
+  batched sequential direct index scan. It checks strict key order, shard binding,
+  file indices and header bounds. It does not trust unchecked sidecar samples.
+  This adds a complete index read on each open; startup cost must be measured.
+- Known-key preparation retains its limits. Demand misses use direct reads even
+  after lookahead exhaustion or location-cache eviction. Large equal-prefix index
+  windows use bounded binary-search probes rather than mmap fallback.
+- Identical physical index windows within a batch share one read. Overlapping but
+  nonidentical ranges are not yet merged. Demand results return directly to their
+  caller, avoiding a cache-eviction race after completion.
+- Payload demand reads discover length from an explicit header, retain already
+  read header bytes, and batch the remaining body. The existing 16-MiB encoded
+  scratch ceiling is enforced as an error for required reads. A scratch mutex
+  serializes large temporary buffers; callbacks publish outside both I/O and
+  scratch locks. Owned returned account values belong to caller/cache accounting.
+- The ring has 32 reusable aligned 128-KiB buffers. The index budget reserves
+  6 MiB for these, one 1.5-MiB owned scan batch and bookkeeping; the remainder
+  backs the FIFO location cache. Registry/payload scratch use the payload budget.
+  These allowances are not a process RSS bound. Sparse directory/file metadata,
+  the delta index, retained Banks and native runtime memory also consume RAM.
+- Verification preserves the existing AppendVec-major winner-offset ordering.
+  Its all-winner offset inventory still scales with snapshot account count, and
+  owner-scan result vectors scale with matches. The I/O batches are bounded;
+  the entire verification working set is not covered by the prefetch budgets.
+- Required index errors propagate through membership/location APIs, root writes
+  and stake-capture restoration. A failed ring stays terminal, including for keys
+  already cached. Configuration/I/O setup errors are not reclassified as permission
+  to rebuild a clean snapshot.
+- Delta mmap slabs, same-placement overwrite reuse, tombstones and clean-shutdown
+  checkpoint ordering stay the current persistent-state implementation.
+
+The base uses `O_DIRECT`: io_uring alone would still populate the page cache.
+Delta writeback still competes for device bandwidth and can be evicted by other
+RAM use; removing base mappings does not prove those costs disappear. Snapshot
+extraction writes and small registry/checkpoint metadata remain ordinary buffered
+I/O. There is no background I/O-owner thread or required-work priority queue in
+this slice; callers wait on bounded batches.
 
 ## Evidence that determines the next slice
 
@@ -69,7 +118,7 @@ reads. Consequently it can select a candidate mechanism, not certify replay
 speedup. Integrate the selected narrow slice only after its outcome is measured,
 then repeat live account/hash validation and profile the remaining bottleneck.
 
-## Full-engine destination
+## Further measured optimization
 
 - Bounded I/O-owner thread(s), aligned buffer ownership through completion,
   backpressure and capacity reserved for required reads/root writes. Queue width
@@ -80,10 +129,9 @@ then repeat live account/hash validation and profile the remaining bottleneck.
 - Batched immutable base reads, with deduplication/coalescing bounded by bytes and
   useful lookahead. Budget index cache, decoded account cache and in-flight/prepared
   buffers together; do not add a hidden second account cache.
-- Packed direct-I/O delta writes with ordered location publication. Packing is
-  motivated by measured padding cost, but block/extent size remains experimental.
-  Repeated-key churn requires bounded reclamation; an indefinitely growing append
-  log is not an acceptable final engine. Measure cleaning traffic and fragmentation.
+- Delta stays mmap-backed under the operator's hybrid decision. A direct-I/O
+  delta writer requires new evidence of exposed delta faults/writeback costs and
+  a separate decision; preserve current reclamation rather than an append-only log.
 - Snapshot bootstrap builds any changed derived layout with bounded buffers and
   verifies original account values/modification slots. An incompatible layout
   receives a schema bump and fresh derivation rather than an implicit migration.

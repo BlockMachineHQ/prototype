@@ -1,7 +1,7 @@
 //! Immutable base tier: the snapshot's landed append-vec files plus a
 //! per-shard sorted `(pubkey -> av_index, offset)` index. Built once by the
-//! bootstrap pipeline, then memory-mapped read-only — lock-free reads, no
-//! rebalancing.
+//! bootstrap pipeline. Linux payload mode opens without base mappings and uses
+//! explicit direct reads; the default backend remains mapped read-only.
 //!
 //! On-disk under `<db>/base/`:
 //!   - `av_registry`: bincode `Vec<String>` of landed AV filenames; the
@@ -238,9 +238,10 @@ fn write_jump_sidecar(base: &Path, shard: u8, entries: &[IndexEntry]) -> Result<
 }
 
 struct ShardIndex {
-    /// `None` for an empty shard (a zero-length / absent index file).
+    /// `None` for an empty shard or an explicit-I/O shard.
     mmap: Option<Mmap>,
     jump: Jump,
+    count: usize,
 }
 
 impl ShardIndex {
@@ -253,7 +254,7 @@ impl ShardIndex {
 
     fn get(&self, pubkey: &[u8; 32]) -> Option<IndexEntry> {
         let entries = self.entries();
-        let (mut lo, mut hi) = self.jump.narrow(pubkey, entries.len());
+        let (mut lo, mut hi) = self.jump.narrow(pubkey, self.count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             match entries[mid].pubkey.cmp(pubkey) {
@@ -289,7 +290,8 @@ pub(crate) struct Base {
 }
 
 struct BaseAppendVec {
-    mmap: Mmap,
+    mmap: Option<Mmap>,
+    len: usize,
     modification_slot: u64,
 }
 
@@ -318,6 +320,136 @@ fn append_vec_slot(filename: &str) -> Result<u64> {
 }
 
 impl Base {
+    /// Select the no-base-mmap Linux path before opening snapshot files.
+    pub(crate) fn load_configured(
+        db: &Path,
+        index_budget: usize,
+        account_budget: usize,
+    ) -> Result<Option<Base>> {
+        #[cfg(target_os = "linux")]
+        if account_budget != 0 {
+            return Self::load_direct(db, index_budget, account_budget);
+        }
+        let mut base = Self::load(db, account_budget != 0)?;
+        if let Some(base) = &mut base {
+            base.configure_index_io(db, index_budget)?;
+            base.configure_account_io(account_budget)?;
+        }
+        Ok(base)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_direct(db: &Path, index_budget: usize, account_budget: usize) -> Result<Option<Base>> {
+        let directory = base_dir(db);
+        let registry = directory.join(REGISTRY_FILE);
+        if !registry.exists() {
+            return Ok(None);
+        }
+        // Validate the bounded I/O configuration before scanning any index.
+        let reader = crate::index_io::IndexIo::new(&directory, index_budget)?;
+        let filenames: Vec<String> = bincode::deserialize(&fs::read(registry)?)?;
+        let mut config = prefetched::AccountPrefetch::new(filenames, accounts_dir(db));
+        config.enable(account_budget)?;
+        let append_vecs = config.metadata()?;
+        let mut shards = Vec::with_capacity(SHARD_COUNT);
+        let mut count = 0;
+        for s in 0..SHARD_COUNT {
+            let len = match fs::metadata(shard_index_path(&directory, s as u8)) {
+                Ok(meta) => usize::try_from(meta.len())
+                    .map_err(|_| StoreError::Corrupt("index size overflow".into()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(e.into()),
+            };
+            if len % size_of::<IndexEntry>() != 0 {
+                return Err(StoreError::Corrupt(format!(
+                    "shard {s} has incomplete index row"
+                )));
+            }
+            let rows = len / size_of::<IndexEntry>();
+            let mut jump = Jump {
+                stride: JUMP_STRIDE,
+                keys: Vec::with_capacity(rows.div_ceil(JUMP_STRIDE)),
+            };
+            let mut previous = None;
+            // Reconstruct authoritative sparse samples with sequential direct
+            // reads. Never trust a sidecar's unchecked interior samples.
+            for lo in (0..rows).step_by(crate::index_io::SCAN_ROWS) {
+                let entries =
+                    reader.read_rows(s as u8, lo, (lo + crate::index_io::SCAN_ROWS).min(rows))?;
+                for (i, entry) in entries.into_iter().enumerate() {
+                    if (lo + i).is_multiple_of(JUMP_STRIDE) {
+                        jump.keys.push(entry.pubkey[..8].try_into().unwrap());
+                    }
+                    if entry.pubkey[0] != s as u8 || previous.is_some_and(|key| key >= entry.pubkey)
+                    {
+                        return Err(StoreError::Corrupt(format!(
+                            "shard {s} index keys not strictly ordered"
+                        )));
+                    }
+                    let av = append_vecs
+                        .get(entry.av_index as usize)
+                        .ok_or_else(|| StoreError::Corrupt("base av_index out of range".into()))?;
+                    if entry
+                        .offset
+                        .checked_add(appendvec::STORE_META_OVERHEAD as u64)
+                        .is_none_or(|end| end > av.len as u64)
+                    {
+                        return Err(StoreError::Corrupt("base offset out of range".into()));
+                    }
+                    previous = Some(entry.pubkey);
+                }
+            }
+            count += rows as u64;
+            shards.push(ShardIndex {
+                mmap: None,
+                jump,
+                count: rows,
+            });
+            if (s + 1).is_multiple_of(32) {
+                tracing::info!(
+                    shards = s + 1,
+                    accounts = count,
+                    "explicit base index validation progress"
+                );
+            }
+        }
+        tracing::info!(
+            accounts = count,
+            "snapshot base opened with explicit I/O; no base mappings"
+        );
+        Ok(Some(Base {
+            append_vecs,
+            shards,
+            count,
+            index_io: Some(reader),
+            account_prefetch: Some(config),
+        }))
+    }
+
+    fn visit_index(&self, mut visit: impl FnMut(IndexEntry) -> Result<()>) -> Result<()> {
+        for (s, shard) in self.shards.iter().enumerate() {
+            #[cfg(target_os = "linux")]
+            if let Some(io) = &self.index_io {
+                for lo in (0..shard.count).step_by(crate::index_io::SCAN_ROWS) {
+                    for row in io.read_rows(
+                        s as u8,
+                        lo,
+                        (lo + crate::index_io::SCAN_ROWS).min(shard.count),
+                    )? {
+                        visit(row)?;
+                    }
+                }
+                continue;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = s;
+            for entry in shard.entries() {
+                visit(*entry)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Load the base if one was built (`base/av_registry` present). Returns
     /// `None` for a not-yet-bootstrapped store (callers treat that as empty).
     pub(crate) fn load(db: &Path, keep_registry: bool) -> Result<Option<Base>> {
@@ -347,7 +479,8 @@ impl Base {
                 })?;
                 // SAFETY: base append-vecs are immutable for the store's lifetime.
                 Ok(BaseAppendVec {
-                    mmap: unsafe { MmapOptions::new().map(&file)? },
+                    len: file.metadata()?.len() as usize,
+                    mmap: Some(unsafe { MmapOptions::new().map(&file)? }),
                     modification_slot,
                 })
             })
@@ -410,7 +543,10 @@ impl Base {
                     }
                 }
             };
-            shards.push(ShardIndex { mmap, jump });
+            let count = mmap
+                .as_ref()
+                .map_or(0, |m| m.len() / size_of::<IndexEntry>());
+            shards.push(ShardIndex { mmap, jump, count });
         }
 
         Ok(Some(Base {
@@ -512,19 +648,14 @@ impl Base {
         }
     }
 
-    fn lookup(&self, key: &[u8; 32]) -> Option<IndexEntry> {
-        #[cfg(target_os = "linux")]
-        if let Some(io) = &self.index_io
-            && let Some(value) = io.cache.get(key)
-        {
-            return value;
-        }
-        let value = self.shards[key[0] as usize].get(key);
+    fn lookup(&self, key: &[u8; 32]) -> Result<Option<IndexEntry>> {
         #[cfg(target_os = "linux")]
         if let Some(io) = &self.index_io {
-            io.cache.insert(*key, value);
+            let shard = &self.shards[key[0] as usize];
+            let (lo, hi) = shard.jump.narrow(key, shard.count);
+            return Ok(io.lookup(*key, lo, hi)?);
         }
-        value
+        Ok(self.shards[key[0] as usize].get(key))
     }
 
     /// Prefetch immutable index results only. No account values or modification
@@ -565,7 +696,7 @@ impl Base {
                     continue;
                 }
                 let shard = &self.shards[key[0] as usize];
-                let (lo, hi) = shard.jump.narrow(key, shard.entries().len());
+                let (lo, hi) = shard.jump.narrow(key, shard.count);
                 if lo == hi {
                     io.cache.insert(*key, None);
                     continue;
@@ -594,15 +725,17 @@ impl Base {
         self.count
     }
 
-    pub(crate) fn contains(&self, pubkey: &Pubkey) -> bool {
+    pub(crate) fn contains(&self, pubkey: &Pubkey) -> Result<bool> {
         let arr = pubkey.as_array();
-        self.lookup(arr).is_some()
+        Ok(self.lookup(arr)?.is_some())
     }
 
     /// Return the immutable base index location without touching appendvec data.
-    pub(crate) fn locate(&self, pubkey: &Pubkey) -> Option<(u32, u64)> {
+    pub(crate) fn locate(&self, pubkey: &Pubkey) -> Result<Option<(u32, u64)>> {
         let arr = pubkey.as_array();
-        self.lookup(arr).map(|entry| (entry.av_index, entry.offset))
+        Ok(self
+            .lookup(arr)?
+            .map(|entry| (entry.av_index, entry.offset)))
     }
 
     /// Append every base account whose owner is in `owners` and whose pubkey is
@@ -614,6 +747,19 @@ impl Base {
         owners: &std::collections::HashSet<Pubkey>,
         out: &mut Vec<(Pubkey, AccountView)>,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.account_prefetch_enabled() {
+            return self.visit_index(|entry| {
+                if !skip.contains(&entry.pubkey) {
+                    let key = Pubkey::new_from_array(entry.pubkey);
+                    let view = self.read_account(key, entry)?;
+                    if owners.contains(&view.owner) {
+                        out.push((key, view));
+                    }
+                }
+                Ok(())
+            });
+        }
         for shard in &self.shards {
             let entries: &[IndexEntry] = match &shard.mmap {
                 Some(m) => bytemuck::cast_slice(&m[..]),
@@ -632,12 +778,14 @@ impl Base {
                                 entry.av_index
                             ))
                         })?;
-                let rec = appendvec::parse_at(&append_vec.mmap, entry.offset as usize).map_err(
-                    |reason| StoreError::Malformed {
-                        context: "base appendvec",
-                        reason: reason.into(),
-                    },
-                )?;
+                let rec = appendvec::parse_at(
+                    append_vec.mmap.as_ref().expect("mapped base"),
+                    entry.offset as usize,
+                )
+                .map_err(|reason| StoreError::Malformed {
+                    context: "base appendvec",
+                    reason: reason.into(),
+                })?;
                 let owner = Pubkey::new_from_array(rec.owner);
                 if !owners.contains(&owner) {
                     continue;
@@ -689,27 +837,22 @@ impl Base {
         // Pass 1: exact per-av winner counts (also validates every av_index).
         let collect_start = std::time::Instant::now();
         let mut counts = vec![0u64; self.append_vecs.len()];
-        for shard in &self.shards {
-            let entries: &[IndexEntry] = match &shard.mmap {
-                Some(m) => bytemuck::cast_slice(&m[..]),
-                None => continue,
-            };
-            for entry in entries {
-                let av = usize::try_from(entry.av_index).map_err(|_| {
-                    StoreError::Corrupt(format!(
-                        "base entry av_index {} out of range",
-                        entry.av_index
-                    ))
-                })?;
-                if av >= self.append_vecs.len() {
-                    return Err(StoreError::Corrupt(format!(
-                        "base entry av_index {} out of range",
-                        entry.av_index
-                    )));
-                }
-                counts[av] += 1;
+        self.visit_index(|entry| {
+            let av = usize::try_from(entry.av_index).map_err(|_| {
+                StoreError::Corrupt(format!(
+                    "base entry av_index {} out of range",
+                    entry.av_index
+                ))
+            })?;
+            if av >= self.append_vecs.len() {
+                return Err(StoreError::Corrupt(format!(
+                    "base entry av_index {} out of range",
+                    entry.av_index
+                )));
             }
-        }
+            counts[av] += 1;
+            Ok(())
+        })?;
         let winners: u64 = counts.iter().sum();
 
         // Pass 2: fill exact-capacity per-av offset lists.
@@ -717,15 +860,10 @@ impl Base {
             .into_iter()
             .map(|c| Vec::with_capacity(c as usize))
             .collect();
-        for shard in &self.shards {
-            let entries: &[IndexEntry] = match &shard.mmap {
-                Some(m) => bytemuck::cast_slice(&m[..]),
-                None => continue,
-            };
-            for entry in entries {
-                winner_offsets[entry.av_index as usize].push(entry.offset);
-            }
-        }
+        self.visit_index(|entry| {
+            winner_offsets[entry.av_index as usize].push(entry.offset);
+            Ok(())
+        })?;
         tracing::info!(
             winners,
             append_vecs = self.append_vecs.len(),
@@ -752,12 +890,30 @@ impl Base {
                 let append_vec = &self.append_vecs[av];
                 let mut acc = init.clone();
                 for &offset in offsets {
-                    let rec = appendvec::parse_at(&append_vec.mmap, offset as usize).map_err(
-                        |reason| StoreError::Malformed {
-                            context: "base appendvec",
-                            reason: reason.into(),
-                        },
-                    )?;
+                    #[cfg(target_os = "linux")]
+                    if self.account_prefetch_enabled() {
+                        let view = self.read_account_at(av as u32, offset, None)?;
+                        step(
+                            &mut acc,
+                            BaseRecord {
+                                pubkey: view.pubkey,
+                                lamports: view.lamports,
+                                rent_epoch: view.rent_epoch,
+                                owner: view.owner,
+                                executable: view.executable,
+                                data: &view.data,
+                            },
+                        );
+                        continue;
+                    }
+                    let rec = appendvec::parse_at(
+                        append_vec.mmap.as_ref().expect("mapped base"),
+                        offset as usize,
+                    )
+                    .map_err(|reason| StoreError::Malformed {
+                        context: "base appendvec",
+                        reason: reason.into(),
+                    })?;
                     step(
                         &mut acc,
                         BaseRecord {
@@ -797,9 +953,13 @@ impl Base {
 
     pub(crate) fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {
         let arr = pubkey.as_array();
-        let Some(entry) = self.lookup(arr) else {
+        let Some(entry) = self.lookup(arr)? else {
             return Ok(None);
         };
+        #[cfg(target_os = "linux")]
+        if self.account_prefetch_enabled() {
+            return self.read_account(*pubkey, entry).map(Some);
+        }
         let append_vec = self
             .append_vecs
             .get(entry.av_index as usize)
@@ -809,13 +969,15 @@ impl Base {
                     entry.av_index
                 ))
             })?;
-        let rec =
-            appendvec::parse_at(&append_vec.mmap, entry.offset as usize).map_err(|reason| {
-                StoreError::Malformed {
-                    context: "base appendvec",
-                    reason: reason.into(),
-                }
-            })?;
+        let rec = appendvec::parse_at(
+            append_vec.mmap.as_ref().expect("mapped base"),
+            entry.offset as usize,
+        )
+        .map_err(|reason| StoreError::Malformed {
+            context: "base appendvec",
+            reason: reason.into(),
+        })?;
+        debug_assert_eq!(append_vec.mmap.as_ref().unwrap().len(), append_vec.len);
         debug_assert_eq!(&rec.pubkey, arr, "base index points at the wrong record");
         Ok(Some(AccountView {
             pubkey: *pubkey,

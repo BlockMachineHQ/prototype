@@ -55,10 +55,10 @@ pub fn describe() {
     );
     describe_gauge!(
         BASE_APPENDVECS,
-        "Append-vec files mmap'd as the immutable base"
+        "Append-vec files in the immutable base; explicit I/O mode does not map them"
     );
     describe_gauge!(
         BASE_MMAP_MS,
-        "Wall time to mmap the base append-vecs at store open (ms)"
+        "Store-open wall time in ms (legacy metric name); includes explicit base index validation when enabled"
     );
 }

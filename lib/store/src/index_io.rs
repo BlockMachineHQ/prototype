@@ -22,7 +22,9 @@ use crate::{base::IndexEntry, index_cache::IndexCache};
 pub(crate) const WIDTH: usize = 32;
 pub(crate) const ALIGN: usize = 4096;
 pub(crate) const MAX_READ: usize = 128 * 1024;
-const IO_RESERVE: usize = WIDTH * MAX_READ + 512 * 1024;
+// One owned sequential index batch (32 * 1024 * 48 bytes) plus bookkeeping.
+const IO_RESERVE: usize = WIDTH * MAX_READ + 2 * 1024 * 1024;
+pub(crate) const SCAN_ROWS: usize = WIDTH * 1024;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum FileKey {
@@ -157,6 +159,112 @@ pub(crate) struct IndexIo {
 }
 
 impl IndexIo {
+    pub(crate) fn read_rows(&self, shard: u8, lo: usize, hi: usize) -> io::Result<Vec<IndexEntry>> {
+        let count = hi
+            .checked_sub(lo)
+            .filter(|count| *count > 0 && *count <= SCAN_ROWS)
+            .ok_or_else(|| io::Error::other("invalid bounded index scan"))?;
+        let mut key = [0; 32];
+        key[0] = shard;
+        let plans: Vec<_> = (lo..hi)
+            .step_by(1024)
+            .map(|start| {
+                Plan::new(key, start, (start + 1024).min(hi))
+                    .ok_or_else(|| io::Error::other("index scan offset overflow"))
+            })
+            .collect::<io::Result<_>>()?;
+        let requests: Vec<_> = plans
+            .iter()
+            .map(|plan| RangeRead {
+                file: FileKey::Index(shard),
+                offset: plan.offset,
+                len: plan.read_len,
+                minimum: plan.leading + plan.entries * size_of::<IndexEntry>(),
+            })
+            .collect();
+        let mut rows = Vec::with_capacity(count);
+        self.read_ranges(
+            &requests,
+            |_| open_direct(&self.directory.join(format!("shard_{shard:03}.idx"))),
+            |id, bytes| {
+                let plan = plans[id];
+                let end = plan.leading + plan.entries * size_of::<IndexEntry>();
+                rows.extend_from_slice(bytemuck::cast_slice(&bytes[plan.leading..end]));
+                Ok(())
+            },
+        )?;
+        Ok(rows)
+    }
+
+    /// Required lookup returns its result directly, rather than rereading the
+    /// eviction cache after releasing the I/O mutex. Oversized prefix runs use
+    /// bounded explicit binary-search probes instead of falling back to mmap.
+    pub(crate) fn lookup(
+        &self,
+        key: [u8; 32],
+        mut lo: usize,
+        mut hi: usize,
+    ) -> io::Result<Option<IndexEntry>> {
+        self.check_health()?;
+        if let Some(value) = self.cache.get(&key) {
+            return Ok(value);
+        }
+        let value = loop {
+            if lo == hi {
+                break None;
+            }
+            if let Some(plan) = Plan::new(key, lo, hi) {
+                let mut value = None;
+                self.read_index_plan(plan, |entries| {
+                    value = entries
+                        .binary_search_by_key(&key, |entry| entry.pubkey)
+                        .ok()
+                        .map(|i| entries[i]);
+                })?;
+                break value;
+            }
+            let mid = lo + (hi - lo) / 2;
+            let plan = Plan::new(key, mid, mid + 1)
+                .ok_or_else(|| io::Error::other("index offset overflow"))?;
+            let mut row = None;
+            self.read_index_plan(plan, |entries| row = Some(entries[0]))?;
+            let row = row.expect("one complete index row");
+            match row.pubkey.cmp(&key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => break Some(row),
+            }
+        };
+        self.cache.insert(key, value);
+        Ok(value)
+    }
+
+    fn read_index_plan(
+        &self,
+        plan: Plan,
+        mut consume: impl FnMut(&[IndexEntry]),
+    ) -> io::Result<()> {
+        let needed = plan.leading + plan.entries * size_of::<IndexEntry>();
+        self.read_ranges(
+            &[RangeRead {
+                file: FileKey::Index(plan.key[0]),
+                offset: plan.offset,
+                len: plan.read_len,
+                minimum: needed,
+            }],
+            |key| {
+                let FileKey::Index(shard) = key else {
+                    unreachable!()
+                };
+                open_direct(&self.directory.join(format!("shard_{shard:03}.idx")))
+            },
+            |_, bytes| {
+                consume(bytemuck::cast_slice(&bytes[plan.leading..needed]));
+                Ok(())
+            },
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn read_count(&self) -> u64 {
         self.state.lock().unwrap().as_ref().unwrap().io_reads
@@ -212,15 +320,36 @@ impl IndexIo {
     }
 
     pub(crate) fn read_batch(&self, plans: &[Plan]) -> io::Result<()> {
-        let requests: Vec<_> = plans
-            .iter()
-            .map(|plan| RangeRead {
+        if plans.len() > WIDTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many index plans",
+            ));
+        }
+        // Several keys commonly name the same jump window. Read each physical
+        // range once; retain key-level cache semantics and bounded batch memory.
+        let mut requests: Vec<RangeRead> = Vec::with_capacity(plans.len());
+        let mut owners = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let request = RangeRead {
                 file: FileKey::Index(plan.key[0]),
                 offset: plan.offset,
                 len: plan.read_len,
                 minimum: plan.leading + plan.entries * size_of::<IndexEntry>(),
-            })
-            .collect();
+            };
+            let id = if let Some(id) = requests.iter().position(|existing| {
+                existing.file == request.file
+                    && existing.offset == request.offset
+                    && existing.len == request.len
+            }) {
+                requests[id].minimum = requests[id].minimum.max(request.minimum);
+                id
+            } else {
+                requests.push(request);
+                requests.len() - 1
+            };
+            owners.push(id);
+        }
         self.read_ranges(
             &requests,
             |key| {
@@ -230,14 +359,18 @@ impl IndexIo {
                 open_direct(&self.directory.join(format!("shard_{shard:03}.idx")))
             },
             |id, bytes| {
-                let plan = plans[id];
-                let needed = plan.leading + plan.entries * size_of::<IndexEntry>();
-                let entries: &[IndexEntry] = bytemuck::cast_slice(&bytes[plan.leading..needed]);
-                let value = entries
-                    .binary_search_by_key(&plan.key, |entry| entry.pubkey)
-                    .ok()
-                    .map(|index| entries[index]);
-                self.cache.insert(plan.key, value);
+                for (plan, owner) in plans.iter().zip(&owners) {
+                    if *owner != id {
+                        continue;
+                    }
+                    let needed = plan.leading + plan.entries * size_of::<IndexEntry>();
+                    let entries: &[IndexEntry] = bytemuck::cast_slice(&bytes[plan.leading..needed]);
+                    let value = entries
+                        .binary_search_by_key(&plan.key, |entry| entry.pubkey)
+                        .ok()
+                        .map(|index| entries[index]);
+                    self.cache.insert(plan.key, value);
+                }
                 Ok(())
             },
         )
@@ -430,6 +563,11 @@ mod tests {
             .unwrap();
         assert_eq!(reader.cache.get(&present).unwrap().unwrap().offset, 299900);
         assert!(matches!(reader.cache.get(&absent), Some(None)));
+        assert_eq!(
+            reader.read_count(),
+            1,
+            "shared windows issue one physical read"
+        );
         let mut returned_buffers: Vec<_> = reader
             .state
             .lock()
@@ -462,6 +600,51 @@ mod tests {
         assert!(Plan::new([0; 32], usize::MAX, usize::MAX).is_none());
         assert!(Plan::new([0; 32], 2, 1).is_none());
         assert!(Plan::new([0; 32], 1, 1).is_none());
+    }
+
+    #[test]
+    fn required_lookup_handles_large_prefix_and_never_masks_failed_io_with_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Vec<_> = (0..35_000u64)
+            .map(|n| {
+                let mut pubkey = [0; 32];
+                pubkey[8..16].copy_from_slice(&(n * 2).to_be_bytes());
+                IndexEntry {
+                    pubkey,
+                    av_index: 0,
+                    _pad: 0,
+                    offset: n,
+                }
+            })
+            .collect();
+        crate::base::write_shard_index(dir.path(), 0, &rows).unwrap();
+        let reader = IndexIo::new(dir.path(), 8 << 20).unwrap();
+        for lo in (0..rows.len()).step_by(SCAN_ROWS) {
+            let hi = (lo + SCAN_ROWS).min(rows.len());
+            let scanned = reader.read_rows(0, lo, hi).unwrap();
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&scanned),
+                bytemuck::cast_slice::<_, u8>(&rows[lo..hi])
+            );
+        }
+        for n in [0, 4999, 34_999] {
+            assert_eq!(
+                reader
+                    .lookup(rows[n].pubkey, 0, rows.len())
+                    .unwrap()
+                    .unwrap()
+                    .offset,
+                n as u64
+            );
+        }
+        let mut absent = rows[4999].pubkey;
+        absent[31] = 1;
+        assert!(reader.lookup(absent, 0, rows.len()).unwrap().is_none());
+        // Truncation must poison the reader; even a cached key must subsequently
+        // report the failure rather than letting a partially failed store run.
+        let bad = Plan::new([0; 32], rows.len(), rows.len() + 1).unwrap();
+        assert!(reader.read_batch(&[bad]).is_err());
+        assert!(reader.lookup(rows[0].pubkey, 0, rows.len()).is_err());
     }
 
     #[test]
