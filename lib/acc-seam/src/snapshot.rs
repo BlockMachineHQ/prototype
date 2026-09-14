@@ -1,6 +1,5 @@
 //! Pristine acquisition output only; never import a previous runtime's delta.
 use super::*;
-use bm_store::BaseRecord;
 use solana_accounts_db::{
     external_backend::VerifiedSnapshotImage, partitioned_rewards::PartitionedEpochRewardsConfig,
 };
@@ -11,31 +10,10 @@ use solana_runtime::{
     serde_snapshot::{self, DecodedSnapshotFile, SnapshotManifest, SnapshotStreams},
 };
 use std::io::{Read, Seek};
-use {solana_accounts_db::accounts_db::AccountsDb, solana_lattice_hash::lt_hash::LtHash};
 
-// One accumulator, native per-account hashing scratch and traversal locals.
-// No per-winner location vector or per-AV accumulator. Mapped store metadata and
-// the independently budgeted acquisition proof are separate from scan scratch.
+// Inventory Vec entries plus store-side BTreeSet nodes and sorting scratch.
+// No per-winner provenance map or account-image walk is built.
 pub const VERIFICATION_SCRATCH_BYTES: usize = 64 * 1024;
-
-struct Borrowed<'a>(BaseRecord<'a>);
-impl ReadableAccount for Borrowed<'_> {
-    fn lamports(&self) -> u64 {
-        self.0.lamports
-    }
-    fn data(&self) -> &[u8] {
-        self.0.data
-    }
-    fn owner(&self) -> &Pubkey {
-        &self.0.owner
-    }
-    fn executable(&self) -> bool {
-        self.0.executable
-    }
-    fn rent_epoch(&self) -> u64 {
-        self.0.rent_epoch
-    }
-}
 
 impl View {
     /// Attach actual archive extraction using production-decoded native inventory.
@@ -45,8 +23,12 @@ impl View {
     /// files are supported-input restrictions shared with BM extraction. Native
     /// incremental metadata can also reference storages at/below the full slot;
     /// Agave excludes those files from the archive after serializing metadata.
-    /// `limit` includes inventory verification scratch; native decoded Bank fields
-    /// and mapped base metadata remain caller-owned resource costs.
+    /// Admission is O(files): archive/manifest identity, inventory pairing and
+    /// landed-file identity/slot. The account image itself is not re-walked; a
+    /// base that differs from the archive is detected by native bank-hash checks
+    /// during replay. `limit` includes inventory verification scratch; native
+    /// decoded Bank fields and mapped base metadata remain caller-owned
+    /// resource costs.
     pub fn pristine_archive(
         path: &Path,
         limit: usize,
@@ -140,34 +122,14 @@ impl View {
         }
         let disk = AccountsStore::open_pristine_snapshot(path)?;
         disk.begin_runtime_session()?;
-        let mut hash = LtHash::identity();
-        let mut capitalization = 0u64;
-        let mut data_len = 0u64;
-        disk.visit_verified_base_winners(|record, _| {
-            if record.lamports == 0 || record.data.len() > MAX_ACCOUNT_DATA {
-                return Err(bm_store::StoreError::Corrupt(
-                    "invalid archive winner".into(),
-                ));
-            }
-            capitalization = capitalization.checked_add(record.lamports).ok_or_else(|| {
-                bm_store::StoreError::Corrupt("archive capitalization overflow".into())
-            })?;
-            data_len = data_len
-                .checked_add(record.data.len() as u64)
-                .ok_or_else(|| {
-                    bm_store::StoreError::Corrupt("archive data length overflow".into())
-                })?;
-            let key = record.pubkey;
-            hash.mix_in(&AccountsDb::lt_hash_account(&Borrowed(record), &key).0);
-            Ok(())
-        })?;
-        disk.verify_base_inventory(&inventory, MAX_ACCOUNT_DATA)?;
-        if disk.bank_slot() != image.slot
-            || hash != image.accounts_lt_hash.0
-            || capitalization != image.capitalization
-            || data_len != image.accounts_data_len
-        {
-            return Err("archive account image differs from native snapshot".into());
+        // O(files) admission only: the landed registry must be exactly the
+        // native inventory and the built slot must match the archive. The
+        // account image (winner data, LtHash, capitalization) is not
+        // re-walked; divergence surfaces through native bank-hash checks at
+        // replay rather than at admission.
+        disk.verify_base_files(&inventory)?;
+        if disk.bank_slot() != image.slot {
+            return Err("base bank slot differs from native archive slot".into());
         }
         Ok(Self::from_verified_disk(
             disk,

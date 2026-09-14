@@ -873,7 +873,10 @@ impl Base {
     /// Inventory is sorted by slot, with one storage per slot (the acquisition
     /// pipeline's supported-input restriction). The caller separately verifies
     /// the live winner hash/capitalization against the native snapshot.
-    pub(crate) fn verify_inventory(&self, inventory: &[BaseFile], max_data: usize) -> Result<()> {
+    /// O(files) admission checks shared with [`Self::verify_inventory`]: the
+    /// landed registry is exactly the native inventory (count, order, slot
+    /// uniqueness, file identity and length bound). No per-record access.
+    pub(crate) fn verify_inventory_files(&self, inventory: &[BaseFile]) -> Result<()> {
         let corrupt = |message: &str| StoreError::Corrupt(message.into());
         if inventory.len() != self.append_vecs.len()
             || inventory
@@ -888,8 +891,7 @@ impl Base {
         // by checking each inventory identity has exactly one mapped source.
         // The registry itself is small relative to accounts; no winner-sized map.
         let mut seen = std::collections::BTreeSet::new();
-        let mut matched = 0u64;
-        for (av_index, av) in self.append_vecs.iter().enumerate() {
+        for av in &self.append_vecs {
             let index = inventory
                 .binary_search_by_key(&av.modification_slot, |file| file.slot)
                 .map_err(|_| corrupt("snapshot registry slot absent from native inventory"))?;
@@ -899,6 +901,19 @@ impl Base {
                     "snapshot registry identity or file length mismatch",
                 ));
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_inventory(&self, inventory: &[BaseFile], max_data: usize) -> Result<()> {
+        let corrupt = |message: &str| StoreError::Corrupt(message.into());
+        self.verify_inventory_files(inventory)?;
+        let mut matched = 0u64;
+        for (av_index, av) in self.append_vecs.iter().enumerate() {
+            let index = inventory
+                .binary_search_by_key(&av.modification_slot, |file| file.slot)
+                .map_err(|_| corrupt("snapshot registry slot absent from native inventory"))?;
+            let file = inventory[index];
             let bytes = &av.mmap[..file.len];
             let mut offset = 0usize;
             while offset < bytes.len() {

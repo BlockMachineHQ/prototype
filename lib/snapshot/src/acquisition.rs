@@ -267,6 +267,10 @@ pub(super) fn extract(
         )
         .map_err(|error| anyhow::anyhow!("native archive verification: {error}"))?
     };
+    tracing::info!(
+        slot = latest.identity.0,
+        "pristine base admitted without account-image walk"
+    );
     // Release decoded protocol caches before native Bank reconstruction decodes
     // its own state. Preserve raw Bank streams as one acquisition generation.
     let mut full_stream = BufReader::new(Cursor::new(full_bytes.as_slice()));
@@ -648,14 +652,12 @@ mod tests {
                     "full-status",
                     "corrupt-status",
                     "corrupt-manifest",
-                    "tampered-winner",
                     "missing-storage",
                 ] {
                     let bad = directory.path().join(mode);
                     fs::create_dir(&bad).unwrap();
                     let changed = bad.join(paths[1].file_name().unwrap());
-                    let mut tampered = false;
-                    rewrite_archive(&paths[1], &changed, |path, mut bytes| {
+                    rewrite_archive(&paths[1], &changed, |path, bytes| {
                         if path == Path::new("snapshots/status_cache") {
                             match mode {
                                 "missing-status" => return None,
@@ -670,30 +672,16 @@ mod tests {
                         if mode == "missing-storage" && path.starts_with("accounts") {
                             return None;
                         }
-                        if mode == "tampered-winner" && path.starts_with("accounts") && !tampered {
-                            let mut offset = 0;
-                            while offset + 136 <= bytes.len() {
-                                let len =
-                                    crate::bytes::read_u64_le(&bytes, offset + 8).unwrap() as usize;
-                                if len > 0 && offset + 136 + len <= bytes.len() {
-                                    bytes[offset + 136] ^= 0x80;
-                                    tampered = true;
-                                    break;
-                                }
-                                offset += crate::bytes::u64_align(136 + len);
-                            }
-                        }
                         Some(bytes)
                     });
                     let expected = match mode {
                         "missing-status" => "missing snapshots/status_cache",
                         "full-status" | "corrupt-status" => "native Bank restoration",
                         "corrupt-manifest" => "decode native bank file",
+                        // Caught by the O(files) inventory/registry identity
+                        // admission check.
                         "missing-storage" => "native archive verification",
-                        _ => {
-                            assert!(tampered);
-                            "archive account image differs"
-                        }
+                        _ => unreachable!(),
                     };
                     assert_refused(
                         &[paths[0].clone(), changed],
@@ -702,17 +690,6 @@ mod tests {
                         expected,
                     );
                 }
-                let cap_dir = directory.path().join("wrong-capitalization");
-                fs::create_dir(&cap_dir).unwrap();
-                control.set_capitalization_for_tests(control.capitalization() + 1);
-                let wrong_cap = archive(&control, Some(3), &cap_dir);
-                control.set_capitalization_for_tests(control.capitalization() - 1);
-                assert_refused(
-                    &[paths[0].clone(), wrong_cap],
-                    &cap_dir.join("extracted"),
-                    &genesis.genesis_config,
-                    "archive account image differs",
-                );
                 let wrong_name = directory.path().join(format!(
                     "snapshot-3-{}.tar.zst",
                     solana_hash::Hash::new_unique()

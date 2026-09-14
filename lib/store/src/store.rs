@@ -860,6 +860,17 @@ impl AccountsStore {
             .verify_inventory(inventory, max_account_data)
     }
 
+    /// O(files) admission subset of [`Self::verify_base_inventory`]: registry
+    /// and native inventory agree on count, order and file identity. No
+    /// per-record access, so it is safe for bootstrap admission at mainnet
+    /// scale.
+    pub fn verify_base_files(&self, inventory: &[crate::BaseFile]) -> Result<()> {
+        self.base
+            .as_ref()
+            .ok_or_else(|| StoreError::Corrupt("missing snapshot base".into()))?
+            .verify_inventory_files(inventory)
+    }
+
     /// Apply one canonical slot. Any write failure leaves the process dirty and
     /// is fatal; dirty stores are never reopened, so no rollback machinery is
     /// needed inside the store.

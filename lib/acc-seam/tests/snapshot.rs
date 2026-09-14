@@ -662,7 +662,7 @@ fn archive_inventory_rejects_future_storage_slots() {
 }
 
 #[test]
-fn wrong_actual_disk_image_is_refused_before_bank_restore() {
+fn pristine_admission_skips_account_image_walk() {
     let f = Fixture::new(true);
     for case in 0..4 {
         let dir = tempfile::tempdir().unwrap();
@@ -711,8 +711,10 @@ fn wrong_actual_disk_image_is_refused_before_bank_restore() {
             &mut BufReader::new(Cursor::new(bytes)),
         )
         .unwrap();
-        // Pair the altered LT hash with its own archive identity so the actual
-        // disk-image comparison, rather than the manifest check, must reject it.
+        // Pair the altered LT hash with its own archive identity so admission
+        // succeeds: altered declared images and tampered winner data are no
+        // longer re-walked at bootstrap; divergence is detected by native
+        // bank-hash checks during replay.
         let mut manifest = f.manifest;
         manifest.incremental.as_mut().unwrap().1 =
             agave_snapshots::snapshot_hash::SnapshotHash::new(
@@ -720,13 +722,9 @@ fn wrong_actual_disk_image_is_refused_before_bank_restore() {
             );
         assert!(
             View::pristine_archive(&path, BUDGET, &full, Some(&incremental), manifest, Some(3))
-                .unwrap_err()
-                .to_string()
-                .contains("archive account image differs"),
+                .is_ok(),
             "case {case}"
         );
-        assert!(!path.join("state.bin").exists());
-        assert!(AccountsStore::open(&path).is_err());
     }
 }
 
@@ -889,10 +887,12 @@ fn prior_runtime_and_checkpoint_and_delta_are_never_imported() {
 }
 
 #[test]
-fn accounts_db_written_oversized_base_account_is_refused() {
+fn oversized_base_account_is_refused_by_inventory_scan() {
     let f = Fixture::new(false);
-    // The AppendVec writer can physically write this; BM must reject its native
-    // maximum before hashing/converting a borrowed winner into an owned account.
+    // The AppendVec writer can physically write this; the inventory scan must
+    // reject its native maximum before a borrowed winner converts into an
+    // owned account. Bootstrap admission no longer walks the image, so this
+    // coverage lives at the store scan API.
     let account = AccountSharedData::new(
         10_000_000,
         bm_acc_seam::MAX_ACCOUNT_DATA + 1,
@@ -926,14 +926,18 @@ fn accounts_db_written_oversized_base_account_is_refused() {
     }
     write_base_registry(&path, &["0.0".into()]).unwrap();
     write_bootstrap_meta(&path, f.image.slot).unwrap();
-    assert!(
-        attach_archive(&f, &path, BUDGET)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid archive winner")
-    );
-    assert!(!path.join("state.bin").exists());
-    assert!(AccountsStore::open(&path).is_err());
+    let inventory = vec![bm_store::BaseFile {
+        slot: 0,
+        id: 0,
+        len: usize::try_from(fs::metadata(accounts.join("0.0")).unwrap().len()).unwrap(),
+    }];
+    let store = AccountsStore::open(&path).unwrap();
+    store.verify_base_files(&inventory).unwrap();
+    let error = store
+        .verify_base_inventory(&inventory, bm_acc_seam::MAX_ACCOUNT_DATA)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("invalid snapshot account length"), "{error}");
 }
 
 fn read_index(path: &Path, shard: u8) -> Vec<IndexEntry> {
@@ -952,6 +956,34 @@ fn read_index(path: &Path, shard: u8) -> Vec<IndexEntry> {
         .collect()
 }
 
+/// Mirror `pristine_archive` inventory construction: full archive entries plus
+/// incremental entries above the full slot, slot-sorted.
+fn archive_inventory(f: &Fixture) -> Vec<bm_store::BaseFile> {
+    use solana_runtime::serde_snapshot::decode_snapshot_file;
+    let full = decode_snapshot_file(&mut BufReader::new(Cursor::new(&f.full))).unwrap();
+    let incremental = f
+        .incremental
+        .as_ref()
+        .map(|bytes| decode_snapshot_file(&mut BufReader::new(Cursor::new(bytes))).unwrap());
+    let mut inventory = Vec::new();
+    for (decoded, floor) in std::iter::once((&full, None))
+        .chain(incremental.as_ref().map(|inc| (inc, Some(full.slot()))))
+    {
+        for (slot, id, len) in decoded.storage_entries() {
+            if floor.is_some_and(|base| slot <= base) {
+                continue;
+            }
+            inventory.push(bm_store::BaseFile {
+                slot,
+                id: u64::try_from(id).unwrap(),
+                len,
+            });
+        }
+    }
+    inventory.sort_unstable_by_key(|file| file.slot);
+    inventory
+}
+
 #[test]
 fn equal_content_rewrite_requires_latest_slot_and_incremental_tombstone_stays_absent() {
     let f = Fixture::new(true);
@@ -962,6 +994,8 @@ fn equal_content_rewrite_requires_latest_slot_and_incremental_tombstone_stays_ab
     );
     assert!(f.control.get_account(&f.deleted).is_none());
     // Check the authentic positive case, then corrupt only winner selection.
+    // Bootstrap admission no longer re-walks the image, so the winner-selection
+    // invariants are asserted through the store inventory scan.
     for case in 0..3 {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("image");
@@ -988,12 +1022,19 @@ fn equal_content_rewrite_requires_latest_slot_and_incremental_tombstone_stays_ab
         entries.push(old);
         entries.sort_by_key(|entry| entry.pubkey);
         write_base_shard_index(&path, shard, &entries).unwrap();
-        assert!(attach_archive(&f, &path, BUDGET).is_err());
+        let store = AccountsStore::open(&path).unwrap();
+        let inventory = archive_inventory(&f);
+        store.verify_base_files(&inventory).unwrap();
+        assert!(
+            store
+                .verify_base_inventory(&inventory, bm_acc_seam::MAX_ACCOUNT_DATA)
+                .is_err()
+        );
     }
 }
 
 #[test]
-fn index_key_rename_cannot_pass_actual_image_verification() {
+fn index_key_rename_cannot_pass_base_winner_scan() {
     let f = Fixture::new(false);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("image");
@@ -1007,8 +1048,12 @@ fn index_key_rename_cannot_pass_actual_image_verification() {
     entry.pubkey[31] ^= 1;
     entries.sort_by_key(|entry| entry.pubkey);
     write_base_shard_index(&path, shard, &entries).unwrap();
-    let error = attach_archive(&f, &path, BUDGET).unwrap_err();
-    assert!(error.to_string().contains("wrong record"));
+    let store = AccountsStore::open(&path).unwrap();
+    let error = store
+        .visit_verified_base_winners(|_, _| Ok(()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("wrong record"), "{error}");
 }
 
 #[test]
