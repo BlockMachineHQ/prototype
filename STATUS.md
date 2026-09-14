@@ -1,5 +1,17 @@
 # bm v0.1 project tracker
 
+**D1 diagnostics-disabled candidate live (2026-09-14,19:43UTC):** operator
+approved same-store reuse without diagnostics. Baseline806c1be (attribution on,
+2.956/s steady, lag8963→9129, mismatch0) clean-stopped at447044111; checkpoint
+SHA256a2dd663d verified unchanged. f70fdef published, full D1 gate passed
+(replay465/3, store61/2), same store resumed with attribution0 and identical
+4GiB settings, PID1758855/tmux `bm-no-diag-f70fdef`. Startup12m09s; first
+15min2.769/s with cold caches (RSS17.8→22.9GiB, still warming), lag12105→12437
+includes deploy downtime, mismatch0/flush-error0, age-outs+4. The −6.3%
+versus warm baseline matches expected after-resume warm-up, not a regression
+or speedup claim; source and flag changed together. Run left advancing.
+[Procedure, gate identity and measurements](docs/reports/2026-09-14-d1-no-diagnostics.md).
+
 **Account-lookahead attribution implemented locally (2026-09-14):** opt-in slot
 preparation timing, demand/preparation index/payload I/O and mutex waits, budget
 refusals and bounded cache-use provenance are available on the direct-I/O branch.

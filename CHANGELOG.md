@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-14 (D1 same-store diagnostics-disabled validation)
+
+- Clean-stopped the806c1be baseline after a15-minute ordinary-metrics capture,
+  verified checkpoint447044111 unchanged, fast-forwarded D1 tof70fdef, passed
+  the full gate, and resumed the same store with BM_REPLAY_WAIT_ATTRIBUTION=0
+  and identical resource settings.
+- First15 post-resume minutes:2.769/s from cold caches (RSS17.8→22.9GiB still
+  warming) versus2.956/s warm baseline; mismatch0, flush-error0. Warm-up shape,
+  not a speedup/regression claim; source and diagnostic flag changed together.
+  Run left advancing in tmux `bm-no-diag-f70fdef`.
+  [Full procedure and measurements](docs/reports/2026-09-14-d1-no-diagnostics.md).
+
 ## 2026-09-14 (local account-lookahead instrumentation validation)
 
 - Added opt-in account preparation, direct-read demand/preparation/scan attribution,
