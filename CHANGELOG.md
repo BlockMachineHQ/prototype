@@ -1,5 +1,112 @@
 # bm — changelog
 
+## 2026-09-14 (paired boundary source publication)
+
+- Committed Agave backend/root/snapshot seams at
+  `d87c81640020fe23dd77db3d1848a20f39621fb9` on `bm-4.2.1-storage-boundary`;
+  recorded the exact paired checkout in the BM experiment instructions.
+- Prepared the tested BM native-reuse/store/experiment changes and source-qualified
+  reports on `bm-agave-boundary`. Production pins and tested runtime bytes remain
+  unchanged by publication; validation scope is recorded in the P1 reports below.
+
+## 2026-09-14 (paired native snapshot seam and P1 pass)
+
+- Added native external snapshot stream attachment using shared production
+  decoding, full/incremental field collapse, Bank reconstruction and verification.
+  Complete-file caps/consumption are now shared with the native file path; full
+  and incremental trailing-byte/oversize tests reject before provider initialization.
+- Preserved frozen restore semantics: native initialization reconstructs caches,
+  not account writes. BM independently poisons one-shot failures before callbacks.
+- P1 completed11 approved steps:64 focused tests/doctests passed, including27
+  experiment tests and the new Linux prefetch regression, plus strict store,
+  experiment and native runtime Clippy/checks. Verified all2,003 source hashes
+  before and after. No full-core/mainnet/production acquisition acceptance claim.
+- P1 default checkout remains521cdab, no BM/build process, default data absent;
+  isolated artifacts and prior evidence preserved. Production pins unchanged.
+  [Native seam](docs/reports/2026-09-14-native-snapshot-seam.md),
+  [P1 source-qualified validation](docs/reports/2026-09-14-native-bank-snapshot-p1.md).
+
+## 2026-09-14 (pristine prefetch configuration)
+
+- Passed `account_budget != 0` through pristine base loading to retain the registry
+  required by Linux account prefetch, preserving strict sidecars and default cost.
+- Added a Linux-gated public-opener budget/read regression; local pristine4,
+  strict store Clippy and formatting passed. Linux execution remains pending.
+- Documented the pre-dirty-marker cross-API failure limit without changing recovery
+  behavior. Prior reports remain unchanged.
+  [Follow-up and Linux command](docs/reports/2026-09-14-pristine-prefetch-config.md).
+
+## 2026-09-14 (snapshot attachment review corrections)
+
+- Added opt-in bm-store pristine opening that acquires the ordinary lifecycle
+  lock before classification and never imports checkpoint/delta state or repairs
+  jump sidecars. Ordinary runtime opening retains its prior behavior.
+- Added a constant-scratch borrowed scanner validating all index shard/order/
+  uniqueness/key bindings and every jump sample. Base point-read key mismatch now
+  returns corruption in release builds as well as debug builds.
+- Bound experiment attachment to a separately captured native source-transfer
+  proof, including latest modification slots and independent conversion file
+  identities. The BM representation is explicitly distinct from the native
+  serialized storage set. Added rename, equal-write, tombstone, race and allocation
+  regressions; pre-admit verification scratch before opening the input.
+- Corrected native restore to `Read + Seek` and zero initialization stores. The
+  former nonempty initialization-delta support claim was incorrect; snapshot root
+  store callbacks now fail terminally. Earlier reports remain immutable.
+- Final experiment27 and strict Clippy passed; focused store4 and full BM
+  gate874/5 ignored passed. No native edits, dependency/pin changes or host work.
+  [New follow-up evidence and exact limits](docs/reports/2026-09-14-native-bank-snapshot-review-fixes.md).
+
+## 2026-09-14 (native Bank pristine disk snapshot experiment)
+
+- Extended the isolated adapter with zero-copy native hash verification of actual
+  immutable disk winners, pristine-only attachment, continuous store locking,
+  dirty-before-reconstruction invalidation and a one-shot native restore wrapper
+  that poisons on input errors as well as initialization failures.
+- Initial BankForks publication receipts the already-present snapshot root without
+  replaying genesis or copying base accounts into the delta. Native initialization
+  writes, when present, use the normal root barrier's own-write suffix.
+- Native SnapshotPackage/production serializer and AppendVec writer fixtures cover
+  full3, merged full3/incremental7, selected roots/old readers, native modification
+  slots, input rejection, prior runtime refusal and continuation through145.
+- Whole isolated suite22 passed (all prior14 + new8), strict all-target Clippy and
+  formatting passed with no native-source or production dependency changes.
+  Checkpoint/reopen and active-reward snapshot restoration remain deferred.
+  [Evidence and exact control distinction](docs/reports/2026-09-14-native-bank-snapshot-attachment.md).
+
+## 2026-09-13 (native Bank / single-version root experiment)
+
+- Added isolated `experiments/native-bank-store` with a real native Bank backend
+  over one AccountsStore and bounded, flat in-memory fork/reader views. Paired
+  Agave working source supplies shared account dispatch, native genesis/child
+  execution, freeze and an external root barrier before BankForks publication.
+- Review fixes cover terminal root poison, dirty marking before genesis, reserved
+  preflight read scratch, registry capacity reclamation and released-view guards.
+  Native frozen readers have a read-only pin; raw backend providers remain trusted.
+- Local adapter14 and native backend/root fixtures passed. P1 adapter14,
+  backend7, BankForks14 and pin doctests2 passed; experiment strict Clippy and
+  native production check passed, with corrected native strict Clippy passing on
+  the second approved attempt after the first exposed a collapsible-if lint.
+- P1's old run/data were ended/removed by the operator, then absence verified.
+  Isolated source manifests and both attempts are preserved; no mainnet run or
+  production dependency update. Local full-core check remains blocked by native
+  RocksDB C++ compilation, not established caller compatibility.
+  [Implementation](docs/reports/2026-09-13-native-bank-root-experiment.md),
+  [P1 first attempt](docs/reports/2026-09-13-native-bank-p1.md),
+  [P1 corrected pass](docs/reports/2026-09-13-native-bank-p1-retry.md).
+
+## 2026-09-13 (Agave boundary branches and direct native reuse)
+
+- Created BM `bm-agave-boundary` from `6473117` and a clean paired Agave
+  `bm-4.2.1-storage-boundary` worktree at the unchanged `63bca54` Cargo pin.
+- Removed replay's private rent-transition and per-account hash implementations
+  in favor of existing public native functions. Boundary regressions and full
+  local `make gate` passed (replay465/3 ignored); first gate attempt hit the
+  120-second tool deadline, then the complete rerun passed.
+- Recorded the operator's 32-GB/native-first ownership direction and the concrete
+  Bank-storage/root-publication and Blockstore-ingress investigation. The native
+  backend remains a proposal; no deployment or measured performance claim.
+  [Source matrix, decisions and validation](docs/reports/2026-09-13-agave-boundary.md).
+
 ## 2026-09-13 (selective delta reuse and cache accounting integration)
 
 - Ported same-placement delta reuse from `84ee9ba` onto the combined storage/replay

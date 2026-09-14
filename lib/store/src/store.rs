@@ -321,8 +321,65 @@ impl AccountsStore {
 
         // Exclusive lock FIRST — everything after this may mutate the store.
         let lock = acquire_exclusive_lock(dir)?;
+        Self::open_locked(dir, lock, false)
+    }
+
+    /// Open exclusively owned snapshot acquisition output, never a prior runtime.
+    /// Classification is under the SAME lock honored by ordinary open, before
+    /// checkpoint inspection/restore, delta creation or base-sidecar loading.
+    /// Unlike ordinary open, this path never repairs a sidecar. The caller must
+    /// verify source provenance and visit_verified_base_winners before use.
+    pub fn open_pristine_snapshot(dir: &Path) -> Result<Self> {
+        Self::open_pristine_snapshot_before_lock(dir, || {})
+    }
+
+    fn open_pristine_snapshot_before_lock(dir: &Path, before_lock: impl FnOnce()) -> Result<Self> {
+        // Acquisition must have already supplied this directory. Do not create
+        // a missing acquisition tree and thereby disguise interrupted work.
+        let prior_lock = meta_dir(dir).join("lock").try_exists()?;
+        before_lock();
+        let lock = acquire_exclusive_lock(dir)?;
+        if prior_lock {
+            return Err(StoreError::Corrupt(
+                "prior snapshot runtime lock refused".into(),
+            ));
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir()
+                || !["accounts", "base", "meta"].contains(&entry.file_name().to_str().unwrap_or(""))
+            {
+                return Err(StoreError::Corrupt(
+                    "non-pristine snapshot runtime artifact".into(),
+                ));
+            }
+        }
+        for entry in fs::read_dir(meta_dir(dir))? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file()
+                || !["version", "bank_slot", "lock"]
+                    .contains(&entry.file_name().to_str().unwrap_or(""))
+            {
+                return Err(StoreError::Corrupt("non-pristine snapshot metadata".into()));
+            }
+        }
+        if !base::base_dir(dir).join("av_registry").is_file()
+            || !meta_dir(dir).join("version").is_file()
+            || !meta_dir(dir).join("bank_slot").is_file()
+        {
+            return Err(StoreError::Corrupt("incomplete pristine snapshot".into()));
+        }
+        fs::create_dir(delta_dir(dir))?;
+        // Once marking succeeds, later base-parsing failure is durably dirty.
+        // An I/O failure/crash before marking may leave only an empty delta;
+        // pristine reattachment refuses it, but ordinary open need not do so.
+        ensure_dirty(dir)?;
+        Self::open_locked(dir, lock, true)
+    }
+
+    fn open_locked(dir: &Path, lock: File, pristine: bool) -> Result<Self> {
         let prior_dirty = inspect_dirty(dir)?;
-        if prior_dirty == DirtyState::Unclean {
+        if !pristine && prior_dirty == DirtyState::Unclean {
             return Err(StoreError::FreshSnapshotRequired {
                 dir: dir.to_path_buf(),
                 reason: "previous writable session did not complete its shutdown checkpoint",
@@ -356,7 +413,12 @@ impl AccountsStore {
         // Configuration failures are not corrupt-snapshot/rebuild diagnoses.
         let index_budget = prefetch_budget("BM_INDEX_PREFETCH_BYTES")?;
         let account_budget = prefetch_budget("BM_BASE_PREFETCH_BYTES")?;
-        let mut base = Base::load(dir, account_budget != 0).map_err(|error| {
+        let mut base = (if pristine {
+            Base::load_pristine(dir, account_budget != 0)
+        } else {
+            Base::load(dir, account_budget != 0)
+        })
+        .map_err(|error| {
             tracing::error!(%error, "snapshot base is not reusable");
             StoreError::FreshSnapshotRequired {
                 dir: dir.to_path_buf(),
@@ -386,7 +448,14 @@ impl AccountsStore {
                 reason: "clean shutdown checkpoint state is missing",
             });
         }
-        let (bank_slot, checkpoint, delta) = if state_exists {
+        let (bank_slot, checkpoint, delta) = if pristine {
+            // Never enter the prior-state decoder on this path.
+            (
+                bootstrap_bank_slot(dir)?,
+                None,
+                Delta::create(&delta_dir(dir))?,
+            )
+        } else if state_exists {
             let state = read_validated_state(&state_path).map_err(|error| {
                 tracing::error!(%error, "stored shutdown checkpoint is not reusable");
                 StoreError::FreshSnapshotRequired {
@@ -413,8 +482,8 @@ impl AccountsStore {
             base_count,
             delta,
             bank_slot: AtomicU64::new(bank_slot),
-            refuse_persist: AtomicBool::new(false),
-            dirty_marked: AtomicBool::new(false),
+            refuse_persist: AtomicBool::new(pristine),
+            dirty_marked: AtomicBool::new(pristine),
             lifecycle: AtomicU8::new(0),
             persistence_gate: Mutex::new(()),
             checkpoint: Mutex::new(checkpoint),
@@ -706,6 +775,32 @@ impl AccountsStore {
             Some(base) => base.fold_winners(init, step, combine),
             None => Ok(init),
         }
+    }
+
+    /// Validate shard membership, strict ordering/uniqueness, every jump sample,
+    /// and index-to-record key binding, then visit borrowed winners with their
+    /// registry-derived modification slots. No per-winner/per-file scratch
+    /// allocations. Provenance validation is the caller's separate obligation.
+    pub fn visit_verified_base_winners(
+        &self,
+        visit: impl FnMut(BaseRecord<'_>, Slot) -> Result<()>,
+    ) -> Result<()> {
+        self.base
+            .as_ref()
+            .ok_or_else(|| StoreError::Corrupt("missing snapshot base".into()))?
+            .visit_verified_winners(visit)
+    }
+
+    /// Visit every mapped registry identity, including files without winners.
+    /// These identities are untrusted until compared with acquisition provenance.
+    pub fn visit_base_file_identities(
+        &self,
+        visit: impl FnMut(usize, Slot, u64) -> Result<()>,
+    ) -> Result<()> {
+        self.base
+            .as_ref()
+            .ok_or_else(|| StoreError::Corrupt("missing snapshot base".into()))?
+            .visit_file_identities(visit)
     }
 
     /// Apply one canonical slot. Any write failure leaves the process dirty and
@@ -1163,6 +1258,204 @@ mod tests {
             running_state: vec![0; 16],
             sections: vec![],
         }
+    }
+
+    fn pristine_fixture(path: &Path, count: u32) -> Vec<IndexEntry> {
+        let mut bytes = Vec::new();
+        let entries: Vec<_> = (0..count)
+            .map(|n| {
+                let mut key = [0; 32];
+                key[0] = 7;
+                key[1..5].copy_from_slice(&n.to_be_bytes());
+                let offset = push_av_record(&mut bytes, &key, 1, 0, &[9; 32], false, &[]);
+                IndexEntry {
+                    pubkey: key,
+                    av_index: 0,
+                    _pad: 0,
+                    offset,
+                }
+            })
+            .collect();
+        fs::write(accounts_dir(path).unwrap().join("3.0"), bytes).unwrap();
+        for shard in 0..=255 {
+            write_base_shard_index(path, shard, if shard == 7 { &entries } else { &[] }).unwrap();
+        }
+        write_base_registry(path, &["3.0".into()]).unwrap();
+        write_bootstrap_meta(path, 3).unwrap();
+        entries
+    }
+
+    #[test]
+    fn pristine_scanner_rejects_key_binding_shard_order_and_duplicates() {
+        for case in 0..5 {
+            let dir = tempdir().unwrap();
+            let mut entries = pristine_fixture(dir.path(), 4);
+            let mut shard = 7;
+            match case {
+                0 => entries[1].pubkey[31] = 1, // still sorted, same location
+                1 => {
+                    shard = 8;
+                    write_base_shard_index(dir.path(), 7, &[]).unwrap();
+                }
+                2 => entries.swap(1, 2),
+                3 => entries[2] = entries[1],
+                4 => entries[1].offset = entries[2].offset,
+                _ => unreachable!(),
+            }
+            write_base_shard_index(dir.path(), shard, &entries).unwrap();
+            let store = AccountsStore::open_pristine_snapshot(dir.path()).unwrap();
+            assert!(
+                store.visit_verified_base_winners(|_, _| Ok(())).is_err(),
+                "case {case}"
+            );
+            if case == 0 || case == 4 {
+                assert!(matches!(
+                    store.get(&Pubkey::new_from_array(entries[1].pubkey)),
+                    Err(StoreError::Corrupt(_))
+                ));
+            }
+            assert!(!dir.path().join(STATE_FILE).exists());
+        }
+    }
+
+    #[test]
+    fn pristine_scanner_rejects_in_bounds_checksummed_middle_jump_without_repair() {
+        let dir = tempdir().unwrap();
+        pristine_fixture(dir.path(), 4097);
+        let path = dir.path().join("base/shard_007.jump");
+        // Internal store serialization, not a protocol wire fixture. Preserve
+        // shape, bounds, first/last samples and checksum; change a middle sample.
+        let (_, bytes): ([u8; 32], Vec<u8>) =
+            bincode::deserialize(&fs::read(&path).unwrap()).unwrap();
+        let mut payload: (u32, u32, u64, Vec<[u8; 8]>) = bincode::deserialize(&bytes).unwrap();
+        payload.3[1] = payload.3[2];
+        let bytes = bincode::serialize(&payload).unwrap();
+        let tampered = bincode::serialize(&(*blake3::hash(&bytes).as_bytes(), bytes)).unwrap();
+        fs::write(&path, &tampered).unwrap();
+        let store = AccountsStore::open_pristine_snapshot(dir.path()).unwrap();
+        let error = store
+            .visit_verified_base_winners(|_, _| Ok(()))
+            .unwrap_err();
+        assert!(error.to_string().contains("jump sample mismatch"));
+        assert_eq!(fs::read(path).unwrap(), tampered);
+    }
+
+    #[test]
+    fn pristine_open_classifies_after_lock_against_controlled_runtime_race() {
+        let dir = tempdir().unwrap();
+        pristine_fixture(dir.path(), 4);
+        let result = AccountsStore::open_pristine_snapshot_before_lock(dir.path(), || {
+            // Deterministically occupy the old allowlist-to-open gap. A real
+            // ordinary opener commits a clean runtime before pristine locks.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let ordinary = AccountsStore::open(dir.path()).unwrap();
+                        ordinary
+                            .commit_slot(9, &[], &[], Some(&checkpoint()))
+                            .unwrap();
+                        ordinary.persist_on_shutdown().unwrap();
+                    })
+                    .join()
+                    .unwrap();
+            });
+        });
+        assert!(
+            matches!(result, Err(StoreError::Corrupt(message)) if message.contains("non-pristine"))
+        );
+        // Refusal did not import, dirty, remove or rewrite the prior runtime.
+        assert!(!delta_dir(dir.path()).join(DIRTY_FILE).exists());
+        let ordinary = AccountsStore::open(dir.path()).unwrap();
+        assert_eq!(ordinary.bank_slot(), 9);
+        assert_eq!(ordinary.checkpoint_slot(), Some(9));
+    }
+
+    #[test]
+    fn pristine_open_keeps_lock_and_never_repairs_missing_sidecars() {
+        let dir = tempdir().unwrap();
+        pristine_fixture(dir.path(), 4);
+        let missing = dir.path().join("base/shard_007.jump");
+        fs::remove_file(&missing).unwrap();
+        assert!(AccountsStore::open_pristine_snapshot(dir.path()).is_err());
+        assert!(!missing.exists());
+        assert!(delta_dir(dir.path()).join(DIRTY_FILE).exists());
+
+        let dir = tempdir().unwrap();
+        pristine_fixture(dir.path(), 4);
+        let store = AccountsStore::open_pristine_snapshot(dir.path()).unwrap();
+        store
+            .visit_verified_base_winners(|_, slot| {
+                assert_eq!(slot, 3);
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            AccountsStore::open(dir.path()),
+            Err(StoreError::Locked { .. })
+        ));
+        assert!(store.persist_on_shutdown().is_err());
+        drop(store);
+        assert!(AccountsStore::open(dir.path()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pristine_open_honors_linux_prefetch_budgets() {
+        const CHILD: &str = "BM_TEST_PRISTINE_PREFETCH_CHILD";
+        let Ok(mode) = std::env::var(CHILD) else {
+            // Isolate environment configuration from concurrent tests without
+            // process-global set_var. Exercise the public opener, not just Base.
+            for (mode, index, accounts) in [("disabled", 0, 0), ("enabled", 8 << 20, 64 << 20)] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "store::tests::pristine_open_honors_linux_prefetch_budgets",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, mode)
+                    .env("BM_INDEX_PREFETCH_BYTES", index.to_string())
+                    .env("BM_BASE_PREFETCH_BYTES", accounts.to_string())
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{mode}: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let enabled = mode == "enabled";
+        let dir = tempdir().unwrap();
+        let entries = pristine_fixture(dir.path(), 4);
+        let store = AccountsStore::open_pristine_snapshot(dir.path()).unwrap();
+        assert_eq!(store.index_prefetch_enabled(), enabled);
+        assert_eq!(store.account_prefetch_enabled(), enabled);
+        store.visit_verified_base_winners(|_, _| Ok(())).unwrap();
+        let keys: Vec<_> = entries
+            .iter()
+            .map(|entry| Pubkey::new_from_array(entry.pubkey))
+            .collect();
+        let mut received = 0;
+        store
+            .prefetch_base_accounts(&keys, |account| {
+                let expected = store.get(&account.pubkey).unwrap().unwrap();
+                assert_eq!(account.modification_slot, expected.modification_slot);
+                assert_eq!(account.lamports, expected.lamports);
+                assert_eq!(account.data, expected.data);
+                received += 1;
+            })
+            .unwrap();
+        assert_eq!(received, if enabled { keys.len() } else { 0 });
+
+        // Retaining the registry must not relax strict pristine sidecar loading.
+        let bad = tempdir().unwrap();
+        pristine_fixture(bad.path(), 4);
+        let missing = bad.path().join("base/shard_007.jump");
+        fs::remove_file(&missing).unwrap();
+        assert!(AccountsStore::open_pristine_snapshot(bad.path()).is_err());
+        assert!(!missing.exists());
     }
 
     #[test]

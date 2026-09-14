@@ -1,5 +1,106 @@
 # bm v0.1 project tracker
 
+**Boundary source committed for publication (2026-09-14):** the paired Agave
+implementation is `d87c81640020fe23dd77db3d1848a20f39621fb9` on
+`bm-4.2.1-storage-boundary`. BM's `bm-agave-boundary` experiment documents that
+exact sibling-checkout revision. Runtime source matches the P1 snapshot-validation
+candidate; publication adds no acceptance claim. Production Cargo pins remain
+at63bca54; the isolated experiment uses the paired checkout.
+
+**Paired snapshot attachment passed P1 (2026-09-14,06:00UTC):** all11 approved
+Linux steps passed against2,003 hash-qualified working-source files: experiment27,
+native snapshot10, native file decoding3, backend7, BankForks14, read-only pin
+doctests2 and Linux pristine-prefetch1 (64 focused passes); store/experiment/native
+strict Clippy and native production runtime check passed. Full/incremental
+attachment and finite epoch continuation through145 are covered. Native decoding,
+reconstruction and complete-file validation are shared with production callers.
+The attached target constructs no AccountsDb; the finite conversion proof still
+uses an independent native source Bank and is not a scalable archive pipeline.
+Native-state checkpoint/reopen, active-reward restore, production acquisition,
+full-core compatibility, 32-GB RSS and sustained catch-up remain open. P1 is idle,
+default checkout521cdab preserved, default runtime directory absent; new and prior
+test evidence retained. No mainnet deployment or production pin change.
+[Exact commands, source hashes, results and limits](docs/reports/2026-09-14-native-bank-snapshot-p1.md),
+[native seam and remaining integration](docs/reports/2026-09-14-native-snapshot-seam.md).
+
+**Pristine Linux prefetch configuration corrected (2026-09-14):** pristine base
+loading now retains the registry iff the account-prefetch budget is nonzero.
+Local pristine tests4, store strict Clippy and formatting passed; the new
+Linux-gated budget/read regression passed on P1 as recorded above. Ordinary-open refusal
+is not guaranteed for an I/O failure/crash before dirty marking, although pristine
+reattachment refuses the leftover artifacts. No native Bank/account mutation has
+occurred at that boundary. [Small follow-up and P1 command](docs/reports/2026-09-14-pristine-prefetch-config.md).
+
+**Snapshot attachment review fixes validated (2026-09-14 follow-up):** the
+earlier supported-attachment claims below missed index-key/jump binding,
+modification-slot provenance, a pristine-open race and unbounded fold scratch.
+The experiment now uses a store-owned lock-before-classification pristine opener,
+complete lookup-structure validation and an index-order constant-scratch scanner.
+A separate, budgeted proof captured from an independent frozen native AccountsDb
+Bank verifies the **distinct BM conversion** against actual source values/latest
+modification slots and a preplanned file inventory; it is not native snapshot
+storage-inventory extraction or archive authentication. Equal-content rewrites,
+incremental tombstone nonresurrection and registry renames have regressions.
+Native snapshot restore supports **zero initialization writes**; the old nonempty
+initialization-delta claim is withdrawn and such stores now poison the adapter.
+Experiment27 passed, strict Clippy/formatting passed, focused store4 passed, full
+BM `make gate`874 passed/5 ignored including release build. A20,000-extra-account
+fixture verifies early budget refusal and zero allocations in the store scanner.
+These are finite fixture checks. Production acquisition integration, attached-Bank
+checkpoint/reopen, active-reward restore, RSS and throughput acceptance remain open.
+Existing evidence is preserved unchanged; the new report supersedes its affected
+support claims. [Follow-up contract, corrections and validation](docs/reports/2026-09-14-native-bank-snapshot-review-fixes.md).
+
+**Native Bank pristine disk snapshot attachment validated locally (2026-09-14):**
+the isolated `experiments/native-bank-store` now attaches actual native AppendVec
+base/winner images to the paired Agave snapshot seam. Borrowed native account
+hashing verifies the real disk image; prior-runtime/checkpoint/delta input is
+refused, the lifecycle lock stays held, and native restore errors poison the
+adapter before publication. Full slot3 and full3/incremental7 fixtures pass child
+transfer, account/modification-slot/hash/capitalization parity, selected roots and
+pinned old readers; both continue through slot145 with finite epoch transitions.
+Whole experiment22 passed (existing14 + snapshot8), strict all-target Clippy and
+formatting passed. Controls are live fixture parents, not independently restored
+AccountsDb Banks: the native reconstruction helpers are private. Attached-Bank
+checkpoint/reopen, active partitioned-reward snapshot restoration, archive
+acquisition integration and production/performance acceptance remain open.
+Production dependency files and native sources were not changed by this work.
+[Implementation, failures, exact validation and limits](docs/reports/2026-09-14-native-bank-snapshot-attachment.md).
+
+## Product direction — operator clarification, 2026-09-13
+
+Target **32-GB machines** and **bootstrap under 30 minutes** to make Agave's
+Solana read layer accessible and horizontally scalable. This supersedes the
+earlier 64-GB product target, not its historical measurements or host roles.
+BM owns bootstrap, bm-store, shred spooling and fanout; Agave owns remaining
+behavior by default under the ownership rule in `CLAUDE.md`.
+The durable bm-store stays single-version: one current rooted value per account.
+Competing Bank writes and old-reader preservation belong to bounded RAM views,
+not persistent per-bank account histories.
+
+Sub-30-minute bootstrap to self-check has dated evidence; near-tip serving,
+sustained 32-GB operation with serving load, coverage and restart acceptance
+remain open. Record bootstrap-to-self-check and time-to-tip separately; the
+precise product readiness endpoint and workload still need definition.
+
+**Native Bank/single-version storage experiment implemented and P1-tested
+(2026-09-13):** paired working branches BM `bm-agave-boundary` from `6473117`
+and Agave `bm-4.2.1-storage-boundary` from `63bca54` now have a genesis-based
+external account backend and root barrier before publication. Corrected-source
+P1 validation passed: BM adapter14, native backend7, BankForks14, read-only-pin
+doctests2, native strict production Clippy. Initial P1 lint failure is preserved;
+only an equivalent let-chain correction was needed. Single-version rooted writes,
+bounded RAM views, old readers, partial-root abort and dirty refusal are covered.
+Roots are fixture-selected: consensus selection, snapshot/epoch/restart support,
+32-GB RSS, throughput and production cutover remain open. Local full native-core
+compilation is blocked in RocksDB C++ dependencies; runtime-level checks passed.
+Production Cargo pins and live runtime are unchanged. Operator ended the prior
+P1 run and removed its default runtime directory; verified P1 idle with that
+directory absent, original checkout `521cdab`, isolated validation evidence kept.
+[Implementation and limits](docs/reports/2026-09-13-native-bank-root-experiment.md),
+[corrected P1 results and exact source hashes](docs/reports/2026-09-13-native-bank-p1-retry.md),
+[original boundary audit](docs/reports/2026-09-13-agave-boundary.md).
+
 **Selective catch-up performance integration validated locally (2026-09-13):**
 patch on `52b171f` in `bm-replay-storage-integration` imports same-placement delta
 reuse from `84ee9ba` and shard-locked cache accounting from `c640bf4`. Current
@@ -1886,11 +1987,12 @@ bar before `main` can be called fully gated.
     window state. The canary reproduced the burst conditions live — two
     transient post-tip lag excursions self-healed (14,350 heals, zero
     drops, zero mismatch, no wedge) through 4h44m+ at tip.
-7. [ ] **Prove the 64-GB-class memory envelope under stalls and shorter slots.**
+7. [ ] **Prove the target memory envelope under stalls and shorter slots.**
    Bound protected Zone-H and future observer-bank memory during an indefinite
    confirmation/root stall, preserve read-cache headroom, and prove recovery
    without OOM, prefetch faults, block starvation, or sustained reclaim-driven
-   tip loss. This planning envelope is not a hard RSS ceiling.
+   tip loss. The product-direction section owns the machine target; configured
+   allocation budgets are not a hard RSS ceiling.
 8. [ ] **Close block/FEC identity for the observed invalid-entry fatal.** Carry
    canonical block/Merkle/FEC identity through receive, recovery, completion,
    repair, fork choice, and take, and reject conflicts deterministically.
@@ -1946,7 +2048,7 @@ Urgent target blockers are repeated above so their ordering remains visible.
 | SIMD-0392 | Fixed | The partitioned-reward delegation adjustment is ported end to end (`21f4570`): calculation-time `delegation_may_need_adjustment` emission (incl. missing-vote adjustment-only items), distribution-time cap against current lamports with immediate deactivation, restore-path parity, and integrated boundary/restart coverage. Epoch 1027 (`443664000`) crossed in the fixture and live on P1 — checkpoint resume through the boundary with 1,151,634 reward items over 375 partitions, zero mismatch/drop through the full distribution; the run continues past the boundary. |
 | COMMISSION | Implemented, partial validation | Pinned CCC accounting ported in `5d9d4c7` after observed epoch 1031 startup refusal. Fresh startup/replay and local active-reward clean reopen passed; independent reward-boundary runtime evidence remains open. See core-night handoff. |
 | SHRED-CAPS | Implemented, partial validation | Historical root-derived admission caps are published at bootstrap/root maintenance; signed boundary/recovery fixtures exist. Full independent intake/recovery corpus parity remains open. |
-| MEMORY | Open | Target support is the 64-GB machine class — A1 and the sahil-class hosts running Agave (operator decision 2026-09-02). 32-GB P1 page-thrashes on long soaks and eventually lags ([sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)); P1 remains the test/diagnostic host. Stall and shorter-slot acceptance on the 64-GB class remain open (blocker 5). |
+| MEMORY | Open | The product-direction section owns the current machine target. Historical 32-GB P1 paging/lag remains evidence ([sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)), not a reason to substitute a larger product target. Whole-machine memory with bootstrap, native caches, retained views, spooling and serving load remains unproved; see blocker 7. Host roles remain governed by host policy. |
 | D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
 | INGRESS | Flowing (F1 selected) | Direct decode resumed during the 2026-09-06 A1 canary after an initial repair-only interval. Blocker 9 and the A1 handoff report own the bounded evidence and remaining attribution/continuity limits. |
 

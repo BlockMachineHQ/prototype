@@ -20,6 +20,7 @@
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount};
 use solana_fee_structure::FeeDetails;
 use solana_rent::Rent;
+use solana_svm::rent_calculator::check_static_account_rent_state_transition;
 
 /// `solana_fee_calculator::DEFAULT_BURN_PERCENT`, inlined: agave's
 /// `Bank::burn_percent` at the Cargo pin returns this constant directly
@@ -83,17 +84,16 @@ pub fn deposit_to_leader(
     if !solana_sdk_ids::system_program::check_id(leader.owner()) {
         return None;
     }
-    let pre = account_rent_state(rent, leader.lamports(), leader.data().len());
     let new_lamports = leader.lamports().checked_add(deposit)?;
-    let post = account_rent_state(rent, new_lamports, leader.data().len());
-    // SIMD-0392 treats a pre-funded rent-paying account as rent-exempt for this
-    // static increasing-balance transition. A zero-balance account must still
-    // become rent-exempt.
-    if !(relax_post_exec_min_balance_check && leader.lamports() != 0)
-        && !transition_allowed(&pre, &post)
-    {
-        return None;
-    }
+    check_static_account_rent_state_transition(
+        leader.lamports(),
+        new_lamports,
+        leader.data().len(),
+        rent,
+        0, // As in Bank::deposit_fees, the index is only used in the error message.
+        relax_post_exec_min_balance_check,
+    )
+    .ok()?;
     let mut updated = leader.clone();
     updated.set_lamports(new_lamports);
     Some(updated)
@@ -185,45 +185,6 @@ fn check_collector_account(
     Ok(())
 }
 
-/// Port of agave `svm/src/rent_calculator.rs::{RentState, get_account_rent_state,
-/// transition_allowed}`. Kept private to this module — only the fee-deposit
-/// guard needs it, and re-expressing it here avoids pulling a bank-private path.
-#[derive(Debug, PartialEq, Eq)]
-enum RentState {
-    Uninitialized,
-    RentPaying { lamports: u64, data_size: usize },
-    RentExempt,
-}
-
-fn account_rent_state(rent: &Rent, lamports: u64, data_size: usize) -> RentState {
-    if lamports == 0 {
-        RentState::Uninitialized
-    } else if rent.is_exempt(lamports, data_size) {
-        RentState::RentExempt
-    } else {
-        RentState::RentPaying {
-            data_size,
-            lamports,
-        }
-    }
-}
-
-fn transition_allowed(pre: &RentState, post: &RentState) -> bool {
-    match post {
-        RentState::Uninitialized | RentState::RentExempt => true,
-        RentState::RentPaying {
-            data_size: post_data_size,
-            lamports: post_lamports,
-        } => match pre {
-            RentState::Uninitialized | RentState::RentExempt => false,
-            RentState::RentPaying {
-                data_size: pre_data_size,
-                lamports: pre_lamports,
-            } => post_data_size == pre_data_size && post_lamports <= pre_lamports,
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +249,47 @@ mod tests {
         let owner = solana_sdk_ids::system_program::id();
         let leader = AccountSharedData::new(1_000_000, 0, &owner);
         assert!(deposit_to_leader(&leader, 0, &rent, false).is_none());
+    }
+
+    #[test]
+    fn leader_deposit_rent_boundaries_preserve_account_and_burn_behavior() {
+        let rent = Rent::default();
+        for data_size in [0, 200] {
+            let minimum = rent.minimum_balance(data_size);
+            for relax in [false, true] {
+                for (balance, deposit, credited) in [
+                    (0, minimum - 1, false),
+                    (0, minimum, true),
+                    (1, 1, relax),
+                    (1, minimum - 2, relax),
+                    (1, minimum - 1, true),
+                    (minimum, 1, true),
+                    (u64::MAX, 1, false),
+                    (minimum, 0, false),
+                ] {
+                    let mut leader = AccountSharedData::new(
+                        balance,
+                        data_size,
+                        &solana_sdk_ids::system_program::id(),
+                    );
+                    leader.set_data_from_slice(&vec![0x5a; data_size]);
+                    leader.set_executable(true);
+                    leader.set_rent_epoch(123);
+                    let before = leader.clone();
+                    let actual = deposit_to_leader(&leader, deposit, &rent, relax);
+                    let expected = credited.then(|| {
+                        let mut updated = before.clone();
+                        updated.set_lamports(balance + deposit);
+                        updated
+                    });
+                    assert_eq!(
+                        actual, expected,
+                        "balance={balance}, deposit={deposit}, data_size={data_size}, relax={relax}"
+                    );
+                    assert_eq!(leader, before);
+                }
+            }
+        }
     }
 
     /// SIMD-0232 `deposit_fees` branch + `check_collector_account`

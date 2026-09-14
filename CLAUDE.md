@@ -1,9 +1,18 @@
 # BlockMachine agent context
 
-BlockMachine (`bm`) is an MVP-stage, confirmation-gated Solana replayer. It is
-not a validator and its bm-local 52% duplicate-confirmation gate is not Solana's
-`confirmed` commitment. Known correctness and operational gaps are part of the
-current product state; read `STATUS.md` before making claims or choosing work.
+BlockMachine (`bm`) makes Agave accessible on small machines to horizontally
+scale Solana's read layer. Current targets and acceptance evidence belong in
+`STATUS.md`. The present implementation is an MVP-stage retained Solana replayer,
+not a voting validator; its former 52% replay latch is removed. Duplicate
+confirmation and oracle thresholds are distinct from `confirmed` commitment.
+
+BM owns fast bootstrap, low-memory account storage, shred spooling and fanout.
+Other behavior stays in Agave by default. When an eliminated dependency blocks
+reuse, inspect whether a light production-shared Agave seam suffices first.
+Bring a component into BM only when integration requires substantial refactoring,
+and document the dependency, attempted seam and necessary adaptation. A shared
+helper must serve Agave's production caller as well as BM; moving a BM-specific
+protocol policy into the fork does not establish native behavior.
 
 This file defines agent policy and routes technical questions to their current
 source. It intentionally does not duplicate current branch state, CLI defaults,

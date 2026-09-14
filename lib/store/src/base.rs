@@ -291,6 +291,7 @@ pub(crate) struct Base {
 struct BaseAppendVec {
     mmap: Mmap,
     modification_slot: u64,
+    file_id: u64,
 }
 
 fn append_vec_slot(filename: &str) -> Result<u64> {
@@ -321,6 +322,14 @@ impl Base {
     /// Load the base if one was built (`base/av_registry` present). Returns
     /// `None` for a not-yet-bootstrapped store (callers treat that as empty).
     pub(crate) fn load(db: &Path, keep_registry: bool) -> Result<Option<Base>> {
+        Self::load_inner(db, keep_registry, false)
+    }
+
+    pub(crate) fn load_pristine(db: &Path, keep_registry: bool) -> Result<Option<Base>> {
+        Self::load_inner(db, keep_registry, true)
+    }
+
+    fn load_inner(db: &Path, keep_registry: bool, pristine: bool) -> Result<Option<Base>> {
         #[cfg(not(target_os = "linux"))]
         let _ = keep_registry;
         let base = base_dir(db);
@@ -349,6 +358,8 @@ impl Base {
                 Ok(BaseAppendVec {
                     mmap: unsafe { MmapOptions::new().map(&file)? },
                     modification_slot,
+                    // append_vec_slot has validated both numeric components.
+                    file_id: name.split_once('.').unwrap().1.parse().unwrap(),
                 })
             })
             .collect::<Result<Vec<BaseAppendVec>>>()?;
@@ -386,27 +397,35 @@ impl Base {
                     None => &[],
                 };
                 count += entries.len() as u64;
-                match Jump::load(&base, s as u8, entries) {
-                    Ok(Some(jump)) => jump,
-                    Ok(None) => {
-                        // One-time self-upgrade for a base built before jump
-                        // sidecars existed. This open pays the old stride scan;
-                        // every subsequent reopen loads only the tiny sidecar.
-                        let jump = Jump::build(entries);
-                        if let Err(error) = write_jump_sidecar(&base, s as u8, entries) {
-                            tracing::warn!(shard = s, %error, "failed to persist base jump sidecar");
+                if pristine {
+                    // Attachment never repairs acquisition output. Every sample
+                    // is checked against the index by visit_verified_winners.
+                    Jump::load(&base, s as u8, entries)?.ok_or_else(|| {
+                        StoreError::Corrupt(format!("missing pristine shard {s} jump sidecar"))
+                    })?
+                } else {
+                    match Jump::load(&base, s as u8, entries) {
+                        Ok(Some(jump)) => jump,
+                        Ok(None) => {
+                            // One-time self-upgrade for a base built before jump
+                            // sidecars existed. This open pays the old stride scan;
+                            // every subsequent reopen loads only the tiny sidecar.
+                            let jump = Jump::build(entries);
+                            if let Err(error) = write_jump_sidecar(&base, s as u8, entries) {
+                                tracing::warn!(shard = s, %error, "failed to persist base jump sidecar");
+                            }
+                            jump
                         }
-                        jump
-                    }
-                    Err(error) => {
-                        // Sidecars are derived accelerators, never source of
-                        // truth. Rebuild exactly from the immutable sorted index.
-                        tracing::warn!(shard = s, %error, "rebuilding invalid base jump sidecar");
-                        let jump = Jump::build(entries);
-                        if let Err(error) = write_jump_sidecar(&base, s as u8, entries) {
-                            tracing::warn!(shard = s, %error, "failed to replace base jump sidecar");
+                        Err(error) => {
+                            // Sidecars are derived accelerators, never source of
+                            // truth. Rebuild exactly from the immutable sorted index.
+                            tracing::warn!(shard = s, %error, "rebuilding invalid base jump sidecar");
+                            let jump = Jump::build(entries);
+                            if let Err(error) = write_jump_sidecar(&base, s as u8, entries) {
+                                tracing::warn!(shard = s, %error, "failed to replace base jump sidecar");
+                            }
+                            jump
                         }
-                        jump
                     }
                 }
             };
@@ -816,7 +835,11 @@ impl Base {
                     reason: reason.into(),
                 }
             })?;
-        debug_assert_eq!(&rec.pubkey, arr, "base index points at the wrong record");
+        if &rec.pubkey != arr {
+            return Err(StoreError::Corrupt(
+                "base index points at the wrong record".into(),
+            ));
+        }
         Ok(Some(AccountView {
             pubkey: *pubkey,
             modification_slot: append_vec.modification_slot,
@@ -826,6 +849,78 @@ impl Base {
             executable: rec.executable,
             data: rec.data.to_vec(),
         }))
+    }
+
+    pub(crate) fn visit_file_identities(
+        &self,
+        mut visit: impl FnMut(usize, u64, u64) -> Result<()>,
+    ) -> Result<()> {
+        for (index, av) in self.append_vecs.iter().enumerate() {
+            visit(index, av.modification_slot, av.file_id)?;
+        }
+        Ok(())
+    }
+
+    /// O(1) traversal scratch, independent of winner/file counts. Checks the
+    /// complete lookup structure before exposing each borrowed winner. This is
+    /// deliberately index-order, not the allocating locality-optimized fold.
+    pub(crate) fn visit_verified_winners(
+        &self,
+        mut visit: impl FnMut(BaseRecord<'_>, u64) -> Result<()>,
+    ) -> Result<()> {
+        for (shard_id, shard) in self.shards.iter().enumerate() {
+            let entries = shard.entries();
+            if shard.jump.stride != JUMP_STRIDE
+                || shard.jump.keys.len() != entries.len().div_ceil(JUMP_STRIDE)
+            {
+                return Err(StoreError::Corrupt("base jump shape mismatch".into()));
+            }
+            let mut previous = None;
+            for (position, entry) in entries.iter().enumerate() {
+                if entry.pubkey[0] as usize != shard_id
+                    || previous.is_some_and(|key| key >= entry.pubkey)
+                {
+                    return Err(StoreError::Corrupt(
+                        "base index shard/order/uniqueness mismatch".into(),
+                    ));
+                }
+                previous = Some(entry.pubkey);
+                if position.is_multiple_of(JUMP_STRIDE)
+                    && shard.jump.keys[position / JUMP_STRIDE] != entry.pubkey[..8]
+                {
+                    return Err(StoreError::Corrupt("base jump sample mismatch".into()));
+                }
+                let av = self
+                    .append_vecs
+                    .get(entry.av_index as usize)
+                    .ok_or_else(|| StoreError::Corrupt("base index file out of range".into()))?;
+                let offset = usize::try_from(entry.offset)
+                    .map_err(|_| StoreError::Corrupt("base index offset overflow".into()))?;
+                let record = appendvec::parse_at(&av.mmap, offset).map_err(|reason| {
+                    StoreError::Malformed {
+                        context: "base appendvec",
+                        reason: reason.into(),
+                    }
+                })?;
+                if record.pubkey != entry.pubkey {
+                    return Err(StoreError::Corrupt(
+                        "base index points at the wrong record".into(),
+                    ));
+                }
+                visit(
+                    BaseRecord {
+                        pubkey: Pubkey::new_from_array(record.pubkey),
+                        lamports: record.lamports,
+                        rent_epoch: record.rent_epoch,
+                        owner: Pubkey::new_from_array(record.owner),
+                        executable: record.executable,
+                        data: record.data,
+                    },
+                    av.modification_slot,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 

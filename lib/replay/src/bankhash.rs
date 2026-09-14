@@ -13,6 +13,7 @@
 //! - `accounts-db/src/accounts_db.rs::{lt_hash_account, hash_account_helper}`
 
 use solana_account::ReadableAccount;
+use solana_accounts_db::accounts_db::AccountsDb;
 use solana_hard_forks::HardForks;
 use solana_hash::Hash;
 use solana_lattice_hash::lt_hash::LtHash;
@@ -25,16 +26,7 @@ use solana_pubkey::Pubkey;
 /// `lamports (LE) ‖ data ‖ executable (u8) ‖ owner ‖ pubkey`. `rent_epoch` is
 /// deliberately absent — agave does not hash it, so bm storing it as 0 is fine.
 pub fn account_lt_hash(pubkey: &Pubkey, account: &impl ReadableAccount) -> LtHash {
-    if account.lamports() == 0 {
-        return LtHash::identity();
-    }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&account.lamports().to_le_bytes());
-    hasher.update(account.data());
-    hasher.update(&[account.executable() as u8]);
-    hasher.update(account.owner().as_ref());
-    hasher.update(pubkey.as_ref());
-    LtHash::with(&hasher)
+    AccountsDb::lt_hash_account(account, pubkey).0
 }
 
 /// Cumulative accounts lattice hash, maintained incrementally across slots.
@@ -174,6 +166,31 @@ mod tests {
             account_lt_hash(&Pubkey::new_unique(), &acct),
             LtHash::identity()
         );
+    }
+
+    #[test]
+    fn native_account_hash_preserves_preimage_across_buffer_boundary() {
+        let pubkey = Pubkey::new_from_array([0x12; 32]);
+        let owner = Pubkey::new_from_array([0x34; 32]);
+        // Native hashing buffers data up to 200 bytes; larger data is streamed.
+        for data_size in [0, 165, 200, 201, 4096] {
+            for executable in [false, true] {
+                let mut account = AccountSharedData::new(0x0102030405060708, 0, &owner);
+                account.set_data_from_slice(&vec![0x56; data_size]);
+                account.set_executable(executable);
+                let mut preimage = account.lamports().to_le_bytes().to_vec();
+                preimage.extend_from_slice(account.data());
+                preimage.push(u8::from(executable));
+                preimage.extend_from_slice(owner.as_ref());
+                preimage.extend_from_slice(pubkey.as_ref());
+                let expected = LtHash::with(blake3::Hasher::new().update(&preimage));
+                assert_eq!(account_lt_hash(&pubkey, &account), expected);
+                account.set_rent_epoch(u64::MAX);
+                assert_eq!(account_lt_hash(&pubkey, &account), expected);
+                account.set_lamports(0);
+                assert_eq!(account_lt_hash(&pubkey, &account), LtHash::identity());
+            }
+        }
     }
 
     // Homomorphism: creating then deleting an account returns the accumulator to

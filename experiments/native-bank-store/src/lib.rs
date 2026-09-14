@@ -1,0 +1,520 @@
+//! Finite native Bank experiment. No protocol policy or persistent bank versions.
+mod provenance;
+mod snapshot;
+use bm_store::{AccountWrite, AccountsStore};
+pub use provenance::{SnapshotTransferProof, TransferFileIdentity};
+pub use snapshot::VERIFICATION_SCRATCH_BYTES;
+use solana_account::{Account, AccountSharedData, ReadableAccount};
+use solana_accounts_db::external_backend::{BackendResult, BankIdentity, ExternalAccountBackend};
+use solana_clock::Slot;
+use solana_pubkey::Pubkey;
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+type Value = Option<(AccountSharedData, Slot)>;
+type Map = BTreeMap<Pubkey, Value>;
+const VIEW_BYTES: usize = 512;
+const ENTRY_BYTES: usize = 256;
+// Same source used by native transaction-context and AccountsDb append_vec.
+pub const MAX_ACCOUNT_DATA: usize = solana_system_interface::MAX_PERMITTED_DATA_LENGTH as usize;
+// AccountsStore copies the record payload into a Vec; conversion moves that Vec
+// into AccountSharedData. Reserve two payloads conservatively plus metadata.
+pub const READ_SCRATCH_BYTES: usize = 2 * MAX_ACCOUNT_DATA + 2 * ENTRY_BYTES;
+
+// BankIdentity is a native type without Ord. Keep identity semantics unchanged
+// and use a local tuple only for the reclaiming registry's ordering.
+#[derive(Default)]
+struct Registry(BTreeMap<(Slot, u64), State>);
+fn identity_key(id: &BankIdentity) -> (Slot, u64) {
+    (id.slot, id.bank_id)
+}
+impl Registry {
+    fn get(&self, id: &BankIdentity) -> Option<&State> {
+        self.0.get(&identity_key(id))
+    }
+    fn get_mut(&mut self, id: &BankIdentity) -> Option<&mut State> {
+        self.0.get_mut(&identity_key(id))
+    }
+    fn insert(&mut self, id: BankIdentity, state: State) {
+        self.0.insert(identity_key(&id), state);
+    }
+    fn remove(&mut self, id: &BankIdentity) {
+        self.0.remove(&identity_key(id));
+    }
+    fn contains_key(&self, id: &BankIdentity) -> bool {
+        self.0.contains_key(&identity_key(id))
+    }
+    fn values(&self) -> impl Iterator<Item = &State> {
+        self.0.values()
+    }
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut State> {
+        self.0.values_mut()
+    }
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+impl std::ops::Index<&BankIdentity> for Registry {
+    type Output = State;
+    fn index(&self, id: &BankIdentity) -> &State {
+        &self.0[&identity_key(id)]
+    }
+}
+
+#[derive(Default)]
+struct State {
+    parent: Option<BankIdentity>,
+    initialized: bool,
+    sealed: bool,
+    receipt: bool,
+    marked: bool,
+    removed: bool,
+    released: bool,
+    // Flat overrides relative to the current single-version disk map. None is
+    // an explicit absence anchor. No ancestor chain is retained.
+    anchors: Map,
+    // Only this Bank's last ordered writes, never inherited writes.
+    writes: Map,
+}
+impl State {
+    fn bytes(&self) -> usize {
+        VIEW_BYTES + map_bytes(&self.anchors) + map_bytes(&self.writes)
+    }
+}
+fn value_bytes(v: &Value) -> usize {
+    ENTRY_BYTES + v.as_ref().map_or(0, |(a, _)| a.data().len())
+}
+fn map_bytes(m: &Map) -> usize {
+    m.values().map(value_bytes).sum()
+}
+
+struct Inner {
+    disk: AccountsStore,
+    views: Registry,
+    root: Option<BankIdentity>,
+    limit: usize,
+    poisoned: bool,
+    peak_reserved: usize,
+    disk_reads: usize,
+    // A terminal fault hook, deliberately after one successful slot mutation.
+    fail_slot: Option<Slot>,
+    failure_observer: Option<Box<dyn Fn(Slot) + Send + Sync>>,
+    snapshot: Option<solana_accounts_db::external_backend::VerifiedSnapshotImage>,
+    restore_attempted: bool,
+    attached: bool,
+}
+impl Inner {
+    fn healthy(&self) -> BackendResult<()> {
+        if self.poisoned {
+            return Err("shared backend terminally poisoned".into());
+        }
+        Ok(())
+    }
+    fn used(&self) -> usize {
+        self.views.values().map(State::bytes).sum()
+    }
+    fn admit(&self, extra: usize) -> BackendResult<()> {
+        if extra > self.limit.saturating_sub(self.used()) {
+            return Err("shared RAM budget exhausted".into());
+        }
+        Ok(())
+    }
+    fn reserve_peak(&mut self, extra: usize) -> BackendResult<()> {
+        self.admit(extra)?;
+        self.peak_reserved = self.peak_reserved.max(self.used() + extra);
+        Ok(())
+    }
+    fn disk_load(&self, key: &Pubkey) -> BackendResult<Value> {
+        // Fresh-only + bounded store inputs imply every in-memory delta Loc.size
+        // is <= native max + record header. Delta::get/encode::read_record check
+        // that exact Loc size against the disk data_len BEFORE rec.data.to_vec().
+        // A corrupted larger on-disk length therefore errors before allocation.
+        // AccountsStore's diagnostic bounded_delta_account_index is NOT a sizing
+        // API: it calls allocating get. Do not use it for scratch admission.
+        Ok(self.disk.get(key)?.map(|a| {
+            (
+                AccountSharedData::from(Account {
+                    lamports: a.lamports,
+                    data: a.data,
+                    owner: a.owner,
+                    executable: a.executable,
+                    rent_epoch: a.rent_epoch,
+                }),
+                a.modification_slot,
+            )
+        }))
+    }
+    fn load(&self, id: BankIdentity, key: &Pubkey) -> BackendResult<Value> {
+        self.healthy()?;
+        let s = &self.views[&id];
+        // Removal prohibits new mutation/forks, but does not invalidate pinned readers.
+        match s.anchors.get(key) {
+            Some(v) => Ok(v.clone()),
+            None => self.disk_load(key),
+        }
+    }
+}
+
+pub struct View {
+    id: BankIdentity,
+    inner: Arc<Mutex<Inner>>,
+}
+impl std::fmt::Debug for View {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BmView").field(&self.id).finish()
+    }
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        self.inner.lock().unwrap().views.remove(&self.id);
+    }
+}
+impl View {
+    /// Refuse existing directories: this experiment has no restore contract.
+    pub fn fresh(path: &Path, limit: usize) -> BackendResult<Arc<Self>> {
+        if path.exists() {
+            return Err("experiment requires a new store directory".into());
+        }
+        let disk = AccountsStore::open(path)?;
+        // This disposable lifetime must never masquerade as a pristine empty
+        // store, even if admission/native genesis fails before the first root.
+        disk.record_fatal_exit()?;
+        if limit < VIEW_BYTES {
+            return Err("shared RAM budget exhausted".into());
+        }
+        let id = BankIdentity {
+            slot: 0,
+            bank_id: 0,
+        };
+        let mut views = Registry::default();
+        views.insert(id, State::default());
+        Ok(Arc::new(Self {
+            id,
+            inner: Arc::new(Mutex::new(Inner {
+                disk,
+                views,
+                root: None,
+                limit,
+                poisoned: false,
+                peak_reserved: VIEW_BYTES,
+                disk_reads: 0,
+                fail_slot: None,
+                failure_observer: None,
+                snapshot: None,
+                restore_attempted: false,
+                attached: false,
+            })),
+        }))
+    }
+    pub fn budget_used(&self) -> usize {
+        self.inner.lock().unwrap().used()
+    }
+    pub fn durable_load(&self, key: &Pubkey) -> BackendResult<Value> {
+        let i = self.inner.lock().unwrap();
+        i.healthy()?;
+        i.disk_load(key)
+    }
+    /// Diagnostic counters remain readable after poison; they cannot mutate state.
+    pub fn budget_peak(&self) -> usize {
+        self.inner.lock().unwrap().peak_reserved
+    }
+    pub fn preflight_disk_reads(&self) -> usize {
+        self.inner.lock().unwrap().disk_reads
+    }
+    pub fn view_count(&self) -> usize {
+        self.inner.lock().unwrap().views.len()
+    }
+    pub fn durable_slot(&self) -> Slot {
+        self.inner.lock().unwrap().disk.bank_slot()
+    }
+    pub fn inject_root_failure(&self, slot: Slot) {
+        self.inner.lock().unwrap().fail_slot = Some(slot);
+    }
+    pub fn observe_root_failure(&self, observer: impl Fn(Slot) + Send + Sync + 'static) {
+        self.inner.lock().unwrap().failure_observer = Some(Box::new(observer));
+    }
+}
+impl ExternalAccountBackend for View {
+    fn identity(&self) -> BankIdentity {
+        self.id
+    }
+    fn parent_identity(&self) -> Option<BankIdentity> {
+        self.inner.lock().unwrap().views[&self.id].parent
+    }
+    fn initialize_empty_genesis(&self) -> BackendResult<()> {
+        let mut i = self.inner.lock().unwrap();
+        i.healthy()?;
+        if i.snapshot.is_some() {
+            return Err("snapshot view cannot initialize genesis".into());
+        }
+        let s = i.views.get_mut(&self.id).unwrap();
+        if s.initialized || s.parent.is_some() || !s.anchors.is_empty() {
+            return Err("not fresh genesis".into());
+        }
+        s.initialized = true;
+        Ok(())
+    }
+    fn initialize_verified_snapshot(
+        &self,
+        image: &solana_accounts_db::external_backend::VerifiedSnapshotImage,
+    ) -> BackendResult<()> {
+        let mut i = self.inner.lock().unwrap();
+        let result = snapshot::initialize(self.id, &mut i, image);
+        if result.is_err() {
+            i.poisoned = true;
+        }
+        result
+    }
+    fn load(&self, key: &Pubkey) -> BackendResult<Value> {
+        self.inner.lock().unwrap().load(self.id, key)
+    }
+    fn store(&self, accounts: &[(Pubkey, AccountSharedData)]) -> BackendResult<()> {
+        let mut i = self.inner.lock().unwrap();
+        i.healthy()?;
+        if i.snapshot
+            .as_ref()
+            .is_some_and(|image| self.id.slot == image.slot)
+        {
+            i.poisoned = true;
+            return Err(
+                "native snapshot restore is frozen: initialization writes are unsupported".into(),
+            );
+        }
+        if accounts
+            .iter()
+            .any(|(_, a)| a.data().len() > MAX_ACCOUNT_DATA)
+        {
+            return Err("account exceeds native maximum data length".into());
+        }
+        let s = &i.views[&self.id];
+        if !s.initialized || s.sealed || s.removed || s.released {
+            return Err("view is not writable".into());
+        }
+        // Conservative admission before cloning; repeated writes consume no
+        // retained history. Input batch transient storage is native-owned.
+        let extra: usize = accounts
+            .iter()
+            .map(|(_, a)| 2 * (ENTRY_BYTES + a.data().len()))
+            .sum();
+        i.admit(extra)?;
+        let s = i.views.get_mut(&self.id).unwrap();
+        for (k, a) in accounts {
+            let v = (a.lamports() != 0).then(|| (a.clone(), self.id.slot));
+            s.anchors.insert(*k, v.clone());
+            s.writes.insert(*k, v);
+        }
+        Ok(())
+    }
+    fn fork_child(&self, child: BankIdentity) -> BackendResult<Arc<dyn ExternalAccountBackend>> {
+        let mut i = self.inner.lock().unwrap();
+        i.healthy()?;
+        let s = &i.views[&self.id];
+        if !s.sealed
+            || s.removed
+            || s.released
+            || child.slot <= self.id.slot
+            || i.views.contains_key(&child)
+        {
+            return Err("invalid child identity or parent lifetime".into());
+        }
+        i.admit(VIEW_BYTES + map_bytes(&s.anchors))?;
+        let anchors = s.anchors.clone();
+        i.views.insert(
+            child,
+            State {
+                parent: Some(self.id),
+                initialized: true,
+                anchors,
+                ..State::default()
+            },
+        );
+        Ok(Arc::new(Self {
+            id: child,
+            inner: self.inner.clone(),
+        }))
+    }
+    fn seal(&self) -> BackendResult<()> {
+        let mut i = self.inner.lock().unwrap();
+        i.healthy()?;
+        let s = i.views.get_mut(&self.id).unwrap();
+        if s.removed || !s.initialized || (s.released && !s.receipt) {
+            return Err("cannot seal invalid view".into());
+        }
+        s.sealed = true;
+        Ok(())
+    }
+    fn apply_root(&self, path: &[BankIdentity]) -> BackendResult<()> {
+        let mut i = self.inner.lock().unwrap();
+        i.healthy()?;
+        let result = Self::apply_root_inner(self.id, &mut i, path);
+        // ALL root errors are contract-terminal, including validation/admission
+        // errors before mutation. Native callers abort; direct callers cannot retry.
+        if result.is_err() {
+            i.poisoned = true;
+        }
+        result
+    }
+    fn mark_root(&self) -> BackendResult<()> {
+        let mut i = self.inner.lock().unwrap();
+        i.healthy()?;
+        let s = i.views.get_mut(&self.id).unwrap();
+        if !s.receipt || !s.sealed || s.removed {
+            return Err("missing root barrier receipt".into());
+        }
+        s.marked = true;
+        Ok(())
+    }
+    fn remove_unrooted(&self, banks: &[BankIdentity]) -> BackendResult<()> {
+        let mut i = self.inner.lock().unwrap();
+        i.healthy()?;
+        for id in banks {
+            if i.views.get(id).is_some_and(|s| s.receipt) {
+                return Err("cannot remove receipted root".into());
+            }
+        }
+        for id in banks {
+            if let Some(s) = i.views.get_mut(id) {
+                s.removed = true;
+            }
+        }
+        Ok(())
+    }
+    fn release_bank(&self) -> BackendResult<()> {
+        // Cleanup is permitted after poison; it cannot make a view usable again.
+        self.inner
+            .lock()
+            .unwrap()
+            .views
+            .get_mut(&self.id)
+            .unwrap()
+            .released = true;
+        Ok(())
+    }
+}
+impl View {
+    fn apply_root_inner(
+        target: BankIdentity,
+        i: &mut Inner,
+        path: &[BankIdentity],
+    ) -> BackendResult<()> {
+        if i.snapshot.is_some() && !i.attached {
+            return Err("snapshot restore has not succeeded".into());
+        }
+        if path.last() != Some(&target) {
+            return Err("root path endpoint mismatch".into());
+        }
+        let mut previous = None;
+        let mut new_started = false;
+        for id in path {
+            let s = i.views.get(id).ok_or("unknown root identity")?;
+            if !s.sealed || s.removed || (s.released && !s.receipt) {
+                return Err("unsealed, removed or released unreceipted root".into());
+            }
+            if let Some(p) = previous
+                && s.parent != Some(p)
+            {
+                return Err("discontinuous root path".into());
+            }
+            if s.receipt {
+                if new_started {
+                    return Err("rooted suffix after new path".into());
+                }
+            } else {
+                if !new_started && s.parent != i.root {
+                    return Err("path does not extend durable root".into());
+                }
+                new_started = true;
+            }
+            previous = Some(*id);
+        }
+        // Preflight the ENTIRE suffix while holding the shared lock. Charge
+        // disk-old and every path-new value for every possible survivor anchor,
+        // plus temporary maps/vectors. Deliberately conservative; there is no
+        // partial mutation on admission refusal and no version-chain fallback.
+        let has_new = path.iter().any(|id| !i.views[id].receipt);
+        let scratch = if has_new { READ_SCRATCH_BYTES } else { 0 };
+        // Must succeed BEFORE the very first allocating AccountsStore::get.
+        i.reserve_peak(scratch)?;
+        let mut extra = scratch;
+        for id in path {
+            if i.views[id].receipt {
+                continue;
+            }
+            extra = extra
+                .checked_add(map_bytes(&i.views[id].writes))
+                .ok_or("budget overflow")?;
+            for (key, new) in &i.views[id].writes {
+                i.disk_reads += 1;
+                let old = i.disk_load(key)?;
+                let anchors = value_bytes(&old)
+                    .checked_add(value_bytes(new))
+                    .and_then(|bytes| bytes.checked_mul(i.views.len() + 1))
+                    .ok_or("budget overflow")?;
+                extra = extra.checked_add(anchors).ok_or("budget overflow")?;
+            }
+        }
+        i.reserve_peak(extra)?;
+        // Pure retries never apply writes again.
+        for id in path {
+            if i.views[id].receipt {
+                continue;
+            }
+            let writes = i.views[id].writes.clone();
+            for key in writes.keys() {
+                let old = i.disk_load(key)?;
+                for s in i.views.values_mut() {
+                    s.anchors.entry(*key).or_insert_with(|| old.clone());
+                }
+            }
+            if i.fail_slot == Some(id.slot) {
+                if let Some(observer) = &i.failure_observer {
+                    observer(i.disk.bank_slot());
+                }
+                return Err("injected second-slot root failure".into());
+            }
+            let live: Vec<_> = writes
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.as_ref().map(|(a, _)| AccountWrite {
+                        pubkey: *k,
+                        lamports: a.lamports(),
+                        rent_epoch: a.rent_epoch(),
+                        owner: *a.owner(),
+                        executable: a.executable(),
+                        data: a.data(),
+                    })
+                })
+                .collect();
+            let deletes: Vec<_> = writes
+                .iter()
+                .filter_map(|(k, v)| v.is_none().then_some(*k))
+                .collect();
+            // The immutable image is already the disk root. Native snapshot
+            // reconstruction is frozen and permits no initialization writes.
+            if !(i
+                .snapshot
+                .as_ref()
+                .is_some_and(|image| image.slot == id.slot)
+                && writes.is_empty())
+            {
+                i.disk.commit_slot(id.slot, &live, &deletes, None)?;
+            }
+            // Rebase every surviving view, including losers and released-but-pinned readers.
+            for s in i.views.values_mut() {
+                for (key, new) in &writes {
+                    if s.anchors.get(key) == Some(new) {
+                        s.anchors.remove(key);
+                    }
+                }
+            }
+            let s = i.views.get_mut(id).unwrap();
+            s.writes.clear();
+            s.receipt = true;
+            i.root = Some(*id);
+        }
+        Ok(())
+    }
+}
