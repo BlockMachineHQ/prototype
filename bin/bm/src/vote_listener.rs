@@ -26,6 +26,7 @@ use std::time::Duration;
 use ::metrics::counter;
 use bm_bridge::Bridge;
 use bm_replay::commitment::CommitmentTracker;
+use bm_replay::native_gossip::{MAX_VOTE_SLOT_DISTANCE_FROM_ROOT, VoteReject, verify_vote};
 use bm_replay::shadow::GossipVoteBatch;
 use bm_shred::EpochStakeCatalog;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
@@ -34,9 +35,7 @@ use solana_gossip::cluster_info::ClusterInfo;
 use solana_gossip::crds::Cursor;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
-use solana_sanitize::Sanitize;
 use solana_transaction::Transaction;
-use solana_vote::vote_parser;
 
 use crate::metrics::{
     VOTELISTENER_DRAINED, VOTELISTENER_HEARTBEAT, VOTELISTENER_PARSE_FAILED,
@@ -46,21 +45,6 @@ use crate::metrics::{
 
 /// agave `GOSSIP_SLEEP_MILLIS` (`gossip/src/cluster_info.rs:99`).
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-/// agave `MAX_VOTE_SLOT_DISTANCE_FROM_ROOT`
-/// (`core/src/cluster_info_vote_listener.rs:65`): a gossip vote naming a slot
-/// beyond root + 50,000 is rejected at intake
-/// (`track_new_votes_and_notify` :828-836).
-///
-/// bm's intake parse retains only the last-vote slot, so the bound is
-/// applied to THAT slot. The pin's check covers any named slot; the two
-/// coincide only for well-formed votes — legacy `Vote::slots` ascending,
-/// `VoteStateUpdate`/`TowerSync` lockouts ordered oldest-first with the
-/// newest/highest slot last (`vote_transaction.rs:103-116`) — where the
-/// last-vote slot is the maximum named slot. A malformed non-ascending vote
-/// naming a farther slot in an earlier position slips this bound (no
-/// behavior change: it is still ordinary tracker evidence).
-const MAX_VOTE_SLOT_DISTANCE_FROM_ROOT: Slot = 50_000;
 
 pub fn spawn(
     cluster_info: Arc<ClusterInfo>,
@@ -148,79 +132,6 @@ fn run(
             break;
         }
     }
-}
-
-/// Why a drained vote transaction was rejected before evidence intake.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VoteReject {
-    /// A transaction signature failed ed25519 verification.
-    SigverifyFailed,
-    /// Not parseable as a vote transaction, or the vote names no slot.
-    ParseFailed,
-    /// The vote names a slot whose frozen epoch stake context is unavailable.
-    UnsupportedEpoch,
-    /// The voted epoch's authorized voter for the vote account did not sign.
-    Unauthorized,
-    /// The vote's last-vote slot lies beyond root +
-    /// [`MAX_VOTE_SLOT_DISTANCE_FROM_ROOT`] (pinned gossip future bound,
-    /// `cluster_info_vote_listener.rs:828-836`).
-    TooFarAhead,
-}
-
-/// agave-order verification of one gossip vote tx: full sigverify
-/// (`verify_votes`), then parse + authorized-voter-is-signer
-/// (`filter_verified_votes` in the pinned source).
-/// Returns the vote account, last voted slot, exact attested bank hash and
-/// diagnostic root. Only the first three feed confirmation/switch evidence.
-fn verify_vote(
-    tx: &Transaction,
-    epoch_stake_catalog: &EpochStakeCatalog,
-) -> Result<(Pubkey, Slot, Hash, Option<Slot>), VoteReject> {
-    // Agave `perf::sigverify::ed25519_verify` first builds a sanitized tx view,
-    // rejects non-simple votes, then verifies signatures. Reproduce the
-    // reachable legacy-Transaction checks here: sanitized shape, 1-2 sigs,
-    // exactly one instruction, and that instruction targets the vote program.
-    if tx.sanitize().is_err()
-        || tx.signatures.is_empty()
-        || tx.signatures.len() > 2
-        || tx.signatures.len() != usize::from(tx.message.header.num_required_signatures)
-        || tx.message.instructions.len() != 1
-        || tx.message.instructions.first().and_then(|ix| {
-            tx.message
-                .account_keys
-                .get(usize::from(ix.program_id_index))
-        }) != Some(&solana_sdk_ids::vote::id())
-    {
-        return Err(VoteReject::ParseFailed);
-    }
-    if tx.verify().is_err() {
-        return Err(VoteReject::SigverifyFailed);
-    }
-    let (vote_pubkey, vote, _switch_proof, _signature) =
-        vote_parser::parse_vote_transaction(tx).ok_or(VoteReject::ParseFailed)?;
-    let (slot, hash) = vote.last_voted_slot_hash().ok_or(VoteReject::ParseFailed)?;
-    // Preserve the parsed root for diagnostics/tests. It is NOT the root in a
-    // selected bank's landed vote account and never authorizes finalization.
-    let root = match &vote {
-        solana_vote::vote_transaction::VoteTransaction::TowerSync(tower_sync) => tower_sync.root,
-        solana_vote::vote_transaction::VoteTransaction::VoteStateUpdate(update)
-        | solana_vote::vote_transaction::VoteTransaction::CompactVoteStateUpdate(update) => {
-            update.root
-        }
-        solana_vote::vote_transaction::VoteTransaction::Vote(_) => None,
-    };
-    let context = epoch_stake_catalog
-        .for_slot(slot)
-        .ok_or(VoteReject::UnsupportedEpoch)?;
-    let authorized = context
-        .authorized_voters()
-        .get(&vote_pubkey)
-        .ok_or(VoteReject::Unauthorized)?;
-    let mut keys = tx.message.account_keys.iter().enumerate();
-    if !keys.any(|(i, key)| tx.message.is_signer(i) && key == authorized) {
-        return Err(VoteReject::Unauthorized);
-    }
-    Ok((vote_pubkey, slot, hash, root))
 }
 
 /// One tick's verification pass: `verify_vote` on every drained vote, then
@@ -375,6 +286,7 @@ impl TickStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solana_sanitize::Sanitize;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use bm_bridge::{BridgeEvent, SlotEvent, SlotPhase};

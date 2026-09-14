@@ -860,7 +860,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tracing::error!("replay feed exited fatal without checkpoint authorization");
         fatal.store(true, Ordering::Relaxed);
     }
-    stage.join();
+    if let Err(error) = stage.join() {
+        tracing::error!(%error, "shred stage failed during shutdown");
+        shutdown_failed = true;
+    }
     if let Err(e) = overlay_flush.join() {
         ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "overlay").set(1.0);
         tracing::error!(%e, "replay flush worker failed");

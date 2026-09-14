@@ -1,5 +1,32 @@
 # bm v0.1 project tracker
 
+**Native installed scheduler integrated locally (2026-09-14):** driver/feed
+construction can now install the pinned production scheduler with explicit handler
+count. Native Rayon and unified execution share bounded persistent vote/status
+collectors; native execution plus verification completion fences each capture.
+Idle late messages, unfinished captures and collector failures refuse checkpoint;
+pool teardown precedes collector shutdown. Full `make gate` passed (replay
+524/2 ignored), including unified execution/root/checkpoint and rejection/overflow
+fixtures. Bootstrap remains operator-deferred, so main's legacy constructor/feed
+and full old-engine removal remain open. Agave stays at `54461e5`; no host/live or
+32-GB acceptance is claimed.
+[Implementation and validation](docs/reports/2026-09-14-native-scheduler-capture.md).
+
+**Native steady-state runner validated locally; bootstrap deferred (2026-09-14):**
+the operator explicitly deferred bootstrap during driver wiring. `NativeLive`
+now consumes completion hints and verified gossip, revalidates exact window
+versions, publishes native root-derived ingress authority, handles explicit
+replacement requests and drains the served-confirmed obligation before worker
+joins. A joined-only persistence wrapper commits native Bank/status state and
+the existing executed oracle plus native identity together. Full local `make gate`
+passed (replay 518/2 ignored; shred 103), including eleven new native-runner fixtures.
+The executable still constructs `ReplayDriver` and invokes `spawn_feed`; replacing
+those callers and removing the old engine remain open. Shared gossip verification
+and forward-window calculation have moved out of legacy ownership. Execution uses
+Agave's verified Rayon path; installed unified-scheduler notification fencing is
+still open. No host/live or 32-GB acceptance is claimed.
+[Scope, validation and exact remaining boundary](docs/reports/2026-09-14-native-live-runner.md).
+
 **Native repair/publication integrated locally (2026-09-14):** archive acquisition
 is committed at `e446d52`. The continuation wires native HSF/window-generation
 repair projection into feed steps and root refresh, including bounded retired-

@@ -1062,6 +1062,28 @@ impl NativeFeed {
         oracle_limits: NativeOracleLimits,
         saved: Option<&NativeOracleCheckpoint>,
     ) -> Result<Self, NativeFeedError> {
+        Self::new_with_execution(
+            root,
+            ledger,
+            window,
+            driver_limits,
+            oracle_limits,
+            saved,
+            crate::native_driver::NativeExecution::Rayon,
+        )
+    }
+
+    /// Select native execution ownership before any child admission. Both paths
+    /// use the same exact per-attempt vote/status capture and publication rules.
+    pub fn new_with_execution(
+        root: Bank,
+        ledger: Blockstore,
+        window: Arc<ShredWindow>,
+        driver_limits: NativeDriverLimits,
+        oracle_limits: NativeOracleLimits,
+        saved: Option<&NativeOracleCheckpoint>,
+        execution: crate::native_driver::NativeExecution,
+    ) -> Result<Self, NativeFeedError> {
         let identity = FrozenBankIdentity::of(&root).ok_or(NativeFeedError::Identity)?;
         let block_id = root.block_id().ok_or(NativeFeedError::Identity)?;
         if window.root() != identity.slot {
@@ -1094,7 +1116,7 @@ impl NativeFeed {
             ),
         }
         .map_err(NativeFeedError::Oracle)?;
-        let driver = NativeDriver::new(root, ledger, driver_limits)?;
+        let driver = NativeDriver::new_with_execution(root, ledger, driver_limits, execution)?;
         Ok(Self {
             driver,
             oracle,
@@ -1182,6 +1204,29 @@ impl NativeFeed {
     }
     pub fn oracle_stats(&self) -> &OracleStats {
         self.oracle.stats()
+    }
+
+    /// Resolve an asynchronous completion hint against the current window.
+    /// No entries are decoded or consumed; payload export is explicitly bounded.
+    pub fn completed_hint(
+        &self,
+        hint: bm_shred::SlotComplete,
+        max_bytes: usize,
+    ) -> Result<Option<CompletedSlotVersion>, NativeFeedError> {
+        self.ready()?;
+        if hint.slot <= self.root.slot {
+            return Ok(None);
+        }
+        let Some(export) =
+            self.window
+                .export_slot_version(hint.slot, hint.merkle_root, max_bytes)?
+        else {
+            return Ok(None);
+        };
+        if export.identity.parent_slot != hint.parent_slot {
+            return Err(NativeFeedError::Identity);
+        }
+        Ok(Some(export.identity))
     }
 
     /// Install the sole served-Bank publisher at bootstrap. Subsequent step/root

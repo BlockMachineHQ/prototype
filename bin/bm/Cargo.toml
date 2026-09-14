@@ -46,7 +46,6 @@ solana-ledger = { workspace = true }
 solana-net-utils = { workspace = true }
 solana-nohash-hasher = { workspace = true }
 solana-pubkey = { workspace = true }
-solana-sanitize = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-transaction = { workspace = true, features = ["verify"] }
 solana-vote = { workspace = true }
@@ -68,6 +67,7 @@ tracing-subscriber = { workspace = true }
 jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
+solana-sanitize = { workspace = true }
 solana-signature = { workspace = true }
 solana-signer = { workspace = true }
 solana-vote-program = { workspace = true }

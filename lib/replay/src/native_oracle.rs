@@ -32,6 +32,10 @@ use crate::{
 
 pub use crate::oracle::{CHECKPOINT_SECTION, OracleStats};
 
+/// Bincode `(slot, bank_hash, block_id)` paired with CHECKPOINT_SECTION in the
+/// native Bank/account checkpoint generation. Runtime BankId is never stored.
+pub const IDENTITY_CHECKPOINT_SECTION: &str = "native_oracle_identity_v1";
+
 /// Explicit resource admission limits, not protocol thresholds. Exhaustion is
 /// terminal, never silent evidence eviction. Checkpoint bytes bound the stored
 /// Oracle; staging scratch is bounded by that state plus banks/votes below.

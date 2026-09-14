@@ -5,8 +5,8 @@
 //! Bank mutation handle is exported. Root block ID must come from authenticated
 //! bootstrap metadata (`Bank::block_id`), never a bank hash or guessed zero.
 //!
-//! This driver uses native Rayon execution with bounded vote/status consumers.
-//! Installed-scheduler and entry fanout wiring remain application integration work.
+//! Native Rayon or installed-scheduler execution shares bounded persistent
+//! vote/status collectors fenced only after native execution and verification.
 //! Authorized duplicate replacement and exact ledger pruning follow native Bank
 //! retirement; checkpoint handoff consumes the driver.
 //! Payload limits bound copies/retained originals, not RocksDB amplification or RSS.
@@ -26,7 +26,7 @@ use bm_shred::{
 use solana_hash::Hash;
 use solana_leader_schedule::SlotLeader;
 use solana_ledger::blockstore::{Blockstore, BlockstoreError, blockstore_purge::PurgeType};
-use solana_ledger::blockstore_processor::{TransactionStatusMessage, TransactionStatusSender};
+use solana_ledger::blockstore_processor::TransactionStatusMessage;
 use solana_pubkey::Pubkey;
 use solana_runtime::{
     bank::{Bank, FrozenExternalAccountPin},
@@ -45,6 +45,20 @@ use crate::{
         epoch_stake_context,
     },
 };
+
+#[path = "native_notifications.rs"]
+mod notifications;
+use notifications::NativeNotifications;
+
+#[derive(Clone, Copy, Debug)]
+pub enum NativeExecution {
+    Rayon,
+    /// Handler count for the production pool. Verification still uses the
+    /// caller's Rayon pool. Native cache/pooling policy is unchanged.
+    Unified {
+        handlers: NonZeroUsize,
+    },
+}
 
 pub struct NativeDriverLimits {
     /// Root plus retained candidate Banks and pending replacement positions
@@ -209,6 +223,9 @@ impl NativeBankProjection {
 pub struct NativeDriver {
     ledger: Blockstore,
     replay: NativeReplay,
+    // Declaration order matters: native pool/senders drop before collectors.
+    notifications: NativeNotifications,
+    uses_scheduler: bool,
     ingress: NativeIngress,
     policy: NativePolicy,
     commitment: CommitmentTracker,
@@ -238,6 +255,15 @@ impl NativeDriver {
         ledger: Blockstore,
         limits: NativeDriverLimits,
     ) -> Result<Self, NativeDriverError> {
+        Self::new_with_execution(root, ledger, limits, NativeExecution::Rayon)
+    }
+
+    pub fn new_with_execution(
+        root: Bank,
+        ledger: Blockstore,
+        limits: NativeDriverLimits,
+        execution: NativeExecution,
+    ) -> Result<Self, NativeDriverError> {
         if !root.is_frozen()
             || root.block_id().is_none()
             || root
@@ -256,11 +282,27 @@ impl NativeDriver {
                 .map_err(NativePolicyError::from)?;
         }
         let identity = FrozenBankIdentity::of(&root).ok_or(NativeDriverError::Bootstrap)?;
-        let replay = NativeReplay::from_root(root, limits.banks)?;
+        let notifications =
+            NativeNotifications::new(limits.vote_channel.get(), limits.vote_transactions.get())?;
+        let replay = match execution {
+            NativeExecution::Rayon => NativeReplay::from_root(root, limits.banks)?,
+            NativeExecution::Unified { handlers } => {
+                let scheduler = solana_unified_scheduler_pool::DefaultSchedulerPool::new(
+                    Some(handlers.get()),
+                    Some(0),
+                    Some(notifications.statuses().clone()),
+                    Some(notifications.votes().clone()),
+                    None,
+                );
+                NativeReplay::from_root_with_scheduler(root, limits.banks, scheduler)?
+            }
+        };
         let policy = NativePolicy::new(&replay, limits.banks)?;
         Ok(Self {
             ledger,
             replay,
+            notifications,
+            uses_scheduler: matches!(execution, NativeExecution::Unified { .. }),
             policy,
             ingress: NativeIngress::new(limits.slot_bytes.get()),
             commitment: CommitmentTracker::new(identity.slot, catalog.clone()),
@@ -455,7 +497,10 @@ impl NativeDriver {
         Ok(())
     }
 
-    fn exact_bank(&self, identity: FrozenBankIdentity) -> Result<Arc<Bank>, NativeDriverError> {
+    pub(crate) fn exact_bank(
+        &self,
+        identity: FrozenBankIdentity,
+    ) -> Result<Arc<Bank>, NativeDriverError> {
         if self.retained.get(&identity.slot) != Some(&identity) {
             return Err(NativeDriverError::Identity);
         }
@@ -680,7 +725,9 @@ impl NativeDriver {
             // remove that metadata only AFTER native leaf/account cleanup.
             self.purge_retired_slot(bank.slot)?;
         }
-        Ok(self.replay.into_checkpoint_root(identity)?)
+        let bank = self.replay.into_checkpoint_root(identity)?;
+        self.notifications.shutdown()?;
+        Ok(bank)
     }
 
     /// Real leader identity AND vote address and network shred version are
@@ -765,44 +812,28 @@ impl NativeDriver {
             .sum::<usize>();
         self.ledger_bytes += payload_bytes;
         self.ledger_payloads.insert(expected.slot, payload_bytes);
-        let cap = self.limits.vote_transactions.get();
-        let (result, votes, statuses) = std::thread::scope(|scope| {
-            // Local sender drops BEFORE scope joins even during native unwind.
-            let (sender, receiver) = crossbeam_channel::bounded(self.limits.vote_channel.get());
-            let consumer = scope.spawn(move || VoteDrain::consume(receiver, cap));
-            // Fresh private sinks for exactly one child, with no installed
-            // scheduler retaining a sender. Slot-only batches cannot identify a
-            // BankId themselves: exclusive ownership plus native join/drain and
-            // the actual successful result establish that binding.
-            let (status_sender, status_receiver) =
-                crossbeam_channel::bounded(self.limits.vote_channel.get());
-            let status_consumer =
-                scope.spawn(move || StatusDrain::consume(status_receiver, expected.slot, cap));
-            let status_sender = TransactionStatusSender {
-                sender: status_sender,
-                dependency_tracker: None,
-            };
-            let result = self.replay.replay_child(
-                &self.ledger,
-                expected.slot,
-                parent,
-                leader,
-                shred_version,
-                pool,
-                Some(0),
-                ReplayNotifications {
-                    votes: Some(&sender),
-                    transactions: Some(&status_sender),
-                    ..Default::default()
-                },
-            );
-            // NativeReplay has drained execution and verification. Closing the
-            // last sender is the fence, NOT the earlier BankComplete message.
-            drop(sender);
-            drop(status_sender);
-            (result, consumer.join(), status_consumer.join())
-        });
+        self.notifications.begin(expected.slot)?;
+        let result = self.replay.replay_child(
+            &self.ledger,
+            expected.slot,
+            parent,
+            leader,
+            shred_version,
+            pool,
+            Some(0),
+            ReplayNotifications {
+                votes: Some(self.notifications.votes()),
+                transactions: Some(self.notifications.statuses()),
+                ..Default::default()
+            },
+        );
+        // Native execution and verification have both completed. A collector
+        // fence drains every queued message even though pool senders stay live.
+        // On unwind no fence/publication occurs; collectors keep draining until
+        // native pool destruction, before their own teardown in field order.
+        let capture = self.notifications.fence();
         let result = result?;
+        let (votes, statuses) = capture?;
         let identity = FrozenBankIdentity::of(&result.bank).ok_or(NativeDriverError::Identity)?;
         if self
             .replacements
@@ -811,7 +842,7 @@ impl NativeDriver {
         {
             return Err(NativePolicyError::ReplacementEvidence.into());
         }
-        if result.used_scheduler
+        if result.used_scheduler != self.uses_scheduler
             || identity.slot != expected.slot
             || result.bank.block_id() != Some(expected.block_id)
             || result
@@ -821,12 +852,8 @@ impl NativeDriver {
         {
             return Err(NativeDriverError::Identity);
         }
-        let votes = votes
-            .map_err(|_| NativeDriverError::Notifications)?
-            .finish(identity)?;
-        let oracle_votes = statuses
-            .map_err(|_| NativeDriverError::Notifications)?
-            .finish(identity)?;
+        let votes = votes.finish(identity)?;
+        let oracle_votes = statuses.finish(identity)?;
         // Candidate epoch caches are fork-local. In particular E+1/E+2 may
         // differ in stake or authorized voter across candidates. Only successful
         // root application may extend the shared commitment/gossip authority.
@@ -1048,6 +1075,7 @@ struct StatusDrain {
 }
 
 impl StatusDrain {
+    #[cfg(test)]
     fn consume(
         receiver: crossbeam_channel::Receiver<TransactionStatusMessage>,
         slot: u64,
@@ -1055,51 +1083,56 @@ impl StatusDrain {
     ) -> Self {
         let mut drain = Self::default();
         for message in receiver {
-            if drain.failed {
-                continue;
-            }
-            match message {
-                TransactionStatusMessage::Freeze(bank) => {
-                    let identity = FrozenBankIdentity::of(&bank);
-                    if bank.slot() != slot || identity.is_none() || drain.frozen.is_some() {
-                        drain.failed = true;
-                    }
-                    drain.frozen = identity;
+            drain.push(message, slot, cap);
+        }
+        drain
+    }
+
+    fn push(&mut self, message: TransactionStatusMessage, slot: u64, cap: usize) {
+        let drain = self;
+        if drain.failed {
+            return;
+        }
+        match message {
+            TransactionStatusMessage::Freeze(bank) => {
+                let identity = FrozenBankIdentity::of(&bank);
+                if bank.slot() != slot || identity.is_none() || drain.frozen.is_some() {
+                    drain.failed = true;
                 }
-                TransactionStatusMessage::Batch((batch, work)) => {
-                    if batch.slot != slot
-                        || work.is_some()
-                        || batch.transactions.len() != batch.commit_results.len()
-                        || batch.transactions.len() != batch.transaction_indexes.len()
-                    {
-                        drain.failed = true;
+                drain.frozen = identity;
+            }
+            TransactionStatusMessage::Batch((batch, work)) => {
+                if batch.slot != slot
+                    || work.is_some()
+                    || batch.transactions.len() != batch.commit_results.len()
+                    || batch.transactions.len() != batch.transaction_indexes.len()
+                {
+                    drain.failed = true;
+                    return;
+                }
+                for ((tx, result), index) in batch
+                    .transactions
+                    .into_iter()
+                    .zip(batch.commit_results)
+                    .zip(batch.transaction_indexes)
+                {
+                    // Pinned Bank::commit_transactions maps FeesOnly to an
+                    // Err status even though the outer commit result is Ok.
+                    if !result.was_executed_successfully() {
                         continue;
                     }
-                    for ((tx, result), index) in batch
-                        .transactions
-                        .into_iter()
-                        .zip(batch.commit_results)
-                        .zip(batch.transaction_indexes)
-                    {
-                        // Pinned Bank::commit_transactions maps FeesOnly to an
-                        // Err status even though the outer commit result is Ok.
-                        if !result.was_executed_successfully() {
-                            continue;
-                        }
-                        let Some(vote) =
-                            solana_vote::vote_parser::parse_sanitized_vote_transaction(&tx)
-                        else {
-                            continue;
-                        };
-                        if drain.votes.len() >= cap || drain.votes.insert(index, vote).is_some() {
-                            drain.failed = true;
-                            break;
-                        }
+                    let Some(vote) =
+                        solana_vote::vote_parser::parse_sanitized_vote_transaction(&tx)
+                    else {
+                        continue;
+                    };
+                    if drain.votes.len() >= cap || drain.votes.insert(index, vote).is_some() {
+                        drain.failed = true;
+                        break;
                     }
                 }
             }
         }
-        drain
     }
 
     fn finish(self, bank: FrozenBankIdentity) -> Result<Vec<ParsedVote>, NativeDriverError> {
@@ -1127,78 +1160,84 @@ struct VoteDrain {
 }
 
 impl VoteDrain {
+    #[cfg(test)]
     fn consume(receiver: crossbeam_channel::Receiver<ReplayVoteMessage>, cap: usize) -> Self {
         let mut drain = Self::default();
         for message in receiver {
-            // Continue draining on overflow/error so native blocking sends and
-            // verification joins cannot deadlock. Never publish partial evidence.
-            if drain.failed {
-                continue;
-            }
-            let (id, slot) = match &message {
-                ReplayVoteMessage::Executed {
-                    replay_bank_id,
-                    replay_slot,
-                    ..
-                }
-                | ReplayVoteMessage::Verified {
-                    replay_bank_id,
-                    replay_slot,
-                    ..
-                }
-                | ReplayVoteMessage::BankComplete {
-                    replay_bank_id,
-                    replay_slot,
-                } => (*replay_bank_id, *replay_slot),
-                ReplayVoteMessage::InvalidBank { .. } | ReplayVoteMessage::VerifiedExecuted(_) => {
-                    drain.failed = true;
-                    continue;
-                }
-            };
-            if drain
-                .bank
-                .replace((id, slot))
-                .is_some_and(|old| old != (id, slot))
-            {
-                drain.failed = true;
-                continue;
-            }
-            match message {
-                ReplayVoteMessage::Executed {
-                    message_hash,
-                    parsed_vote,
-                    ..
-                } => {
-                    if !drain.votes.contains_key(&message_hash) && drain.votes.len() >= cap {
-                        drain.failed = true;
-                        continue;
-                    }
-                    let halves = drain.votes.entry(message_hash).or_default();
-                    if halves.executed.is_none() {
-                        drain.executed_order.push(message_hash);
-                    }
-                    if halves
-                        .executed
-                        .as_ref()
-                        .is_some_and(|old| old != &parsed_vote)
-                    {
-                        drain.failed = true;
-                    }
-                    halves.executed = Some(parsed_vote);
-                }
-                ReplayVoteMessage::Verified { message_hashes, .. } => {
-                    for hash in message_hashes {
-                        if !drain.votes.contains_key(&hash) && drain.votes.len() >= cap {
-                            drain.failed = true;
-                            break;
-                        }
-                        drain.votes.entry(hash).or_default().verified = true;
-                    }
-                }
-                _ => {}
-            }
+            drain.push(message, cap);
         }
         drain
+    }
+
+    fn push(&mut self, message: ReplayVoteMessage, cap: usize) {
+        let drain = self;
+        // Continue draining on overflow/error so native blocking sends and
+        // verification joins cannot deadlock. Never publish partial evidence.
+        if drain.failed {
+            return;
+        }
+        let (id, slot) = match &message {
+            ReplayVoteMessage::Executed {
+                replay_bank_id,
+                replay_slot,
+                ..
+            }
+            | ReplayVoteMessage::Verified {
+                replay_bank_id,
+                replay_slot,
+                ..
+            }
+            | ReplayVoteMessage::BankComplete {
+                replay_bank_id,
+                replay_slot,
+            } => (*replay_bank_id, *replay_slot),
+            ReplayVoteMessage::InvalidBank { .. } | ReplayVoteMessage::VerifiedExecuted(_) => {
+                drain.failed = true;
+                return;
+            }
+        };
+        if drain
+            .bank
+            .replace((id, slot))
+            .is_some_and(|old| old != (id, slot))
+        {
+            drain.failed = true;
+            return;
+        }
+        match message {
+            ReplayVoteMessage::Executed {
+                message_hash,
+                parsed_vote,
+                ..
+            } => {
+                if !drain.votes.contains_key(&message_hash) && drain.votes.len() >= cap {
+                    drain.failed = true;
+                    return;
+                }
+                let halves = drain.votes.entry(message_hash).or_default();
+                if halves.executed.is_none() {
+                    drain.executed_order.push(message_hash);
+                }
+                if halves
+                    .executed
+                    .as_ref()
+                    .is_some_and(|old| old != &parsed_vote)
+                {
+                    drain.failed = true;
+                }
+                halves.executed = Some(parsed_vote);
+            }
+            ReplayVoteMessage::Verified { message_hashes, .. } => {
+                for hash in message_hashes {
+                    if !drain.votes.contains_key(&hash) && drain.votes.len() >= cap {
+                        drain.failed = true;
+                        break;
+                    }
+                    drain.votes.entry(hash).or_default().verified = true;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn finish(mut self, bank: FrozenBankIdentity) -> Result<Vec<ParsedVote>, NativeDriverError> {
@@ -1247,6 +1286,14 @@ mod tests {
 
     impl Fixture {
         fn new(banks: usize) -> Self {
+            Self::with_execution(banks, NativeExecution::Rayon)
+        }
+
+        fn with_execution(banks: usize, execution: NativeExecution) -> Self {
+            Self::with_capture_limit(banks, execution, 64)
+        }
+
+        fn with_capture_limit(banks: usize, execution: NativeExecution, cap: usize) -> Self {
             let leader = Keypair::new();
             let mut genesis = solana_runtime::genesis_utils::create_genesis_config_with_leader(
                 1_000_000_000,
@@ -1286,7 +1333,7 @@ mod tests {
                 0,
             )
             .unwrap();
-            let driver = NativeDriver::new(
+            let driver = NativeDriver::new_with_execution(
                 bank,
                 ledger,
                 NativeDriverLimits {
@@ -1294,9 +1341,10 @@ mod tests {
                     slot_bytes: nz(1_000_000),
                     ledger_payload_bytes: nz(100_000_000),
                     vote_channel: nz(1),
-                    vote_transactions: nz(64),
+                    vote_transactions: nz(cap),
                     epoch_contexts: nz(16),
                 },
+                execution,
             )
             .unwrap();
             Self {
@@ -1441,13 +1489,22 @@ mod tests {
 
     #[test]
     fn status_oracle_captures_non_simple_legacy_and_v0_but_not_failed_transactions() {
+        status_oracle_controls(NativeExecution::Rayon);
+    }
+
+    #[test]
+    fn unified_scheduler_captures_status_votes_and_drains_verification_failures() {
+        status_oracle_controls(NativeExecution::Unified { handlers: nz(2) });
+    }
+
+    fn status_oracle_controls(execution: NativeExecution) {
         use solana_message::{Message, VersionedMessage, v0};
         use solana_transaction::{Transaction, versioned::VersionedTransaction};
         for versioned in [false, true] {
             // Success, instruction failure, fees-only (missing program),
             // invalid PoH, and invalid transaction signature.
             for control in 0..5 {
-                let mut f = Fixture::new(8);
+                let mut f = Fixture::with_execution(8, execution);
                 let root = f.driver.root().unwrap();
                 let one = f.child(root, 1, false);
                 let blockhash = f
@@ -1896,6 +1953,41 @@ mod tests {
             assert!(f.driver.ledger.meta(1).unwrap().is_none());
             assert!(f.driver.is_terminal());
         }
+    }
+
+    #[test]
+    fn unified_scheduler_capture_overflow_keeps_draining_and_refuses_checkpoint() {
+        let mut f = Fixture::with_capture_limit(8, NativeExecution::Unified { handlers: nz(2) }, 1);
+        let root = f.driver.root().unwrap();
+        let one = f.child(root, 1, false);
+        let blockhash = f
+            .driver
+            .replay
+            .bank_exact(one.bank)
+            .unwrap()
+            .last_blockhash();
+        let transactions = (0..16)
+            .map(|timestamp| {
+                let mut tower = solana_vote_program::vote_state::TowerSync::new_from_slots(
+                    vec![1],
+                    one.bank.hash,
+                    None,
+                );
+                tower.timestamp = Some(timestamp);
+                solana_vote::vote_transaction::new_tower_sync_transaction(
+                    tower, blockhash, &f.leader, &f.vote, &f.vote, None,
+                )
+                .into()
+            })
+            .collect();
+        let (expected, _) = f.export_transactions(one.bank, 2, transactions, false);
+        assert!(matches!(
+            f.replay(expected, one.bank),
+            Err(NativeDriverError::Notifications)
+        ));
+        assert!(f.driver.is_terminal());
+        assert!(!f.driver.retained.contains_key(&2));
+        assert!(f.driver.into_checkpoint_root(root).is_err());
     }
 
     #[test]

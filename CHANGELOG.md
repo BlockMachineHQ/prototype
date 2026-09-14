@@ -1,5 +1,53 @@
 # bm — changelog
 
+## 2026-09-14 (native installed scheduler and persistent captures, local)
+
+- Added `NativeExecution::Unified` to driver/feed construction using Agave's
+  production scheduler pool and the same vote/status sinks used by verification.
+  The handler count is explicit; native cache/pooling policy and dependency pins
+  are unchanged. Replay directly depends on the already-pinned scheduler crate.
+- Replaced per-slot channel/thread creation with shared bounded persistent
+  collectors for both native execution modes. Explicit capture fences follow
+  native execution and verification joins; early Freeze/BankComplete messages
+  cannot authorize publication. Overflow continues draining native sends.
+- Root handoff first tears down native pool ownership, then validates idle capture
+  state and joins both collectors. Late idle messages and unfenced attempts refuse
+  clean shutdown. Driver field order keeps collectors alive during native teardown
+  on error/unwind.
+- Unified scheduler fixtures 3 passed, the focused `native_` selection passed 76,
+  and strict all-target replay Clippy passed. Full `make gate` passed, including
+  replay 524/2 ignored and the production release build. Added six tests covering
+  real native scheduler execution, rejection/overflow, repeated roots/checkpoint,
+  persistent-sender fences and late/unfinished capture refusal.
+- Bootstrap remains deferred; executable adoption and legacy-engine deletion are
+  still open. [Scope and evidence](docs/reports/2026-09-14-native-scheduler-capture.md).
+
+## 2026-09-14 (native steady-state runner and joined checkpoint, local)
+
+- Added `NativeLive` over an already-initialized native feed: bounded completion
+  hints, exact window revalidation, missing-parent/capacity retention, explicit
+  replacement reauthorization, native leader/admission publication and gossip
+  intake under the existing feed's root/repair/publication ownership.
+- Added a verification-only native gossip producer; the existing application
+  listener now shares its verifier. Removed the old local verifier and moved the
+  common forward-window helper out of the legacy feed. Dependency identities did
+  not change; replay gains existing genesis/sanitize dependencies, and the binary
+  needs sanitize only for its verifier tests.
+- Added producer-group supervision, stop/join cleanup and joined-only native
+  checkpoint persistence. The existing oracle bytes and native oracle identity
+  share the Bank/status/account clean generation. Shred-stage joins now propagate
+  worker panics after all joins, and the application refuses checkpoint on failure.
+- Final lifecycle review fixed completion/gossip receiver retention through input
+  joins, preventing normal downstream closure from looking like premature decode
+  failure. A regression checks the last producer send at the pre-stop boundary.
+- Native live fixtures 11, shred lifecycle 1 and application gossip 17 passed.
+  Final `make gate` passed, including replay 518/2 ignored and shred 103. Earlier
+  lint/import/serialization compile errors were corrected; the first full gate's
+  200-second tool timeout was followed by a successful 600-second-bounded rerun.
+- Bootstrap was explicitly deferred. The application remains on its legacy
+  constructor/feed; full engine deletion and installed unified-scheduler wiring
+  are not claimed. [Implementation and evidence](docs/reports/2026-09-14-native-live-runner.md).
+
 ## 2026-09-14 (native repair and bridge publication, local)
 
 - Committed native archive acquisition as `e446d52`.

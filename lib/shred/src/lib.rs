@@ -85,13 +85,25 @@ pub fn spawn(
 }
 
 impl ShredStage {
+    /// Required-stage supervision before the caller authorizes input shutdown.
+    pub fn is_finished(&self) -> bool {
+        self.threads.iter().any(JoinHandle::is_finished)
+    }
+
     /// Block until every spawned thread exits. Caller is responsible for
     /// flipping the exit flag first.
-    pub fn join(self) {
+    pub fn join(self) -> Result<(), String> {
+        let mut failed = false;
         for handle in self.threads {
             if let Err(e) = handle.join() {
                 tracing::warn!(?e, "shred thread join failed");
+                failed = true;
             }
+        }
+        if failed {
+            Err("required shred worker panicked".into())
+        } else {
+            Ok(())
         }
     }
 
@@ -106,5 +118,34 @@ impl ShredStage {
     /// inserter) — hand this to `repair::spawn`.
     pub fn repair_insert_sender(&self) -> crossbeam_channel::Sender<Vec<u8>> {
         self.repair_insert_tx.clone()
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn stage_supervision_reports_early_exit_and_join_preserves_panics() {
+        let (repair_insert_tx, _receiver) = crossbeam_channel::bounded(1);
+        let joined = Arc::new(AtomicBool::new(false));
+        let second = joined.clone();
+        let stage = ShredStage {
+            advertised: "127.0.0.1:0".parse().unwrap(),
+            filter: ShredFilterState::new(17),
+            slot_pubkeys: SharedSlotPubkeys::default(),
+            repair_insert_tx,
+            threads: vec![
+                std::thread::spawn(|| panic!("injected shred worker panic")),
+                std::thread::spawn(move || {
+                    second.store(true, std::sync::atomic::Ordering::Release)
+                }),
+            ],
+        };
+        while !stage.is_finished() {
+            std::thread::yield_now();
+        }
+        assert!(stage.join().is_err());
+        assert!(joined.load(std::sync::atomic::Ordering::Acquire));
     }
 }

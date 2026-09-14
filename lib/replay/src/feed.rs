@@ -59,6 +59,7 @@ use crate::metrics::{
     SHADOW_SWITCH_PROOFS, SHADOW_SWITCH_REFUSED, SHADOW_VETO_LOCKOUT, SHADOW_VETO_RECENT,
     SHADOW_VETO_THRESHOLD, SHADOW_VETO_VOTED, STORE_DISK_AVAILABLE_BYTES, TIP_SLOTS_PER_SEC,
 };
+use crate::native_live::forward_prefilter_max;
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
 use crate::scheduler::{Scheduler, Task, retained_bytes, with_scheduler};
@@ -161,17 +162,6 @@ impl RetentionGuard {
         self.admitted_at_root = Some(applied_root);
     }
 }
-/// Slots of forward prefilter headroom beyond the observed tip. The tip estimate
-/// (gossip votes) LAGS the true shred tip by a few slots, so admit turbine a
-/// little past it; nothing valid exists further ahead (no leader has produced it)
-/// and sigverify/shred-version reject anything spurious, so a generous margin
-/// only ever widens the *accept* range, never lands garbage on disk. Kept tip-
-/// relative (not unbounded) only so this pre-sigverify gate still drops far-future
-/// spam before it costs sigverify cycles. See docs/design/continuous-spool-to-tip.md.
-const FORWARD_TIP_MARGIN: Slot = 1024;
-/// Floor for the forward prefilter window above the replay frontier, used before
-/// the tip estimate has warmed (0). Preserves the pre-tip-tracking lookahead.
-const MIN_FORWARD_SLOTS: Slot = 1024;
 /// Default shutdown root-drain budget (Phase 5): fits inside the
 /// `make stop` wrapper's 900 s wait (never escalated there) with margin
 /// for the final flush; `BM_ROOT_DRAIN_TIMEOUT_SECS` overrides.
@@ -304,19 +294,6 @@ impl DagState {
     fn finish(&mut self) {
         self.worker.take();
     }
-}
-
-/// Forward extent of the prefilter window: keep accepting live turbine all the way
-/// to the observed tip (+ margin) so the `[frontier, tip]` gap spools continuously
-/// and replay drains it from below — instead of clipping to `frontier + 1024` and
-/// discarding the band the download opened up, only to re-fetch it via repair.
-/// Floored at `frontier + MIN_FORWARD_SLOTS` so a not-yet-warmed tip (0) still
-/// admits the immediate lookahead. Shared with the bootstrap hand-off, which seeds
-/// `max_slot` from the gossip-native spool tip. See
-/// docs/design/continuous-spool-to-tip.md.
-pub fn forward_prefilter_max(tip: Slot, frontier: Slot) -> Slot {
-    tip.saturating_add(FORWARD_TIP_MARGIN)
-        .max(frontier.saturating_add(MIN_FORWARD_SLOTS))
 }
 
 #[derive(Debug, Error)]

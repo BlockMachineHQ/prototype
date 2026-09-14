@@ -19,7 +19,9 @@ pub mod native;
 pub mod native_bridge;
 pub mod native_driver;
 pub mod native_feed;
+pub mod native_gossip;
 pub mod native_ingress;
+pub mod native_live;
 pub mod native_oracle;
 pub mod overlay;
 pub mod slot_params;
@@ -82,9 +84,9 @@ pub use driver::{
     EpochSource, EpochStakes, INFLATION_CHECKPOINT_SECTION, ReplayDriver, ResumeSeed,
 };
 pub use feed::{
-    FeedExit, ReplayHarness, forward_prefilter_max, publish_cluster_confirmed, spawn_feed,
-    spawn_spool_collector,
+    FeedExit, ReplayHarness, publish_cluster_confirmed, spawn_feed, spawn_spool_collector,
 };
+pub use native_live::forward_prefilter_max;
 pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayReader, OverlayStore};
 pub use stakes::{
     CHECKPOINT_SECTION as STAKES_CHECKPOINT_SECTION, ReplayStakesCache, ReplayStakesError,
