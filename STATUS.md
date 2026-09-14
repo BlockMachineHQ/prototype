@@ -1,5 +1,17 @@
 # bm v0.1 project tracker
 
+**Full native cutover authorized; branch started (2026-09-14):** operator
+approved native-only live replay, bootstrap and clean checkpoint/restart,
+required production Agave dependency updates, and old SVM-direct driver removal.
+Existing work is committed at `630b4f8` on `bm-agave-boundary`; continuation is
+on `bm-native-driver-cutover`. Native parent/root selection now has exact
+slot/BankId/hash checks, and native leaf retirement supports explicit same-slot
+replacement after descendants retire. Paired replay12 and focused production/
+paired strict Clippy pass. Live feed adoption, production storage adapter/pins,
+bootstrap/restart and old-driver deletion remain unfinished; this is not the
+full cutover. Production pins remain63bca54 and paired Agave remains clean at
+d87c816. [Changes, validation and remaining boundaries](docs/reports/2026-09-14-native-replay-identities.md).
+
 **Native replay scheduling/events and metric retirement validated locally
 (2026-09-14):** operator approved continued `lib/replay` slimming and removal of
 metrics for Agave-owned internals. NativeReplay now accepts the native scheduler

@@ -21,6 +21,7 @@ use std::{
 
 use rayon::ThreadPool;
 use solana_clock::Slot;
+use solana_hash::Hash;
 use solana_leader_schedule::SlotLeader;
 use solana_ledger::{
     blockstore::{Blockstore, BlockstoreError},
@@ -55,6 +56,10 @@ pub enum NativeReplayError {
     NotFrozen(Slot),
     #[error("slot {0} is not a retained descendant of the applied root")]
     InvalidRoot(Slot),
+    #[error("slot {0} no longer names the expected frozen native Bank")]
+    Identity(Slot),
+    #[error("slot {0} is rooted or still has retained descendants")]
+    NotDiscardable(Slot),
     #[error(transparent)]
     Ledger(#[from] BlockstoreError),
     #[error(transparent)]
@@ -69,6 +74,26 @@ pub struct ReplayedSlot {
     pub progress: ConfirmationProgress,
     pub timings: ExecuteTimings,
     pub used_scheduler: bool,
+}
+
+/// A process-local frozen Bank identity. The hash binds protocol state while
+/// BankId distinguishes separate native lifetimes, including equal-hash replay.
+/// Never persist BankId as a restart identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrozenBankIdentity {
+    pub slot: Slot,
+    pub bank_id: u64,
+    pub hash: Hash,
+}
+
+impl FrozenBankIdentity {
+    pub fn of(bank: &Bank) -> Option<Self> {
+        bank.is_frozen().then(|| Self {
+            slot: bank.slot(),
+            bank_id: bank.bank_id(),
+            hash: bank.hash(),
+        })
+    }
 }
 
 /// Native event destinations. These are provisional execution/verification
@@ -137,9 +162,108 @@ impl NativeReplay {
         self.forks.read().unwrap().get(slot)
     }
 
+    /// Revalidate queued selection/publication work against the actual retained
+    /// lifetime, rather than resolving a stale slot to a replacement Bank.
+    pub fn bank_exact(&self, identity: FrozenBankIdentity) -> Option<Arc<Bank>> {
+        self.bank(identity.slot)
+            .filter(|bank| FrozenBankIdentity::of(bank) == Some(identity))
+    }
+
+    /// Admit work only while its exact frozen parent is retained. Ledger metadata
+    /// is checked before native child construction; normal native chaining and
+    /// all verification remain enabled in the underlying processor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replay_child(
+        &mut self,
+        blockstore: &Blockstore,
+        slot: Slot,
+        parent: FrozenBankIdentity,
+        leader: SlotLeader,
+        shred_version: u16,
+        pool: &ThreadPool,
+        log_messages_bytes_limit: Option<usize>,
+        notifications: ReplayNotifications<'_>,
+    ) -> Result<ReplayedSlot, NativeReplayError> {
+        if self.interrupted {
+            return Err(NativeReplayError::Interrupted);
+        }
+        self.bank_exact(parent)
+            .ok_or(NativeReplayError::Identity(parent.slot))?;
+        let ledger_parent = blockstore.meta(slot)?.and_then(|meta| meta.parent_slot);
+        if ledger_parent != Some(parent.slot) {
+            return Err(NativeReplayError::Parent {
+                slot,
+                parent: ledger_parent,
+            });
+        }
+        self.replay_slot_with_notifications(
+            blockstore,
+            slot,
+            leader,
+            shred_version,
+            pool,
+            log_messages_bytes_limit,
+            notifications,
+        )
+    }
+
+    /// Root selection is bound to a frozen native lifetime, not just a slot or
+    /// hash. Revalidation and application are serialized by coordinator ownership.
+    pub fn apply_selected_bank(
+        &mut self,
+        identity: FrozenBankIdentity,
+        highest_supermajority_root: Option<Slot>,
+    ) -> Result<(), NativeReplayError> {
+        if self.interrupted {
+            return Err(NativeReplayError::Interrupted);
+        }
+        self.bank_exact(identity)
+            .ok_or(NativeReplayError::Identity(identity.slot))?;
+        self.apply_selected_root(identity.slot, highest_supermajority_root)
+    }
+
+    /// Retire an exact unrooted leaf before replacing its ledger contents. Use
+    /// native clear-bank controller semantics: drain outside the forks lock,
+    /// clear account ownership/status/program deployments, then clear the ledger.
+    /// Descendants must be retired first; never leave a child attached to an old
+    /// same-slot parent. Existing external account pins retain their old values.
+    /// This operation does not choose a replacement or authorize network input.
+    pub fn discard_leaf(
+        &mut self,
+        blockstore: &Blockstore,
+        identity: FrozenBankIdentity,
+    ) -> Result<(), NativeReplayError> {
+        if self.interrupted {
+            return Err(NativeReplayError::Interrupted);
+        }
+        self.bank_exact(identity)
+            .ok_or(NativeReplayError::Identity(identity.slot))?;
+        let forks = self.forks.read().unwrap();
+        if identity.slot <= forks.root()
+            || forks
+                .descendants()
+                .get(&identity.slot)
+                .is_some_and(|descendants| !descendants.is_empty())
+        {
+            return Err(NativeReplayError::NotDiscardable(identity.slot));
+        }
+        let bank = forks.get_with_scheduler(identity.slot).unwrap();
+        drop(forks);
+        self.interrupted = true;
+        if let Some((result, _)) = bank.wait_for_completed_scheduler() {
+            result.map_err(BlockstoreProcessorError::from)?;
+        }
+        drop(bank);
+        self.forks.write().unwrap().clear_bank(identity.slot, false);
+        blockstore.clear_unconfirmed_slot(identity.slot);
+        self.interrupted = false;
+        Ok(())
+    }
+
     /// Replay a complete slot once, using the parent named by native ledger
-    /// metadata. Same-slot replacement is deliberately not an admission mode:
-    /// its completion identity must be integrated with the live feed first.
+    /// metadata. A retained same-slot Bank is never overwritten: explicitly
+    /// retire its descendants and exact leaf before admitting replacement data.
+    /// Queued live-feed work should use `replay_child` to bind its parent lifetime.
     ///
     /// A rejected candidate is removed after all native verification jobs drain.
     /// Backend faults remain native terminal aborts, never ordinary block errors.

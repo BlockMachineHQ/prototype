@@ -5,7 +5,7 @@ mod native_replay;
 
 use agave_feature_set::FeatureSet;
 use native_bank_store_experiment::View;
-use native_replay::{NativeReplay, NativeReplayError, ReplayNotifications};
+use native_replay::{FrozenBankIdentity, NativeReplay, NativeReplayError, ReplayNotifications};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_account::{AccountSharedData, ReadableAccount};
 use solana_accounts_db::{
@@ -309,6 +309,169 @@ fn entries(child: &Bank, transactions: Vec<Transaction>) -> Vec<Entry> {
         hashes = hashes_per_tick;
     }
     result
+}
+
+#[test]
+fn exact_native_identity_gates_parent_and_root_before_mutation() {
+    let mut f = Fixture::new(8);
+    let parent = FrozenBankIdentity::of(&f.replay.bank(0).unwrap()).unwrap();
+    let child = f.child(0, 1);
+    assert!(FrozenBankIdentity::of(&child).is_none());
+    let leader = *child.leader();
+    f.install(
+        &child,
+        &entries(&child, vec![f.transfer(0, 123)]),
+        true,
+        false,
+    );
+    let charged = f.view.budget_used();
+    for stale in [
+        FrozenBankIdentity {
+            bank_id: parent.bank_id + 1,
+            ..parent
+        },
+        FrozenBankIdentity {
+            hash: Hash::new_unique(),
+            ..parent
+        },
+    ] {
+        assert!(f.replay.bank_exact(stale).is_none());
+        assert!(matches!(
+            f.replay.replay_child(
+                &f.ledger,
+                1,
+                stale,
+                leader,
+                SHRED_VERSION,
+                &f.pool,
+                None,
+                ReplayNotifications::default(),
+            ),
+            Err(NativeReplayError::Identity(0))
+        ));
+        assert!(matches!(
+            f.replay.apply_selected_bank(stale, None),
+            Err(NativeReplayError::Identity(0))
+        ));
+        assert_eq!(f.view.budget_used(), charged);
+        assert_eq!(f.view.durable_slot(), 0);
+        assert!(!f.ledger.is_dead(1));
+    }
+    let replayed = f
+        .replay
+        .replay_child(
+            &f.ledger,
+            1,
+            parent,
+            leader,
+            SHRED_VERSION,
+            &f.pool,
+            None,
+            ReplayNotifications::default(),
+        )
+        .unwrap();
+    let identity = FrozenBankIdentity::of(&replayed.bank).unwrap();
+    let sibling = f.child(0, 2);
+    f.install(&sibling, &entries(&sibling, vec![]), true, false);
+    let charged = f.view.budget_used();
+    assert!(matches!(
+        f.replay.replay_child(
+            &f.ledger,
+            2,
+            identity,
+            leader,
+            SHRED_VERSION,
+            &f.pool,
+            None,
+            ReplayNotifications::default(),
+        ),
+        Err(NativeReplayError::Parent {
+            slot: 2,
+            parent: Some(0)
+        })
+    ));
+    assert_eq!(f.view.budget_used(), charged);
+    assert!(f.replay.bank(2).is_none());
+    f.replay.apply_selected_bank(identity, None).unwrap();
+    assert_eq!(f.view.durable_slot(), 1);
+    assert!(f.replay.bank_exact(parent).is_none());
+    assert_eq!(
+        f.replay
+            .bank_exact(identity)
+            .unwrap()
+            .get_balance(&f.recipient),
+        1_000_123
+    );
+}
+
+#[test]
+fn same_slot_leaf_replacement_rejects_stale_lifetimes_and_preserves_pins() {
+    for scheduled in [false, true] {
+        let scheduler =
+            scheduled.then(|| DefaultSchedulerPool::new(Some(2), None, None, None, None));
+        let mut f = Fixture::configured(
+            8,
+            tempfile::tempdir().unwrap(),
+            scheduler.map(|s| s as InstalledSchedulerPoolArc),
+            Notifications::default(),
+        );
+        let root = FrozenBankIdentity::of(&f.replay.bank(0).unwrap()).unwrap();
+        assert!(matches!(
+            f.replay.discard_leaf(&f.ledger, root),
+            Err(NativeReplayError::NotDiscardable(0))
+        ));
+        let first = f.compare(f.child(0, 1), vec![f.transfer(0, 123)]);
+        let old = FrozenBankIdentity::of(&first).unwrap();
+        let pin = first.frozen_external_account_pin().unwrap();
+        let child = f.compare(f.child(1, 2), vec![f.transfer(1, 456)]);
+        let child_id = FrozenBankIdentity::of(&child).unwrap();
+        assert!(matches!(
+            f.replay.discard_leaf(&f.ledger, old),
+            Err(NativeReplayError::NotDiscardable(1))
+        ));
+        assert!(f.replay.bank_exact(old).is_some());
+        assert!(f.ledger.meta(1).unwrap().unwrap().is_full());
+        f.replay.discard_leaf(&f.ledger, child_id).unwrap();
+        f.control.write().unwrap().clear_bank(2, false);
+        f.replay.discard_leaf(&f.ledger, old).unwrap();
+        f.control.write().unwrap().clear_bank(1, false);
+        assert!(f.replay.bank_exact(old).is_none());
+        assert!(matches!(
+            f.replay.discard_leaf(&f.ledger, old),
+            Err(NativeReplayError::Identity(1))
+        ));
+        let second = f.compare(f.child(0, 1), vec![f.transfer(0, 123)]);
+        let replacement = FrozenBankIdentity::of(&second).unwrap();
+        assert_eq!(old.hash, replacement.hash);
+        assert_ne!(old.bank_id, replacement.bank_id);
+        for result in [
+            f.replay.apply_selected_bank(old, None),
+            f.replay.discard_leaf(&f.ledger, old),
+        ] {
+            assert!(matches!(result, Err(NativeReplayError::Identity(1))));
+        }
+        f.replay.discard_leaf(&f.ledger, replacement).unwrap();
+        f.control.write().unwrap().clear_bank(1, false);
+        let winner = f.compare(f.child(0, 1), vec![f.transfer(0, 999)]);
+        f.replay
+            .apply_selected_bank(FrozenBankIdentity::of(&winner).unwrap(), None)
+            .unwrap();
+        assert_eq!(f.view.durable_slot(), 1);
+        assert_eq!(
+            f.view
+                .durable_load(&f.recipient)
+                .unwrap()
+                .unwrap()
+                .0
+                .lamports(),
+            1_000_999
+        );
+        assert_eq!(
+            pin.load(&f.recipient).unwrap().unwrap().0.lamports(),
+            1_000_123
+        );
+        assert_eq!(child.get_balance(&f.recipient), 1_000_579);
+    }
 }
 
 #[test]

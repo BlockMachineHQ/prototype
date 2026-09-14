@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-14 (native cutover branch and exact identities)
+
+- Committed the prior native replay/scheduler and metric retirement work as
+  `630b4f8`, then created `bm-native-driver-cutover` at operator request.
+- Added exact native frozen Bank lookup, parent admission and root selection,
+  plus descendant-first leaf retirement through native clear-bank semantics.
+  Same-slot/equal-hash replays reject stale BankIds; external account pins retain
+  old values through replacement and rooting.
+- Paired replay12, production check, focused production/paired strict Clippy,
+  changed-file formatting and diff checks passed. Full live cutover is pending.
+  [Evidence and limits](docs/reports/2026-09-14-native-replay-identities.md).
+
 ## 2026-09-14 (native replay scheduler/events and metric retirement, local)
 
 - Wired native installed-scheduler ownership and native replay vote, transaction
