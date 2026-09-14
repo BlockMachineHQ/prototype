@@ -1,0 +1,22 @@
+{
+  "capture": "faults-143818",
+  "source_sha256": "3344af2a043f27e2e6b51dec9c66e1694d2ac281f33b26087984319c2eba692c",
+  "events": 8,
+  "sample_span_seconds": 7.285904209,
+  "tiers": {
+    "delta_data": 8
+  },
+  "roles": {
+    "bmReplayFlush": {
+      "delta_data": 4
+    },
+    "execution_pool": {
+      "delta_data": 4
+    }
+  },
+  "mapping_ranges": {
+    "before": 105,
+    "after": 104
+  },
+  "limits": "Fault counts, not I/O bytes or wait duration. Tier requires agreement between before/after mapping ranges; unmapped/changed addresses withheld."
+}

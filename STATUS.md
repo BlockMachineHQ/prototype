@@ -1,5 +1,18 @@
 # bm v0.1 project tracker
 
+**D1 hybrid deployed and measured (2026-09-14,14:47UTC):**806c1be is live/clean
+on `/home/bm/prototype`, PID1652950/tmux `bm-direct-806c1be`, same approved clean
+store and4GiB combined index/payload/cache settings. D1 full gate passed. Base
+index/payload mappings are gone; delta remains mapped. Startup-to-driver-ready
+12m06s exposes532s manifest stake restoration with serialized required index
+reads. Before five-minute3.145/s versus after3.168 then2.705/s; later gap3571→3708,
+new mismatch0/age-out1. Fault capture41→8, all8 after faults delta; lower faults
+did not establish a catch-up win. RSS21.23→22.72GiB in finite after samples,
+memory stability open. No perf remains; process left advancing for the operator.
+Next: batch startup demand lookups and attribute execution waits. Full performance,
+coverage and32-GB acceptance remain open.
+[Exact evidence, hashes, settings and handoff](docs/reports/2026-09-14-d1-direct-io/README.md).
+
 **Explicit-base / mmap-delta hybrid (2026-09-14):** operator selected a new
 `bm-base-direct-io` worktree from integration6473117. Linux payload mode now opens
 without base mappings and uses io_uring/O_DIRECT for index/payload demand reads,

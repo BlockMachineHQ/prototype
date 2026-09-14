@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-14 (D1 hybrid deployment and comparison)
+
+- Published806c1be, clean-stopped6473117, verified its checkpoint, passed full D1
+  gate and resumed the selected store with128MiB index/128MiB payload/3.75GiB cache.
+- Verified zero base mappings. Captured separate baseline, CPU/fault profiles and
+  two after throughput windows; all11 copied JSON artifacts SHA256-matched.
+- Later throughput2.705/s lost137 slots in five minutes despite fewer faults;
+  mismatch0/new age-out1. Startup took12m06s and RSS grew across finite samples.
+  Performance/coverage/memory acceptance remains open; runtime left advancing.
+  [Measurements and exact handoff](docs/reports/2026-09-14-d1-direct-io/README.md).
+
 ## 2026-09-14 (explicit immutable base, mmap delta)
 
 - Implemented no-base-mmap Linux open, required index/payload reads, scans and

@@ -1,0 +1,982 @@
+{
+  "pid": 1092630,
+  "proc": {
+    "comm": "bm",
+    "state": "S",
+    "ppid": 1092628,
+    "minflt": 1254249126,
+    "majflt": 1390884,
+    "utime": 25258816,
+    "stime": 2514389,
+    "starttime": 21396079
+  },
+  "threads": {
+    "1092630": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 777790,
+      "majflt": 24555,
+      "utime": 1406,
+      "stime": 823,
+      "starttime": 21396079
+    },
+    "1092632": {
+      "comm": "bm-signals",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 3,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 21396079
+    },
+    "1092633": {
+      "comm": "bm-metrics-http",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 33486,
+      "majflt": 0,
+      "utime": 1090,
+      "stime": 2813,
+      "starttime": 21396090
+    },
+    "1092634": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 52533,
+      "majflt": 66988,
+      "utime": 104,
+      "stime": 989,
+      "starttime": 21396099
+    },
+    "1092635": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 52145,
+      "majflt": 67612,
+      "utime": 101,
+      "stime": 1027,
+      "starttime": 21396099
+    },
+    "1092636": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 51680,
+      "majflt": 67365,
+      "utime": 101,
+      "stime": 968,
+      "starttime": 21396099
+    },
+    "1092637": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 50018,
+      "majflt": 65438,
+      "utime": 115,
+      "stime": 982,
+      "starttime": 21396099
+    },
+    "1092638": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 54076,
+      "majflt": 69800,
+      "utime": 111,
+      "stime": 1045,
+      "starttime": 21396099
+    },
+    "1092639": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 51641,
+      "majflt": 66463,
+      "utime": 101,
+      "stime": 1016,
+      "starttime": 21396100
+    },
+    "1092640": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 50851,
+      "majflt": 66546,
+      "utime": 107,
+      "stime": 1006,
+      "starttime": 21396100
+    },
+    "1092641": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 52744,
+      "majflt": 67588,
+      "utime": 98,
+      "stime": 1003,
+      "starttime": 21396100
+    },
+    "1092642": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 54260,
+      "majflt": 69443,
+      "utime": 120,
+      "stime": 1083,
+      "starttime": 21396100
+    },
+    "1092643": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 50628,
+      "majflt": 66727,
+      "utime": 119,
+      "stime": 1034,
+      "starttime": 21396100
+    },
+    "1092644": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 51843,
+      "majflt": 65856,
+      "utime": 96,
+      "stime": 938,
+      "starttime": 21396100
+    },
+    "1092645": {
+      "comm": "bm",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 51878,
+      "majflt": 65788,
+      "utime": 124,
+      "stime": 987,
+      "starttime": 21396101
+    },
+    "1092669": {
+      "comm": "bmReadCacheEvic",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 18,
+      "majflt": 3,
+      "utime": 70753,
+      "stime": 1362,
+      "starttime": 21404280
+    },
+    "1092670": {
+      "comm": "bmReplayFlush",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 271252421,
+      "majflt": 62480,
+      "utime": 344037,
+      "stime": 100670,
+      "starttime": 21404280
+    },
+    "1092671": {
+      "comm": "bm-plugin-rpc",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 50,
+      "majflt": 29,
+      "utime": 936,
+      "stime": 658,
+      "starttime": 21404459
+    },
+    "1092672": {
+      "comm": "bm-stream",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 53,
+      "majflt": 17,
+      "utime": 921,
+      "stime": 667,
+      "starttime": 21404460
+    },
+    "1092673": {
+      "comm": "tokio-rt-worker",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 66,
+      "majflt": 27,
+      "utime": 1591,
+      "stime": 2178,
+      "starttime": 21404460
+    },
+    "1092674": {
+      "comm": "tokio-rt-worker",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 316,
+      "majflt": 23,
+      "utime": 1806,
+      "stime": 2482,
+      "starttime": 21404460
+    },
+    "1092675": {
+      "comm": "solRcvrGossip",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 1257281,
+      "majflt": 2,
+      "utime": 14092,
+      "stime": 34097,
+      "starttime": 21404492
+    },
+    "1092676": {
+      "comm": "solGossipCons00",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 1970674,
+      "majflt": 0,
+      "utime": 181912,
+      "stime": 40088,
+      "starttime": 21404494
+    },
+    "1092677": {
+      "comm": "solGossipCons01",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 1173489,
+      "majflt": 0,
+      "utime": 137581,
+      "stime": 31937,
+      "starttime": 21404494
+    },
+    "1092678": {
+      "comm": "solGossipCons02",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 1168782,
+      "majflt": 1,
+      "utime": 134452,
+      "stime": 31135,
+      "starttime": 21404494
+    },
+    "1092679": {
+      "comm": "solGossipCons03",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 1099966,
+      "majflt": 1,
+      "utime": 133512,
+      "stime": 28231,
+      "starttime": 21404494
+    },
+    "1092680": {
+      "comm": "solGossipCons04",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 27284,
+      "majflt": 0,
+      "utime": 132057,
+      "stime": 26694,
+      "starttime": 21404494
+    },
+    "1092681": {
+      "comm": "solGossipCons05",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 26919,
+      "majflt": 1,
+      "utime": 126116,
+      "stime": 25109,
+      "starttime": 21404495
+    },
+    "1092682": {
+      "comm": "solGossipConsum",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 9692,
+      "stime": 11547,
+      "starttime": 21404495
+    },
+    "1092683": {
+      "comm": "solGossipWork00",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 19,
+      "majflt": 4,
+      "utime": 13908,
+      "stime": 20971,
+      "starttime": 21404495
+    },
+    "1092684": {
+      "comm": "solGossipWork01",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 22,
+      "majflt": 0,
+      "utime": 8980,
+      "stime": 15802,
+      "starttime": 21404495
+    },
+    "1092685": {
+      "comm": "solGossipWork02",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 19,
+      "majflt": 0,
+      "utime": 8513,
+      "stime": 15226,
+      "starttime": 21404496
+    },
+    "1092686": {
+      "comm": "solGossipWork03",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 8215,
+      "stime": 14667,
+      "starttime": 21404496
+    },
+    "1092687": {
+      "comm": "solGossipWork04",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 22,
+      "majflt": 0,
+      "utime": 7665,
+      "stime": 14318,
+      "starttime": 21404496
+    },
+    "1092688": {
+      "comm": "solGossipWork05",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 44,
+      "majflt": 0,
+      "utime": 6553,
+      "stime": 13745,
+      "starttime": 21404496
+    },
+    "1092689": {
+      "comm": "solGossipListen",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 393188,
+      "majflt": 1,
+      "utime": 140711,
+      "stime": 12159,
+      "starttime": 21404496
+    },
+    "1092690": {
+      "comm": "solGossipRun00",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 13434,
+      "majflt": 0,
+      "utime": 108545,
+      "stime": 12740,
+      "starttime": 21404497
+    },
+    "1092691": {
+      "comm": "solGossipRun01",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 57674,
+      "majflt": 0,
+      "utime": 74021,
+      "stime": 10276,
+      "starttime": 21404497
+    },
+    "1092692": {
+      "comm": "solGossipRun02",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 5683,
+      "majflt": 0,
+      "utime": 73342,
+      "stime": 9913,
+      "starttime": 21404497
+    },
+    "1092693": {
+      "comm": "solGossipRun03",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 1485,
+      "majflt": 0,
+      "utime": 76345,
+      "stime": 9057,
+      "starttime": 21404497
+    },
+    "1092694": {
+      "comm": "solGossipRun04",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 335,
+      "majflt": 0,
+      "utime": 74824,
+      "stime": 8929,
+      "starttime": 21404498
+    },
+    "1092695": {
+      "comm": "solGossipRun05",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 379,
+      "majflt": 0,
+      "utime": 72672,
+      "stime": 8376,
+      "starttime": 21404498
+    },
+    "1092696": {
+      "comm": "solGossip",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 12658305,
+      "majflt": 2,
+      "utime": 153571,
+      "stime": 8673,
+      "starttime": 21404498
+    },
+    "1092697": {
+      "comm": "solRspndrGossip",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 39162,
+      "majflt": 0,
+      "utime": 6489,
+      "stime": 223661,
+      "starttime": 21404498
+    },
+    "1092698": {
+      "comm": "solGossipMetr",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 338,
+      "majflt": 0,
+      "utime": 152,
+      "stime": 61,
+      "starttime": 21404499
+    },
+    "1092699": {
+      "comm": "solMetricsAgent",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 66,
+      "majflt": 6,
+      "utime": 13509,
+      "stime": 23721,
+      "starttime": 21404515
+    },
+    "1092700": {
+      "comm": "reqwest-interna",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 73,
+      "majflt": 7,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 21404516
+    },
+    "1092702": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 205,
+      "stime": 233,
+      "starttime": 21405171
+    },
+    "1092703": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 194,
+      "stime": 243,
+      "starttime": 21405171
+    },
+    "1092704": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 190,
+      "stime": 248,
+      "starttime": 21405171
+    },
+    "1092705": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 195,
+      "stime": 238,
+      "starttime": 21405171
+    },
+    "1092706": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 195,
+      "stime": 249,
+      "starttime": 21405171
+    },
+    "1092707": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 223,
+      "majflt": 1,
+      "utime": 54702,
+      "stime": 201115,
+      "starttime": 21405171
+    },
+    "1092708": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 15,
+      "majflt": 0,
+      "utime": 187,
+      "stime": 249,
+      "starttime": 21405171
+    },
+    "1092709": {
+      "comm": "solBlockMShredR",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 13,
+      "majflt": 0,
+      "utime": 201,
+      "stime": 237,
+      "starttime": 21405171
+    },
+    "1092710": {
+      "comm": "solBlockMShredP",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 17,
+      "majflt": 0,
+      "utime": 102983,
+      "stime": 24618,
+      "starttime": 21405171
+    },
+    "1092711": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 238087,
+      "majflt": 3,
+      "utime": 149607,
+      "stime": 79568,
+      "starttime": 21405171
+    },
+    "1092712": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 83677,
+      "majflt": 1,
+      "utime": 96120,
+      "stime": 60604,
+      "starttime": 21405171
+    },
+    "1092713": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 61847,
+      "majflt": 0,
+      "utime": 88568,
+      "stime": 59375,
+      "starttime": 21405171
+    },
+    "1092714": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 40083,
+      "majflt": 0,
+      "utime": 82215,
+      "stime": 51631,
+      "starttime": 21405171
+    },
+    "1092715": {
+      "comm": "solBlockMShredS",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 341,
+      "majflt": 0,
+      "utime": 21794,
+      "stime": 32956,
+      "starttime": 21405171
+    },
+    "1092716": {
+      "comm": "solBlockMShredD",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 3742329,
+      "majflt": 0,
+      "utime": 481688,
+      "stime": 83088,
+      "starttime": 21405171
+    },
+    "1092717": {
+      "comm": "bmTipGossip",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 380611,
+      "majflt": 0,
+      "utime": 32720,
+      "stime": 1705,
+      "starttime": 21405177
+    },
+    "1092718": {
+      "comm": "bmVoteListener",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 1035111,
+      "majflt": 3,
+      "utime": 482115,
+      "stime": 5083,
+      "starttime": 21405177
+    },
+    "1092719": {
+      "comm": "bmRepair",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 10557049,
+      "majflt": 0,
+      "utime": 290888,
+      "stime": 91782,
+      "starttime": 21405177
+    },
+    "1092720": {
+      "comm": "bmReplayFeed",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 32308310,
+      "majflt": 366269,
+      "utime": 2341506,
+      "stime": 174230,
+      "starttime": 21405177
+    },
+    "1092721": {
+      "comm": "bmRepairSv00",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 25692,
+      "majflt": 2,
+      "utime": 11299,
+      "stime": 5624,
+      "starttime": 21405177
+    },
+    "1092722": {
+      "comm": "bmRepairSv01",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 1488,
+      "majflt": 0,
+      "utime": 6737,
+      "stime": 3766,
+      "starttime": 21405178
+    },
+    "1092723": {
+      "comm": "bmReplayVerify0",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 72,
+      "majflt": 0,
+      "utime": 2011506,
+      "stime": 13653,
+      "starttime": 21405178
+    },
+    "1092724": {
+      "comm": "bmReplayVerify0",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 532,
+      "majflt": 0,
+      "utime": 1808661,
+      "stime": 12378,
+      "starttime": 21405178
+    },
+    "1092725": {
+      "comm": "bmRepairSv02",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 3368,
+      "majflt": 0,
+      "utime": 6742,
+      "stime": 3715,
+      "starttime": 21405178
+    },
+    "1092726": {
+      "comm": "bmReplayVerify0",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 61,
+      "majflt": 0,
+      "utime": 1806192,
+      "stime": 12635,
+      "starttime": 21405178
+    },
+    "1092727": {
+      "comm": "bmReplayVerify0",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 84,
+      "majflt": 0,
+      "utime": 1803482,
+      "stime": 12340,
+      "starttime": 21405178
+    },
+    "1092728": {
+      "comm": "bmRepairSv03",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 4491,
+      "majflt": 0,
+      "utime": 5841,
+      "stime": 2514,
+      "starttime": 21405178
+    },
+    "1092729": {
+      "comm": "bmReplayExec00",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 88121515,
+      "majflt": 12475,
+      "utime": 1127816,
+      "stime": 80671,
+      "starttime": 21405178
+    },
+    "1092730": {
+      "comm": "bmReplayExec01",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 88605492,
+      "majflt": 12947,
+      "utime": 1104695,
+      "stime": 78303,
+      "starttime": 21405178
+    },
+    "1092731": {
+      "comm": "bmReplayExec02",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 89305579,
+      "majflt": 14632,
+      "utime": 1097118,
+      "stime": 79259,
+      "starttime": 21405178
+    },
+    "1092732": {
+      "comm": "bmReplayExec03",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 90463937,
+      "majflt": 13124,
+      "utime": 1098095,
+      "stime": 78121,
+      "starttime": 21405178
+    },
+    "1092733": {
+      "comm": "bmReplayExec04",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 89728266,
+      "majflt": 12901,
+      "utime": 1095627,
+      "stime": 77409,
+      "starttime": 21405178
+    },
+    "1092734": {
+      "comm": "bmReplayExec05",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 89423611,
+      "majflt": 12707,
+      "utime": 1091402,
+      "stime": 76533,
+      "starttime": 21405178
+    },
+    "1092735": {
+      "comm": "bmReplayExec06",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 90384775,
+      "majflt": 15286,
+      "utime": 1085816,
+      "stime": 76245,
+      "starttime": 21405178
+    },
+    "1092736": {
+      "comm": "bmReplayExec07",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 90133048,
+      "majflt": 13095,
+      "utime": 1084174,
+      "stime": 75563,
+      "starttime": 21405178
+    },
+    "1092737": {
+      "comm": "bmReplayExec08",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 89319660,
+      "majflt": 12100,
+      "utime": 1077690,
+      "stime": 74553,
+      "starttime": 21405178
+    },
+    "1092738": {
+      "comm": "bmReplayExec09",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 89800737,
+      "majflt": 12564,
+      "utime": 1078327,
+      "stime": 74192,
+      "starttime": 21405178
+    },
+    "1092739": {
+      "comm": "bmReplayStats",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 720454,
+      "majflt": 0,
+      "utime": 60833,
+      "stime": 1008,
+      "starttime": 21405179
+    },
+    "1244267": {
+      "comm": "iou-wrk-1092720",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 0,
+      "majflt": 0,
+      "utime": 10,
+      "stime": 9,
+      "starttime": 23896151
+    },
+    "1639445": {
+      "comm": "bmReplayFeed",
+      "state": "S",
+      "ppid": 1092628,
+      "minflt": 59,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 29684434
+    },
+    "1639446": {
+      "comm": "bmReplayFeed",
+      "state": "R",
+      "ppid": 1092628,
+      "minflt": 11,
+      "majflt": 0,
+      "utime": 0,
+      "stime": 0,
+      "starttime": 29684437
+    }
+  },
+  "host": "bm-eu-d1",
+  "utc": "2026-09-14T14:05:50.183524+00:00",
+  "directory": "/home/bm/.blockmachine/logs/profile-20260914T140550Z-bm-eu-d1",
+  "executable": "/home/bm/prototype/target/release/bm",
+  "command": "./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4026531840 ",
+  "build_id": {
+    "argv": [
+      "readelf",
+      "-n",
+      "/proc/1092630/exe"
+    ],
+    "returncode": 0,
+    "stdout": "\nDisplaying notes found in: .note.ABI-tag\n  Owner                Data size \tDescription\n  GNU                  0x00000010\tNT_GNU_ABI_TAG (ABI version tag)\n    OS: Linux, ABI: 3.2.0\n\nDisplaying notes found in: .note.gnu.build-id\n  Owner                Data size \tDescription\n  GNU                  0x00000014\tNT_GNU_BUILD_ID (unique build ID bitstring)\n    Build ID: 718f72d1e7524c275091f3104a51318f5c71c46b\n",
+    "stderr": ""
+  },
+  "revision": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "rev-parse",
+      "HEAD"
+    ],
+    "returncode": 0,
+    "stdout": "64731171fa615777ec7bace273a0477c2c78f19f\n",
+    "stderr": ""
+  },
+  "source_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "source_diff": "",
+  "worktree": {
+    "argv": [
+      "git",
+      "-C",
+      "/home/bm/prototype",
+      "status",
+      "--short",
+      "--branch"
+    ],
+    "returncode": 0,
+    "stdout": "## bm-replay-storage-integration...origin/bm-replay-storage-integration\n",
+    "stderr": ""
+  },
+  "perf": {
+    "argv": [
+      "perf",
+      "version",
+      "--build-options"
+    ],
+    "returncode": 0,
+    "stdout": "perf version 6.12.107\n                   aio: [ on  ]  # HAVE_AIO_SUPPORT\n                   bpf: [ on  ]  # HAVE_LIBBPF_SUPPORT\n         bpf_skeletons: [ OFF ]  # HAVE_BPF_SKEL\n            debuginfod: [ on  ]  # HAVE_DEBUGINFOD_SUPPORT\n                 dwarf: [ on  ]  # HAVE_DWARF_SUPPORT\n    dwarf_getlocations: [ on  ]  # HAVE_DWARF_GETLOCATIONS_SUPPORT\n          dwarf-unwind: [ on  ]  # HAVE_DWARF_UNWIND_SUPPORT\n              auxtrace: [ on  ]  # HAVE_AUXTRACE_SUPPORT\n              libaudit: [ OFF ]  # HAVE_LIBAUDIT_SUPPORT\n                libbfd: [ OFF ]  # HAVE_LIBBFD_SUPPORT\n           libcapstone: [ OFF ]  # HAVE_LIBCAPSTONE_SUPPORT\n             libcrypto: [ OFF ]  # HAVE_LIBCRYPTO_SUPPORT\n    libdw-dwarf-unwind: [ on  ]  # HAVE_DWARF_SUPPORT\n                libelf: [ on  ]  # HAVE_LIBELF_SUPPORT\n               libnuma: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n            libopencsd: [ on  ]  # HAVE_CSTRACE_SUPPORT\n               libperl: [ on  ]  # HAVE_LIBPERL_SUPPORT\n               libpfm4: [ OFF ]  # HAVE_LIBPFM\n             libpython: [ on  ]  # HAVE_LIBPYTHON_SUPPORT\n              libslang: [ on  ]  # HAVE_SLANG_SUPPORT\n         libtraceevent: [ on  ]  # HAVE_LIBTRACEEVENT\n             libunwind: [ on  ]  # HAVE_LIBUNWIND_SUPPORT\n                  lzma: [ on  ]  # HAVE_LZMA_SUPPORT\nnuma_num_possible_cpus: [ on  ]  # HAVE_LIBNUMA_SUPPORT\n         syscall_table: [ on  ]  # HAVE_SYSCALL_TABLE_SUPPORT\n                  zlib: [ on  ]  # HAVE_ZLIB_SUPPORT\n                  zstd: [ on  ]  # HAVE_ZSTD_SUPPORT\n",
+    "stderr": ""
+  },
+  "env": {
+    "BM_INDEX_PREFETCH_BYTES": "134217728",
+    "BM_BASE_PREFETCH_BYTES": "134217728"
+  },
+  "cgroup": "0::/user.slice/user-1000.slice/user@1000.service/tmux-spawn-c300fbdd-69ed-4ef7-bfe3-5bfbdd9a89a9.scope\n",
+  "hz": 100,
+  "clock": "CLOCK_MONOTONIC",
+  "kernel": "6.12.107+deb13-amd64",
+  "expected_phase": 9,
+  "cgroup_limits": {
+    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tmux-spawn-c300fbdd-69ed-4ef7-bfe3-5bfbdd9a89a9.scope": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 277879251395\nuser_usec 252615146380\nsystem_usec 25264105014\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 970365190426\nuser_usec 774533978501\nsystem_usec 195831211925\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice/user-1000.slice": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 995170383102\nuser_usec 781285548214\nsystem_usec 213884834888\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup/user.slice": {
+      "cpu.max": "max 100000",
+      "cpu.stat": "usage_usec 995170383236\nuser_usec 781285548319\nsystem_usec 213884834917\nnice_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "memory.max": "max"
+    },
+    "/sys/fs/cgroup": {
+      "cpu.stat": "usage_usec 1034085927200\nuser_usec 762671631726\nsystem_usec 271414295474\nnice_usec 23993\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cpuset.cpus.effective": "0-11"
+    }
+  }
+}
