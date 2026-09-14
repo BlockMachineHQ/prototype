@@ -273,6 +273,7 @@ impl View {
                 poisoned: false,
                 closed: false,
                 peak_reserved,
+                capture_reserved: 0,
                 disk_reads: 0,
                 fail_slot: None,
                 failure_observer: None,

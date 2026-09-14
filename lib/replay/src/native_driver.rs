@@ -21,7 +21,7 @@ use std::{
 
 use bm_shred::{
     EpochStakeCatalog,
-    window::{CompletedSlotVersion, ShredWindow, WindowError},
+    window::{CompletedSlotVersion, RepairSelection, ShredWindow, WindowError},
 };
 use solana_hash::Hash;
 use solana_leader_schedule::SlotLeader;
@@ -48,7 +48,8 @@ use crate::{
 
 pub struct NativeDriverLimits {
     /// Root plus retained candidate Banks and pending replacement positions
-    /// (also the policy registry limit).
+    /// (also the policy registry limit). Separately caps retained duplicate-repair
+    /// targets and feed-side retired-version exclusions.
     pub banks: NonZeroUsize,
     pub slot_bytes: NonZeroUsize,
     /// Retained original payloads admitted by this driver (not preexisting
@@ -165,6 +166,14 @@ pub struct NativeBankProjection {
     pub recency: NativeBankRecency,
 }
 
+pub(crate) struct NativeBankSelections {
+    pub processed: FrozenBankIdentity,
+    pub confirmed_slot: Option<u64>,
+    pub confirmed_bank: Option<FrozenBankIdentity>,
+    pub attested: Option<Hash>,
+    pub finalized: Option<FrozenBankIdentity>,
+}
+
 /// Read-only native recency authority. Retains the exact frozen Bank (and its
 /// native resources) until the last serving snapshot drops; exports no Bank handle.
 pub struct NativeBankRecency(Arc<Bank>);
@@ -214,6 +223,10 @@ pub struct NativeDriver {
     // Each pending target reserves one Bank admission position. Retain only the
     // selected input, not an additional copy of every dumped descendant identity.
     replacements: BTreeMap<u64, PendingReplacement>,
+    // Keep attested descendant targets after their executable branch retires.
+    // No shred tag is guessed from these bank hashes. Bounded by banks as a
+    // separate metadata allowance, retired with roots or a matching freeze.
+    duplicate_repairs: BTreeMap<u64, Hash>,
     terminal: bool,
 }
 
@@ -251,6 +264,7 @@ impl NativeDriver {
             policy,
             ingress: NativeIngress::new(limits.slot_bytes.get()),
             commitment: CommitmentTracker::new(identity.slot, catalog.clone()),
+            duplicate_repairs: BTreeMap::new(),
             catalog,
             retained: HashMap::from([(identity.slot, identity)]),
             limits,
@@ -291,6 +305,52 @@ impl NativeDriver {
         NativeBankProjection::from_frozen(bank)
     }
 
+    pub(crate) fn bank_selections(&self) -> Result<NativeBankSelections, NativeDriverError> {
+        let root = self.root()?;
+        let processed = self
+            .retained
+            .get(&self.policy.tower().processed_slot())
+            .copied()
+            .unwrap_or(root);
+        let confirmed_slot = self.commitment.confirmed_slot();
+        let confirmed_bank = confirmed_slot.and_then(|slot| self.retained.get(&slot).copied());
+        let attested = confirmed_slot.and_then(|slot| self.commitment.confirmed_hash(slot));
+        // Native local/Tower rooting is not cluster finalized commitment. Only
+        // the exact supermajority slot on the applied rooted lineage qualifies;
+        // an unavailable historical Bank never aliases today's account image.
+        let finalized_slot = self.commitment.supermajority_root();
+        let finalized = if finalized_slot <= root.slot && self.ledger.is_root(finalized_slot) {
+            self.commitment.root_source_bank().and_then(|source| {
+                let source_id = self
+                    .retained
+                    .get(&source.0)
+                    .filter(|id| id.hash == source.1)?;
+                let source_bank = self.exact_bank(*source_id).ok()?;
+                if source_bank.slot() != root.slot
+                    && !source_bank.ancestors.contains_key(&root.slot)
+                {
+                    return None;
+                }
+                self.retained.get(&finalized_slot).copied()
+            })
+        } else {
+            None
+        };
+        Ok(NativeBankSelections {
+            processed,
+            confirmed_slot,
+            confirmed_bank,
+            attested,
+            finalized,
+        })
+    }
+
+    pub(crate) fn visible_confirmations(&self) -> impl Iterator<Item = (u64, Hash)> + '_ {
+        self.commitment
+            .confirmed_entries()
+            .filter(|(slot, _)| self.retained.contains_key(slot))
+    }
+
     pub fn propose_replacement(
         &self,
         stale: FrozenBankIdentity,
@@ -327,6 +387,17 @@ impl NativeDriver {
                 return Err(NativePolicyError::Confirmation(id.slot).into());
             }
         }
+        let new_repairs = invalidation
+            .retired
+            .iter()
+            .filter(|id| {
+                !self.duplicate_repairs.contains_key(&id.slot)
+                    && self.commitment.duplicate_hash(id.slot).is_some()
+            })
+            .count();
+        if self.duplicate_repairs.len().saturating_add(new_repairs) > self.limits.banks.get() {
+            return Err(NativeDriverError::Capacity);
+        }
         Ok(NativeReplacementAuthorization {
             invalidation,
             parent,
@@ -353,6 +424,9 @@ impl NativeDriver {
         }
         self.terminal = true;
         for id in &proposal.invalidation.retired {
+            if let Some(hash) = self.commitment.duplicate_hash(id.slot) {
+                self.duplicate_repairs.insert(id.slot, hash);
+            }
             self.replay.discard_leaf(&self.ledger, *id)?;
             self.retained.remove(&id.slot);
             self.purge_retired_slot(id.slot)?;
@@ -388,6 +462,114 @@ impl NativeDriver {
         self.replay
             .bank_exact(identity)
             .ok_or(NativeDriverError::Identity)
+    }
+
+    /// Build a fresh repair projection from exact native lifetimes and window
+    /// generations. `originals` must cover every retained non-root Bank exactly
+    /// once. Repair refresh does not select/vote or apply a consensus root.
+    pub(crate) fn repair_selection(
+        &mut self,
+        window: &ShredWindow,
+        originals: &[(FrozenBankIdentity, CompletedSlotVersion)],
+    ) -> Result<RepairSelection, NativeDriverError> {
+        self.ready()?;
+        let root = self.root()?;
+        if window.root() != root.slot
+            || originals.len()
+                != self
+                    .retained
+                    .keys()
+                    .filter(|&&slot| slot > root.slot)
+                    .count()
+        {
+            return Err(NativeDriverError::Identity);
+        }
+        let mut versions = BTreeMap::new();
+        for &(identity, original) in originals {
+            let bank = self.exact_bank(identity)?;
+            if identity.slot <= root.slot
+                || original.slot != identity.slot
+                || bank.block_id() != Some(original.block_id)
+                || bank.parent_slot() != original.parent_slot
+                || bank.parent().and_then(|parent| parent.block_id())
+                    != Some(original.parent_block_id)
+                || versions.contains_key(&identity.slot)
+            {
+                return Err(NativeDriverError::Identity);
+            }
+            let version = window
+                .repair_version(identity.slot, original.version_tag)
+                .ok_or(NativeDriverError::Identity)?;
+            versions.insert(identity.slot, (identity, version));
+        }
+        self.terminal = true;
+        self.policy
+            .refresh_validity(&self.replay, &self.commitment)?;
+        let selector = self.policy.selector();
+        let hsf = selector.hsf();
+        let mut selection = RepairSelection {
+            root: root.slot,
+            confirmed_chain: vec![root.slot],
+            duplicate_repairs: self.duplicate_repairs.clone(),
+            ..Default::default()
+        };
+        for (&slot, &(identity, version)) in &versions {
+            let key = (slot, identity.hash);
+            let valid = hsf.is_candidate(&key).ok_or(NativeDriverError::Identity)?;
+            if !valid {
+                selection.invalid_versions.insert((slot, version));
+            }
+            let local = hsf.is_duplicate_confirmed(&key) == Some(true);
+            if local && valid {
+                selection.versions.insert(slot, version);
+            }
+            // Never map an attested bank hash to a guessed shred/Merkle tag.
+            if let Some(hash) = self.commitment.duplicate_hash(slot) {
+                if hash != identity.hash && !local {
+                    selection.duplicate_repairs.insert(slot, hash);
+                } else if hash == identity.hash {
+                    selection.duplicate_repairs.remove(&slot);
+                }
+            }
+        }
+        let best = selector.best();
+        let mut cursor = *self
+            .retained
+            .get(&best.0)
+            .filter(|id| id.hash == best.1)
+            .ok_or(NativeDriverError::Identity)?;
+        let mut path = Vec::new();
+        while cursor != root {
+            if path.len() >= self.limits.banks.get() {
+                return Err(NativeDriverError::Identity);
+            }
+            path.push(cursor);
+            cursor = self
+                .exact_bank(cursor)?
+                .parent()
+                .and_then(|parent| FrozenBankIdentity::of(&parent))
+                .ok_or(NativeDriverError::Identity)?;
+        }
+        let mut confirmed_prefix = true;
+        for identity in path.into_iter().rev() {
+            let key = (identity.slot, identity.hash);
+            if hsf.is_candidate(&key) != Some(true) {
+                break;
+            }
+            let &(mapped, version) = versions
+                .get(&identity.slot)
+                .ok_or(NativeDriverError::Identity)?;
+            if mapped != identity {
+                return Err(NativeDriverError::Identity);
+            }
+            selection.versions.insert(identity.slot, version);
+            confirmed_prefix &= hsf.is_duplicate_confirmed(&key) == Some(true);
+            if confirmed_prefix {
+                selection.confirmed_chain.push(identity.slot);
+            }
+        }
+        self.terminal = false;
+        Ok(selection)
     }
 
     /// Immutable consensus stakes from an exact native Bank, for oracle/bridge
@@ -670,6 +852,9 @@ impl NativeDriver {
         }
         self.retained.insert(identity.slot, identity);
         self.replacements.remove(&identity.slot);
+        if self.duplicate_repairs.get(&identity.slot) == Some(&identity.hash) {
+            self.duplicate_repairs.remove(&identity.slot);
+        }
         self.terminal = false;
         Ok(Some(NativeExecutedSlot {
             originals: expected,
@@ -774,6 +959,8 @@ impl NativeDriver {
         self.replacements.retain(|slot, plan| {
             *slot > proposal.root.slot && self.retained.get(&plan.parent.slot) == Some(&plan.parent)
         });
+        self.duplicate_repairs
+            .retain(|slot, _| *slot > proposal.root.slot);
         self.gossip
             .retain(|(_, slot, _)| *slot >= proposal.root.slot);
         self.prune_ledger()?;

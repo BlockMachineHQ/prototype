@@ -104,6 +104,7 @@ struct Inner {
     poisoned: bool,
     closed: bool,
     peak_reserved: usize,
+    capture_reserved: usize,
     disk_reads: usize,
     // A terminal fault hook, deliberately after one successful slot mutation.
     fail_slot: Option<Slot>,
@@ -127,7 +128,7 @@ impl Inner {
         Ok(())
     }
     fn used(&self) -> usize {
-        self.views.values().map(State::bytes).sum()
+        self.views.values().map(State::bytes).sum::<usize>() + self.capture_reserved
     }
     fn admit(&self, extra: usize) -> BackendResult<()> {
         if extra > self.limit.saturating_sub(self.used()) {
@@ -214,6 +215,7 @@ impl View {
                 poisoned: false,
                 closed: false,
                 peak_reserved: VIEW_BYTES,
+                capture_reserved: 0,
                 disk_reads: 0,
                 fail_slot: None,
                 failure_observer: None,
@@ -244,6 +246,65 @@ impl View {
     pub fn durable_slot(&self) -> Slot {
         self.inner.lock().unwrap().disk.bank_slot()
     }
+
+    /// Capture exact sealed per-Bank writes before rooting clears them. This is
+    /// a trusted lifecycle API: the owner must supply the backend transferred to
+    /// the native replay session, and only publish after verify_applied succeeds.
+    /// The complete path must extend this backend's current durable root.
+    /// Native account data and bridge conversion scratch remain charged until
+    /// the returned receipt drops, including when oracle authorization defers.
+    pub fn capture_root_updates(&self, path: &[BankIdentity]) -> BackendResult<RootUpdates> {
+        let mut i = self.inner.lock().unwrap();
+        i.writable()?;
+        let target = *path.last().ok_or("empty root update path")?;
+        let mut parent = i.root;
+        let mut bytes = 0usize;
+        for id in path {
+            let state = i.views.get(id).ok_or("unknown root update Bank")?;
+            if state.parent != parent
+                || !state.sealed
+                || state.receipt
+                || state.removed
+                || state.released
+            {
+                return Err("root updates require an exact new sealed rooted suffix".into());
+            }
+            bytes = bytes
+                .checked_add(VIEW_BYTES)
+                .and_then(|bytes| bytes.checked_add(map_bytes(&state.writes).checked_mul(2)?))
+                .ok_or("root update budget overflow")?;
+            parent = Some(*id);
+        }
+        i.reserve_peak(bytes)?;
+        let batches = path
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    i.views[id]
+                        .writes
+                        .iter()
+                        .map(|(key, value)| {
+                            (
+                                *key,
+                                value
+                                    .as_ref()
+                                    .map(|(account, _)| account.clone())
+                                    .unwrap_or_default(),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        i.capture_reserved += bytes;
+        Ok(RootUpdates {
+            inner: self.inner.clone(),
+            target,
+            bytes,
+            batches,
+        })
+    }
     #[cfg(feature = "dev-context-only-utils")]
     pub fn inject_root_failure(&self, slot: Slot) {
         self.inner.lock().unwrap().fail_slot = Some(slot);
@@ -253,6 +314,48 @@ impl View {
         self.inner.lock().unwrap().failure_observer = Some(Box::new(observer));
     }
 }
+
+/// Bounded write receipt, not root authorization. Failed/partial native rooting
+/// cannot pass verify_applied, and dropping an unpublished receipt refunds it.
+pub struct RootUpdates {
+    inner: Arc<Mutex<Inner>>,
+    target: BankIdentity,
+    bytes: usize,
+    batches: Vec<(BankIdentity, Vec<(Pubkey, AccountSharedData)>)>,
+}
+
+impl RootUpdates {
+    pub fn verify_applied(&self) -> BackendResult<()> {
+        let i = self.inner.lock().unwrap();
+        i.writable()?;
+        if i.root != Some(self.target)
+            || i.disk.bank_slot() != self.target.slot
+            || !i
+                .views
+                .get(&self.target)
+                .is_some_and(|state| state.receipt && state.marked)
+        {
+            return Err("root updates have no completed native root receipt".into());
+        }
+        Ok(())
+    }
+
+    pub fn batches(&self) -> impl Iterator<Item = (Slot, &[(Pubkey, AccountSharedData)])> {
+        self.batches
+            .iter()
+            .map(|(identity, updates)| (identity.slot, updates.as_slice()))
+    }
+}
+
+impl Drop for RootUpdates {
+    fn drop(&mut self) {
+        drop(std::mem::take(&mut self.batches));
+        self.inner.lock().unwrap().capture_reserved -= self.bytes;
+    }
+}
+
+#[cfg(test)]
+mod root_update_tests;
 impl ExternalAccountBackend for View {
     fn identity(&self) -> BankIdentity {
         self.id

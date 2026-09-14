@@ -411,6 +411,35 @@ impl NativePolicy {
         replay: &NativeReplay,
         evidence: &mut CommitmentTracker,
     ) -> Result<Option<FrozenBankIdentity>, NativePolicyError> {
+        self.refresh_validity(replay, evidence)?;
+        self.selector.record_selection();
+        let Some(key) = self.tower.select(&self.selector) else {
+            return Ok(None);
+        };
+        let identity = self.banks[&key.0].identity;
+        let (roots, total) = self
+            .selector
+            .bank_roots(key)
+            .ok_or(NativePolicyError::RootEvidence)?;
+        if roots.iter().any(|root| root.slot >= key.0) {
+            return Err(NativePolicyError::RootEvidence);
+        }
+        evidence.observe_bank_roots(
+            key,
+            roots.iter().map(|root| (root.slot, root.stake)).collect(),
+            total,
+        );
+        self.selected.insert(identity.slot);
+        Ok(Some(identity))
+    }
+
+    /// Repair must see fresh duplicate evidence without taking another Tower
+    /// vote or aggregating roots from an unselected bank.
+    pub(crate) fn refresh_validity(
+        &mut self,
+        replay: &NativeReplay,
+        evidence: &CommitmentTracker,
+    ) -> Result<(), NativePolicyError> {
         self.check_root(replay)?;
         Self::check_evidence(evidence)?;
         // Refuse stale progress before advancing the non-cloneable Tower.
@@ -440,25 +469,7 @@ impl NativePolicy {
                 self.selector.mark_fork_invalid_candidate(key);
             }
         }
-        self.selector.record_selection();
-        let Some(key) = self.tower.select(&self.selector) else {
-            return Ok(None);
-        };
-        let identity = self.banks[&key.0].identity;
-        let (roots, total) = self
-            .selector
-            .bank_roots(key)
-            .ok_or(NativePolicyError::RootEvidence)?;
-        if roots.iter().any(|root| root.slot >= key.0) {
-            return Err(NativePolicyError::RootEvidence);
-        }
-        evidence.observe_bank_roots(
-            key,
-            roots.iter().map(|root| (root.slot, root.stake)).collect(),
-            total,
-        );
-        self.selected.insert(identity.slot);
-        Ok(Some(identity))
+        Ok(())
     }
 
     fn lineage(

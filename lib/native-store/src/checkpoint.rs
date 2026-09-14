@@ -71,6 +71,7 @@ impl View {
                 .is_some_and(|pin| pin.identity() == id)
             || i.root != Some(id)
             || i.disk.bank_slot() != id.slot
+            || i.capture_reserved != 0
             || !i
                 .views
                 .get(&id)
@@ -199,6 +200,7 @@ impl View {
                 poisoned: false,
                 closed: false,
                 peak_reserved: VIEW_BYTES,
+                capture_reserved: 0,
                 disk_reads: 0,
                 fail_slot: None,
                 failure_observer: None,

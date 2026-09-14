@@ -1,5 +1,5 @@
-//! Exact native frozen-bank serving adapter. Selection/publication policy stays
-//! with the caller; this does not capture root writes for account fanout.
+//! Exact native frozen-bank serving adapter and feed-owned commitment publication.
+//! Root account-update fanout is separate from served Bank pointer publication.
 
 use std::sync::Arc;
 
@@ -12,7 +12,264 @@ use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use solana_runtime::bank::FrozenExternalAccountPin;
 
-use crate::native_driver::NativeBankProjection;
+use crate::{
+    native::FrozenBankIdentity,
+    native_driver::{NativeBankProjection, NativeDriver},
+};
+
+/// The feed is the only served-pointer writer. Retain the actual served confirmed
+/// lifetime as a root/dump obligation, even if later same-slot evidence differs.
+pub(crate) struct BankPublisher {
+    bridge: Arc<bm_bridge::Bridge>,
+    pub obligation: Option<FrozenBankIdentity>,
+    notified: std::collections::BTreeSet<u64>,
+    confirmed: bm_bridge::BankSelection,
+    finalized_slot: u64,
+    backend: Option<Arc<bm_native_store::View>>,
+    pending_root: Option<RootPublication>,
+}
+
+pub(crate) struct RootPublication {
+    updates: Option<bm_native_store::RootUpdates>,
+    events: Vec<(u64, u64)>,
+}
+
+impl BankPublisher {
+    pub fn begin_shutdown(&self) {
+        self.bridge.stop_serving_banks();
+    }
+    pub fn new(
+        driver: &NativeDriver,
+        bridge: Arc<bm_bridge::Bridge>,
+        backend: Option<Arc<bm_native_store::View>>,
+    ) -> Result<Self, String> {
+        use bm_bridge::Commitment::{Confirmed, Finalized, Processed};
+        if bridge.serving_stopped() {
+            return Err("native publisher cannot attach to a stopped bridge".into());
+        }
+        for level in [Processed, Confirmed, Finalized] {
+            if bridge.pin_bank(level).is_ok() {
+                return Err("native publisher requires an uninitialized bridge".into());
+            }
+        }
+        let root = driver.root().map_err(|e| e.to_string())?;
+        if backend
+            .as_ref()
+            .is_some_and(|backend| backend.durable_slot() != root.slot)
+        {
+            return Err("publication backend does not match native bootstrap root".into());
+        }
+        let bank = bank_snapshot(driver.project_bank(root).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        for level in [Processed, Confirmed, Finalized] {
+            bridge
+                .publish_bank(level, bank.clone(), None)
+                .map_err(|e| e.to_string())?;
+        }
+        bridge.view.advance_processed_slot(root.slot);
+        bridge.view.advance_cluster_confirmed_slot(root.slot);
+        bridge.view.advance_cluster_finalized_slot(root.slot);
+        bridge.view.set_root_slot(root.slot);
+        Ok(Self {
+            bridge,
+            obligation: None,
+            notified: std::collections::BTreeSet::from([root.slot]),
+            confirmed: bm_bridge::BankSelection {
+                bank,
+                attested: None,
+            },
+            finalized_slot: root.slot,
+            backend,
+            pending_root: None,
+        })
+    }
+
+    pub fn capture_root(
+        &self,
+        proposal: &crate::shadow::native_policy::NativeRootAuthorization,
+    ) -> Result<RootPublication, String> {
+        if self.pending_root.is_some() {
+            return Err("previous root publication is pending".into());
+        }
+        let path: Vec<_> = proposal
+            .source_lineage
+            .iter()
+            .filter(|bank| bank.slot > proposal.prior.slot && bank.slot <= proposal.root.slot)
+            .map(|bank| solana_accounts_db::external_backend::BankIdentity {
+                slot: bank.slot,
+                bank_id: bank.bank_id,
+            })
+            .collect();
+        let updates = self
+            .backend
+            .as_ref()
+            .map(|backend| {
+                backend
+                    .capture_root_updates(&path)
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()?;
+        let events = proposal
+            .source_lineage
+            .windows(2)
+            .filter(|pair| pair[1].slot <= proposal.root.slot)
+            .map(|pair| (pair[1].slot, pair[0].slot))
+            .collect();
+        Ok(RootPublication { updates, events })
+    }
+
+    pub fn stage_root(&mut self, publication: RootPublication) -> Result<(), String> {
+        if self.pending_root.is_some() {
+            return Err("previous root publication is pending".into());
+        }
+        if let Some(updates) = &publication.updates {
+            updates
+                .verify_applied()
+                .map_err(|error| error.to_string())?;
+            if !updates
+                .batches()
+                .map(|(slot, _)| slot)
+                .eq(publication.events.iter().map(|(slot, _)| *slot))
+            {
+                return Err("root account receipt/event lineage differs".into());
+            }
+        }
+        self.pending_root = Some(publication);
+        Ok(())
+    }
+
+    pub fn publish(&mut self, driver: &NativeDriver) -> Result<(), String> {
+        use bm_bridge::{
+            BridgeEvent,
+            Commitment::{Confirmed, Finalized, Processed},
+            SlotEvent, SlotPhase,
+        };
+        let root = driver.root().map_err(|e| e.to_string())?;
+        if let Some(updates) = self
+            .pending_root
+            .as_ref()
+            .and_then(|publication| publication.updates.as_ref())
+        {
+            updates
+                .verify_applied()
+                .map_err(|error| error.to_string())?;
+        }
+        let selections = driver.bank_selections().map_err(|e| e.to_string())?;
+        let snapshot = |identity| {
+            bank_snapshot(driver.project_bank(identity).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())
+        };
+        self.bridge
+            .publish_bank(Processed, snapshot(selections.processed)?, None)
+            .map_err(|e| e.to_string())?;
+        self.bridge
+            .view
+            .advance_processed_slot(selections.processed.slot);
+        if let Some(slot) = selections.confirmed_slot {
+            let current = self.confirmed.clone();
+            let attested = selections.attested.map(|hash| BankIdentity {
+                slot,
+                bank_hash: hash.to_bytes(),
+            });
+            if slot == current.bank.slot() {
+                // Pinned optimistic tracker advances only on strict greater slot.
+                // Same-slot evidence can change; the served Arc cannot.
+                let attested = attested.or(current.attested);
+                self.bridge
+                    .publish_bank(Confirmed, current.bank.clone(), attested)
+                    .map_err(|e| e.to_string())?;
+                self.confirmed = bm_bridge::BankSelection {
+                    bank: current.bank,
+                    attested,
+                };
+            } else if slot > current.bank.slot()
+                && let Some(identity) = selections.confirmed_bank
+            {
+                let bank = snapshot(identity)?;
+                self.bridge
+                    .publish_bank(Confirmed, bank.clone(), attested)
+                    .map_err(|e| e.to_string())?;
+                self.confirmed = bm_bridge::BankSelection { bank, attested };
+                if !self.bridge.serving_stopped() {
+                    self.obligation = (identity.slot > root.slot).then_some(identity);
+                }
+            }
+        }
+        if let Some(identity) = selections.finalized
+            && self.finalized_slot < identity.slot
+        {
+            let bank = snapshot(identity)?;
+            self.bridge
+                .publish_bank(Finalized, bank.clone(), None)
+                .map_err(|e| e.to_string())?;
+            self.bridge
+                .view
+                .advance_cluster_finalized_slot(identity.slot);
+            self.finalized_slot = identity.slot;
+            if self.confirmed.bank.slot() < identity.slot {
+                self.bridge
+                    .publish_bank(Confirmed, bank.clone(), None)
+                    .map_err(|e| e.to_string())?;
+                self.confirmed = bm_bridge::BankSelection {
+                    bank,
+                    attested: None,
+                };
+                self.obligation = None;
+            }
+        }
+        if self.obligation.is_some_and(|id| id.slot <= root.slot) {
+            self.obligation = None; // feed checked exact lineage before application
+        }
+        self.notified.retain(|slot| *slot >= root.slot);
+        for (slot, _) in driver
+            .visible_confirmations()
+            .filter(|(slot, _)| *slot >= root.slot)
+        {
+            if self.notified.insert(slot) {
+                self.bridge.view.advance_cluster_confirmed_slot(slot);
+                self.bridge.hub.publish(BridgeEvent::Slot(SlotEvent::new(
+                    slot,
+                    SlotPhase::Confirmed,
+                )));
+            }
+        }
+        if let Some(publication) = self.pending_root.take() {
+            let mut batches = publication
+                .updates
+                .as_ref()
+                .map(|receipt| receipt.batches());
+            for (slot, parent) in publication.events {
+                if let Some(batches) = &mut batches {
+                    let (_, accounts) = batches.next().ok_or("missing root account receipt")?;
+                    if self.bridge.accounts_hub.subscriber_count() != 0 {
+                        let mut updates: Vec<_> = accounts
+                            .iter()
+                            .map(|(key, account)| bm_bridge::AccountUpdate {
+                                pubkey: key.to_bytes(),
+                                lamports: account.lamports(),
+                                owner: account.owner().to_bytes(),
+                                executable: account.executable(),
+                                rent_epoch: account.rent_epoch(),
+                                data: Arc::from(account.data().to_vec()),
+                                write_version: 0,
+                            })
+                            .collect();
+                        self.bridge.publish_account_updates(slot, &mut updates);
+                    }
+                }
+                self.bridge.view.set_root_slot(slot);
+                self.bridge
+                    .hub
+                    .publish(BridgeEvent::Slot(SlotEvent::with_parent(
+                        slot,
+                        parent,
+                        SlotPhase::Rooted,
+                    )));
+            }
+        }
+        Ok(())
+    }
+}
 
 struct NativeAccountReader(FrozenExternalAccountPin);
 

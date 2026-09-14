@@ -7,14 +7,17 @@
 //!
 //! Window/ingress owners must not prune or replace the window independently.
 //! After each applied root, `refresh_root` must acknowledge root-bank admission
-//! rules, prefilter root, and a fresh root-qualified repair selection. The legacy
-//! publisher requires legacy registries and cannot be reused here. Until a native
-//! HSF repair projection exists the caller may explicitly install conservative
-//! root-only repair selection; it must not infer duplicate validity from a selected
-//! tip. This handoff is also required at startup. Callback errors/unwinds poison
+//! rules and prefilter root. The legacy
+//! publisher requires legacy registries and cannot be reused here. The feed installs
+//! its exact native HSF/window-generation repair projection after that callback,
+//! and refreshes it after ordinary steps. This handoff is also required at startup.
+//! Callback errors/unwinds poison
 //! the whole feed, as do native execution and oracle observation/root errors.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use bm_shred::{
     EpochStakeCatalog, EpochStakeContext,
@@ -60,7 +63,7 @@ pub enum NativeFeedError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bm_shred::window::{RepairSelection, WindowConfig};
+    use bm_shred::window::WindowConfig;
     use solana_entry::entry::Entry;
     use solana_keypair::Keypair;
     use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
@@ -80,6 +83,7 @@ mod tests {
         last_hash: Hash,
         tick_height: u64,
         control: Option<crate::native::NativeReplay>,
+        backend: Option<Arc<bm_native_store::View>>,
         _dir: tempfile::TempDir,
     }
     impl Fixture {
@@ -114,12 +118,14 @@ mod tests {
                     None,
                 )
             };
+            let backend = external.then(|| {
+                bm_native_store::View::fresh(&dir.path().join("store"), 64 * 1024 * 1024).unwrap()
+            });
             let bank = if external {
                 Bank::new_from_genesis_with_external_backend(
                     &genesis.genesis_config,
                     Arc::default(),
-                    bm_native_store::View::fresh(&dir.path().join("store"), 64 * 1024 * 1024)
-                        .unwrap(),
+                    backend.as_ref().unwrap().clone(),
                     Default::default(),
                 )
             } else {
@@ -180,20 +186,16 @@ mod tests {
                 last_hash,
                 tick_height,
                 control,
+                backend,
                 _dir: dir,
             }
         }
         fn refresh(&mut self) {
             let root = self.feed.root().unwrap();
             self.feed
-                .refresh_root(root, |_, window, root| {
+                .refresh_root(root, |_, _, _| {
                     // Fixture has fixed genesis admission rules and no network filter.
-                    // Explicit conservative repair handoff: no guessed HSF validity.
-                    window.set_repair_selection(RepairSelection {
-                        root: root.slot,
-                        confirmed_chain: vec![root.slot],
-                        ..Default::default()
-                    });
+                    // NativeFeed installs its own exact repair projection.
                     Ok(())
                 })
                 .unwrap();
@@ -441,6 +443,15 @@ mod tests {
             panic!()
         };
         let stale_poh = (f.last_hash, f.tick_height);
+        let stale_payload = f
+            .feed
+            .window
+            .export_slot_version(1, stale_originals.version_tag, 1_000_000)
+            .unwrap()
+            .unwrap()
+            .shreds[0]
+            .payload()
+            .clone();
         let pin = f.feed.project_bank(stale.bank).unwrap();
         assert_eq!(
             pin.accounts.load(&recipient).unwrap().unwrap().0.lamports(),
@@ -468,6 +479,15 @@ mod tests {
             .propose_replacement(stale.bank, target, replacement.originals)
             .unwrap();
         assert_eq!(queued.invalidation.retired, vec![stale.bank]);
+        f.feed.step(None, &f.pool).unwrap();
+        assert_eq!(
+            f.feed
+                .window
+                .duplicate_repair(1)
+                .unwrap()
+                .expected_bank_hash,
+            target
+        );
         (f.last_hash, f.tick_height) = stale_poh;
         let child = f.candidate_mode(stale.bank, 2, false, false, None);
         let NativeFeedProgress::Executed(child) =
@@ -533,12 +553,22 @@ mod tests {
         );
         assert!(pin.recency.is_blockhash_valid(&pin.last_blockhash));
         f.refresh();
+        let ticket = f.feed.window.duplicate_repair(1).unwrap();
+        assert_eq!(ticket.expected_bank_hash, target);
+        assert!(matches!(
+            f.feed
+                .window
+                .insert_duplicate_repair_payload(&stale_payload, ticket)
+                .unwrap(),
+            bm_shred::window::InsertResult::Ignored
+        ));
         let NativeFeedProgress::Executed(new) =
             f.feed.step(Some(replacement), &f.pool).unwrap().progress
         else {
             panic!()
         };
         assert_eq!(new.bank.hash, target);
+        assert!(f.feed.window.duplicate_repair(1).is_none());
         assert_ne!(new.bank.bank_id, stale.bank.bank_id);
         // Preserve native Tower's already-voted-slot refusal. Replacement is
         // executable; its next child can receive the duplicate rollback switch.
@@ -570,6 +600,324 @@ mod tests {
         assert_ne!(next.bank.bank_id, child.bank.bank_id);
         assert_eq!(f.feed.selected().unwrap(), Some(next.bank));
         assert!(!f.feed.is_terminal());
+    }
+
+    #[test]
+    fn native_repair_projects_best_path_confirmed_prefix_and_exact_lifetimes() {
+        let mut f = Fixture::new(16, 16);
+        f.refresh();
+        let root = f.feed.root().unwrap();
+        let original_poh = (f.last_hash, f.tick_height);
+        let input = f.candidate_mode(root, 1, false, false, None);
+        let NativeFeedProgress::Executed(one) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        else {
+            panic!()
+        };
+        let input = f.candidate_mode(one.bank, 2, false, false, None);
+        let NativeFeedProgress::Executed(two) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        else {
+            panic!()
+        };
+        let originals = vec![
+            (one.bank, one.originals.unwrap()),
+            (two.bank, two.originals.unwrap()),
+        ];
+        let selection = f
+            .feed
+            .driver
+            .repair_selection(&f.feed.window, &originals)
+            .unwrap();
+        assert_eq!(selection.confirmed_chain, vec![root.slot]);
+        assert_eq!(selection.versions.len(), 2);
+        assert_eq!(
+            selection.versions[&2],
+            f.feed
+                .window
+                .repair_version(2, two.originals.unwrap().version_tag)
+                .unwrap()
+        );
+        f.feed
+            .observe_verified_gossip(f.vote.pubkey(), 1, one.bank.hash)
+            .unwrap();
+        let selected_before = f.feed.selected().unwrap();
+        let selection = f
+            .feed
+            .driver
+            .repair_selection(&f.feed.window, &originals)
+            .unwrap();
+        assert_eq!(selection.confirmed_chain, vec![root.slot, 1]);
+        assert_eq!(
+            f.feed.selected().unwrap(),
+            selected_before,
+            "repair never takes another Tower vote"
+        );
+        let mut stale = originals.clone();
+        stale[0].0.bank_id += 1;
+        assert!(
+            f.feed
+                .driver
+                .repair_selection(&f.feed.window, &stale)
+                .is_err()
+        );
+        assert!(!f.feed.driver.is_terminal());
+        (f.last_hash, f.tick_height) = original_poh;
+        let input = f.candidate_mode(root, 3, false, false, None);
+        let NativeFeedProgress::Executed(sibling) =
+            f.feed.step(Some(input), &f.pool).unwrap().progress
+        else {
+            panic!()
+        };
+        let mut originals = originals;
+        originals.push((sibling.bank, sibling.originals.unwrap()));
+        let selection = f
+            .feed
+            .driver
+            .repair_selection(&f.feed.window, &originals)
+            .unwrap();
+        assert!(
+            selection.versions.contains_key(&1),
+            "local duplicate confirmation remains mapped off best path"
+        );
+        assert!(selection.invalid_versions.is_empty());
+    }
+
+    #[test]
+    fn native_repair_keeps_attested_descendants_after_dump_and_preadmits_retention() {
+        let mut f = Fixture::new(8, 8);
+        f.refresh();
+        let root = f.feed.root().unwrap();
+        let poh = (f.last_hash, f.tick_height);
+        let input = f.candidate_mode(root, 1, false, false, None);
+        let NativeFeedProgress::Executed(one) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        else {
+            panic!()
+        };
+        let input = f.candidate_mode(one.bank, 2, false, false, None);
+        let NativeFeedProgress::Executed(two) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        else {
+            panic!()
+        };
+        (f.last_hash, f.tick_height) = poh;
+        let replacement = f.candidate_mode(
+            root,
+            1,
+            false,
+            false,
+            Some((Pubkey::new_unique(), 1_000_000)),
+        );
+        // Fixture-authenticated votes supply repair targets; no replacement is
+        // executed in this test, and hashes are never inferred from shred tags.
+        let targets = [Hash::new_unique(), Hash::new_unique()];
+        for (slot, hash) in [(1, targets[0]), (2, targets[1])] {
+            assert!(
+                f.feed
+                    .observe_verified_gossip(f.vote.pubkey(), slot, hash)
+                    .unwrap()
+            );
+        }
+        let plan = f
+            .feed
+            .propose_replacement(one.bank, targets[0], replacement.originals)
+            .unwrap();
+        f.feed.repair_limit = 1;
+        assert!(matches!(
+            f.feed.retire_replacement(&plan),
+            Err(NativeFeedError::Driver(NativeDriverError::Capacity))
+        ));
+        assert!(!f.feed.is_terminal());
+        assert!(f.feed.bank(two.bank).is_ok());
+        f.feed.repair_limit = 8;
+        f.feed.retire_replacement(&plan).unwrap();
+        f.refresh();
+        assert_eq!(
+            f.feed
+                .window
+                .duplicate_repair(1)
+                .unwrap()
+                .expected_bank_hash,
+            targets[0]
+        );
+        assert_eq!(
+            f.feed
+                .window
+                .duplicate_repair(2)
+                .unwrap()
+                .expected_bank_hash,
+            targets[1]
+        );
+        assert!(f.feed.bank(two.bank).is_err());
+    }
+
+    #[test]
+    fn native_bank_publication_follows_real_selection_roots_and_preserves_old_readers() {
+        use bm_bridge::Commitment::{Confirmed, Finalized, Processed};
+        let mut f = Fixture::with_backend(40, 40, true);
+        let bridge = bm_bridge::Bridge::new();
+        f.feed
+            .attach_bridge(bridge.clone(), f.backend.as_ref().unwrap().clone())
+            .unwrap();
+        let batches = bridge.accounts_hub.subscribe(128);
+        let mut last_batch = 0;
+        let mut last_write = None;
+        let bootstrap = bridge.pin_bank(Processed).unwrap().bank;
+        let mint = f.mint.pubkey().to_bytes();
+        let original = bootstrap.account(&mint).unwrap().unwrap();
+        f.refresh();
+        let mut parent = f.feed.root().unwrap();
+        for slot in 1..=100 {
+            let candidate = f.candidate(parent, slot, false);
+            let step = f.feed.step(Some(candidate), &f.pool).unwrap();
+            let NativeFeedProgress::Executed(bank) = step.progress else {
+                panic!()
+            };
+            parent = bank.bank;
+            if step.applied_root.is_some() {
+                assert!(
+                    batches.recv_timeout(std::time::Duration::ZERO).is_err(),
+                    "root updates wait for ingress refresh acknowledgement"
+                );
+                f.refresh();
+            }
+            while let Ok(batch) = batches.recv_timeout(std::time::Duration::ZERO) {
+                assert!(batch.slot > last_batch);
+                assert!(batch.slot <= f.feed.root().unwrap().slot);
+                last_batch = batch.slot;
+                for update in batch.updates.iter() {
+                    assert!(last_write.is_none_or(|last| update.write_version > last));
+                    last_write = Some(update.write_version);
+                }
+                if batch.slot == f.feed.root().unwrap().slot {
+                    let root = crate::native_bridge::bank_snapshot(
+                        f.feed.project_bank(f.feed.root().unwrap()).unwrap(),
+                    )
+                    .unwrap();
+                    for update in batch.updates.iter() {
+                        let actual = root.account(&update.pubkey).unwrap();
+                        if update.lamports == 0 {
+                            assert!(actual.is_none());
+                        } else {
+                            let actual = actual.unwrap();
+                            assert_eq!(actual.lamports, update.lamports);
+                            assert_eq!(actual.data.as_slice(), update.data.as_ref());
+                            assert_eq!(actual.owner, update.owner);
+                        }
+                    }
+                }
+            }
+            if !bridge.serving_stopped() {
+                assert_eq!(
+                    bridge
+                        .pin_bank(Processed)
+                        .unwrap()
+                        .bank
+                        .identity()
+                        .bank_hash,
+                    bank.bank.hash.to_bytes()
+                );
+                assert!(
+                    bridge.pin_bank(Confirmed).unwrap().bank.slot()
+                        >= bridge.pin_bank(Finalized).unwrap().bank.slot()
+                );
+            } else {
+                assert!(bridge.pin_bank(Processed).is_err());
+                assert!(bridge.pin_bank(Confirmed).is_err());
+            }
+            assert!(bridge.pin_bank(Finalized).unwrap().bank.slot() <= f.feed.root().unwrap().slot);
+            assert_eq!(bootstrap.account(&mint).unwrap().unwrap(), original);
+            if slot == 60 {
+                assert!(!f.feed.checkpoint_ready().unwrap());
+                f.feed.begin_shutdown().unwrap();
+            }
+        }
+        assert!(bridge.pin_bank(Finalized).unwrap().bank.slot() > 0);
+        assert_eq!(last_batch, f.feed.root().unwrap().slot);
+        assert!(f.feed.checkpoint_ready().unwrap());
+        assert!(f.feed.attach_bank_bridge(bm_bridge::Bridge::new()).is_err());
+        let root = f.feed.root().unwrap();
+        let checkpoint = f.feed.into_checkpoint_root(root).unwrap();
+        assert_eq!(checkpoint.bank.slot(), root.slot);
+        assert_eq!(bootstrap.account(&mint).unwrap().unwrap(), original);
+    }
+
+    #[test]
+    fn served_confirmed_bank_is_sticky_and_protects_native_duplicate_retirement() {
+        use bm_bridge::Commitment::Confirmed;
+        let mut f = Fixture::with_backend(8, 8, true);
+        let bridge = bm_bridge::Bridge::new();
+        f.feed.attach_bank_bridge(bridge.clone()).unwrap();
+        f.refresh();
+        let root = f.feed.root().unwrap();
+        let poh = (f.last_hash, f.tick_height);
+        let input = f.candidate_mode(root, 1, false, false, None);
+        let NativeFeedProgress::Executed(one) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        else {
+            panic!()
+        };
+        (f.last_hash, f.tick_height) = poh;
+        let replacement = f.candidate_mode(
+            root,
+            1,
+            false,
+            false,
+            Some((Pubkey::new_unique(), 1_000_000)),
+        );
+        let target = f.predict_root_child(&replacement);
+        f.feed
+            .observe_verified_gossip(f.vote.pubkey(), 1, target)
+            .unwrap();
+        f.feed.step(None, &f.pool).unwrap();
+        let served = bridge.pin_bank(Confirmed).unwrap();
+        assert_eq!(served.bank.identity().bank_hash, one.bank.hash.to_bytes());
+        assert_eq!(served.attested.unwrap().bank_hash, target.to_bytes());
+        f.feed.step(None, &f.pool).unwrap();
+        assert!(Arc::ptr_eq(
+            &served.bank,
+            &bridge.pin_bank(Confirmed).unwrap().bank
+        ));
+        assert!(matches!(
+            f.feed
+                .propose_replacement(one.bank, target, replacement.originals),
+            Err(NativeFeedError::Handoff(_))
+        ));
+        assert!(
+            !f.feed.is_terminal(),
+            "read-only refusal precedes retirement"
+        );
+        assert!(f.feed.bank(one.bank).is_ok());
+    }
+
+    #[test]
+    fn failed_root_refresh_never_publishes_staged_account_updates_or_checkpoint() {
+        let mut f = Fixture::with_backend(40, 40, true);
+        let bridge = bm_bridge::Bridge::new();
+        f.feed
+            .attach_bridge(bridge.clone(), f.backend.as_ref().unwrap().clone())
+            .unwrap();
+        let batches = bridge.accounts_hub.subscribe(128);
+        f.refresh();
+        let mut parent = f.feed.root().unwrap();
+        for slot in 1..=40 {
+            let candidate = f.candidate(parent, slot, false);
+            let step = f.feed.step(Some(candidate), &f.pool).unwrap();
+            let NativeFeedProgress::Executed(bank) = step.progress else {
+                panic!()
+            };
+            parent = bank.bank;
+            if let Some(proposal) = step.applied_root {
+                assert!(
+                    f.feed
+                        .refresh_root(proposal.root, |_, _, _| Err(
+                            "fixture ingress refresh failure".into()
+                        ))
+                        .is_err()
+                );
+                assert!(batches.recv_timeout(std::time::Duration::ZERO).is_err());
+                assert!(f.feed.is_terminal());
+                assert!(f.feed.into_checkpoint_root(proposal.root).is_err());
+                return;
+            }
+        }
+        panic!("fixture did not reach its first native root");
     }
 
     #[test]
@@ -698,6 +1046,9 @@ pub struct NativeFeed {
     refresh_pending: bool,
     terminal: bool,
     epoch_limit: usize,
+    retired_versions: BTreeSet<(u64, Hash)>,
+    repair_limit: usize,
+    publisher: Option<crate::native_bridge::BankPublisher>,
 }
 
 impl NativeFeed {
@@ -718,6 +1069,7 @@ impl NativeFeed {
         }
         let catalog = EpochStakeCatalog::new(root.epoch_schedule().clone());
         let epoch_limit = driver_limits.epoch_contexts.get();
+        let repair_limit = driver_limits.banks.get();
         if root.epoch_stakes_map().len() > epoch_limit {
             return Err(NativeDriverError::Capacity.into());
         }
@@ -762,6 +1114,9 @@ impl NativeFeed {
             refresh_pending: true,
             terminal: false,
             epoch_limit,
+            retired_versions: BTreeSet::new(),
+            repair_limit,
+            publisher: None,
         })
     }
 
@@ -829,6 +1184,109 @@ impl NativeFeed {
         self.oracle.stats()
     }
 
+    /// Install the sole served-Bank publisher at bootstrap. Subsequent step/root
+    /// refresh publications are inside this feed's terminal-failure boundary.
+    /// Use attach_bridge with the actual backend to include account-update fanout.
+    pub fn attach_bank_bridge(
+        &mut self,
+        bridge: Arc<bm_bridge::Bridge>,
+    ) -> Result<(), NativeFeedError> {
+        self.attach_bridge_inner(bridge, None)
+    }
+
+    /// Attach Bank publication and bounded rooted-account fanout. The backend
+    /// must be the same owner transferred with the bootstrap Bank to this feed.
+    pub fn attach_bridge(
+        &mut self,
+        bridge: Arc<bm_bridge::Bridge>,
+        backend: Arc<bm_native_store::View>,
+    ) -> Result<(), NativeFeedError> {
+        self.attach_bridge_inner(bridge, Some(backend))
+    }
+
+    fn attach_bridge_inner(
+        &mut self,
+        bridge: Arc<bm_bridge::Bridge>,
+        backend: Option<Arc<bm_native_store::View>>,
+    ) -> Result<(), NativeFeedError> {
+        self.ready()?;
+        if self.publisher.is_some() || self.banks.len() != 1 || self.selected.is_some() {
+            return Err(NativeFeedError::Handoff(
+                "bank bridge must attach at bootstrap".into(),
+            ));
+        }
+        self.terminal = true;
+        self.publisher = Some(
+            crate::native_bridge::BankPublisher::new(&self.driver, bridge, backend)
+                .map_err(NativeFeedError::Handoff)?,
+        );
+        self.terminal = false;
+        Ok(())
+    }
+
+    fn publish_banks(&mut self) -> Result<(), NativeFeedError> {
+        if let Some(publisher) = &mut self.publisher {
+            publisher
+                .publish(&self.driver)
+                .map_err(NativeFeedError::Handoff)?;
+        }
+        Ok(())
+    }
+
+    /// Stop moving-commitment serving and retain the last actually served
+    /// confirmed obligation while the caller keeps ingress/replay alive to root
+    /// it. New drain-only publications cannot move that obligation forward.
+    pub fn begin_shutdown(&mut self) -> Result<(), NativeFeedError> {
+        self.ready()?;
+        if let Some(publisher) = &self.publisher {
+            publisher.begin_shutdown();
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint_ready(&self) -> Result<bool, NativeFeedError> {
+        self.ready()?;
+        Ok(!self.refresh_pending
+            && self
+                .publisher
+                .as_ref()
+                .is_none_or(|publisher| publisher.obligation.is_none()))
+    }
+
+    fn check_published_root(
+        &self,
+        proposal: &NativeRootAuthorization,
+    ) -> Result<(), NativeFeedError> {
+        let Some(obligation) = self
+            .publisher
+            .as_ref()
+            .and_then(|publisher| publisher.obligation)
+        else {
+            return Ok(());
+        };
+        let compatible = if obligation.slot <= proposal.root.slot {
+            proposal.source_lineage.contains(&obligation)
+        } else {
+            let mut cursor = obligation;
+            while cursor.slot > proposal.root.slot {
+                cursor = self
+                    .banks
+                    .get(&cursor.slot)
+                    .filter(|bank| bank.bank == cursor)
+                    .and_then(|bank| bank.parent)
+                    .filter(|parent| parent.slot < cursor.slot)
+                    .ok_or(NativeFeedError::Identity)?;
+            }
+            cursor == proposal.root
+        };
+        if !compatible {
+            return Err(NativeFeedError::Handoff(
+                "root excludes the served confirmed Bank lifetime".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Select exact replacement originals explicitly, using actual commitment
     /// duplicate confirmation. No hash is inferred from block IDs or shreds.
     pub fn propose_replacement(
@@ -854,6 +1312,16 @@ impl NativeFeed {
         let plan = self
             .driver
             .propose_replacement(stale, replacement_hash, parent, originals)?;
+        if self
+            .publisher
+            .as_ref()
+            .and_then(|publisher| publisher.obligation)
+            .is_some_and(|id| plan.invalidation.retired.contains(&id))
+        {
+            return Err(NativeFeedError::Handoff(
+                "replacement would retire the served confirmed Bank".into(),
+            ));
+        }
         for id in &plan.invalidation.retired {
             let old = self.bank(*id)?.originals.ok_or(NativeFeedError::Identity)?;
             if old == originals {
@@ -882,7 +1350,26 @@ impl NativeFeed {
         {
             return Err(NativeDriverError::StaleReplacement.into());
         }
+        let retiring = proposal
+            .invalidation
+            .retired
+            .iter()
+            .map(|id| {
+                self.bank(*id)?
+                    .originals
+                    .ok_or(NativeFeedError::Identity)
+                    .map(|original| (id.slot, original.version_tag))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let extra = retiring
+            .iter()
+            .filter(|key| !self.retired_versions.contains(key))
+            .count();
+        if self.retired_versions.len().saturating_add(extra) > self.repair_limit {
+            return Err(NativeDriverError::Capacity.into());
+        }
         self.terminal = true;
+        self.retired_versions.extend(retiring);
         self.driver.retire_replacement(proposal)?;
         self.oracle
             .retire_captures(&proposal.invalidation.retired)
@@ -971,8 +1458,31 @@ impl NativeFeed {
         if self.window.root() != expected.slot {
             return Err(NativeFeedError::Identity);
         }
+        self.install_repair_selection()?;
+        self.publish_banks()?;
         self.refresh_pending = false;
         self.terminal = false;
+        Ok(())
+    }
+
+    fn install_repair_selection(&mut self) -> Result<(), NativeFeedError> {
+        let originals = self
+            .banks
+            .values()
+            .filter(|bank| bank.bank.slot > self.root.slot)
+            .map(|bank| {
+                bank.originals
+                    .map(|originals| (bank.bank, originals))
+                    .ok_or(NativeFeedError::Identity)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut selection = self.driver.repair_selection(&self.window, &originals)?;
+        for &(slot, tag) in &self.retired_versions {
+            if let Some(version) = self.window.repair_version(slot, tag) {
+                selection.invalid_versions.insert((slot, version));
+            }
+        }
+        self.window.set_repair_selection(selection);
         Ok(())
     }
 
@@ -994,6 +1504,9 @@ impl NativeFeed {
         }
         self.terminal = true;
         self.step_inner(candidate, pool, &mut result)?;
+        if !self.refresh_pending {
+            self.install_repair_selection()?;
+        }
         self.terminal = false;
         Ok(result)
     }
@@ -1043,6 +1556,8 @@ impl NativeFeed {
                             originals: Some(originals),
                         };
                         self.banks.insert(bank.bank.slot, bank);
+                        self.retired_versions
+                            .remove(&(bank.bank.slot, originals.version_tag));
                         NativeFeedProgress::Executed(bank)
                     }
                     Ok(None) => NativeFeedProgress::AwaitingData,
@@ -1063,6 +1578,10 @@ impl NativeFeed {
             self.selected = Some(selected);
         }
         result.selected = self.selected;
+        // Publish freeze/confirmation transitions before root pruning can retire
+        // their slots. Root-account batches remain fenced by successful rooting
+        // and the required ingress refresh below.
+        self.publish_banks()?;
         if let Some(proposal) = self.driver.propose_root()? {
             // Only the exact proposed ROOT supplies new epochs, never the selected
             // future evidence source or an arbitrary replayed sibling. The private
@@ -1088,9 +1607,23 @@ impl NativeFeed {
                     .publish(context)
                     .map_err(|e| NativeFeedError::Oracle(e.to_string()))?;
             }
+            self.check_published_root(&proposal)?;
+            let publication = self
+                .publisher
+                .as_ref()
+                .map(|publisher| publisher.capture_root(&proposal))
+                .transpose()
+                .map_err(NativeFeedError::Handoff)?;
             match self.driver.apply_root(&proposal, &mut self.oracle)? {
                 NativeRootApplication::Deferred => result.oracle_deferred = true,
                 NativeRootApplication::Applied => {
+                    if let Some(publication) = publication {
+                        self.publisher
+                            .as_mut()
+                            .ok_or(NativeFeedError::Identity)?
+                            .stage_root(publication)
+                            .map_err(NativeFeedError::Handoff)?;
+                    }
                     let applied = self.driver.root()?;
                     self.oracle
                         .note_applied_root(&proposal, applied)
@@ -1124,6 +1657,8 @@ impl NativeFeed {
                     self.catalog
                         .prune_below(self.catalog.epoch_schedule().get_epoch(self.oracle.floor()));
                     self.window.prune_below(applied.slot)?;
+                    self.retired_versions
+                        .retain(|(slot, _)| *slot > applied.slot);
                     self.refresh_pending = true;
                     result.applied_root = Some(proposal);
                 }
@@ -1137,6 +1672,18 @@ impl NativeFeed {
         expected: FrozenBankIdentity,
     ) -> Result<NativeFeedCheckpoint, NativeFeedError> {
         self.ready()?;
+        if self
+            .publisher
+            .as_ref()
+            .is_some_and(|publisher| publisher.obligation.is_some())
+        {
+            return Err(NativeFeedError::Handoff(
+                "served confirmed Bank has not reached the applied root".into(),
+            ));
+        }
+        if let Some(publisher) = &self.publisher {
+            publisher.begin_shutdown();
+        }
         if self.refresh_pending {
             return Err(NativeFeedError::RootRefreshPending);
         }

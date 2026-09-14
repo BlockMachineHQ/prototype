@@ -1,5 +1,24 @@
 # bm — changelog
 
+## 2026-09-14 (native repair and bridge publication, local)
+
+- Committed native archive acquisition as `e446d52`.
+- NativeFeed now installs exact HSF/window-generation repair projections after
+  steps/root refresh. Retired invalid versions and attested descendant replacement
+  targets remain bounded and survive executable retirement until resolution/root.
+- Added feed-owned native Bank publication and rooted-account fanout through
+  charged native-store write receipts. Confirmation notifications precede root
+  pruning; root batches wait for native receipts and ingress refresh, then emit
+  in slot order before their root events. Partial roots cannot validate receipts.
+- Added served-confirmed root/dump protection and stopped-serving root drain.
+  Publisher-owned cached selections keep drain publication independent of public
+  moving-bank read refusal. Unrooted served obligations prevent checkpoint handoff.
+- Focused native feed 10 and root receipt 1 passed. Full `make gate` passed,
+  including replay 507/2 ignored, strict Clippy and production release build.
+  The first gate stopped on test-module placement Clippy; extraction to a dedicated
+  test module fixed it. Executable adoption/legacy deletion remain open.
+- Evidence: [native repair/publication](docs/reports/2026-09-14-native-repair-publication.md).
+
 ## 2026-09-14 (native archive acquisition continuation, local)
 
 - Committed the existing native feed/store/checkpoint integration as `d532e29`.

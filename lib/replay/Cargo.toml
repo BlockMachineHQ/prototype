@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+bm-native-store = { workspace = true }
 bm-shred = { workspace = true }
 # Shadow HSF selector (Phase 3 groundwork): vendored pinned-Agave fork choice.
 bm-parity = { workspace = true }

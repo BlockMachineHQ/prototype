@@ -1,5 +1,21 @@
 # bm v0.1 project tracker
 
+**Native repair/publication integrated locally (2026-09-14):** archive acquisition
+is committed at `e446d52`. The continuation wires native HSF/window-generation
+repair projection into feed steps and root refresh, including bounded retired-
+version exclusions and attested descendant repair targets. Feed-owned processed/
+confirmed/finalized Bank publication and budgeted root-account receipts now drive
+the existing bridge; failed root refresh cannot emit staged account batches.
+Served confirmed lifetimes protect root/dump operations and a stopped-serving
+drain cannot chase newly published confirmations. Local `make gate` passed,
+including 507 replay tests/2 ignored and native-store receipt tests. A 100-slot
+fixture covers repeated publication, old readers, root batches and shutdown drain.
+The executable still uses legacy bootstrap/feed/shutdown; native genesis input,
+live loop/admission/gossip ownership, worker joins and same-generation native
+root/oracle persistence must be adopted before legacy removal. No live or 32-GB
+acceptance is claimed.
+[Implementation, validation and remaining boundary](docs/reports/2026-09-14-native-repair-publication.md).
+
 **Native archive acquisition validated locally (2026-09-14):** baseline native
 integration is committed at `d532e29`. The continuation adds native local and
 discovery-selected streaming acquisition over BM scatter/merge, with production
