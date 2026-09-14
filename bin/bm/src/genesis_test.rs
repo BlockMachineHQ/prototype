@@ -133,6 +133,40 @@ fn genesis_download_falls_back_and_cache_needs_no_discovery_or_rpc() {
 }
 
 #[test]
+fn genesis_snapshot_candidate_404_falls_back_to_gossip_unless_pinned_only() {
+    let genesis = GenesisConfig::default();
+    let snapshot = Peer::new(None, genesis.hash());
+    let gossip = Peer::new(Some(archive(&genesis)), genesis.hash());
+    let peers = genesis_candidates(
+        vec![snapshot.address],
+        [snapshot.address, gossip.address],
+        false,
+    );
+    assert_eq!(peers, vec![snapshot.address, gossip.address]);
+    let directory = tempfile::tempdir().unwrap();
+    assert_eq!(
+        acquire(directory.path(), genesis.hash(), &peers)
+            .unwrap()
+            .hash(),
+        genesis.hash()
+    );
+
+    let peers = genesis_candidates(vec![snapshot.address], [gossip.address], true);
+    assert_eq!(peers, vec![snapshot.address]);
+    let directory = tempfile::tempdir().unwrap();
+    let error = acquire(directory.path(), genesis.hash(), &peers)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("404"), "{error}");
+    assert!(
+        error.contains(&format!("http://{}/genesis.tar.bz2", snapshot.address)),
+        "{error}"
+    );
+    assert!(!error.contains("Unable to open"), "{error}");
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn genesis_rejects_wrong_hash_rpc_and_malformed_archive_without_publishing() {
     let genesis = GenesisConfig::default();
     for (bytes, expected, rpc_hash) in [

@@ -1,5 +1,14 @@
 # bm v0.1 project tracker
 
+**Genesis peer fallback/error fix locally gated (2026-09-15):** operator startup
+log at `2026-09-14T20:37:58Z` showed acquisition exhausting its candidates after
+Agave masked a download failure as missing staged `genesis.bin`. The underlying
+HTTP/transport error was lost, so its specific cause remains unknown. BM now
+preserves native download/unpack errors and tries other gossip RPCs after snapshot
+peers, unless `--snapshot-peer-only` applies. Selected snapshot discovery is
+retained. Loopback 404/fallback/pinned-only regression and full `make gate` pass
+(467 tests, 2 ignored); live retry remains unverified.
+
 **Automatic genesis acquisition implemented (2026-09-15, local):** mainnet startup
 defaults to the independently pinned genesis hash and a hash-keyed cache. Missing
 genesis uses the existing RPC candidates and pinned Agave download/hash helper;

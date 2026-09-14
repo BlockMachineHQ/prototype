@@ -10,6 +10,7 @@ default = ["jemalloc"]
 jemalloc = ["dep:jemallocator"]
 
 [dependencies]
+agave-snapshots = { workspace = true }
 bm-bridge = { workspace = true }
 bm-gossip = { workspace = true }
 bm-metrics = { workspace = true }
@@ -21,6 +22,7 @@ bm-snapshot = { workspace = true }
 bm-stream = { workspace = true }
 
 solana-clock = { workspace = true }
+solana-download-utils = { workspace = true }
 solana-genesis-config = { workspace = true }
 solana-genesis-utils = { workspace = true }
 solana-gossip = { workspace = true }
@@ -54,7 +56,6 @@ bzip2 = "=0.6.1"
 serde_json = "1"
 bm-store = { workspace = true }
 agave-feature-set = { workspace = true }
-agave-snapshots = { workspace = true }
 solana-accounts-db = { workspace = true }
 solana-epoch-schedule = { workspace = true }
 solana-runtime = { workspace = true, features = ["dev-context-only-utils"] }

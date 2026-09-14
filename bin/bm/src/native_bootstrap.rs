@@ -53,7 +53,7 @@ pub fn prepare_genesis(
         || {
             let gossip = connect(args)?;
             // Read-only planning; acquire() rechecks under the lifecycle lock.
-            let peers = if select(
+            let preferred = if select(
                 &args.ledger_dir.join("extracted"),
                 &args.snapshot_archives_dir,
                 args.fresh_snapshot,
@@ -66,23 +66,67 @@ pub fn prepare_genesis(
             } else {
                 // A local snapshot or checkpoint does not require a peer to
                 // serve snapshots just to supply its missing genesis.
-                let mut peers: Vec<_> = args.snapshot_peer.iter().map(|peer| peer.rpc).collect();
-                if !args.snapshot_peer_only {
-                    for (peer, _) in gossip.all_peers() {
-                        if let Some(rpc) = peer.rpc()
-                            && !peers.contains(&rpc)
-                        {
-                            peers.push(rpc);
-                        }
-                    }
-                }
-                peers
+                args.snapshot_peer.iter().map(|peer| peer.rpc).collect()
             };
+            let peers = genesis_candidates(
+                preferred,
+                gossip
+                    .all_peers()
+                    .into_iter()
+                    .filter_map(|(peer, _)| peer.rpc()),
+                args.snapshot_peer_only,
+            );
             network.gossip = Some(gossip);
             Ok(peers)
         },
     )?;
     Ok((genesis, network))
+}
+
+fn genesis_candidates(
+    mut preferred: Vec<std::net::SocketAddr>,
+    gossip: impl IntoIterator<Item = std::net::SocketAddr>,
+    pinned_only: bool,
+) -> Vec<std::net::SocketAddr> {
+    if !pinned_only {
+        for rpc in gossip {
+            if !preferred.contains(&rpc) {
+                preferred.push(rpc);
+            }
+        }
+    }
+    preferred
+}
+
+fn download_genesis(
+    rpc: &std::net::SocketAddr,
+    directory: &Path,
+    expected: Hash,
+    client: &RpcClient,
+) -> std::result::Result<(), String> {
+    // The high-level helper masks download errors with a local-load fallback.
+    // In a fresh staging directory there is nothing to fall back to. Use the
+    // same production download/unpack functions, preserving their actual error.
+    let archive = solana_download_utils::download_genesis_if_missing(
+        rpc,
+        &directory.join(solana_genesis_config::DEFAULT_GENESIS_ARCHIVE),
+        false,
+    )
+    .map_err(|error| {
+        format!("genesis download from http://{rpc}/genesis.tar.bz2 failed: {error}")
+    })?;
+    agave_snapshots::unpack_genesis_archive(&archive, directory, MAX_GENESIS_ARCHIVE_UNPACKED_SIZE)
+        .map_err(|error| format!("failed to unpack genesis archive: {error}"))?;
+    // Reuse Agave's local genesis and RPC hash checks without another download.
+    download_then_check_genesis_hash(
+        rpc,
+        directory,
+        &mut Some(expected),
+        MAX_GENESIS_ARCHIVE_UNPACKED_SIZE,
+        true,
+        false,
+        client,
+    )
 }
 
 fn ensure_genesis(
@@ -113,15 +157,7 @@ fn ensure_genesis(
             .tempdir_in(directory)?;
         let client = RpcClient::new_with_timeout(format!("http://{rpc}"), rpc_timeout);
         tracing::info!(%rpc, %expected, "downloading genesis");
-        if let Err(error) = download_then_check_genesis_hash(
-            &rpc,
-            staging.path(),
-            &mut Some(expected),
-            MAX_GENESIS_ARCHIVE_UNPACKED_SIZE,
-            false,
-            false,
-            &client,
-        ) {
+        if let Err(error) = download_genesis(&rpc, staging.path(), expected, &client) {
             tracing::warn!(%rpc, %error, "genesis candidate failed");
             last_error = error;
             continue;

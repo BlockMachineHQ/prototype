@@ -1,5 +1,19 @@
 # bm — changelog
 
+## 2026-09-15 (genesis download diagnostics and gossip fallback, local)
+
+- Fixed the operator-reported missing staged `genesis.bin` failure: call pinned
+  Agave download/unpack functions explicitly so HTTP/transport errors survive,
+  then reuse its genesis/RPC hash checks with fetching disabled. The original
+  download error cannot be recovered from the supplied log.
+- Genesis candidates now append deduplicated gossip RPCs after preferred snapshot
+  peers. Snapshot selection stays retained; `--snapshot-peer-only` excludes the
+  broader fallback. No dependency versions or pins changed.
+- Seven focused genesis tests pass, including a new loopback snapshot-peer 404
+  to gossip-peer success regression and pinned-only 404 error preservation with
+  no cache publication. Full `make gate` passed **467 tests, 2 ignored**,
+  formatting, all-target checks, strict Clippy and release build. No host run.
+
 ## 2026-09-15 (automatic genesis acquisition, local)
 
 - Mainnet startup now defaults to the canonical genesis hash and a hash-keyed

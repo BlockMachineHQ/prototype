@@ -130,6 +130,8 @@ from existing RPC candidates using Agave's genesis helper and cached in
 locally; no genesis RPC request is needed on subsequent starts. Both downloaded
 genesis and the source RPC must match the expected hash before cache publication.
 Genesis is validated before opening the account store.
+Snapshot RPC candidates are tried first, then other gossip RPCs;
+`--snapshot-peer-only` restricts genesis acquisition to the pinned peer too.
 
 Override the cache with `--genesis-dir` / `GENESIS_DIR`. For another network,
 set `--expected-genesis-hash` / `EXPECTED_GENESIS_HASH` along with its gossip

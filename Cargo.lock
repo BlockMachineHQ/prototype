@@ -1250,6 +1250,7 @@ dependencies = [
  "signal-hook",
  "solana-accounts-db",
  "solana-clock",
+ "solana-download-utils",
  "solana-epoch-schedule",
  "solana-genesis-config",
  "solana-genesis-utils",

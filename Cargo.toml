@@ -6,6 +6,7 @@ package.edition = "2024"
 
 [workspace.dependencies]
 solana-genesis-config = "=4.0.0"
+solana-download-utils = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-genesis-utils = { version = "=4.2.1", features = ["agave-unstable-api"] }
 solana-rpc-client = { version = "=4.2.1", features = ["agave-unstable-api"] }
 bm-gossip = { path = "lib/gossip" }
