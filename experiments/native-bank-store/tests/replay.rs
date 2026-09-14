@@ -145,6 +145,12 @@ impl Fixture {
             None => NativeReplay::from_root(external, limit),
         }
         .unwrap();
+        // Consensus observes this same native BankForks, not a second registry
+        // with independently reconstructed root state.
+        assert_eq!(
+            replay.bank_forks().read().unwrap().root_bank().hash(),
+            control.hash()
+        );
         Self {
             genesis,
             replay,

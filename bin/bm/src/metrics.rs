@@ -57,9 +57,9 @@ pub const VOTELISTENER_UNSUPPORTED_EPOCH: &str = "bm_votelistener_unsupported_ep
 /// checks any named slot; the two coincide for well-formed ascending votes,
 /// where the last-vote slot is the maximum named slot.
 pub const VOTELISTENER_TOO_FAR_AHEAD: &str = "bm_votelistener_too_far_ahead_total";
-/// Verified gossip votes dropped because the bounded shadow-vote channel was
-/// full or disconnected (`try_send` pressure valve; the tick loop continues).
-pub const VOTELISTENER_SHADOW_SEND_DROPPED: &str = "bm_votelistener_shadow_send_dropped_total";
+/// Verified gossip votes dropped because the bounded native-vote channel was
+/// full or disconnected, or native gossip intake rejected a batch at capacity.
+pub const VOTELISTENER_NATIVE_SEND_DROPPED: &str = "bm_votelistener_native_send_dropped_total";
 /// Verified gossip vote listener loop heartbeat (100 ms nominal cadence).
 pub const VOTELISTENER_HEARTBEAT: &str = "bm_votelistener_heartbeat_total";
 
@@ -129,8 +129,8 @@ pub fn describe() {
         "Verified gossip votes dropped because the last-vote slot exceeds the cluster root by MAX_VOTE_SLOT_DISTANCE_FROM_ROOT (50,000); the pinned check covers any named slot and coincides for well-formed ascending votes"
     );
     describe_counter!(
-        VOTELISTENER_SHADOW_SEND_DROPPED,
-        "Verified gossip votes dropped because the bounded shadow-vote forwarding channel was full or disconnected"
+        VOTELISTENER_NATIVE_SEND_DROPPED,
+        "Verified gossip votes dropped because the bounded native-vote forwarding channel was full or disconnected, or native gossip intake rejected a batch at capacity"
     );
     describe_counter!(
         VOTELISTENER_HEARTBEAT,

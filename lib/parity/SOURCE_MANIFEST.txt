@@ -1,23 +1,32 @@
 # Original source origin: BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
-# Resolved revision: 54461e5b4249b019b07942d75a339608ce3ce740
+# Resolved revision: ff6499c63276476a4a4d378132b67b5897243e77
 # Original Tower source blob: e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
-# Current Tower source differs from origin only by removal of an unused import.
+# Current Tower source also shares the switch constant and exposes native vote state.
 # Original repair reference blob: 63f8ebcd75194b75c5a564e6c6d11786642ff27c core/src/repair/cluster_slot_state_verifier.rs
-# Current repair reference likewise removes only the unused ForkChoice import.
+# Current repair reference exposes its production state-transition entrypoint.
 # Complete copies were deleted: runtime bodies and core reexports are identified
 # separately below. Core adapter hashes are NOT implementation-body comparisons.
 # Git blob SHA-1 (not a local adapted-file hash), exact source path.
-64ee11f4ccc7b954e1a988bb44a6f13a348c165a core/src/consensus.rs
-0e073bee84a682ee2a130e9474cc0aa24d4cd773 core/src/consensus/fork_choice.rs
+# Shared decoded metadata/epoch-stake reconstruction and production restore callers.
+866e34b542bede45a0f4a319e55c5e95142c0826 runtime/src/serde_snapshot.rs
+cddfd9db7829c99d2dba47acaea39870cd61d223 runtime/src/serde_snapshot/external_snapshot.rs
+f5c01f54dafa12fe6d13b98bb937ebdd5abc2bed runtime/src/bank/external_snapshot_tests.rs
+2aac77078820a1dcade1eafce9d91fc168c558d1 core/src/consensus.rs
+218dd2a57f8fcdcd87675711e85b2cd944658209 core/src/consensus/fork_choice.rs
 12505c091e69170a1bdc1218630c205dc03679bf core/src/consensus/heaviest_subtree_fork_choice.rs
 0cca15b739d73aa2ea15525e9b86884581b72d1f core/src/consensus/latest_validator_votes_for_frozen_banks.rs
 c919b72750f039f27d488c1d0f743a70beefa7a2 core/src/consensus/progress_map.rs
 a4583c9487e8611873fc1a7e5c7bf9d9c2f82a9b core/src/consensus/tower_vote_state.rs
 39eeaa4613fce39647a10e84f5745cdd1defe217 core/src/consensus/tree_diff.rs
 96accfdb9558d6677ab58616388501b4ed1ccbc3 core/src/consensus/vote_stake_tracker.rs
-9ce485ef2eb96194f4c1f69f086f694a705b52cb core/src/repair/cluster_slot_state_verifier.rs
+c628736e4a16297a5e3abf98fc54406f0ab79698 core/src/repair/cluster_slot_state_verifier.rs
 7bd6c19e4cd23dfbd00a8ace948153267c525d57 core/src/unfrozen_gossip_verified_vote_hashes.rs
-ae5f45af1a9df39b1a2159b5bdfd91823a8da388 runtime/src/consensus/mod.rs
+e6e900318719479c02e5f9de783f6b52013dd77b runtime/src/consensus/mod.rs
+05fb6a88c7587dc2164abc45707abdeb5180a753 runtime/src/consensus/commitment.rs
+543a1d618a8d0eb751e0aca01b400a683333721d runtime/src/consensus/confirmation.rs
+c712d881fb6016f5bff0e23e801d614d6a054bda core/src/cluster_info_vote_listener.rs
+fb4e24208b906a7f6d74cdd9f32118141ae90ba8 core/src/commitment_service.rs
+3f216bf667c37d44b05acd2a9a9cdd509f829be7 core/src/replay_stage.rs
 5772f534e22b454144edefcea57c2d65ff725191 runtime/src/consensus/heaviest_subtree_fork_choice.rs
 00b07d6fd905ae2a68d176b6f13d1a3aebd943a1 runtime/src/consensus/latest_validator_votes_for_frozen_banks.rs
 920a23e8cd98d2ebf933aa31bae675498cc8f05f runtime/src/consensus/tower_vote_state.rs
@@ -31,7 +40,7 @@ bacf6df020029b5a789242c2612feb0ea351933c runtime/src/lib.rs
 # Shared native Bank account-store selection and its focused tests.
 5072d95f59deaf2e71df5d9d3407a5cdb3fa205f runtime/src/account_saver.rs
 # Native Bank also explicitly disables optional program_load_cache in its config.
-40d7ebc6a51225eb6f653886d097b051463bf81e runtime/src/bank.rs
+7d744e9d0c07f0a5d3920e2a442140d3b4877534 runtime/src/bank.rs
 # Shared sysvar helpers and native rent collector adapter (current source).
 # Original Bank sysvar source blob: c8399cbecd396611e68f09c0089a9140defa98a8 runtime/src/bank.rs
 # Original rent collector blob: 4b8fcac4e1a0bbde7766a384a32a7ca1c7c23100 runtime/src/rent_collector.rs

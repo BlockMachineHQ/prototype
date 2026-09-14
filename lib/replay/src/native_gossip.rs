@@ -1,5 +1,5 @@
 //! Verification-only gossip input. NativeFeed exclusively owns commitment,
-//! forwarding admission and Bank publication; gossip never reaches the oracle.
+//! forwarding admission and Bank publication.
 use bm_shred::EpochStakeCatalog;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use solana_clock::Slot;
@@ -90,7 +90,7 @@ pub fn spawn(
     mut pull: impl FnMut() -> Vec<Transaction> + Send + 'static,
     catalog: EpochStakeCatalog,
     root: Arc<AtomicU64>,
-    output: Sender<crate::shadow::GossipVoteBatch>,
+    output: Sender<Vec<Transaction>>,
     stop: Receiver<()>,
     batch_limit: NonZeroUsize,
 ) -> std::io::Result<JoinHandle<()>> {
@@ -114,7 +114,7 @@ pub fn spawn(
                         }
                     });
                     match verified {
-                        Ok(vote) => batch.push(vote),
+                        Ok(_) => batch.push(tx),
                         Err(reject) => {
                             let metric = match reject {
                                 VoteReject::ParseFailed => "bm_votelistener_parse_failed_total",
@@ -145,12 +145,152 @@ pub fn spawn(
         })
 }
 
-fn send(output: &Sender<crate::shadow::GossipVoteBatch>, batch: crate::shadow::GossipVoteBatch) {
+fn send(output: &Sender<Vec<Transaction>>, batch: Vec<Transaction>) {
     if batch.is_empty() {
         return;
     }
     let count = batch.len() as u64;
     if output.try_send(batch).is_err() {
-        metrics::counter!("bm_votelistener_shadow_send_dropped_total").increment(count);
+        metrics::counter!("bm_votelistener_native_send_dropped_total").increment(count);
+    }
+}
+
+/// Root-authorized production confirmation intake. Notification queues are
+/// drained concurrently; their retained output and the native tracker inputs are
+/// bounded before mutation. Replay input must come from production VoteBuffer.
+pub(crate) struct NativeGossip {
+    tracker: solana_core::cluster_info_vote_listener::VoteTracker,
+    confirmation_verifier:
+        solana_core::optimistic_confirmation_verifier::OptimisticConfirmationVerifier,
+    latest: std::collections::HashMap<Pubkey, Slot>,
+    retained: std::collections::HashSet<(Pubkey, Slot, Hash)>,
+    cap: usize,
+}
+
+pub(crate) struct NativeVoteEvents {
+    pub gossip: Vec<(Pubkey, Slot, Hash)>,
+    pub optimistic: Vec<(Slot, Hash)>,
+    pub duplicate: Vec<(Slot, Hash)>,
+}
+
+impl NativeGossip {
+    pub(crate) fn new(root: Slot, cap: usize) -> Self {
+        Self {
+            tracker: Default::default(),
+            confirmation_verifier:
+                solana_core::optimistic_confirmation_verifier::OptimisticConfirmationVerifier::new(
+                    root,
+                ),
+            latest: Default::default(),
+            retained: Default::default(),
+            cap,
+        }
+    }
+    pub(crate) fn root(
+        &mut self,
+        bank: &solana_runtime::bank::Bank,
+        ledger: &solana_ledger::blockstore::Blockstore,
+    ) {
+        let unrooted = self
+            .confirmation_verifier
+            .verify_for_unrooted_optimistic_slots(bank, ledger);
+        solana_core::optimistic_confirmation_verifier::OptimisticConfirmationVerifier::log_unrooted_optimistic_slots(bank, &self.tracker, &unrooted);
+        self.tracker.progress_with_new_root_bank(bank);
+        self.retained.retain(|(_, slot, _)| *slot >= bank.slot());
+    }
+    pub(crate) fn process(
+        &mut self,
+        replay: &crate::native::NativeReplay,
+        ledger: &solana_ledger::blockstore::Blockstore,
+        gossip: Vec<Transaction>,
+        votes: Vec<solana_vote::vote_parser::ParsedVote>,
+    ) -> Result<NativeVoteEvents, crate::native_driver::NativeDriverError> {
+        use crate::native_driver::NativeDriverError;
+        use solana_core::cluster_info_vote_listener::{
+            ClusterInfoVoteListener, ConfirmationNotifiers,
+        };
+        if gossip.len().saturating_add(votes.len()) > self.cap {
+            return Err(NativeDriverError::Capacity);
+        }
+        let (banks, migration_status) = {
+            let forks = replay.bank_forks().read().unwrap();
+            (forks.sharable_banks(), forks.migration_status())
+        };
+        // Exact production gossip signature path, including non-vote rejection
+        // and legacy-only decoding. Keep original transaction/packet pairing.
+        let mut packets = solana_perf::packet::to_packet_batches(&gossip, 1);
+        for batch in &mut packets {
+            solana_perf::sigverify::ed25519_verify_serial(batch, true, false);
+        }
+        let (gossip, _) = ClusterInfoVoteListener::filter_verified_votes(gossip, packets, &banks);
+        let root = banks.root();
+        let mut additions = std::collections::HashSet::new();
+        let mut validators = std::collections::HashSet::new();
+        for (voter, vote, _, _) in gossip
+            .iter()
+            .filter_map(vote_parser::parse_vote_transaction)
+            .chain(votes.iter().cloned())
+        {
+            if !vote.is_empty() && !self.latest.contains_key(&voter) {
+                validators.insert(voter);
+            }
+            for slot in vote.slots() {
+                if slot >= root.slot() {
+                    let key = (voter, slot, vote.hash());
+                    if !self.retained.contains(&key) {
+                        additions.insert(key);
+                    }
+                }
+            }
+        }
+        if self.retained.len().saturating_add(additions.len()) > self.cap
+            || self.latest.len().saturating_add(validators.len()) > self.cap
+        {
+            return Err(NativeDriverError::Capacity);
+        }
+        self.retained.extend(additions);
+        let (gossip_sender, gossip_receiver) = crossbeam_channel::bounded(1);
+        let (duplicate_sender, duplicate_receiver) = crossbeam_channel::bounded(1);
+        let (slots_sender, slots_receiver) = crossbeam_channel::bounded(1);
+        let notifiers = ConfirmationNotifiers {
+            gossip_verified_vote_hash_sender: gossip_sender,
+            verified_voter_slots_sender: slots_sender,
+            rpc_subscriptions: None,
+            bank_notification_sender: None,
+            duplicate_confirmed_slot_sender: Some(duplicate_sender),
+            migration_status,
+        };
+        std::thread::scope(move |scope| {
+            let gossip_task = scope.spawn(move || gossip_receiver.into_iter().collect());
+            let duplicate_task =
+                scope.spawn(move || duplicate_receiver.into_iter().flatten().collect());
+            let slots_task = scope.spawn(move || for _ in slots_receiver {});
+            let optimistic = ClusterInfoVoteListener::filter_and_confirm_with_new_votes(
+                &self.tracker,
+                gossip,
+                votes,
+                &root,
+                &notifiers,
+                &mut None,
+                &mut self.latest,
+            );
+            drop(notifiers);
+            let gossip = gossip_task
+                .join()
+                .map_err(|_| NativeDriverError::Notifications)?;
+            let duplicate = duplicate_task
+                .join()
+                .map_err(|_| NativeDriverError::Notifications)?;
+            slots_task
+                .join()
+                .map_err(|_| NativeDriverError::Notifications)?;
+            self.confirmation_verifier
+                .add_new_optimistic_confirmed_slots(optimistic.clone(), ledger);
+            Ok(NativeVoteEvents {
+                gossip,
+                optimistic,
+                duplicate,
+            })
+        })
     }
 }

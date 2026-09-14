@@ -1,5 +1,5 @@
 use super::*;
-use crate::{native_driver::NativeDriverLimits, native_oracle::NativeOracleLimits};
+use crate::native_driver::NativeDriverLimits;
 use bm_shred::{ShredWindow, window::WindowConfig};
 use solana_entry::entry::Entry;
 use solana_keypair::Keypair;
@@ -23,6 +23,7 @@ struct Fixture {
     backend: Arc<bm_native_store::View>,
     leader: Keypair,
     vote: Keypair,
+    mint: Keypair,
     window: Arc<ShredWindow>,
     hash: Hash,
     ticks: u64,
@@ -36,6 +37,14 @@ impl Fixture {
     }
 
     fn with_execution(banks: usize, execution: crate::native_driver::NativeExecution) -> Self {
+        Self::with_publication(banks, execution, true)
+    }
+
+    fn with_publication(
+        banks: usize,
+        execution: crate::native_driver::NativeExecution,
+        publish: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let leader = Keypair::new();
         let mut genesis = solana_runtime::genesis_utils::create_genesis_config_with_leader(
@@ -82,20 +91,17 @@ impl Fixture {
                 slot_bytes: nz(1_000_000),
                 ledger_payload_bytes: nz(100_000_000),
                 vote_channel: nz(1),
-                vote_transactions: nz(256),
+                vote_transactions: nz(8192),
                 epoch_contexts: nz(16),
             },
-            NativeOracleLimits {
-                banks: nz(banks),
-                votes: nz(1024),
-                checkpoint_bytes: nz(1_000_000),
-            },
-            None,
+            solana_pubkey::Pubkey::new_unique(),
             execution,
         )
         .unwrap();
         let bridge = bm_bridge::Bridge::new();
-        feed.attach_bridge(bridge.clone(), backend.clone()).unwrap();
+        if publish {
+            feed.attach_bridge(bridge.clone(), backend.clone()).unwrap();
+        }
         let filter = ShredFilterState::new(17);
         let ingress = NativeRootIngress::new(
             catalog,
@@ -140,6 +146,7 @@ impl Fixture {
             backend,
             leader,
             vote: genesis.voting_keypair,
+            mint: genesis.mint_keypair,
             window,
             hash,
             ticks,
@@ -155,7 +162,25 @@ impl Fixture {
         parent_block: Hash,
         parent_hash: Option<Hash>,
     ) -> (SlotComplete, Hash) {
+        self.shreds_with_transfer(slot, parent, parent_block, parent_hash, None)
+    }
+
+    fn shreds_with_transfer(
+        &mut self,
+        slot: u64,
+        parent: u64,
+        parent_block: Hash,
+        parent_hash: Option<Hash>,
+        transfer: Option<(solana_pubkey::Pubkey, u64)>,
+    ) -> (SlotComplete, Hash) {
         let mut entries = vec![];
+        if let Some((recipient, amount)) = transfer {
+            let transaction =
+                solana_system_transaction::transfer(&self.mint, &recipient, amount, self.hash);
+            let entry = Entry::new(&self.hash, 1, vec![transaction]);
+            self.hash = entry.hash;
+            entries.push(entry);
+        }
         if let Some(parent_hash) = parent_hash {
             let first = parent.saturating_sub(30).max(1);
             let tx = solana_vote::vote_transaction::new_tower_sync_transaction(
@@ -247,6 +272,116 @@ fn native_live_out_of_order_completion_recovers_parent_without_losing_child() {
 }
 
 #[test]
+fn native_duplicate_evidence_drives_replacement_without_operator_requests() {
+    let mut f = Fixture::with_publication(8, crate::native_driver::NativeExecution::Rayon, false);
+    let root = f.live.feed.root().unwrap();
+    let root_block = f.live.feed.bank(root).unwrap().block_id;
+    let poh = (f.hash, f.ticks);
+    let (stale_hint, _) = f.shreds(1, 0, root_block, None);
+    f.completed.send(stale_hint).unwrap();
+    f.live.tick(&f.pool).unwrap();
+    let stale = f.live.feed.selected().unwrap().unwrap();
+    let old_pin = f.live.feed.project_bank(stale).unwrap();
+
+    (f.hash, f.ticks) = poh;
+    let recipient = solana_pubkey::Pubkey::new_unique();
+    let (replacement, replacement_block) =
+        f.shreds_with_transfer(1, 0, root_block, None, Some((recipient, 2_000_000)));
+    let export = f
+        .window
+        .export_slot_version(1, replacement.merkle_root, 1_000_000)
+        .unwrap()
+        .unwrap();
+    let control = Bank::new_from_genesis(
+        &f.genesis,
+        Default::default(),
+        vec![],
+        None,
+        solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
+        None,
+        None,
+        Default::default(),
+        None,
+        None,
+    );
+    control.freeze();
+    control.set_block_id(Some(root_block));
+    assert_eq!(control.hash(), root.hash);
+    let mut control = crate::native::NativeReplay::from_root(control, nz(8)).unwrap();
+    let mut ledger = Blockstore::open(&f._dir.path().join("replacement-control")).unwrap();
+    crate::native_ingress::NativeIngress::new(1_000_000)
+        .admit(
+            &mut ledger,
+            &export,
+            export.identity,
+            &f.leader.pubkey(),
+            17,
+        )
+        .unwrap();
+    let expected = control
+        .replay_slot(
+            &ledger,
+            1,
+            SlotLeader {
+                id: f.leader.pubkey(),
+                vote_address: f.vote.pubkey(),
+            },
+            17,
+            &f.pool,
+            None,
+        )
+        .unwrap()
+        .bank
+        .hash();
+    assert_ne!(expected, stale.hash);
+
+    // Arrival by itself cannot retire a Bank. No operator-request sender exists.
+    f.completed.send(replacement).unwrap();
+    f.live.tick(&f.pool).unwrap();
+    assert!(f.live.feed.bank(stale).is_ok());
+    let vote = solana_vote::vote_transaction::new_tower_sync_transaction(
+        solana_vote_program::vote_state::TowerSync::new_from_slots(vec![1], expected, None),
+        f.hash,
+        &f.leader,
+        &f.vote,
+        &f.vote,
+        None,
+    );
+    f.gossip.send(vec![vote]).unwrap();
+    for _ in 0..3 {
+        f.live.tick(&f.pool).unwrap();
+    }
+    assert!(f.live.pending.is_empty());
+    assert!(f.live.feed.bank(stale).is_err());
+    // Native Tower does not vote twice at the same slot. A child demonstrates
+    // that reset/repair actually installed the replacement executable lifetime.
+    let (child, _) = f.shreds(2, 1, replacement_block, Some(expected));
+    f.completed.send(child).unwrap();
+    f.live.tick(&f.pool).unwrap();
+    let selected = f.live.feed.selected().unwrap().unwrap();
+    assert_eq!(selected.slot, 2);
+    let current = f.live.feed.ancestry(selected).unwrap()[1].bank;
+    assert_eq!(current.slot, stale.slot);
+    assert_ne!(current.bank_id, stale.bank_id);
+    assert_eq!(current.hash, expected);
+    assert!(old_pin.accounts.load(&recipient).unwrap().is_none());
+    use solana_account::ReadableAccount;
+    assert_eq!(
+        f.live
+            .feed
+            .project_bank(current)
+            .unwrap()
+            .accounts
+            .load(&recipient)
+            .unwrap()
+            .unwrap()
+            .0
+            .lamports(),
+        2_000_000,
+    );
+}
+
+#[test]
 fn native_live_repeated_roots_publish_and_shutdown_stops_chasing_confirmations() {
     repeated_roots(crate::native_driver::NativeExecution::Rayon);
 }
@@ -305,8 +440,6 @@ fn repeated_roots(execution: crate::native_driver::NativeExecution) {
     let checkpoint = f.live.run_joined(&f.pool, &mut workers).unwrap();
     assert_eq!(checkpoint.root(), root);
     assert!(workers.joined);
-    let oracle_blob = checkpoint.checkpoint.oracle.oracle_blob.clone();
-    let block_id = checkpoint.checkpoint.oracle.block_id;
     checkpoint
         .persist(&f.backend, &f.genesis, f._dir.path(), 16 * 1024 * 1024)
         .unwrap();
@@ -316,16 +449,9 @@ fn repeated_roots(execution: crate::native_driver::NativeExecution) {
         bm_store::AccountsStore::open_clean_checkpoint(&f._dir.path().join("store")).unwrap();
     assert_eq!(disk.checkpoint_slot(), Some(root.slot));
     assert_eq!(
-        disk.checkpoint_section(crate::native_oracle::CHECKPOINT_SECTION),
-        Some(oracle_blob)
+        disk.checkpoint_section(NATIVE_CHECKS_CHECKPOINT_SECTION),
+        Some(b"1".to_vec())
     );
-    let identity: (u64, Hash, Hash) = bincode::deserialize(
-        &disk
-            .checkpoint_section(crate::native_oracle::IDENTITY_CHECKPOINT_SECTION)
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(identity, (root.slot, root.hash, block_id));
     assert!(disk.checkpoint_section("native_bank_v1").is_some());
     assert!(disk.checkpoint_section("native_status_v1").is_some());
 }
@@ -456,7 +582,7 @@ fn native_gossip_verifies_and_chunks_without_publishing_banks() {
     );
     let mut bad = tx.clone();
     bad.signatures[0] = Default::default();
-    let mut input = vec![tx.clone(), bad, tx];
+    let mut input = vec![tx.clone(), bad, tx.clone()];
     let (output, received) = crossbeam_channel::bounded(8);
     let (lifetime, stop) = crossbeam_channel::bounded(0);
     let worker = crate::native_gossip::spawn(
@@ -474,7 +600,7 @@ fn native_gossip_verifies_and_chunks_without_publishing_banks() {
     let second = received.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(first, second);
     assert_eq!(first.len(), 1);
-    assert_eq!(first[0].0, f.vote.pubkey());
+    assert_eq!(first[0], tx);
     assert!(received.try_recv().is_err());
     assert_eq!(
         f.bridge

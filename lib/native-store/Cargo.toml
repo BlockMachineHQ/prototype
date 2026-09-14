@@ -12,10 +12,12 @@ agave-fs = { version = "=4.2.1", features = ["agave-unstable-api"] }
 agave-snapshots = { workspace = true }
 tempfile = "=3.27.0"
 bm-store = { workspace = true }
+bincode = { workspace = true }
 solana-account = { workspace = true }
 solana-accounts-db = { workspace = true }
 solana-clock = { workspace = true }
 solana-genesis-config = { workspace = true }
+solana-hash = { workspace = true }
 solana-lattice-hash = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-runtime = { workspace = true }

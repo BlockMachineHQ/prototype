@@ -12,6 +12,9 @@
 //! Payload limits bound copies/retained originals, not RocksDB amplification or RSS.
 //! After admission begins, any error/unwind is terminal, including policy/event
 //! failures after native execution. A terminal driver cannot publish or root.
+//! This is a bounded fail-closed integration, not ReplayStage's dead-bank recovery:
+//! failed execution does not continue through dead/popular-pruned ancestor-hashes
+//! repair. Only successfully frozen Banks enter the duplicate verifier here.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -32,7 +35,6 @@ use solana_runtime::{
     bank::{Bank, FrozenExternalAccountPin},
     vote_sender_types::ReplayVoteMessage,
 };
-use solana_svm::transaction_commit_result::TransactionCommitResultExtensions;
 use solana_vote::vote_parser::ParsedVote;
 use thiserror::Error;
 
@@ -40,7 +42,7 @@ use crate::{
     commitment::CommitmentTracker,
     native::{FrozenBankIdentity, NativeReplay, NativeReplayError, ReplayNotifications},
     native_ingress::{NativeIngress, NativeIngressError},
-    shadow::native_policy::{
+    native_policy::{
         NativeInvalidationAuthorization, NativePolicy, NativePolicyError, NativeRootAuthorization,
         epoch_stake_context,
     },
@@ -71,9 +73,9 @@ pub struct NativeDriverLimits {
     pub ledger_payload_bytes: NonZeroUsize,
     /// Message count for each native vote/status channel, drained during joins.
     pub vote_channel: NonZeroUsize,
-    /// Independent caps on consensus message hashes (including unmatched halves)
-    /// and successful parser-accepted status votes retained per replay.
-    /// Also the independent cap on parked verified-gossip (voter, slot, hash) keys.
+    /// Independent caps on native consensus message hashes, ready simple votes,
+    /// listener (voter, slot, hash) history, lifetime listener validators, and
+    /// parked verified-gossip keys. Status payloads are drained without retention.
     pub vote_transactions: NonZeroUsize,
     /// Distinct authenticated epoch contexts. Retired only below all retained
     /// native Bank epoch caches and the commitment applied-floor epoch.
@@ -100,8 +102,6 @@ pub enum NativeDriverError {
     NoExternalPin,
     #[error(transparent)]
     Ledger(#[from] BlockstoreError),
-    #[error("root oracle authorization refused: {0}")]
-    Oracle(String),
     #[error(transparent)]
     Window(#[from] WindowError),
     #[error(transparent)]
@@ -113,14 +113,9 @@ pub enum NativeDriverError {
 }
 
 /// Only produced after native execution AND verification and policy admission.
-/// Votes are native-parser transaction attestations from an exclusive serial
-/// status-channel attempt, bound to the successful result's exact BankId.
-/// The consumer must retain this source identity/lineage when
-/// feeding an oracle; gossip and landed vote-account hashes cannot substitute.
 pub struct NativeExecutedSlot {
     pub originals: CompletedSlotVersion,
     pub bank: FrozenBankIdentity,
-    pub votes: Vec<ParsedVote>,
 }
 
 /// Explicit replacement selection, bound to exact bank lifetimes and original
@@ -139,30 +134,8 @@ struct PendingReplacement {
     originals: CompletedSlotVersion,
 }
 
-/// Required external oracle boundary. Implement against executed-vote evidence
-/// on the *entire exact source lineage*. Missing source captures or epoch inputs
-/// must Defer. Threshold attestations may remain pending, with retention age-outs
-/// explicitly accounted by the oracle; concrete mismatches must return Err.
-/// No implementation/default bypass is supplied.
-/// Called synchronously under exclusive driver ownership immediately before
-/// policy reauthorization and native storage-root application. Oracle evidence
-/// must stay stable for this call; this is not a checkpoint or clean-store grant.
-pub trait NativeRootOracle {
-    fn authorize(
-        &mut self,
-        proposal: &NativeRootAuthorization,
-    ) -> Result<NativeOracleDecision, String>;
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum NativeOracleDecision {
-    Defer,
-    Authorize,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum NativeRootApplication {
-    Deferred,
     Applied,
 }
 
@@ -229,6 +202,7 @@ pub struct NativeDriver {
     ingress: NativeIngress,
     policy: NativePolicy,
     commitment: CommitmentTracker,
+    native_gossip: crate::native_gossip::NativeGossip,
     catalog: EpochStakeCatalog,
     retained: HashMap<u64, FrozenBankIdentity>,
     limits: NativeDriverLimits,
@@ -254,14 +228,16 @@ impl NativeDriver {
         root: Bank,
         ledger: Blockstore,
         limits: NativeDriverLimits,
+        identity: Pubkey,
     ) -> Result<Self, NativeDriverError> {
-        Self::new_with_execution(root, ledger, limits, NativeExecution::Rayon)
+        Self::new_with_execution(root, ledger, limits, identity, NativeExecution::Rayon)
     }
 
     pub fn new_with_execution(
         root: Bank,
         ledger: Blockstore,
         limits: NativeDriverLimits,
+        node_identity: Pubkey,
         execution: NativeExecution,
     ) -> Result<Self, NativeDriverError> {
         if !root.is_frozen()
@@ -297,7 +273,7 @@ impl NativeDriver {
                 NativeReplay::from_root_with_scheduler(root, limits.banks, scheduler)?
             }
         };
-        let policy = NativePolicy::new(&replay, limits.banks)?;
+        let policy = NativePolicy::new(&replay, limits.banks, node_identity)?;
         Ok(Self {
             ledger,
             replay,
@@ -305,7 +281,11 @@ impl NativeDriver {
             uses_scheduler: matches!(execution, NativeExecution::Unified { .. }),
             policy,
             ingress: NativeIngress::new(limits.slot_bytes.get()),
-            commitment: CommitmentTracker::new(identity.slot, catalog.clone()),
+            commitment: CommitmentTracker::new(identity.slot),
+            native_gossip: crate::native_gossip::NativeGossip::new(
+                identity.slot,
+                limits.vote_transactions.get(),
+            ),
             duplicate_repairs: BTreeMap::new(),
             catalog,
             retained: HashMap::from([(identity.slot, identity)]),
@@ -351,7 +331,7 @@ impl NativeDriver {
         let root = self.root()?;
         let processed = self
             .retained
-            .get(&self.policy.tower().processed_slot())
+            .get(&self.policy.processed_slot())
             .copied()
             .unwrap_or(root);
         let confirmed_slot = self.commitment.confirmed_slot();
@@ -387,10 +367,21 @@ impl NativeDriver {
         })
     }
 
-    pub(crate) fn visible_confirmations(&self) -> impl Iterator<Item = (u64, Hash)> + '_ {
+    pub(crate) fn visible_confirmations(&self) -> impl Iterator<Item = u64> + '_ {
+        // OptimisticallyConfirmed is slot-only in the pinned RPC tracker. Walk
+        // each actual frozen Bank's parents, oldest first, rather than inventing
+        // a numeric range or requiring direct hash evidence for its ancestors.
         self.commitment
             .confirmed_entries()
-            .filter(|(slot, _)| self.retained.contains_key(slot))
+            .filter_map(|(slot, _)| self.replay.bank(slot))
+            .flat_map(|bank| {
+                bank.parents_inclusive()
+                    .iter()
+                    .rev()
+                    .filter(|bank| bank.is_frozen())
+                    .map(|bank| bank.slot())
+                    .collect::<Vec<_>>()
+            })
     }
 
     pub fn propose_replacement(
@@ -449,7 +440,7 @@ impl NativeDriver {
 
     /// Synchronous, exclusive, revalidated retirement. Standalone users must
     /// retire their exact external captures as well; NativeFeed coordinates the
-    /// oracle/window handoff. Failure after the first side effect is terminal.
+    /// window handoff. Failure after the first side effect is terminal.
     pub fn retire_replacement(
         &mut self,
         proposal: &NativeReplacementAuthorization,
@@ -549,9 +540,8 @@ impl NativeDriver {
         }
         self.terminal = true;
         self.policy
-            .refresh_validity(&self.replay, &self.commitment)?;
-        let selector = self.policy.selector();
-        let hsf = selector.hsf();
+            .check_duplicates(&self.replay, &self.ledger, &self.commitment)?;
+        let hsf = self.policy.hsf();
         let mut selection = RepairSelection {
             root: root.slot,
             confirmed_chain: vec![root.slot],
@@ -568,16 +558,11 @@ impl NativeDriver {
             if local && valid {
                 selection.versions.insert(slot, version);
             }
-            // Never map an attested bank hash to a guessed shred/Merkle tag.
-            if let Some(hash) = self.commitment.duplicate_hash(slot) {
-                if hash != identity.hash && !local {
-                    selection.duplicate_repairs.insert(slot, hash);
-                } else if hash == identity.hash {
-                    selection.duplicate_repairs.remove(&slot);
-                }
-            }
         }
-        let best = selector.best();
+        selection
+            .duplicate_repairs
+            .extend(self.policy.duplicate_repairs());
+        let best = hsf.best_overall_slot();
         let mut cursor = *self
             .retained
             .get(&best.0)
@@ -617,7 +602,7 @@ impl NativeDriver {
         Ok(selection)
     }
 
-    /// Immutable consensus stakes from an exact native Bank, for oracle/bridge
+    /// Immutable consensus stakes from an exact native Bank, for bridge
     /// consumers. No mutable catalog or native Bank handle escapes.
     pub fn epoch_stakes(
         &self,
@@ -631,69 +616,36 @@ impl NativeDriver {
         )?)
     }
 
-    /// Input must already have passed transaction signature verification and the
-    /// voted epoch's authorized-voter signer check. This is gossip switch-proof
-    /// and commitment evidence, never executed oracle evidence or a landed root.
-    /// Returns false for stale/unsupported/zero-stake input. Unknown hashes park
-    /// within a fixed bound until their exact Bank freezes; conflicts still tally.
-    pub fn observe_verified_gossip(
+    /// Full transactions preserve native authorization, history and ordering.
+    pub fn observe_gossip_transactions(
         &mut self,
-        voter: Pubkey,
-        slot: u64,
-        hash: Hash,
-    ) -> Result<bool, NativeDriverError> {
+        transactions: &[solana_transaction::Transaction],
+    ) -> Result<(), NativeDriverError> {
         self.ready()?;
-        let root = self.root()?.slot;
-        if slot < root {
-            return Ok(false);
-        }
-        let Some(context) = self.catalog.for_slot(slot) else {
-            return Ok(false);
-        };
-        if context.stakes().get(&voter).copied().unwrap_or(0) == 0 {
-            return Ok(false);
-        }
-        let key = (voter, slot, hash);
-        let frozen = self
-            .retained
-            .get(&slot)
-            .copied()
-            .filter(|bank| bank.hash == hash);
-        if slot > root
-            && frozen.is_none()
-            && !self.gossip.contains(&key)
-            && self.gossip.len() >= self.limits.vote_transactions.get()
-        {
-            return Err(NativeDriverError::Capacity);
-        }
         self.terminal = true;
-        let (_, outcome) = self.commitment.observe_vote_with_outcome(voter, slot, hash);
-        if self.commitment.evidence_failed()
-            || self.commitment.conflicting_duplicate_confirmed().is_some()
-        {
-            return Err(NativePolicyError::Evidence.into());
+        let events = self.native_gossip.process(
+            &self.replay,
+            &self.ledger,
+            transactions.to_vec(),
+            vec![],
+        )?;
+        self.commitment
+            .observe_native_confirmations(events.optimistic, events.duplicate);
+        for (voter, slot, hash) in events.gossip {
+            if !self.policy.hsf().contains_block(&(slot, hash)) {
+                if self.gossip.len() >= self.limits.vote_transactions.get()
+                    && !self.gossip.contains(&(voter, slot, hash))
+                {
+                    return Err(NativeDriverError::Capacity);
+                }
+                self.gossip.insert((voter, slot, hash));
+            }
+            self.policy.observe_gossip(voter, slot, hash);
         }
-        // Commitment owns the bounded future horizon. A rejected input must not
-        // allocate parking state or become a switch proof. Match the pinned
-        // listener's is_gossip_vote && is_new && stake > 0 forwarding gate.
-        if !outcome.counted {
-            self.terminal = false;
-            return Ok(false);
-        }
-        // BM retains commitment evidence at the applied boundary to detect late
-        // conflicts. Native gossip switch proofs, in contrast, require slot > root.
-        if slot == root {
-            self.terminal = false;
-            return Ok(true);
-        }
-        if let Some(identity) = frozen {
-            self.policy
-                .observe_frozen_gossip(&self.replay, voter, identity)?;
-        } else {
-            self.gossip.insert(key);
-        }
+        self.policy
+            .check_duplicates(&self.replay, &self.ledger, &self.commitment)?;
         self.terminal = false;
-        Ok(true)
+        Ok(())
     }
 
     /// Consume admission/policy ownership, explicitly discard unrooted leaves
@@ -853,25 +805,24 @@ impl NativeDriver {
             return Err(NativeDriverError::Identity);
         }
         let votes = votes.finish(identity)?;
-        let oracle_votes = statuses.finish(identity)?;
+        statuses.finish(identity)?;
+        // Execution is complete; subsequent consensus admission/selection is a
+        // separate boundary and cannot turn vote/reset work into executed slots.
+        metrics::counter!(crate::native_metrics::EXECUTED_SLOTS).increment(1);
         // Candidate epoch caches are fork-local. In particular E+1/E+2 may
         // differ in stake or authorized voter across candidates. Only successful
         // root application may extend the shared commitment/gossip authority.
         self.policy.admit(&self.replay, identity)?;
-        for &(voter, slot, hash) in &self.gossip {
-            if (slot, hash) == (identity.slot, identity.hash) {
-                self.policy
-                    .observe_frozen_gossip(&self.replay, voter, identity)?;
-            }
-        }
         self.gossip
             .retain(|(_, slot, hash)| (*slot, *hash) != (identity.slot, identity.hash));
         self.commitment.note_frozen(identity.slot);
-        for (voter, vote, _, _) in &votes {
-            if let Some(slot) = vote.last_voted_slot() {
-                self.commitment.observe_vote(*voter, slot, vote.hash());
-            }
-        }
+        let events = self
+            .native_gossip
+            .process(&self.replay, &self.ledger, vec![], votes)?;
+        self.commitment
+            .observe_native_confirmations(events.optimistic, events.duplicate);
+        self.policy
+            .check_duplicates(&self.replay, &self.ledger, &self.commitment)?;
         if self.commitment.evidence_failed()
             || self.commitment.conflicting_duplicate_confirmed().is_some()
         {
@@ -886,19 +837,20 @@ impl NativeDriver {
         Ok(Some(NativeExecutedSlot {
             originals: expected,
             bank: identity,
-            votes: oracle_votes,
         }))
     }
 
     pub fn select(&mut self) -> Result<Option<FrozenBankIdentity>, NativeDriverError> {
         self.ready()?;
         self.terminal = true;
+        self.policy
+            .check_duplicates(&self.replay, &self.ledger, &self.commitment)?;
         let selected = self.policy.select(&self.replay, &mut self.commitment)?;
         self.terminal = false;
         Ok(selected)
     }
 
-    /// A policy proposal alone conveys NO oracle or storage authorization.
+    /// Propose the production local Tower root, bound to exact Bank lifetimes.
     pub fn propose_root(&mut self) -> Result<Option<NativeRootAuthorization>, NativeDriverError> {
         self.ready()?;
         self.terminal = true;
@@ -910,7 +862,6 @@ impl NativeDriver {
     pub fn apply_root(
         &mut self,
         proposal: &NativeRootAuthorization,
-        oracle: &mut impl NativeRootOracle,
     ) -> Result<NativeRootApplication, NativeDriverError> {
         self.ready()?;
         if proposal
@@ -925,8 +876,8 @@ impl NativeDriver {
         }
         let root_bank = self.exact_bank(proposal.root)?;
         // Predict precisely the native retained set for the pruning floor
-        // (BankForks::get_non_rooted, pinned 54461e5). Preflight is read-only and
-        // precedes oracle, ledger and account-root side effects.
+        // (BankForks::get_non_rooted). Preflight is read-only and
+        // precedes ledger and account-root side effects.
         let mut oldest_epoch = root_bank.epoch();
         for identity in self.retained.values() {
             let bank = self.exact_bank(*identity)?;
@@ -941,16 +892,7 @@ impl NativeDriver {
         }
         let root_contexts = self.prepare_root_epochs(&root_bank, oldest_epoch)?;
         drop(root_bank);
-        // Only missing evidence defers. Oracle failure/unwind is terminal.
         self.terminal = true;
-        if oracle
-            .authorize(proposal)
-            .map_err(NativeDriverError::Oracle)?
-            == NativeOracleDecision::Defer
-        {
-            self.terminal = false;
-            return Ok(NativeRootApplication::Deferred);
-        }
         if self
             .policy
             .authorize_root(&self.replay, &self.commitment)?
@@ -959,7 +901,7 @@ impl NativeDriver {
         {
             return Err(NativeDriverError::StaleRoot);
         }
-        // Pin 54461e5 votor/root_utils::check_and_handle_new_root: capture
+        // Production votor/root_utils::check_and_handle_new_root: capture
         // parents before squash; mark ledger roots before BankForks publication.
         // No numeric slot range (which could include competing forks) is rooted.
         let root_bank = self.exact_bank(proposal.root)?;
@@ -969,6 +911,7 @@ impl NativeDriver {
         self.ledger.set_roots(rooted_slots.iter())?;
         self.replay
             .apply_selected_bank(proposal.root, Some(proposal.supermajority_root))?;
+        metrics::gauge!(crate::native_metrics::APPLIED_ROOT_SLOT).set(proposal.root.slot as f64);
         // The private catalog has not changed since preflight. Keep the same
         // shared catalog object used by commitment, publishing only now that
         // native storage/BankForks root application has succeeded.
@@ -981,6 +924,8 @@ impl NativeDriver {
         self.ledger.slots_stats.mark_rooted(proposal.root.slot);
         self.policy.note_applied_root(&self.replay, proposal.root)?;
         self.commitment.note_applied_root(proposal.root.slot);
+        let root_bank = self.exact_bank(proposal.root)?;
+        self.native_gossip.root(&root_bank, &self.ledger);
         self.retained
             .retain(|_, identity| self.replay.bank_exact(*identity).is_some());
         self.replacements.retain(|slot, plan| {
@@ -1047,7 +992,7 @@ impl NativeDriver {
     }
 
     fn prune_ledger(&mut self) -> Result<(), NativeDriverError> {
-        // BankForks::get_non_rooted (54461e5) can keep ancestors below the root
+        // BankForks::get_non_rooted can keep ancestors below the root
         // down to highest_supermajority_root. Use actual native retention, not
         // slot < root, so those Banks' ledger data survives too.
         let mut retired: Vec<_> = self
@@ -1070,7 +1015,6 @@ impl NativeDriver {
 #[derive(Default)]
 struct StatusDrain {
     frozen: Option<FrozenBankIdentity>,
-    votes: BTreeMap<usize, ParsedVote>,
     failed: bool,
 }
 
@@ -1088,7 +1032,7 @@ impl StatusDrain {
         drain
     }
 
-    fn push(&mut self, message: TransactionStatusMessage, slot: u64, cap: usize) {
+    fn push(&mut self, message: TransactionStatusMessage, slot: u64, _cap: usize) {
         let drain = self;
         if drain.failed {
             return;
@@ -1108,54 +1052,25 @@ impl StatusDrain {
                     || batch.transactions.len() != batch.transaction_indexes.len()
                 {
                     drain.failed = true;
-                    return;
-                }
-                for ((tx, result), index) in batch
-                    .transactions
-                    .into_iter()
-                    .zip(batch.commit_results)
-                    .zip(batch.transaction_indexes)
-                {
-                    // Pinned Bank::commit_transactions maps FeesOnly to an
-                    // Err status even though the outer commit result is Ok.
-                    if !result.was_executed_successfully() {
-                        continue;
-                    }
-                    let Some(vote) =
-                        solana_vote::vote_parser::parse_sanitized_vote_transaction(&tx)
-                    else {
-                        continue;
-                    };
-                    if drain.votes.len() >= cap || drain.votes.insert(index, vote).is_some() {
-                        drain.failed = true;
-                        break;
-                    }
                 }
             }
         }
     }
 
-    fn finish(self, bank: FrozenBankIdentity) -> Result<Vec<ParsedVote>, NativeDriverError> {
+    fn finish(self, bank: FrozenBankIdentity) -> Result<(), NativeDriverError> {
         if self.failed || self.frozen != Some(bank) {
             return Err(NativeDriverError::Notifications);
         }
-        Ok(self.votes.into_values().collect())
+        Ok(())
     }
-}
-
-#[derive(Default)]
-struct VoteHalves {
-    verified: bool,
-    executed: Option<ParsedVote>,
 }
 
 #[derive(Default)]
 struct VoteDrain {
     bank: Option<(u64, u64)>,
-    votes: HashMap<Hash, VoteHalves>,
-    // Preserve native execution-notification order, not randomized map order.
-    // Each hash appears once; bounded by the same transaction cap as `votes`.
-    executed_order: Vec<Hash>,
+    buffer: solana_core::cluster_info_vote_listener::VoteBuffer,
+    hashes: HashSet<Hash>,
+    ready: Vec<ParsedVote>,
     failed: bool,
 }
 
@@ -1204,59 +1119,42 @@ impl VoteDrain {
             drain.failed = true;
             return;
         }
-        match message {
-            ReplayVoteMessage::Executed {
-                message_hash,
-                parsed_vote,
-                ..
-            } => {
-                if !drain.votes.contains_key(&message_hash) && drain.votes.len() >= cap {
+        match &message {
+            ReplayVoteMessage::Executed { message_hash, .. } => {
+                if !drain.hashes.contains(message_hash) && drain.hashes.len() >= cap {
                     drain.failed = true;
                     return;
                 }
-                let halves = drain.votes.entry(message_hash).or_default();
-                if halves.executed.is_none() {
-                    drain.executed_order.push(message_hash);
-                }
-                if halves
-                    .executed
-                    .as_ref()
-                    .is_some_and(|old| old != &parsed_vote)
-                {
-                    drain.failed = true;
-                }
-                halves.executed = Some(parsed_vote);
+                drain.hashes.insert(*message_hash);
             }
             ReplayVoteMessage::Verified { message_hashes, .. } => {
                 for hash in message_hashes {
-                    if !drain.votes.contains_key(&hash) && drain.votes.len() >= cap {
+                    if !drain.hashes.contains(hash) && drain.hashes.len() >= cap {
                         drain.failed = true;
                         break;
                     }
-                    drain.votes.entry(hash).or_default().verified = true;
+                    drain.hashes.insert(*hash);
                 }
             }
             _ => {}
         }
+        if !drain.failed {
+            let ready = drain
+                .buffer
+                .receive_and_collect_ready_votes(std::iter::once(message));
+            if drain.ready.len().saturating_add(ready.len()) > cap {
+                drain.failed = true;
+            } else {
+                drain.ready.extend(ready);
+            }
+        }
     }
 
-    fn finish(mut self, bank: FrozenBankIdentity) -> Result<Vec<ParsedVote>, NativeDriverError> {
+    fn finish(self, bank: FrozenBankIdentity) -> Result<Vec<ParsedVote>, NativeDriverError> {
         if self.failed || self.bank.is_some_and(|id| id != (bank.bank_id, bank.slot)) {
             return Err(NativeDriverError::Notifications);
         }
-        self.executed_order
-            .into_iter()
-            .map(|hash| {
-                let halves = self
-                    .votes
-                    .remove(&hash)
-                    .ok_or(NativeDriverError::Notifications)?;
-                if !halves.verified {
-                    return Err(NativeDriverError::Notifications);
-                }
-                halves.executed.ok_or(NativeDriverError::Notifications)
-            })
-            .collect()
+        Ok(self.ready)
     }
 }
 
@@ -1290,7 +1188,7 @@ mod tests {
         }
 
         fn with_execution(banks: usize, execution: NativeExecution) -> Self {
-            Self::with_capture_limit(banks, execution, 64)
+            Self::with_capture_limit(banks, execution, 8192)
         }
 
         fn with_capture_limit(banks: usize, execution: NativeExecution, cap: usize) -> Self {
@@ -1344,6 +1242,7 @@ mod tests {
                     vote_transactions: nz(cap),
                     epoch_contexts: nz(16),
                 },
+                Pubkey::new_unique(),
                 execution,
             )
             .unwrap();
@@ -1365,6 +1264,23 @@ mod tests {
                 id: self.leader.pubkey(),
                 vote_address: self.vote.pubkey(),
             }
+        }
+
+        fn vote_transaction(&self, slot: u64, hash: Hash) -> solana_transaction::Transaction {
+            let bank = self.driver.replay.bank(self.driver.replay.root()).unwrap();
+            solana_vote::vote_transaction::new_tower_sync_transaction(
+                solana_vote_program::vote_state::TowerSync::new_from_slots(vec![slot], hash, None),
+                bank.last_blockhash(),
+                &self.leader,
+                &self.vote,
+                &self.vote,
+                None,
+            )
+        }
+
+        fn gossip(&mut self, slot: u64, hash: Hash) -> Result<(), NativeDriverError> {
+            self.driver
+                .observe_gossip_transactions(&[self.vote_transaction(slot, hash)])
         }
 
         fn export(
@@ -1488,16 +1404,16 @@ mod tests {
     }
 
     #[test]
-    fn status_oracle_captures_non_simple_legacy_and_v0_but_not_failed_transactions() {
-        status_oracle_controls(NativeExecution::Rayon);
+    fn non_simple_votes_do_not_enter_consensus_and_failures_are_fenced() {
+        execution_controls(NativeExecution::Rayon);
     }
 
     #[test]
-    fn unified_scheduler_captures_status_votes_and_drains_verification_failures() {
-        status_oracle_controls(NativeExecution::Unified { handlers: nz(2) });
+    fn unified_scheduler_drains_statuses_and_verification_failures() {
+        execution_controls(NativeExecution::Unified { handlers: nz(2) });
     }
 
-    fn status_oracle_controls(execution: NativeExecution) {
+    fn execution_controls(execution: NativeExecution) {
         use solana_message::{Message, VersionedMessage, v0};
         use solana_transaction::{Transaction, versioned::VersionedTransaction};
         for versioned in [false, true] {
@@ -1587,7 +1503,6 @@ mod tests {
                     control == 0,
                     "v0={versioned} control={control}: {status:?}"
                 );
-                assert_eq!(two.votes.len(), usize::from(control == 0));
                 if control == 2 {
                     assert_eq!(
                         status,
@@ -1596,18 +1511,15 @@ mod tests {
                 }
                 // No simple vote was emitted to commitment, even on success.
                 assert_eq!(f.driver.commitment.confirmed_hash(1), None);
-                if control == 0 {
-                    assert_eq!(
-                        two.votes[0].1.last_voted_slot_hash(),
-                        Some((1, one.bank.hash))
-                    );
-                    let mut oracle =
-                        crate::oracle::Oracle::new_with_catalog(0, f.driver.catalog.clone());
-                    oracle.observe_computed(1, one.bank.hash);
-                    let (voter, vote, _, _) = &two.votes[0];
-                    oracle.observe_cluster_vote(*voter, 1, vote.hash());
-                    assert_eq!(oracle.stats().matched, 1);
-                }
+                // Landed lockouts are a separate native duplicate source. The
+                // production Tower helper must see successful non-simple votes.
+                assert_eq!(
+                    f.driver
+                        .policy
+                        .hsf()
+                        .is_duplicate_confirmed(&(1, one.bank.hash)),
+                    Some(control == 0)
+                );
             }
         }
     }
@@ -1629,11 +1541,7 @@ mod tests {
         assert_eq!(proposal.source, source.bank);
         let parent = f.driver.retained[&33];
         let target = Hash::new_unique();
-        assert!(
-            f.driver
-                .observe_verified_gossip(f.vote.pubkey(), 34, target)
-                .unwrap()
-        );
+        f.gossip(34, target).unwrap();
         let plan = f
             .driver
             .propose_replacement(source.bank, target, parent, source.originals)
@@ -1668,9 +1576,7 @@ mod tests {
         let proposal = f.driver.propose_root().unwrap().unwrap();
         let parent = f.driver.retained[&33];
         let target = Hash::new_unique();
-        f.driver
-            .observe_verified_gossip(f.vote.pubkey(), 34, target)
-            .unwrap();
+        f.gossip(34, target).unwrap();
         let plan = f
             .driver
             .propose_replacement(source.bank, target, parent, source.originals)
@@ -1682,30 +1588,20 @@ mod tests {
             confirmed
         );
         assert_eq!(f.driver.root().unwrap(), root);
-        struct UnreachableOracle;
-        impl NativeRootOracle for UnreachableOracle {
-            fn authorize(
-                &mut self,
-                _: &NativeRootAuthorization,
-            ) -> Result<NativeOracleDecision, String> {
-                panic!("stale root reached oracle")
-            }
-        }
         assert!(matches!(
-            f.driver.apply_root(&proposal, &mut UnreachableOracle),
+            f.driver.apply_root(&proposal),
             Err(NativeDriverError::StaleRoot)
         ));
         assert!(!f.driver.is_terminal());
         assert!(
             f.driver
                 .policy
-                .selector()
-                .contains((source.bank.slot, source.bank.hash))
+                .hsf()
+                .contains_block(&(source.bank.slot, source.bank.hash))
         );
         assert_eq!(
             f.driver
                 .policy
-                .selector()
                 .hsf()
                 .latest_invalid_ancestor(&(source.bank.slot, source.bank.hash)),
             Some(34)
@@ -1722,9 +1618,7 @@ mod tests {
         let root = f.driver.root().unwrap();
         let old = f.child(root, 1, false);
         let target = Hash::new_unique();
-        f.driver
-            .observe_verified_gossip(f.vote.pubkey(), 1, target)
-            .unwrap();
+        f.gossip(1, target).unwrap();
         let plan = f
             .driver
             .propose_replacement(old.bank, target, root, old.originals)
@@ -1754,13 +1648,7 @@ mod tests {
         ));
         assert!(f.driver.is_terminal());
         assert!(!f.driver.retained.contains_key(&1));
-        assert!(
-            f.driver
-                .policy
-                .selector()
-                .bank_roots((1, old.bank.hash))
-                .is_none()
-        );
+        assert!(f.driver.policy.hsf().contains_block(&(1, old.bank.hash)));
     }
 
     #[test]
@@ -1830,16 +1718,10 @@ mod tests {
             })
         };
         let freeze = || TransactionStatusMessage::Freeze(bank.clone());
-        assert_eq!(
-            drain(vec![batch(1, vec![8, 2]), freeze()], 2, one.bank).unwrap(),
-            vec![
-                solana_vote::vote_parser::parse_sanitized_vote_transaction(&tx(2)).unwrap(),
-                solana_vote::vote_parser::parse_sanitized_vote_transaction(&tx(8)).unwrap(),
-            ]
-        );
+        drain(vec![batch(1, vec![8, 2]), freeze()], 2, one.bank).unwrap();
         assert!(drain(vec![batch(1, vec![0])], 1, one.bank).is_err());
         assert!(drain(vec![batch(2, vec![0]), freeze()], 1, one.bank).is_err());
-        assert!(drain(vec![batch(1, vec![0, 0]), freeze()], 2, one.bank).is_err());
+        drain(vec![batch(1, vec![0, 0]), freeze()], 2, one.bank).unwrap();
         assert!(
             drain(
                 vec![freeze()],
@@ -1853,7 +1735,7 @@ mod tests {
         );
         let mut messages: Vec<_> = (0..100).map(|i| batch(1, vec![i])).collect();
         messages.push(freeze());
-        assert!(drain(messages, 1, one.bank).is_err());
+        drain(messages, 1, one.bank).unwrap();
         // A fresh attempt cannot inherit the earlier attempt's frozen marker.
         assert!(drain(vec![], 1, one.bank).is_err());
     }
@@ -1863,7 +1745,6 @@ mod tests {
         let mut f = Fixture::new(8);
         let root = f.driver.root().unwrap();
         let one = f.child(root, 1, false);
-        assert!(one.votes.is_empty());
         let sibling = f.child(root, 2, false);
         assert_ne!(one.bank.hash, sibling.bank.hash);
         let (expected, _) = f.export(one.bank, 3, false, false);
@@ -2015,61 +1896,13 @@ mod tests {
         assert!(!f.driver.is_terminal());
     }
 
-    struct EvidenceOracle {
-        votes: Vec<(FrozenBankIdentity, ParsedVote)>,
-        deny: bool,
-        calls: usize,
-    }
-
-    impl NativeRootOracle for EvidenceOracle {
-        fn authorize(
-            &mut self,
-            proposal: &NativeRootAuthorization,
-        ) -> Result<NativeOracleDecision, String> {
-            self.calls += 1;
-            if self.deny {
-                return Ok(NativeOracleDecision::Defer);
-            }
-            // One validator owns all fixture stake. Require exact-hash executed
-            // attestations from the proposed lineage for every advanced root.
-            for target in proposal
-                .source_lineage
-                .iter()
-                .filter(|bank| bank.slot > proposal.prior.slot && bank.slot <= proposal.root.slot)
-            {
-                if !self.votes.iter().any(|(source, (_, vote, _, _))| {
-                    proposal.source_lineage.contains(source)
-                        && vote.last_voted_slot_hash() == Some((target.slot, target.hash))
-                }) {
-                    return Err("missing executed fixture attestation".into());
-                }
-            }
-            Ok(NativeOracleDecision::Authorize)
-        }
-    }
-
     #[test]
-    fn native_votes_select_but_root_requires_exact_oracle_authorization_and_revalidation() {
+    fn native_tower_root_requires_exact_lifetime_revalidation() {
         let mut f = Fixture::new(64);
         let root = f.driver.root().unwrap();
         let mut parent = root;
-        let mut oracle = EvidenceOracle {
-            votes: vec![],
-            deny: true,
-            calls: 0,
-        };
         for slot in 1..=34 {
             let result = f.child(parent, slot, slot > 1);
-            assert_eq!(result.votes.len(), usize::from(slot > 1));
-            if slot > 1 {
-                assert_eq!(
-                    result.votes[0].1.last_voted_slot_hash(),
-                    Some((parent.slot, parent.hash))
-                );
-            }
-            oracle
-                .votes
-                .extend(result.votes.into_iter().map(|vote| (result.bank, vote)));
             parent = result.bank;
             assert_eq!(f.driver.select().unwrap(), Some(parent));
         }
@@ -2085,19 +1918,15 @@ mod tests {
         let mut stale = proposal.clone();
         stale.root.bank_id += 1;
         assert!(matches!(
-            f.driver.apply_root(&stale, &mut oracle),
+            f.driver.apply_root(&stale),
             Err(NativeDriverError::StaleRoot)
-        ));
-        assert_eq!(oracle.calls, 0);
-        assert!(matches!(
-            f.driver.apply_root(&proposal, &mut oracle),
-            Ok(NativeRootApplication::Deferred)
         ));
         assert_eq!(f.driver.root().unwrap(), root);
         assert_eq!(f.driver.propose_root().unwrap().unwrap(), proposal);
-        oracle.deny = false;
-        f.driver.apply_root(&proposal, &mut oracle).unwrap();
-        assert_eq!(oracle.calls, 2);
+        assert_eq!(
+            f.driver.apply_root(&proposal).unwrap(),
+            NativeRootApplication::Applied
+        );
         assert_eq!(f.driver.root().unwrap(), proposal.root);
         // Native keeps slot 2 below root 3 at the supermajority-root horizon.
         assert_eq!(f.driver.retained.len(), 33);
@@ -2118,30 +1947,14 @@ mod tests {
         assert!(f.driver.ledger.meta(36).unwrap().is_none());
         assert!(!f.driver.is_terminal());
         assert!(matches!(
-            f.driver.apply_root(&proposal, &mut oracle),
+            f.driver.apply_root(&proposal),
             Err(NativeDriverError::StaleRoot)
         ));
         let next = f.child(parent, 35, true);
         assert_eq!(f.driver.select().unwrap(), Some(next.bank));
 
-        struct PanickingOracle;
-        impl NativeRootOracle for PanickingOracle {
-            fn authorize(
-                &mut self,
-                _: &NativeRootAuthorization,
-            ) -> Result<NativeOracleDecision, String> {
-                panic!("oracle unwind")
-            }
-        }
         let proposal = f.driver.propose_root().unwrap().unwrap();
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f
-                .driver
-                .apply_root(&proposal, &mut PanickingOracle)))
-            .is_err()
-        );
-        assert!(f.driver.is_terminal());
-        assert!(matches!(f.driver.root(), Err(NativeDriverError::Terminal)));
+        f.driver.apply_root(&proposal).unwrap();
     }
 
     #[test]
@@ -2150,7 +1963,9 @@ mod tests {
         let root = f.driver.root().unwrap();
         let one = f.child(root, 1, false);
         let two = f.child(one.bank, 2, true);
-        let vote = two.votes[0].clone();
+        let vote =
+            solana_vote::vote_parser::parse_vote_transaction(&f.vote_transaction(1, one.bank.hash))
+                .unwrap();
         let hash = Hash::new_unique();
         let executed = ReplayVoteMessage::Executed {
             replay_bank_id: two.bank.bank_id,
@@ -2205,9 +2020,9 @@ mod tests {
                 2
             )
             .unwrap(),
-            vec![other_vote, vote.clone()]
+            vec![vote.clone(), other_vote]
         );
-        assert!(drain(vec![executed.clone()], 1).is_err());
+        assert!(drain(vec![executed.clone()], 1).unwrap().is_empty());
         assert!(
             drain(
                 vec![
@@ -2334,7 +2149,7 @@ mod tests {
     }
 
     #[test]
-    fn root_epoch_capacity_refuses_before_oracle_or_ledger_mutation() {
+    fn root_epoch_capacity_refuses_before_ledger_mutation() {
         let mut f = Fixture::new(64);
         let root = f.driver.root().unwrap();
         let mut parent = root;
@@ -2346,17 +2161,11 @@ mod tests {
         let prior_catalog = f.driver.catalog.snapshot();
         let prior_ledger_root = f.driver.ledger.max_root();
         let prior_bytes = f.driver.ledger_bytes;
-        let mut oracle = EvidenceOracle {
-            votes: vec![],
-            deny: true,
-            calls: 0,
-        };
         f.driver.limits.epoch_contexts = nz(1);
         assert!(matches!(
-            f.driver.apply_root(&proposal, &mut oracle),
+            f.driver.apply_root(&proposal),
             Err(NativeDriverError::Capacity)
         ));
-        assert_eq!(oracle.calls, 0);
         assert_eq!(f.driver.root().unwrap(), root);
         assert_eq!(f.driver.ledger.max_root(), prior_ledger_root);
         assert_eq!(f.driver.ledger_bytes, prior_bytes);
@@ -2373,17 +2182,10 @@ mod tests {
         let orphan = f.child(root, 63, false).bank;
         f.driver.limits.ledger_payload_bytes = nz(bytes_per_slot * 35);
         let mut parent = one.bank;
-        let mut oracle = EvidenceOracle {
-            votes: vec![],
-            deny: false,
-            calls: 0,
-        };
+        let mut roots_applied = 0;
         f.driver.select().unwrap();
         for slot in 2..=100 {
             let result = f.child(parent, slot, true);
-            oracle
-                .votes
-                .extend(result.votes.into_iter().map(|vote| (result.bank, vote)));
             parent = result.bank;
             // New future caches on a candidate never extend shared authority.
             let before_root = f.driver.catalog.snapshot();
@@ -2391,22 +2193,14 @@ mod tests {
                 assert!(f.driver.epoch_stakes(parent, 2).is_ok());
                 assert!(before_root.get(&2).is_none());
                 let future_slot = f.driver.catalog.epoch_schedule().get_first_slot_in_epoch(2);
-                assert!(
-                    !f.driver
-                        .observe_verified_gossip(f.vote.pubkey(), future_slot, Hash::new_unique())
-                        .unwrap()
-                );
+                f.gossip(future_slot, Hash::new_unique()).unwrap();
+                assert_eq!(f.driver.commitment.confirmed_hash(future_slot), None);
             }
             f.driver.select().unwrap();
             if let Some(proposal) = f.driver.propose_root().unwrap() {
-                oracle.deny = true;
-                assert_eq!(
-                    f.driver.apply_root(&proposal, &mut oracle).unwrap(),
-                    NativeRootApplication::Deferred
-                );
                 assert!(Arc::ptr_eq(&before_root, &f.driver.catalog.snapshot()));
-                oracle.deny = false;
-                f.driver.apply_root(&proposal, &mut oracle).unwrap();
+                f.driver.apply_root(&proposal).unwrap();
+                roots_applied += 1;
                 let applied = f.driver.replay.bank_exact(proposal.root).unwrap();
                 for &epoch in applied.epoch_stakes_map().keys() {
                     assert_eq!(
@@ -2459,7 +2253,7 @@ mod tests {
                 assert!(f.driver.ledger_bytes <= bytes_per_slot * 34);
             }
         }
-        assert!(oracle.calls > 60);
+        assert!(roots_applied > 60);
         assert!(bytes_per_slot * 100 > f.driver.limits.ledger_payload_bytes.get());
         assert!(matches!(
             f.driver.project_bank(one.bank),
@@ -2517,6 +2311,7 @@ mod tests {
                 vote_transactions: nz(64),
                 epoch_contexts: nz(16),
             },
+            Pubkey::new_unique(),
         )
         .unwrap();
         assert!(f.replay(readmit, root).unwrap().is_some());
@@ -2566,91 +2361,134 @@ mod tests {
     }
 
     #[test]
-    fn verified_gossip_uses_exact_hashes_and_is_bounded_without_oracle_evidence() {
+    fn native_gossip_preserves_root_authorization_latest_order_and_exact_hash() {
         let mut f = Fixture::new(8);
         let root = f.driver.root().unwrap();
         let (expected, _) = f.export(root, 1, false, false);
         let one = f.replay(expected, root).unwrap().unwrap().bank;
-        let voter = f.vote.pubkey();
-        assert!(
-            f.driver
-                .observe_verified_gossip(voter, root.slot, root.hash)
-                .unwrap()
-        );
+        f.gossip(root.slot, root.hash).unwrap();
         assert!(
             f.driver.gossip.is_empty(),
             "root evidence is never a parked switch proof"
         );
-        assert!(
-            f.driver
-                .observe_verified_gossip(voter, one.slot, one.hash)
-                .unwrap()
-        );
+        f.gossip(one.slot, one.hash).unwrap();
         assert_eq!(f.driver.commitment.confirmed_hash(1), Some(one.hash));
         assert!(f.driver.propose_root().unwrap().is_none());
-        assert!(
-            !f.driver
-                .observe_verified_gossip(voter, one.slot, one.hash)
-                .unwrap()
-        );
-        assert!(
-            !f.driver
-                .observe_verified_gossip(Pubkey::new_unique(), 2, Hash::new_unique())
-                .unwrap()
-        );
-        assert!(
-            !f.driver
-                .observe_verified_gossip(voter, u64::MAX, Hash::new_unique())
-                .unwrap()
-        );
+        f.gossip(one.slot, one.hash).unwrap();
+        let mut invalid = f.vote_transaction(2, Hash::new_unique());
+        invalid.signatures[0] = Default::default();
+        f.driver.observe_gossip_transactions(&[invalid]).unwrap();
+        assert_eq!(f.driver.commitment.confirmed_hash(2), None);
+        f.gossip(u64::MAX, Hash::new_unique()).unwrap();
+        assert_eq!(f.driver.commitment.confirmed_hash(u64::MAX), None);
         f.driver.limits.vote_transactions = nz(1);
         let hash = Hash::new_unique();
-        assert!(f.driver.observe_verified_gossip(voter, 2, hash).unwrap());
+        f.gossip(2, hash).unwrap();
         assert_eq!(f.driver.gossip.len(), 1);
         assert!(matches!(
-            f.driver
-                .observe_verified_gossip(voter, 3, Hash::new_unique()),
+            f.gossip(3, Hash::new_unique()),
             Err(NativeDriverError::Capacity)
-        ));
-        assert!(!f.driver.is_terminal());
-        assert_eq!(f.driver.commitment.confirmed_hash(3), None);
-        f.driver.limits.vote_transactions = nz(2);
-        // A conflicting hash crossing is terminal even though the actual Bank
-        // remains frozen and no executed-oracle message was produced.
-        assert!(matches!(
-            f.driver
-                .observe_verified_gossip(voter, 1, Hash::new_unique()),
-            Err(NativeDriverError::Policy(NativePolicyError::Evidence))
         ));
         assert!(f.driver.is_terminal());
     }
 
     #[test]
-    fn failed_oracle_latches_even_though_native_root_has_not_changed() {
+    fn native_duplicate_verifier_marks_matching_hash_and_exports_repair_evidence() {
+        let mut f = Fixture::new(8);
+        let root = f.driver.root().unwrap();
+        let one = f.child(root, 1, false);
+        assert_eq!(
+            f.driver
+                .policy
+                .hsf()
+                .is_duplicate_confirmed(&(1, one.bank.hash)),
+            Some(false)
+        );
+        f.gossip(1, one.bank.hash).unwrap();
+        assert_eq!(
+            f.driver
+                .policy
+                .hsf()
+                .is_duplicate_confirmed(&(1, one.bank.hash)),
+            Some(true)
+        );
+        let two = f.child(one.bank, 2, false);
+        let winner = Hash::new_unique();
+        f.gossip(2, winner).unwrap();
+        assert_eq!(
+            f.driver.policy.hsf().is_candidate(&(2, two.bank.hash)),
+            Some(false)
+        );
+        let selection = f
+            .driver
+            .repair_selection(
+                &f.window,
+                &[(one.bank, one.originals), (two.bank, two.originals)],
+            )
+            .unwrap();
+        assert_eq!(selection.duplicate_repairs.get(&2), Some(&winner));
+        let plan = f
+            .driver
+            .propose_replacement(two.bank, winner, one.bank, two.originals)
+            .unwrap();
+        assert_eq!(plan.invalidation.retired, vec![two.bank]);
+        assert_eq!(f.driver.root().unwrap(), root);
+    }
+
+    #[test]
+    fn production_gossip_rejects_unauthorized_signer_and_checks_every_history_slot() {
+        let mut f = Fixture::new(8);
+        let root = f.driver.root().unwrap();
+        let one = f.child(root, 1, false);
+        let unauthorized = Keypair::new();
+        let make = |slots| {
+            solana_vote::vote_transaction::new_tower_sync_transaction(
+                solana_vote_program::vote_state::TowerSync::new_from_slots(
+                    slots,
+                    one.bank.hash,
+                    None,
+                ),
+                f.driver.replay.bank_exact(root).unwrap().last_blockhash(),
+                &f.leader,
+                &f.vote,
+                &unauthorized,
+                None,
+            )
+        };
+        let transaction = make(vec![1]);
+        assert!(transaction.verify().is_ok());
+        f.driver
+            .observe_gossip_transactions(&[transaction])
+            .unwrap();
+        assert_eq!(f.driver.commitment.confirmed_hash(1), None);
+        // Legacy Vote's slot vector is representable even in this malformed
+        // order; compact TowerSync serialization correctly rejects it earlier.
+        let transaction = solana_vote::vote_transaction::new_vote_transaction(
+            vec![50_001, 1],
+            one.bank.hash,
+            f.driver.replay.bank_exact(root).unwrap().last_blockhash(),
+            &f.leader,
+            &f.vote,
+            &f.vote,
+            None,
+        );
+        f.driver
+            .observe_gossip_transactions(&[transaction])
+            .unwrap();
+        assert_eq!(f.driver.commitment.confirmed_hash(1), None);
+    }
+
+    #[test]
+    fn supermajority_root_cannot_substitute_for_local_tower_root() {
         let mut f = Fixture::new(64);
         let root = f.driver.root().unwrap();
         let mut parent = root;
         for slot in 1..=33 {
             parent = f.child(parent, slot, slot > 1).bank;
-            f.driver.select().unwrap();
         }
-        let proposal = f.driver.propose_root().unwrap().unwrap();
-        // In this fixture the oracle has lost required executed attestations.
-        let mut oracle = EvidenceOracle {
-            votes: vec![],
-            deny: false,
-            calls: 0,
-        };
-        assert!(matches!(
-            f.driver.apply_root(&proposal, &mut oracle),
-            Err(NativeDriverError::Oracle(_))
-        ));
-        assert!(f.driver.is_terminal());
-        assert_eq!(f.driver.replay.root(), root.slot);
-        assert!(matches!(
-            f.driver.apply_root(&proposal, &mut oracle),
-            Err(NativeDriverError::Terminal)
-        ));
-        assert_eq!(oracle.calls, 1);
+        f.driver.select().unwrap();
+        assert!(f.driver.commitment.supermajority_root() > root.slot);
+        assert_eq!(f.driver.policy.tower().root(), root.slot);
+        assert!(f.driver.propose_root().unwrap().is_none());
     }
 }

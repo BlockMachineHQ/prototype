@@ -3,16 +3,15 @@
 //! Call `step` with an exact completed window identity (or None to drive policy
 //! while waiting). Authenticate the SlotLeader, including vote address, and
 //! network shred version outside this module. The driver verifies originals.
-//! No polling, guessed leaders, corruption retry, or alternate oracle is used.
+//! No polling, guessed leaders or corruption retry is used.
 //!
 //! Window/ingress owners must not prune or replace the window independently.
 //! After each applied root, `refresh_root` must acknowledge root-bank admission
-//! rules and prefilter root. The legacy
-//! publisher requires legacy registries and cannot be reused here. The feed installs
+//! rules and prefilter root. The feed installs
 //! its exact native HSF/window-generation repair projection after that callback,
 //! and refreshes it after ordinary steps. This handoff is also required at startup.
 //! Callback errors/unwinds poison
-//! the whole feed, as do native execution and oracle observation/root errors.
+//! the whole feed, as do native execution and root errors.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,7 +19,7 @@ use std::{
 };
 
 use bm_shred::{
-    EpochStakeCatalog, EpochStakeContext,
+    EpochStakeContext,
     window::{CompletedSlotVersion, ShredWindow, WindowError},
 };
 use solana_hash::Hash;
@@ -36,10 +35,7 @@ use crate::{
         NativeBankProjection, NativeDriver, NativeDriverError, NativeDriverLimits,
         NativeReplacementAuthorization, NativeRootApplication,
     },
-    native_oracle::{
-        NativeExecutedVoteOracle, NativeOracleCheckpoint, NativeOracleLimits, OracleStats,
-    },
-    shadow::native_policy::{NativePolicyError, NativeRootAuthorization, epoch_stake_context},
+    native_policy::NativeRootAuthorization,
 };
 
 #[derive(Debug, Error)]
@@ -52,8 +48,6 @@ pub enum NativeFeedError {
     RootRefreshPending,
     #[error("native feed handoff: {0}")]
     Handoff(String),
-    #[error("native executed oracle: {0}")]
-    Oracle(String),
     #[error(transparent)]
     Driver(#[from] NativeDriverError),
     #[error(transparent)]
@@ -87,10 +81,10 @@ mod tests {
         _dir: tempfile::TempDir,
     }
     impl Fixture {
-        fn new(banks: usize, oracle_banks: usize) -> Self {
-            Self::with_backend(banks, oracle_banks, false)
+        fn new(banks: usize) -> Self {
+            Self::with_backend(banks, false)
         }
-        fn with_backend(banks: usize, oracle_banks: usize, external: bool) -> Self {
+        fn with_backend(banks: usize, external: bool) -> Self {
             let leader = Keypair::new();
             let mut genesis = solana_runtime::genesis_utils::create_genesis_config_with_leader(
                 1_000_000_000,
@@ -163,15 +157,10 @@ mod tests {
                     slot_bytes: nz(1_000_000),
                     ledger_payload_bytes: nz(100_000_000),
                     vote_channel: nz(1),
-                    vote_transactions: nz(64),
+                    vote_transactions: nz(8192),
                     epoch_contexts: nz(16),
                 },
-                NativeOracleLimits {
-                    banks: nz(oracle_banks),
-                    votes: nz(256),
-                    checkpoint_bytes: nz(100_000),
-                },
-                None,
+                Pubkey::new_unique(),
             )
             .unwrap();
             Self {
@@ -198,6 +187,19 @@ mod tests {
                     // NativeFeed installs its own exact repair projection.
                     Ok(())
                 })
+                .unwrap();
+        }
+        fn gossip(&mut self, slot: u64, hash: Hash) {
+            let transaction = solana_vote::vote_transaction::new_tower_sync_transaction(
+                TowerSync::new_from_slots(vec![slot], hash, None),
+                self.last_hash,
+                &self.leader,
+                &self.vote,
+                &self.vote,
+                None,
+            );
+            self.feed
+                .observe_gossip_transactions(&[transaction])
                 .unwrap();
         }
         fn candidate(
@@ -324,7 +326,7 @@ mod tests {
 
     #[test]
     fn real_recovered_shreds_select_root_refresh_and_checkpoint_together() {
-        let mut f = Fixture::new(40, 40);
+        let mut f = Fixture::new(40);
         let mut parent = f.feed.root().unwrap();
         assert_eq!(
             f.feed.step(None, &f.pool).unwrap().progress,
@@ -332,7 +334,6 @@ mod tests {
         );
         f.refresh();
         let mut roots = 0;
-        let bootstrap_epochs = f.feed.catalog.snapshot();
         for slot in 1..=100 {
             let candidate = f.candidate(parent, slot, false);
             let originals = candidate.originals;
@@ -345,24 +346,12 @@ mod tests {
             assert_eq!(step.selected, Some(bank.bank));
             parent = bank.bank;
             let ancestry = f.feed.ancestry(parent).unwrap();
-            let root_epoch = f
-                .feed
-                .catalog
-                .epoch_schedule()
-                .get_epoch(f.feed.root().unwrap().slot);
-            assert!(
-                f.feed
-                    .catalog
-                    .snapshot()
-                    .keys()
-                    .all(|epoch| bootstrap_epochs.contains_key(epoch) || *epoch <= root_epoch)
-            );
             assert_eq!(ancestry.first().unwrap().bank, f.feed.root().unwrap());
             assert_eq!(ancestry.last().unwrap().originals, Some(originals));
             if let Some(proposal) = step.applied_root {
                 roots += 1;
                 assert_eq!(f.feed.window.root(), proposal.root.slot);
-                assert_eq!(f.feed.oracle.checkpoint().unwrap().slot, proposal.root.slot);
+                assert_eq!(f.feed.root().unwrap(), proposal.root);
                 assert_eq!(
                     f.feed.step(None, &f.pool).unwrap().progress,
                     NativeFeedProgress::AwaitingRootRefresh(proposal.root)
@@ -371,23 +360,18 @@ mod tests {
             }
         }
         assert!(roots > 5);
-        assert_eq!(f.feed.oracle_stats().mismatched, 0);
-        assert!(f.feed.oracle_stats().matched > 5);
         let root = f.feed.root().unwrap();
-        assert!(f.feed.catalog.epoch_schedule().get_epoch(root.slot) > 0);
         let original = f.feed.bank(root).unwrap().originals.unwrap();
         let checkpoint = f.feed.into_checkpoint_root(root).unwrap();
         assert_eq!(FrozenBankIdentity::of(&checkpoint.bank), Some(root));
         assert!(checkpoint.bank.parent().is_none());
-        assert_eq!(checkpoint.oracle.slot, root.slot);
-        assert_eq!(checkpoint.oracle.bank_hash, checkpoint.bank.hash());
-        assert_eq!(checkpoint.oracle.block_id, original.block_id);
+        assert!(checkpoint.bank.epoch() > 0);
         assert_eq!(checkpoint.bank.block_id(), Some(original.block_id));
     }
 
     #[test]
     fn exact_block_parent_missing_data_and_capacity_are_explicit() {
-        let mut f = Fixture::new(2, 8);
+        let mut f = Fixture::new(2);
         f.refresh();
         let root = f.feed.root().unwrap();
         let mut candidate = f.candidate(root, 1, false);
@@ -430,7 +414,7 @@ mod tests {
     #[test]
     fn authorized_replacement_retires_descendants_preserves_old_pin_and_rejects_stale_plan() {
         use solana_account::ReadableAccount;
-        let mut f = Fixture::with_backend(16, 16, true);
+        let mut f = Fixture::with_backend(16, true);
         f.refresh();
         let root = f.feed.root().unwrap();
         let root_poh = (f.last_hash, f.tick_height);
@@ -469,17 +453,20 @@ mod tests {
         );
         // Real authenticated-fixture stake crosses the actual commitment tally.
         // The bank hash comes from independent native execution, not a block ID.
-        assert!(
-            f.feed
-                .observe_verified_gossip(f.vote.pubkey(), 1, target)
-                .unwrap()
-        );
+        f.gossip(1, target);
         let queued = f
             .feed
             .propose_replacement(stale.bank, target, replacement.originals)
             .unwrap();
         assert_eq!(queued.invalidation.retired, vec![stale.bank]);
         f.feed.step(None, &f.pool).unwrap();
+        assert_eq!(
+            f.feed
+                .propose_native_replacement(stale.bank, replacement.originals)
+                .unwrap(),
+            Some(queued.clone()),
+            "native duplicate evidence binds the automatic replacement path"
+        );
         assert_eq!(
             f.feed
                 .window
@@ -524,15 +511,10 @@ mod tests {
             plan.invalidation.retired,
             vec![grandchild.bank, sibling.bank, child.bank, stale.bank]
         );
-        let checkpoint = f.feed.oracle.checkpoint().unwrap();
         f.feed.retire_replacement(&plan).unwrap();
         assert!(f.feed.bank(stale.bank).is_err());
         assert!(f.feed.bank(child.bank).is_err());
         assert_eq!(f.feed.root().unwrap(), root);
-        assert_eq!(
-            f.feed.oracle.checkpoint().unwrap().oracle_blob,
-            checkpoint.oracle_blob
-        );
         for originals in [
             stale_originals,
             child_originals,
@@ -604,7 +586,7 @@ mod tests {
 
     #[test]
     fn native_repair_projects_best_path_confirmed_prefix_and_exact_lifetimes() {
-        let mut f = Fixture::new(16, 16);
+        let mut f = Fixture::new(16);
         f.refresh();
         let root = f.feed.root().unwrap();
         let original_poh = (f.last_hash, f.tick_height);
@@ -636,9 +618,7 @@ mod tests {
                 .repair_version(2, two.originals.unwrap().version_tag)
                 .unwrap()
         );
-        f.feed
-            .observe_verified_gossip(f.vote.pubkey(), 1, one.bank.hash)
-            .unwrap();
+        f.gossip(1, one.bank.hash);
         let selected_before = f.feed.selected().unwrap();
         let selection = f
             .feed
@@ -683,7 +663,7 @@ mod tests {
 
     #[test]
     fn native_repair_keeps_attested_descendants_after_dump_and_preadmits_retention() {
-        let mut f = Fixture::new(8, 8);
+        let mut f = Fixture::new(8);
         f.refresh();
         let root = f.feed.root().unwrap();
         let poh = (f.last_hash, f.tick_height);
@@ -709,11 +689,7 @@ mod tests {
         // executed in this test, and hashes are never inferred from shred tags.
         let targets = [Hash::new_unique(), Hash::new_unique()];
         for (slot, hash) in [(1, targets[0]), (2, targets[1])] {
-            assert!(
-                f.feed
-                    .observe_verified_gossip(f.vote.pubkey(), slot, hash)
-                    .unwrap()
-            );
+            f.gossip(slot, hash);
         }
         let plan = f
             .feed
@@ -751,7 +727,7 @@ mod tests {
     #[test]
     fn native_bank_publication_follows_real_selection_roots_and_preserves_old_readers() {
         use bm_bridge::Commitment::{Confirmed, Finalized, Processed};
-        let mut f = Fixture::with_backend(40, 40, true);
+        let mut f = Fixture::with_backend(40, true);
         let bridge = bm_bridge::Bridge::new();
         f.feed
             .attach_bridge(bridge.clone(), f.backend.as_ref().unwrap().clone())
@@ -840,9 +816,47 @@ mod tests {
     }
 
     #[test]
+    fn native_confirmation_notifies_frozen_ancestry_and_suppresses_late_lower_slots() {
+        let mut f = Fixture::with_backend(8, true);
+        let bridge = bm_bridge::Bridge::new();
+        f.feed.attach_bank_bridge(bridge.clone()).unwrap();
+        f.refresh();
+        let events = bridge.hub.subscribe(128);
+        let root = f.feed.root().unwrap();
+        let input = f.candidate_mode(root, 1, false, false, None);
+        let NativeFeedProgress::Executed(one) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        else {
+            panic!()
+        };
+        let input = f.candidate_mode(one.bank, 3, false, false, None);
+        let NativeFeedProgress::Executed(three) =
+            f.feed.step(Some(input), &f.pool).unwrap().progress
+        else {
+            panic!()
+        };
+        f.gossip(3, three.bank.hash);
+        f.feed.step(None, &f.pool).unwrap();
+        let confirmed = || {
+            let mut slots = Vec::new();
+            while let Ok(bm_bridge::BridgeEvent::Slot(event)) =
+                events.recv_timeout(std::time::Duration::ZERO)
+            {
+                if event.phase == bm_bridge::SlotPhase::Confirmed {
+                    slots.push(event.slot);
+                }
+            }
+            slots
+        };
+        assert_eq!(confirmed(), vec![1, 3]);
+        f.gossip(1, one.bank.hash);
+        f.feed.step(None, &f.pool).unwrap();
+        assert!(confirmed().is_empty());
+    }
+
+    #[test]
     fn served_confirmed_bank_is_sticky_and_protects_native_duplicate_retirement() {
         use bm_bridge::Commitment::Confirmed;
-        let mut f = Fixture::with_backend(8, 8, true);
+        let mut f = Fixture::with_backend(8, true);
         let bridge = bm_bridge::Bridge::new();
         f.feed.attach_bank_bridge(bridge.clone()).unwrap();
         f.refresh();
@@ -862,9 +876,7 @@ mod tests {
             Some((Pubkey::new_unique(), 1_000_000)),
         );
         let target = f.predict_root_child(&replacement);
-        f.feed
-            .observe_verified_gossip(f.vote.pubkey(), 1, target)
-            .unwrap();
+        f.gossip(1, target);
         f.feed.step(None, &f.pool).unwrap();
         let served = bridge.pin_bank(Confirmed).unwrap();
         assert_eq!(served.bank.identity().bank_hash, one.bank.hash.to_bytes());
@@ -888,7 +900,7 @@ mod tests {
 
     #[test]
     fn failed_root_refresh_never_publishes_staged_account_updates_or_checkpoint() {
-        let mut f = Fixture::with_backend(40, 40, true);
+        let mut f = Fixture::with_backend(40, true);
         let bridge = bm_bridge::Bridge::new();
         f.feed
             .attach_bridge(bridge.clone(), f.backend.as_ref().unwrap().clone())
@@ -921,12 +933,12 @@ mod tests {
     }
 
     #[test]
-    fn oracle_observation_native_corruption_and_refresh_failures_poison_feed() {
-        for oracle_overflow in [false, true] {
-            let mut f = Fixture::new(8, if oracle_overflow { 1 } else { 8 });
+    fn native_corruption_and_refresh_failures_poison_feed() {
+        {
+            let mut f = Fixture::new(8);
             f.refresh();
             let root = f.feed.root().unwrap();
-            let candidate = f.candidate(root, 1, !oracle_overflow);
+            let candidate = f.candidate(root, 1, true);
             assert!(f.feed.step(Some(candidate), &f.pool).is_err());
             assert!(f.feed.is_terminal());
             assert!(matches!(
@@ -936,7 +948,7 @@ mod tests {
             assert!(f.feed.into_checkpoint_root(root).is_err());
         }
         for unwind in [false, true] {
-            let mut f = Fixture::new(8, 8);
+            let mut f = Fixture::new(8);
             let root = f.feed.root().unwrap();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 f.feed.refresh_root(root, |_, _, _| {
@@ -960,7 +972,7 @@ mod tests {
     #[test]
     fn publication_failure_or_unwind_latches_read_and_checkpoint_apis() {
         for unwind in [false, true] {
-            let mut f = Fixture::new(8, 8);
+            let mut f = Fixture::new(8);
             f.refresh();
             let root = f.feed.root().unwrap();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1010,7 +1022,8 @@ pub enum NativeFeedProgress {
     },
     Capacity,
     AlreadyExecuted(FrozenBankIdentity),
-    /// Conflicting arrivals never authorize retirement; use the explicit proposal API.
+    /// Arrival alone grants no authority. The runner consults native duplicate
+    /// repair evidence before retiring this exact retained lifetime.
     ReplacementRequired {
         retained: FrozenBankIdentity,
         requested: CompletedSlotVersion,
@@ -1024,51 +1037,43 @@ pub struct NativeFeedStep {
     pub progress: NativeFeedProgress,
     pub selected: Option<FrozenBankIdentity>,
     pub applied_root: Option<NativeRootAuthorization>,
-    pub oracle_deferred: bool,
 }
 
-/// Both artifacts must be serialized in the SAME checkpoint generation. This is
-/// a scheduler-drained root handoff, not a clean-store receipt or provenance check.
+/// Scheduler-drained native root handoff. Persist using the native-checks
+/// application marker; prior executed-oracle checkpoints are incompatible.
 pub struct NativeFeedCheckpoint {
     pub bank: Arc<Bank>,
-    pub oracle: NativeOracleCheckpoint,
 }
 
 pub struct NativeFeed {
     driver: NativeDriver,
-    oracle: NativeExecutedVoteOracle,
-    // Deliberately private: EpochStakeCatalog clones share mutable publication.
-    catalog: EpochStakeCatalog,
     banks: BTreeMap<u64, NativeFeedBank>,
     window: Arc<ShredWindow>,
     root: FrozenBankIdentity,
     selected: Option<FrozenBankIdentity>,
     refresh_pending: bool,
     terminal: bool,
-    epoch_limit: usize,
     retired_versions: BTreeSet<(u64, Hash)>,
     repair_limit: usize,
     publisher: Option<crate::native_bridge::BankPublisher>,
 }
 
 impl NativeFeed {
-    /// Transfer exclusive native Bank/ledger ownership. `saved`, when present,
-    /// must belong to the same classified clean generation as the restored Bank.
+    /// Transfer exclusive native Bank/ledger ownership using the actual nonvoting
+    /// node identity. The caller classifies the native-checks checkpoint contract.
     pub fn new(
         root: Bank,
         ledger: Blockstore,
         window: Arc<ShredWindow>,
         driver_limits: NativeDriverLimits,
-        oracle_limits: NativeOracleLimits,
-        saved: Option<&NativeOracleCheckpoint>,
+        identity: Pubkey,
     ) -> Result<Self, NativeFeedError> {
         Self::new_with_execution(
             root,
             ledger,
             window,
             driver_limits,
-            oracle_limits,
-            saved,
+            identity,
             crate::native_driver::NativeExecution::Rayon,
         )
     }
@@ -1080,8 +1085,7 @@ impl NativeFeed {
         ledger: Blockstore,
         window: Arc<ShredWindow>,
         driver_limits: NativeDriverLimits,
-        oracle_limits: NativeOracleLimits,
-        saved: Option<&NativeOracleCheckpoint>,
+        node_identity: Pubkey,
         execution: crate::native_driver::NativeExecution,
     ) -> Result<Self, NativeFeedError> {
         let identity = FrozenBankIdentity::of(&root).ok_or(NativeFeedError::Identity)?;
@@ -1089,38 +1093,16 @@ impl NativeFeed {
         if window.root() != identity.slot {
             return Err(NativeFeedError::Identity);
         }
-        let catalog = EpochStakeCatalog::new(root.epoch_schedule().clone());
-        let epoch_limit = driver_limits.epoch_contexts.get();
         let repair_limit = driver_limits.banks.get();
-        if root.epoch_stakes_map().len() > epoch_limit {
-            return Err(NativeDriverError::Capacity.into());
-        }
-        for &epoch in root.epoch_stakes_map().keys() {
-            catalog
-                .publish(epoch_stake_context(&root, epoch).map_err(NativeDriverError::from)?)
-                .map_err(|e| NativeFeedError::Oracle(e.to_string()))?;
-        }
-        let oracle = match saved {
-            Some(saved) => NativeExecutedVoteOracle::restore(
-                identity,
-                block_id,
-                saved,
-                catalog.clone(),
-                oracle_limits,
-            ),
-            None => NativeExecutedVoteOracle::bootstrap(
-                identity,
-                block_id,
-                catalog.clone(),
-                oracle_limits,
-            ),
-        }
-        .map_err(NativeFeedError::Oracle)?;
-        let driver = NativeDriver::new_with_execution(root, ledger, driver_limits, execution)?;
+        let driver = NativeDriver::new_with_execution(
+            root,
+            ledger,
+            driver_limits,
+            node_identity,
+            execution,
+        )?;
         Ok(Self {
             driver,
-            oracle,
-            catalog,
             window,
             root: identity,
             selected: None,
@@ -1135,7 +1117,6 @@ impl NativeFeed {
             )]),
             refresh_pending: true,
             terminal: false,
-            epoch_limit,
             retired_versions: BTreeSet::new(),
             repair_limit,
             publisher: None,
@@ -1143,7 +1124,7 @@ impl NativeFeed {
     }
 
     pub fn is_terminal(&self) -> bool {
-        self.terminal || self.driver.is_terminal() || self.oracle.is_terminal()
+        self.terminal || self.driver.is_terminal()
     }
 
     fn ready(&self) -> Result<(), NativeFeedError> {
@@ -1193,7 +1174,7 @@ impl NativeFeed {
         self.bank(identity)?;
         Ok(self.driver.project_bank(identity)?)
     }
-    /// Owned candidate-specific context. This never publishes into the oracle catalog.
+    /// Owned candidate-specific context, projected from the exact native Bank.
     pub fn epoch_stakes(
         &self,
         identity: FrozenBankIdentity,
@@ -1201,9 +1182,6 @@ impl NativeFeed {
     ) -> Result<EpochStakeContext, NativeFeedError> {
         self.bank(identity)?;
         Ok(self.driver.epoch_stakes(identity, epoch)?)
-    }
-    pub fn oracle_stats(&self) -> &OracleStats {
-        self.oracle.stats()
     }
 
     /// Resolve an asynchronous completion hint against the current window.
@@ -1373,10 +1351,30 @@ impl NativeFeed {
                 return Err(NativeFeedError::Identity);
             }
         }
-        self.oracle
-            .validate_retirement(&plan.invalidation.retired)
-            .map_err(NativeFeedError::Oracle)?;
         Ok(plan)
+    }
+
+    /// Bind a completed replacement to the current native duplicate-repair
+    /// target. The target is a Bank hash, never inferred from the shred version
+    /// or block ID. All exact-lifetime and served-confirmed checks are repeated
+    /// by `propose_replacement` and again immediately before retirement.
+    pub fn propose_native_replacement(
+        &self,
+        stale: FrozenBankIdentity,
+        originals: CompletedSlotVersion,
+    ) -> Result<Option<NativeReplacementAuthorization>, NativeFeedError> {
+        self.ready()?;
+        if self.refresh_pending {
+            return Ok(None);
+        }
+        let Some(target) = self.window.duplicate_repair(stale.slot) else {
+            return Ok(None);
+        };
+        if target.expected_bank_hash == stale.hash {
+            return Ok(None);
+        }
+        self.propose_replacement(stale, target.expected_bank_hash, originals)
+            .map(Some)
     }
 
     /// Dump exact descendants deepest first, then admit ONLY the explicitly
@@ -1416,9 +1414,6 @@ impl NativeFeed {
         self.terminal = true;
         self.retired_versions.extend(retiring);
         self.driver.retire_replacement(proposal)?;
-        self.oracle
-            .retire_captures(&proposal.invalidation.retired)
-            .map_err(NativeFeedError::Oracle)?;
         for id in &proposal.invalidation.retired {
             let old = self
                 .banks
@@ -1462,27 +1457,24 @@ impl NativeFeed {
     /// Terminal external ingress/publication failure; this never authorizes reuse.
     pub fn abort(&mut self) {
         self.terminal = true;
-        self.oracle.abort();
     }
 
-    /// Signature and voted-epoch authorized-voter checks are caller prerequisites.
-    /// No gossip message is ever sent to the executed-vote oracle.
-    pub fn observe_verified_gossip(
+    /// Preserve signed transactions through native authorization and root-bank
+    /// filtering. Transport preverification does not replace native intake.
+    pub fn observe_gossip_transactions(
         &mut self,
-        voter: Pubkey,
-        slot: u64,
-        hash: Hash,
-    ) -> Result<bool, NativeFeedError> {
+        transactions: &[solana_transaction::Transaction],
+    ) -> Result<(), NativeFeedError> {
         self.ready()?;
         self.terminal = true;
-        let result = self.driver.observe_verified_gossip(voter, slot, hash);
+        let result = self.driver.observe_gossip_transactions(transactions);
         if !self.driver.is_terminal() && matches!(result, Err(NativeDriverError::Capacity)) {
             self.terminal = false;
             return Err(NativeDriverError::Capacity.into());
         }
-        let counted = result?;
+        result?;
         self.terminal = false;
-        Ok(counted)
+        Ok(())
     }
 
     /// Acknowledge the exact pending root under the feed's failure latch. Install
@@ -1541,7 +1533,6 @@ impl NativeFeed {
             progress: NativeFeedProgress::AwaitingData,
             selected: self.selected,
             applied_root: None,
-            oracle_deferred: false,
         };
         if self.refresh_pending {
             result.progress = NativeFeedProgress::AwaitingRootRefresh(self.root);
@@ -1591,9 +1582,6 @@ impl NativeFeed {
                     pool,
                 ) {
                     Ok(Some(executed)) => {
-                        self.oracle
-                            .observe_executed(parent, &executed)
-                            .map_err(NativeFeedError::Oracle)?;
                         let bank = NativeFeedBank {
                             bank: executed.bank,
                             parent: Some(parent),
@@ -1628,30 +1616,6 @@ impl NativeFeed {
         // and the required ingress refresh below.
         self.publish_banks()?;
         if let Some(proposal) = self.driver.propose_root()? {
-            // Only the exact proposed ROOT supplies new epochs, never the selected
-            // future evidence source or an arbitrary replayed sibling. The private
-            // catalog retains historical contexts down to the persistent oracle floor.
-            let last = self.catalog.epoch_schedule().get_epoch(proposal.root.slot);
-            let first = self.catalog.epoch_schedule().get_epoch(self.oracle.floor());
-            for epoch in first..=last {
-                if self.catalog.get(epoch).is_some() {
-                    continue;
-                }
-                let context = match self.driver.epoch_stakes(proposal.root, epoch) {
-                    Ok(context) => context,
-                    Err(NativeDriverError::Policy(NativePolicyError::MissingEpoch(_))) => {
-                        result.oracle_deferred = true;
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-                if self.catalog.snapshot().len() >= self.epoch_limit {
-                    return Err(NativeDriverError::Capacity.into());
-                }
-                self.catalog
-                    .publish(context)
-                    .map_err(|e| NativeFeedError::Oracle(e.to_string()))?;
-            }
             self.check_published_root(&proposal)?;
             let publication = self
                 .publisher
@@ -1659,8 +1623,7 @@ impl NativeFeed {
                 .map(|publisher| publisher.capture_root(&proposal))
                 .transpose()
                 .map_err(NativeFeedError::Handoff)?;
-            match self.driver.apply_root(&proposal, &mut self.oracle)? {
-                NativeRootApplication::Deferred => result.oracle_deferred = true,
+            match self.driver.apply_root(&proposal)? {
                 NativeRootApplication::Applied => {
                     if let Some(publication) = publication {
                         self.publisher
@@ -1670,9 +1633,6 @@ impl NativeFeed {
                             .map_err(NativeFeedError::Handoff)?;
                     }
                     let applied = self.driver.root()?;
-                    self.oracle
-                        .note_applied_root(&proposal, applied)
-                        .map_err(NativeFeedError::Oracle)?;
                     self.root = applied;
                     let mut retained = BTreeMap::new();
                     for (&slot, &bank) in &self.banks {
@@ -1699,8 +1659,6 @@ impl NativeFeed {
                             .is_some_and(|b| b.bank == *selected)
                     });
                     result.selected = self.selected;
-                    self.catalog
-                        .prune_below(self.catalog.epoch_schedule().get_epoch(self.oracle.floor()));
                     self.window.prune_below(applied.slot)?;
                     self.retired_versions
                         .retain(|(slot, _)| *slot > applied.slot);
@@ -1735,8 +1693,7 @@ impl NativeFeed {
         if expected != self.root {
             return Err(NativeFeedError::Identity);
         }
-        let oracle = self.oracle.checkpoint().map_err(NativeFeedError::Oracle)?;
         let bank = self.driver.into_checkpoint_root(expected)?;
-        Ok(NativeFeedCheckpoint { bank, oracle })
+        Ok(NativeFeedCheckpoint { bank })
     }
 }

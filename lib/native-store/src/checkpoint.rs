@@ -24,6 +24,23 @@ const FORMAT: &[u8] = b"bm-native-checkpoint-v1";
 const BANK: &str = "native_bank_v1";
 const STATUS: &str = "native_status_v1";
 const GENESIS: &str = "native_genesis_v1";
+const IDENTITY: &str = "native_identity_v1";
+
+/// Read-only application compatibility inspection while the clean-store lock is
+/// held, before native restore starts a dirty runtime session.
+pub struct NativeCheckpointInfo<'a> {
+    disk: &'a AccountsStore,
+    pub slot: u64,
+    pub bank_hash: solana_hash::Hash,
+    /// Block ID decoded from the native snapshot and checked before mutation.
+    pub block_id: Option<solana_hash::Hash>,
+}
+
+impl NativeCheckpointInfo<'_> {
+    pub fn section(&self, name: &str) -> Option<Vec<u8>> {
+        self.disk.checkpoint_section(name)
+    }
+}
 
 fn read_bounded(path: &Path, remaining: &mut usize) -> BackendResult<Vec<u8>> {
     let mut file = File::open(path)?;
@@ -42,7 +59,7 @@ fn read_bounded(path: &Path, remaining: &mut usize) -> BackendResult<Vec<u8>> {
 
 impl View {
     /// Finalize a drained, native-selected root. The caller must first stop
-    /// ingress, join execution, reconcile its oracle and select this exact Bank.
+    /// ingress, join execution and select this exact Bank.
     /// Unrooted live Banks are refused. Success closes the complete shared session;
     /// any failure after serialization begins poisons it and leaves it dirty.
     /// `scratch_dir` is caller-owned runtime storage, not an account snapshot.
@@ -84,7 +101,7 @@ impl View {
         }
         if sections
             .iter()
-            .any(|(name, _)| [BANK, STATUS, GENESIS].contains(&name.as_str()))
+            .any(|(name, _)| [BANK, STATUS, GENESIS, IDENTITY].contains(&name.as_str()))
         {
             return Err("caller checkpoint section collides with native state".into());
         }
@@ -109,13 +126,21 @@ impl View {
                 &IoSetupState::default(),
             )?;
             let directory = temporary.path().join(id.slot.to_string());
-            let mut remaining = byte_limit;
+            let identity_bytes = bincode::serialize(&(
+                bank.slot(),
+                bank.hash(),
+                bank.block_id().ok_or("missing native block identity")?,
+            ))?;
+            let mut remaining = byte_limit
+                .checked_sub(identity_bytes.len() + 32)
+                .ok_or("native checkpoint identity byte budget exhausted")?;
             let bank_bytes = read_bounded(&directory.join(id.slot.to_string()), &mut remaining)?;
             let status_bytes = read_bounded(&directory.join("status_cache"), &mut remaining)?;
             sections.extend([
                 (BANK.into(), bank_bytes),
                 (STATUS.into(), status_bytes),
                 (GENESIS.into(), genesis.hash().as_ref().to_vec()),
+                (IDENTITY.into(), identity_bytes),
             ]);
             let checkpoint = bm_store::Checkpoint {
                 lt_hash: Vec::new(),
@@ -148,6 +173,19 @@ impl View {
         runtime: &RuntimeConfig,
         rewards: solana_accounts_db::partitioned_rewards::PartitionedEpochRewardsConfig,
     ) -> BackendResult<(Arc<Self>, Bank)> {
+        Self::resume_native_checked(path, limit, genesis, runtime, rewards, |_| Ok(()))
+    }
+
+    /// As `resume_native`, with mandatory application validation under the same
+    /// retained lock. A refusal does not start a runtime session or repair state.
+    pub fn resume_native_checked(
+        path: &Path,
+        limit: usize,
+        genesis: &GenesisConfig,
+        runtime: &RuntimeConfig,
+        rewards: solana_accounts_db::partitioned_rewards::PartitionedEpochRewardsConfig,
+        validate: impl FnOnce(&NativeCheckpointInfo<'_>) -> BackendResult<()>,
+    ) -> BackendResult<(Arc<Self>, Bank)> {
         if limit < VIEW_BYTES + VERIFICATION_SCRATCH_BYTES {
             return Err("native restore scratch budget exhausted".into());
         }
@@ -173,6 +211,26 @@ impl View {
         if decoded.slot() != slot {
             return Err("native checkpoint/account root mismatch".into());
         }
+        let identity_bytes = disk
+            .checkpoint_section(IDENTITY)
+            .ok_or("missing native checkpoint identity")?;
+        if identity_bytes.len() != 8 + 32 + 32 {
+            return Err("invalid native checkpoint identity encoding".into());
+        }
+        let identity: (u64, solana_hash::Hash, solana_hash::Hash) =
+            bincode::deserialize(&identity_bytes)?;
+        if identity.0 != slot
+            || identity.1 != decoded.bank_hash()
+            || Some(identity.2) != decoded.bank_fields().block_id
+        {
+            return Err("native checkpoint slot/hash/block identity mismatch".into());
+        }
+        validate(&NativeCheckpointInfo {
+            disk: &disk,
+            slot,
+            bank_hash: decoded.bank_hash(),
+            block_id: decoded.bank_fields().block_id,
+        })?;
         let image = VerifiedSnapshotImage {
             slot,
             bank_hash: decoded.bank_hash(),
@@ -222,6 +280,9 @@ impl View {
             runtime,
             rewards,
         )?;
+        if bank.block_id() != Some(identity.2) {
+            return Err("native checkpoint block identity differs from restored Bank".into());
+        }
         Ok((view, bank))
     }
 }

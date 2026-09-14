@@ -10,7 +10,7 @@
 //! the real slot leader and shred version. This module neither admits network
 //! shreds nor selects consensus roots. Execution uses native Rayon replay or a
 //! caller-supplied native scheduler pool. `native_feed` integrates original-shred
-//! admission, selection, oracle and checkpoint-root handoff through `native_driver`;
+//! admission, native selection/checks and checkpoint-root handoff through `native_driver`;
 //! application bootstrap and live lifecycle adoption remain pending. The Bank count
 //! limit bounds the registry, not RSS or Banks pinned by readers/idle handlers;
 //! account-view bytes remain charged by the backend until final release.
@@ -168,6 +168,12 @@ impl NativeReplay {
     pub fn bank_exact(&self, identity: FrozenBankIdentity) -> Option<Arc<Bank>> {
         self.bank(identity.slot)
             .filter(|bank| FrozenBankIdentity::of(bank) == Some(identity))
+    }
+
+    /// Actual retained fork tree for pinned production consensus calls. This
+    /// stays crate-private: the driver is the sole mutation/root coordinator.
+    pub(crate) fn bank_forks(&self) -> &std::sync::RwLock<BankForks> {
+        &self.forks
     }
 
     /// End execution ownership before serializing a clean checkpoint. All

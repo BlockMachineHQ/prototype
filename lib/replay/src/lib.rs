@@ -1,19 +1,6 @@
-//! Replay integration. `native_feed` owns the native Bank path; the application's
-//! existing `feed` remains until its bootstrap and lifecycle callers migrate.
+//! Native Agave Bank replay with BM storage, ingress and fanout ownership.
 
-pub(crate) type ReplayTransaction =
-    solana_runtime_transaction::runtime_transaction::RuntimeTransaction<
-        solana_transaction::sanitized::SanitizedTransaction,
-    >;
-
-pub mod bankhash;
 pub mod commitment;
-pub mod confirmed;
-pub mod driver;
-pub mod fee_governor;
-pub mod feed;
-mod frozen_banks;
-pub mod metrics;
 /// Native Bank execution and root ownership used by `native_driver`.
 pub mod native;
 pub mod native_bridge;
@@ -22,21 +9,12 @@ pub mod native_feed;
 pub mod native_gossip;
 pub mod native_ingress;
 pub mod native_live;
-pub mod native_oracle;
-pub mod overlay;
-pub mod slot_params;
-pub mod stakes;
-pub mod status_cache;
+pub mod native_metrics;
+pub mod native_policy;
 
-// Private helpers below use `mod`; observer modules use `pub mod` and are public.
-mod alt;
-mod callback;
-mod core_bpf_migration;
-mod features;
-mod fees;
-mod locks;
-pub mod observer;
-pub mod observer_root;
+/// Signed transport batch. Native consensus owns signature, signer, root and
+/// epoch intake; preserving the complete transaction preserves native ordering.
+pub type GossipVoteBatch = Vec<solana_transaction::Transaction>;
 
 /// Test-support: remove `prefix`-matching temp dirs older than an hour —
 /// leaked fixture stores from crashed/unfinished test runs (each opens a
@@ -69,26 +47,4 @@ pub fn sweep_stale_test_dirs(prefix: &str) {
         }
     }
 }
-mod oracle;
-mod read_cache;
-mod rewards;
-mod scheduler;
-pub mod shadow;
-mod sysvars;
-mod timestamp;
-mod wait_metrics;
-mod wall_metrics;
-
-pub use driver::{
-    APPLIED_ROOT_CHECKPOINT_SECTION, BankHashSeed, DriverSeed, EPOCH_SOURCE_CHECKPOINT_SECTION,
-    EpochSource, EpochStakes, INFLATION_CHECKPOINT_SECTION, ReplayDriver, ResumeSeed,
-};
-pub use feed::{
-    FeedExit, ReplayHarness, publish_cluster_confirmed, spawn_feed, spawn_spool_collector,
-};
-pub use native_live::forward_prefilter_max;
-pub use overlay::{OverlayAccount, OverlayError, OverlayFlushWorker, OverlayReader, OverlayStore};
-pub use stakes::{
-    CHECKPOINT_SECTION as STAKES_CHECKPOINT_SECTION, ReplayStakesCache, ReplayStakesError,
-    ReplayStakesSeed,
-};
+pub use native_live::{forward_prefilter_max, spawn_spool_collector};

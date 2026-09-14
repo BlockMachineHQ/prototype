@@ -6,108 +6,50 @@ edition.workspace = true
 [dependencies]
 bm-native-store = { workspace = true }
 bm-shred = { workspace = true }
-# Shadow HSF selector (Phase 3 groundwork): vendored pinned-Agave fork choice.
-bm-parity = { workspace = true }
-bm-store = { workspace = true }
-# Bridge the feed publishes slot-lifecycle events + view state into (the API
-# plugins' only substrate surface). Sync-only, threads-only.
 bm-bridge = { workspace = true }
 
+# Production consensus helpers, not a validator/service instance. See
+# ../parity/DEPENDENCIES.md for the deliberate build dependency cost.
+solana-core = { workspace = true }
 agave-feature-set = { workspace = true }
-agave-precompiles = { workspace = true }
-agave-reserved-account-keys = { workspace = true }
-solana-syscalls = { workspace = true }
-solana-precompile-error = { workspace = true }
-solana-feature-gate-interface = { workspace = true }
+agave-votor-messages = { workspace = true }
 solana-account = { workspace = true }
-solana-address-lookup-table-interface = { workspace = true }
-solana-bpf-loader-program = { workspace = true }
-solana-builtins = { workspace = true }
-solana-clock = { workspace = true }
-solana-compute-budget = { workspace = true }
-solana-compute-budget-instruction = { workspace = true }
-solana-compute-budget-program = { workspace = true }
-# CostTracker and CostTrackerLimits for per-bank replay admission.
-solana-cost-model = { workspace = true }
-# Pinned account_locks::validate_account_locks in check_entry_batch.
 solana-accounts-db = { workspace = true }
-solana-fee = { workspace = true }
-solana-entry = { workspace = true }
-solana-epoch-rewards = { workspace = true }
-solana-epoch-rewards-hasher = { workspace = true }
-solana-epoch-schedule = { workspace = true }
-solana-fee-structure = { workspace = true }
-solana-fee-calculator = { workspace = true }
-solana-hash = { workspace = true }
+solana-clock = { workspace = true }
 solana-genesis-config = { workspace = true }
-solana-hard-forks = { workspace = true }
-solana-inflation = { workspace = true }
-solana-instruction = { workspace = true }
-# Core-BPF migration (wip-epoch Phase 3): loader-v3 account state synthesis.
-solana-loader-v3-interface = { workspace = true }
-# SlotLeader (identity + vote address) for the SIMD-0232 fee-collector path.
+solana-hash = { workspace = true }
 solana-leader-schedule = { workspace = true }
-solana-lattice-hash = { workspace = true }
 solana-ledger = { workspace = true }
-solana-last-restart-slot = { workspace = true }
-solana-message = { workspace = true }
-solana-nonce = { workspace = true }
-solana-nonce-account = { workspace = true }
-solana-packet = { workspace = true }
-solana-program-runtime = { workspace = true }
+solana-perf = { workspace = true }
 solana-pubkey = { workspace = true }
-solana-rent = { workspace = true }
 solana-runtime = { workspace = true }
-solana-runtime-transaction = { workspace = true }
-solana-unified-scheduler-logic = { workspace = true }
-solana-unified-scheduler-pool = { workspace = true }
-solana-sdk-ids = { workspace = true }
 solana-sanitize = { workspace = true }
-solana-slot-hashes = { workspace = true }
-solana-slot-history = { workspace = true }
-solana-stake-interface = { workspace = true }
-solana-svm = { workspace = true }
-solana-svm-callback = { workspace = true }
-solana-svm-feature-set = { workspace = true }
+solana-sdk-ids = { workspace = true }
 solana-svm-timings = { workspace = true }
-solana-svm-transaction = { workspace = true }
-solana-svm-type-overrides = { workspace = true }
-solana-sysvar = { workspace = true }
-solana-system-interface = { workspace = true }
-solana-system-program = { workspace = true }
-solana-system-transaction = { workspace = true }
 solana-transaction = { workspace = true }
-solana-transaction-context = { workspace = true }
-solana-transaction-error = { workspace = true }
+solana-unified-scheduler-pool = { workspace = true }
 solana-vote = { workspace = true }
-solana-vote-program = { workspace = true }
-solana-zk-elgamal-proof-program = { workspace = true }
-solana-zk-token-proof-program = { workspace = true }
 
-solana-sha256-hasher = { workspace = true }
-# Signature display for the P0-1 ALT-program outcome diagnostic.
-solana-signature = { workspace = true }
-
-bincode = { workspace = true }
-blake3 = { workspace = true }
-serde = { workspace = true }
+ahash = "=0.8.12"
 crossbeam-channel = { workspace = true }
 metrics = { workspace = true }
-rand = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-wincode = { workspace = true }
 
 [dev-dependencies]
-bm-native-store = { workspace = true }
+bm-store = { workspace = true }
+solana-svm = { workspace = true }
 solana-ledger = { workspace = true, features = ["dev-context-only-utils"] }
 solana-runtime = { workspace = true, features = ["dev-context-only-utils"] }
-# Existing workspace lockfile version; owns fixture directories through cleanup.
-tempfile = "=3.27.0"
-tracing-subscriber = { workspace = true }
-# Local Collector for asserting fatal-path metric emission (Backlog #5) via
-# `metrics::with_local_recorder` — no global recorder, tests stay independent.
-bm-metrics = { workspace = true }
+solana-entry = { workspace = true }
+solana-instruction = { workspace = true }
 solana-keypair = { workspace = true }
+solana-message = { workspace = true }
+solana-signature = { workspace = true }
 solana-signer = { workspace = true }
+solana-system-interface = { workspace = true }
+solana-system-transaction = { workspace = true }
+solana-transaction-error = { workspace = true }
+solana-vote-program = { workspace = true }
+tempfile = "=3.27.0"

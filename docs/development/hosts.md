@@ -85,21 +85,31 @@ verification or live checkpoint publication.
 
 ## Data-state rules
 
-Reuse is clean-only. Read `lib/store/src/store.rs`, `bin/bm/src/main.rs`, and the
-current `Makefile` before operating a run.
+Reuse is clean-only. Read `lib/native-store/src/checkpoint.rs`,
+`bin/bm/src/native_bootstrap.rs`, `lib/store/src/store.rs` and the current
+`Makefile` before operating a run.
+
+Native startup requires a provisioned directory containing `genesis.bin` and its
+expected network hash. Supply `GENESIS_DIR` and `EXPECTED_GENESIS_HASH` in the
+run environment, or the corresponding CLI flags shown by `bm --help`. The binary
+checks genesis before store access. The Makefile's current view-memory input is
+`NATIVE_VIEW_BYTES`, not the retired replay read-cache setting.
 
 - `make run` no longer forces a fresh snapshot (`35d8c11`); the Makefile owns
   current flags. Reusing a clean checkpoint still requires an explicit task
   decision naming it. Request fresh bootstrap explicitly only when authorized.
 - A checkpoint may be reused only after `make stop` verifies clean exit and
   publication and the task explicitly selects reuse.
+- Clean status alone is insufficient across the native cutover: the native-checks
+  application marker and native slot/hash/block identity must be compatible.
+  Prior SVM-direct and executed-oracle checkpoints are refused. `--fresh-snapshot`
+  now requires unused ledger output and preserves existing data.
 - A crash, fatal exit, mismatch, interrupted publication, dirty marker, or schema
   incompatibility is a hard stop. Do not reopen, delete, move, repair, or replace
   that state without a new operator decision.
 - A running or unclassified pre-existing process blocks checkout mutation and
   runtime-state reuse.
-- Successfully consumed local archives may be removed by the runtime. Preserve
-  any required master copy outside the run directory.
+- Native local archive acquisition preserves its archive inputs.
 
 ## Evidence and handoff
 

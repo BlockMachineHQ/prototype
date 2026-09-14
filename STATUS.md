@@ -1,5 +1,33 @@
 # bm v0.1 project tracker
 
+**Native executable cutover implemented and locally gated (2026-09-15):**
+`main.rs` now runs native Bank bootstrap/resume, installed scheduling, production
+Agave HSF/Tower selection, confirmation/duplicate checks, BM fanout and joined
+native checkpointing. The legacy SVM-direct engine, adapted Tower and separate
+executed-vote oracle are deleted. `lib/replay/src` shrank from 68,561 to 8,577
+physical lines (including tests). Agave's published immutable pin is `ff6499c632`;
+BM cutover is based on `16d144a` on `bm-native-driver-cutover`. Full local
+`make gate` passed **461 tests, 2 ignored**, strict Clippy and release build.
+Dashboard v26 validates 129 queries
+against 99 emitter-backed metric families. This supersedes earlier bootstrap
+deferral and executable-cutover-pending entries below.
+
+The operator chose **native checks instead of BM executed-vote verification**;
+historical oracle-coverage gates are retired, not satisfied by confirmation
+metrics. Startup requires verified local genesis input. Clean resume requires
+the native-checks application marker and native identity; legacy SVM/oracle
+checkpoints and interrupted stores are refused and preserved. BM retains account
+storage/views, shred ingress/spooling/transport, bootstrap orchestration and fanout.
+
+**Remaining boundaries:** failed execution stops the session rather than running
+Agave's dead-bank/ancestor-hash recovery loop. Frozen-bank duplicate replacement
+is integrated and fixture-tested. Exact cross-fork notification arrival timing,
+Linux/live cutover, sustained catch-up, 32-GB RSS with serving, and network bootstrap
+timing remain unproved. Full `solana-core` is a deliberate build dependency; its
+validator/voting services are not instantiated. No hosts or existing runtime
+stores were operated in this cutover.
+[Implementation, review fixes, validation and limits](docs/reports/2026-09-15-native-executable-cutover.md).
+
 **Native installed scheduler integrated locally (2026-09-14):** driver/feed
 construction can now install the pinned production scheduler with explicit handler
 count. Native Rayon and unified execution share bounded persistent vote/status
@@ -2053,25 +2081,38 @@ running handoff evidence is in the active host entry and A1 report above.
 
 ## Targets to meet
 
-1. Replay current mainnet from a fresh snapshot on the Agave 4.2.1 line with
-   exact oracle matching and no reconciled mismatch, fatal, mandatory-channel
-   failure, prefetch fault, or store/flush failure.
+1. Replay current mainnet from a fresh snapshot on the native Agave 4.2.1 path
+   with native confirmation/duplicate handling, progressing published Banks and
+   roots, and no fatal, mandatory-channel or storage failure.
 2. Clear or deterministically contain the observed blockers that can fail an
    unattended acceptance run.
-3. Starting at the first exact oracle match, run for 48 uninterrupted hours
-   while preserving exact computed/matched/unreconciled/pending accounting.
+3. Run advancing native replay for 48 uninterrupted hours; record the exact
+   starting revision, root, publication state and input window. Native confirmation
+   is not independent executed-vote hash-verification coverage.
 4. Cleanly stop after 48 hours, publish a reusable checkpoint, reopen the same
-   clean store, obtain at least 128 new exact matches within two hours, and
+   compatible clean store, execute at least 128 new native slots within two hours, and
    cleanly stop again.
 5. Decide promotion only after the runtime acceptance evidence is complete.
 
-The 2026-08-23 promotion is an explicit operator override of targets 1 through 4,
-not evidence that they passed. The checkpoint/reopen portion of target 4 passed
-with two clean stops and 238 new post-resume exact matches, but its preceding
-48-hour condition did not. Open blockers and the 48-hour target remain the true
-bar before `main` can be called fully gated.
+The operator's 2026-09-15 native-checks decision replaces the oracle-specific
+measurement contract, not the sustained-run requirement. Historical 2026-08-23
+promotion/reopen results apply to that older engine and do not satisfy these
+native runtime targets. The product-direction section owns machine/bootstrap
+targets and the remaining readiness-workload definition.
 
 ## Blockers (urgent)
+
+Current native acceptance work is Linux executable validation, real network
+bootstrap/restart evidence, sustained catch-up and whole-process memory with
+serving load. Execution-failure recovery remains deliberately fail-closed; it is
+not native ReplayStage dead-bank recovery. Exact notification arrival ordering
+across competing confirmations also needs independent runtime evidence.
+
+### Historical incident register before native cutover
+
+The entries below preserve prior engine failures and evidence. They do not
+authorize rebuilding the deleted scratch/overlay/oracle engine. Their live
+observations remain relevant regression context, not proof of a native fix.
 
 1. [ ] **`STRAND` — the account-view-loss / scratch-stranding family;
     NEXT URGENT, ahead of all remaining parity steps.** Five live crashes,
@@ -2197,23 +2238,23 @@ acceptance soak WILL cross boundaries (~2.5-day cadence) and should
 expect this signature; the oracle kept reconciling on this FRESH leg
 (the starvation cover is the resume-path bug).
 
-These are all currently known correctness, durability, and operational gaps.
-Urgent target blockers are repeated above so their ordering remains visible.
+The gap IDs retain their historical evidence. The native-cutover entry and
+current targets above supersede old-engine implementation and oracle gates.
 
 | ID | Status | Problem |
 |---|---|---|
-| P0-1 | Partial | Oracle reconciliation is persisted and age-outs are explicit, but coverage remains bounded and non-contiguous. The 2026-08-23 checkpoint ended with 26 age-outs and two pending hashes. |
+| P0-1 | Retired contract | Operator selected native checks and removed BM's executed-vote oracle and pending-state persistence. Historical age-outs are not reclassified as matches; native confirmation does not prove equivalent verification coverage. |
 | P0-2 | Closed on `v0.1-observer-cutover` (unvalidated) | The S7 cutover deleted the subtree latch and the raw descendant vote harvest: unverified descendant votes no longer carry stake, and verified gossip feeds only exact-hash confirmation and switch evidence. Runtime validation pending. The feed-completion stall fix remains accepted (blocker 6). |
 | P0-3 | Partial | Exact-bank status insertion ancestry and invalid-bank rejection are implemented. Estimated costs remain diagnostic; actual admission and scheduling require full independent parity evidence. Current proof and remaining scope are in the core-night handoff above. |
 | P0-4 | Guarded | Only a successfully published clean-shutdown checkpoint is reusable. Crash, fatal, OOM, interrupted publication, or dirty state requires a fresh snapshot. The corrected stop wrapper passed live checkpoint publication. |
-| P0-5 | Open | Downloaded snapshot identity and account state are trusted rather than cryptographically verified. |
+| P0-5 | Partial | Native decode/restore and BM actual-image verification bind the selected snapshot identity to account contents in finite tests. Peer/discovery trust, current-mainnet acquisition, bootstrap timing and independent runtime acceptance remain open. |
 | P0-6 | Partial | Supported Tower-era transitions are implemented or guarded, but a live generated/restored `1007 -> 1008` transition and clean reopen remain unproved. |
 | P0-7 | Partial | The poisoned-boundary strand is fixed on `v0.1-spec-replay` (`c97debd`): a conflicting version that completes over a stalled primary is promoted, so a short/poisoned `last_index` can no longer strand the slot. Head-sharing later-set versions stay retained-but-incomplete until Phase 2; the slice is not yet soaked. |
 | P0-8 | Fixed | Destructive shred cleanup is confined to an owned, protected window child. |
 | P0-9 | Partial | Major fatal/feed/flush paths are supervised, but not every mandatory receiver, prefilter, sigverify, decode, feed, tip, vote-listener, repair, and flush worker reports typed termination. |
-| P0-10 | Partial | Slot-only identity cannot represent conflicting block/FEC versions. Per-version identity (per-FEC-set merkle roots), bounded sibling retention, sibling FEC recovery, and repair exclusion off the latch onto duplicate-confirmed popularity landed on `v0.1-spec-replay` (`c97debd` + 2026-09-02/03 slices, unsoaked); repair-selection identity and HSF-coupled duplicate handling remain. The invalid-entry fatal is still unclassified. |
+| P0-10 | Native frozen-duplicate path locally validated | Exact BankId/hash/window versions and production native duplicate decisions drive retirement/repair/replay, with old-reader and descendant fixtures. Failed execution still terminates rather than entering dead-bank/ancestor-hash recovery; live acceptance remains open. |
 | ALT | Open | Missing-table/invalid-index resolution is contained per transaction; the spurious account-view hole remains blocker 1. Local scratch/read-cache fixes and stronger evidence are not yet live-attributed or accepted. |
-| ORACLE-STARVATION | Open | Matched freezes while pending/age-outs accumulate, with a healthy latch and reduced successful-vote parsing. Fresh and resumed reproductions are recorded in the [view-hole report](docs/reports/2026-09-04-alt-view-hole-findings.md). Computed pending is retention-bounded, not unbounded. Blocker 2 owns current hypotheses, local equivalence/negative tests, and remaining coverage requirements. |
+| ORACLE-STARVATION | Historical; contract retired | Prior reproduced starvation remains evidence for its named engine. The executed-vote oracle is removed by operator decision; native confirmation metrics must not be presented as its coverage or a causal fix. |
 | SLOT-TIME | Validated | Historical 350/300/250/200 ms behavior exact-matched current mainnet across a sustained fresh run and same-store restart. |
 | STOP | Fixed | The supported D1 stop wrapper signals bm directly and verified exit-zero checkpoint publication on the 2026-08-23 resumed leg. |
 | SIMD-0392 | Fixed | The partitioned-reward delegation adjustment is ported end to end (`21f4570`): calculation-time `delegation_may_need_adjustment` emission (incl. missing-vote adjustment-only items), distribution-time cap against current lamports with immediate deactivation, restore-path parity, and integrated boundary/restart coverage. Epoch 1027 (`443664000`) crossed in the fixture and live on P1 — checkpoint resume through the boundary with 1,151,634 reward items over 375 partitions, zero mismatch/drop through the full distribution; the run continues past the boundary. |
@@ -2248,14 +2289,14 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
 ### Runtime acceptance
 
 - [ ] Clear or deterministically contain the urgent correctness blockers.
-- [x] Prove the supported stop path publishes a reusable clean checkpoint.
-- [x] Start from a fresh snapshot and fresh paths; never reopen a terminal store.
-- [ ] Reach replay with exact accounting and zero reconciled mismatch, fatal,
-  mandatory-channel failure, prefetch fault, or store/flush failure.
-- [ ] Run for 48 uninterrupted hours from the first exact oracle match.
-- [x] Cleanly stop, reopen, obtain at least 128 new exact matches within two
+- [x] Locally validate native startup, joined shutdown, checkpoint/reopen and
+  incompatible-store refusal; full local gate passes.
+- [ ] Validate native network bootstrap and advancing publications/roots on Linux.
+- [ ] Sustain replay without fatal, mandatory-channel or storage failure.
+- [ ] Run for 48 uninterrupted hours under the native-checks contract.
+- [ ] Cleanly stop, reopen, execute at least 128 new native slots within two
   hours, and cleanly stop again.
-- [x] Review the evidence and make a separate explicit override decision.
+- [ ] Review native runtime evidence before promotion.
 
 P1 is the test and non-soak diagnostic host. A1 is the sustained-soak and
 acceptance host. Historical D1 passes above remain evidence for their named

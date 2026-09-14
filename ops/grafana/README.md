@@ -1,125 +1,134 @@
-# BM metrics — operator dashboard
+# BM metrics — native-cutover dashboard
 
 Import **[bm-dashboard.json](bm-dashboard.json)** into Grafana and select the
-Prometheus datasource and one bm instance. The existing UID, `bm-substrate`, is
-preserved. This repository export is the deployable artifact; editing it does not
-publish it to Grafana Cloud.
+Prometheus datasource and one bm instance. UID `bm-substrate` is preserved.
+This local export is dashboard revision **26**; changing it does not publish it.
 
 ## Reading order
 
-Sections open directly onto metrics. Section guidance is tucked into the **info
-tooltip on the first panel** of each row; individual panel tooltips retain their
-metric explanations.
+| Row | Focus |
+|---|---|
+| 01 · Native progress, roots and input status | Actual published Bank slots and applied durable root, signed gaps to gossip tip, executed slots/s, last checkpoint persistence result, phase and input support/heartbeats. |
+| 02 · Shred buffering and transport | Shred storage/residency, queues, input funnel, FEC, completions, sibling payloads and transport losses. |
+| 03 · Repair supply and losses | Target composition, stale-root suppression, requests/responses/expiry, peers/budget and decode hand-off. |
+| 04 · Snapshot acquisition | Acquisition mode, download progress, extraction byte/file/account counters and lifecycle flags. |
+| 05 · Raw evidence explorer | All exported `bm_*` names, labeled samples and rates for selected `*_total` counters. |
 
-| Row | Question | Focus |
-|---|---|---|
-| 01 | Is bm delivering useful replay? | Signed processed/executed advancement, network pace, net gain, tip distance, change versus the previous equal window, wall cost and fidelity. |
-| 02 | Is replay starved, blocked, or busy? | Feed idle/work/wait shares, lifecycle outcomes, missing-parent stall, retained-budget pressure, supply and queue growth. Buffered payloads are not necessarily ready to execute. |
-| 03 | Where does replay time go? | Exclusive lifecycle stages, amortized cost per replayed slot/transaction, workload shape, verification overlap and accounting closure. |
-| 04 | Is execution scheduling effective? | BM execution-boundary concurrency diagnostics, dispatch work and batch/write shape. |
-| 05 | Is repair closing the gaps replay needs? | Target composition and dispatch markers, stale-selection suppression, requests/responses/expiry, peers/budget, hand-off losses and repair completions. |
-| 06 | What does the database cost? | Account read paths, cache activity, flush/barrier costs, root rebase, backlog, allocation reuse, fragmentation, retained bytes and disk runway. |
-| 07 | Is progress trustworthy and durable? | Exact-hash coverage and age-outs, selection/root events, retained evidence, commitment/admission pressure and invariant events. |
-| 08 | What happened during bootstrap and input processing? | Acquisition mode, bootstrap lanes, input funnel, FEC, sibling work and legacy catch-up models. |
-| 09 | Where is a particular metric? | Raw metric selector, latest values with all labels, and counter rates. |
+Section guidance is in the first panel's info tooltip. The
+[coverage index](metric-coverage.md) maps **99 emitter-backed metric families** to
+dedicated panels, with emission source paths. Optional metrics may be absent
+until first use; historical series can remain in a datasource after retirement.
+No data means unknown, not a measured zero.
 
-The [coverage index](metric-coverage.md) maps statically discoverable production
-HELP/TYPE declarations to dedicated panels. Row 09 discovers all exported `bm_*`
-names, including optional and dynamically declared instrumentation. Optional
-metrics may not exist until first use. A missing series is not a measured zero.
+## Native cutover and interpretation
 
-## Time ranges and performance comparisons
+Native boundary telemetry uses **four families / six series**. Describing the
+families does not initialize any samples. Emission retains no Banks and performs
+only facade metric updates plus the bridge's atomic stopped-serving check.
 
-- Alloy scrapes every **5 seconds** (operator-confirmed). Dashboard refresh and
-  minimum query interval are 5s. Refresh does not create new samples.
-- **Smoothing / comparison window** is independent of the time picker: 1m, 5m
-  (default), 10m, 15m or 30m. The shortest rate window contains twelve scrape
-  intervals. Choose 1m to locate a short effect and 5–15m for sustained behavior.
-- Changing the displayed time range does **not** change the rate/derivative
-  window or the previous-window offset. Queries do not use `$__rate_interval`,
-  `$__interval` or `$__range` to calculate costs or rates.
-- Wider ranges may use a coarser display step (2,000 points per series, 5s
-  minimum). Values at the same evaluation timestamp retain the same definition;
-  zoom in to recover short-lived features skipped at coarse resolution. Legend
-  **Mean** is the mean of displayed samples and naturally changes with the visible
-  range/resolution; it is not a duration-weighted benchmark. **Last \*** is the last
-  non-null sample in that range, not necessarily a fresh/live value.
-- Advancement graphs have stable soft-axis references (0–6 slots/s); net gain
-  and change use −2 to +2 slots/s. Soft bounds expand for larger observations and
-  preserve regressions. Percentage fractions use 0–1 soft bounds. This reduces
-  visual exaggeration while keeping outliers visible.
-- Liveness uses a fixed **30s** heartbeat window, independent of performance
-  smoothing. Check scrape status and phase before interpreting a missing plot.
-- **Annotate deployments** using Grafana's built-in dashboard annotations: put
-  the revision, instance, configuration/opt-in flags and clean reopen time in the
-  annotation. Mark the warm-up interval. Compare stable, similarly shaped work
-  on the same host; inspect tx/slot and entries/slot before attributing a speedup.
+| Family | Meaning and emission boundary |
+|---|---|
+| `bm_native_executed_slots_total` | One per successful native execution, verification, identity and notification fence completion, before subsequent consensus admission. Branch/replacement work counts; vote selection/reset does not. Absent before first success. |
+| `bm_native_applied_root_slot` | Slot after successful native storage/BankForks root application, before later catalog/repair refresh. Absent before first application. Neither a root proposal, cluster finality nor a clean checkpoint receipt. |
+| `bm_native_published_slot{commitment="processed\|confirmed\|finalized"}` | Actual successful bridge Bank publication, including bootstrap. Processed may regress. Confirmed never substitutes a higher attested candidate for the served Bank. Processed/confirmed stop updating when serving is stopped; finalized can continue. Three fixed label values. |
+| `bm_native_checkpoint_success` | Last returned consuming persistence result: 1 only after backend clean commit succeeds; 0 on returned preflight/backend error. No sample for authorization alone. Absent before a result; no invented success/error on panic. |
 
-`Is advancement improving?` subtracts the previous equal window's processed-slot
-slope from the current one. A positive change can still leave bm slower than the
-network. `Are we closing the gap?` is the separate outcome test. Slot-number slopes
-include skips and may regress with selection/retention changes; replay-work
-counters measure another population. Startup-window filtering does not provide
-perfect restart isolation because there is no exported process/build identity.
+The landing row plots actual publication/root slots, their **signed distance to
+the gossip-tip proxy**, executed work/s and the last persistence result. Positive
+gap means behind that proxy; negative means ahead. Tip support can expire and
+the tip can be stale or capped. The gossip tip is not an independent oracle.
+Executed work is not net slot advancement or proof of contiguous coverage.
+Checkpoint results can miss the final scrape when the process exits; no data
+does not establish success. No replay heartbeat, account-store cost or fanout
+delivery instrumentation is introduced. Phase/input heartbeats alone remain
+insufficient to establish progress or durability.
 
-## Interpretation boundaries
+The former SVM/overlay, scheduling, oracle, modeled catch-up and fidelity views
+remain retired. **Confirmation is not executed-vote oracle verification.**
 
-- The operator reports **300 ms mainnet slots currently active**, with **200 ms
-  scheduled for future gate activation**. The dashed ~3.33 slots/s line is current
-  nominal pace; the dotted 5 slots/s line is future readiness, not an active
-  requirement. These are operator-provided references, not automatic feature-gate
-  discovery or measured tip rates. Matching nominal pace provides no catch-up
-  headroom. Require sustained positive gain against the observed tip and falling
-  lag. Current acceptance and benchmark evidence belong in
-  [STATUS.md](../../STATUS.md). A live bm graph cannot establish superiority over
-  Agave under different workloads or hardware.
-- Stack only exclusive stages **within one scope**. Feed, candidate, parent,
-  slot, root and root-write scopes are nested. Execution and verification may
-  overlap; summed handler elapsed includes waits and is not CPU time. Per-slot
-  and per-transaction ratios are amortized costs, not latency percentiles.
-- Idle and buffered work do not classify starvation. Existing metrics lack a
-  complete ready-work gauge and exclusive starvation-reason timers. Repair
-  responses/completions are not joined to the exact dependency that unblocked
-  replay. Request/response ratios are not cohort success probabilities.
-- The legacy ETA/progress panels in row 08 use bm's in-process catch-up model;
-  work-rate-derived ETA is not a measured processed-frontier closing forecast.
-- Agave owns program-cache policy and VM internals. Their internal counters and
-  stage timings are no longer re-exported as BM metrics or shown in dedicated
-  panels. BM retains execution-boundary elapsed, account I/O, backlog and fidelity
-  measurements. Retained account/bank bytes exclude the native program cache and
-  are not process RSS. Further driver-specific metrics retire with their callers
-  as the live feed moves to native replay.
-- Database callback time includes scratch/retained reads. Flush-worker elapsed
-  overlaps the coordinator's barrier wait. Physical disk I/O amplification,
-  whole-process CPU/RSS and hardware efficiency are not established by these
-  application metrics. Node-exporter/cgroup series need verified host label
-  mapping before incorporation.
-- No fatal/mismatch is necessary but insufficient: pending and aged-out evidence
-  matter. Latest exact bank-hash match is not contiguous verified coverage.
-  bm-local 52% duplicate confirmation is not Solana's confirmed commitment.
-  Root/flush metrics do not certify a clean restart checkpoint.
+Native bootstrap shares download and extraction counters but bypasses the old
+snapshot entrypoints that emitted base-account count, base append-vec count and
+mmap duration; those declaration-only views are removed too. Shred-window bytes
+remain useful BM storage telemetry, but are not account-store memory or RSS.
+Complete payloads are not necessarily ready to replay. Repair responses and
+completions are not a joined request cohort or proof of a replay unblock.
 
-## Maintaining and validating
+`bm_votelistener_native_send_dropped_total` counts **votes**, including native
+forwarding channel full/disconnected losses and batches rejected by native
+gossip intake capacity. It replaces the old shadow transport name. It does not
+count confirmation failures or oracle mismatches.
 
-Existing panel definitions live in the JSON. `dashboard.py` owns the row layout,
-supplemental operator panels and coverage index; regeneration is idempotent and
-retains existing panel IDs except explicitly retired duplicate/superseded panels.
-Edit supplemental panels in the Python source, then regenerate:
+Remaining instrumentation recommendations, when operational diagnosis requires
+them, are a replay-loop heartbeat and account-store cost/capacity and fanout
+delivery/back-pressure at their owning operations. Current gates belong in
+[STATUS.md](../../STATUS.md).
+
+## Time and sample semantics
+
+- Dashboard refresh and minimum query interval remain **5s**. Refresh creates no
+  samples; the operator-reported scrape cadence is 5s.
+- Rate smoothing uses the selected **1m, 5m (default), 10m, 15m or 30m** window,
+  independently of the time picker. Heartbeats use a fixed **30s** window.
+- Graphs allow 2,000 points per series; wider ranges can hide short-lived events.
+  Legend Mean averages displayed samples, and Last may be an older non-null
+  sample. Neither establishes current process health.
+- Annotate deployments with revision, instance and configuration; exclude
+  bootstrap/restart windows when comparing stable input workloads.
+
+## Local maintenance and validation
+
+JSON owns retained panel definitions. `dashboard.py` owns the explicit retained
+panel IDs, supplemental panels, row layout and emitter-backed coverage index.
+It rejects missing emitter references rather than silently dropping them during
+regeneration. Its lightweight scan resolves unambiguous constants and the
+inspected native gossip rejection match, excludes test modules (including ones
+before production code) and excludes legacy snapshot entrypoints. This is not
+a Rust call-graph proof; inspect new emitters and their native callers too.
 
 ```sh
 python3 ops/grafana/dashboard.py --write
 python3 ops/grafana/dashboard.py --check
+# With promql-parser 0.10.0 available:
+python3 ops/grafana/dashboard.py --check --promql
 ```
 
-Full PromQL syntax/type validation additionally requires `promql-parser` (tested
-with 0.10.0); for example, in an isolated environment:
+Checks cover JSON loading, unique IDs, panel bounds/non-overlap, idempotence,
+emitter-backed panel/variable metric references, counter/gauge misuse, fixed
+cadence, range-independent query windows and coverage-index freshness. Optional
+PromQL validation parses every query. These local checks do not establish live
+labels, samples or datasource mapping.
+
+### Revision 24 → 25 cleanup record
+
+- **91 old panels removed; 8 focused input/lifecycle panels added:** 122 → 39
+  data panels, with rows reduced from 9 to 5.
+- **146 old metric names removed from dedicated queries; 1 renamed native
+  transport metric added:** 240 → 95 distinct referenced families.
+- Queries reduced **407 → 119**. Coverage now lists emission sites instead of
+  treating HELP declarations as evidence of runtime telemetry.
+- Local validation passed with the existing isolated parser environment:
 
 ```sh
-uv run --with promql-parser==0.10.0 ops/grafana/dashboard.py --check --promql
+/var/folders/6c/1j0k6p6x7nq5v9t4xvbr_n2h0000gn/T/opencode/dashboard-check/bin/python ops/grafana/dashboard.py --check --promql
+git diff --check -- ops/grafana bin/bm/src/metrics.rs
 ```
 
-Checks cover unique IDs, panel bounds/overlap, idempotence, known source metric
-names, counter/gauge rate misuse, fixed cadence, range-independent query windows
-and coverage-index freshness. They do not prove live labels, samples, datasource
-mapping or semantics of every possible result. Validate the imported dashboard
-against the selected datasource after publication.
+Result: revision 25, **44 panel/row IDs, 119 parsed queries, 95 emitter-backed
+metric references**, valid layout and idempotent regeneration. No live Grafana
+or remote-host validation was performed.
+
+### Revision 25 → 26 boundary visibility
+
+- Added **4 panels** and **4 metric families / 6 series**; no old metrics restored.
+- Current artifact: **43 data panels, 5 rows, 129 queries, 99 referenced families**.
+  Relative to revision 24: 91 old panels and 146 old names remain removed; 12
+  panels and 5 names added (including the renamed native gossip transport).
+- The same local dashboard command above passes with **48 panel/row IDs**, every
+  query parsed, emitter references matched and coverage/idempotence checked.
+- `cargo clippy --locked -p bm-replay -p bm --all-targets -- -D warnings` passed.
+- Existing boundary regressions passed: `cargo test --locked -p bm-replay publication`
+  (3 tests), plus the `failed_root_refresh_never_publishes_staged_account_updates_or_checkpoint`
+  and `native_live_unified_scheduler_roots_and_joined_checkpoint` filters (1 each).
+- Package format check found an unrelated existing `let ... else` wrap in
+  `native_feed.rs`'s test at line 832; this is left to the parent's formatting
+  pass. Changed emission files pass standalone rustfmt checking.

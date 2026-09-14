@@ -32,7 +32,7 @@ STREAM_BIND  ?= 0.0.0.0:8101
 # ── Resource envelope (halved 2026-08-16 observed-safe profile) ─────
 SHRED_RAM_SLOTS  ?= 2048
 SHRED_RAM_BYTES  ?= 2147483648
-READ_CACHE_BYTES ?= 4294967296
+NATIVE_VIEW_BYTES ?= 4294967296
 
 # ── Local state dirs (CLI defaults, overridable) ────────────────────
 LOGS_DIR     ?= ~/.blockmachine/logs
@@ -40,7 +40,8 @@ LEDGER_DIR   ?= ~/.blockmachine/ledger
 SNAPSHOT_DIR ?= ~/.blockmachine/snapshots
 
 # ── Launch flags ────────────────────────────────────────────────────
-# Request a fresh bootstrap explicitly with EXTRA_FLAGS="--fresh-snapshot".
+# Supply GENESIS_DIR and EXPECTED_GENESIS_HASH in the environment (required).
+# EXTRA_FLAGS="--fresh-snapshot" requires an unused ledger directory.
 BM_FLAGS ?= --ingress jito \
 	--ledger-dir $(LEDGER_DIR) \
 	--snapshot-archives-dir $(SNAPSHOT_DIR) \
@@ -52,7 +53,7 @@ BM_FLAGS ?= --ingress jito \
 	--stream-bind $(STREAM_BIND) \
 	--shred-ram-slots $(SHRED_RAM_SLOTS) \
 	--shred-ram-bytes $(SHRED_RAM_BYTES) \
-	--read-cache-bytes $(READ_CACHE_BYTES)
+	--native-view-bytes $(NATIVE_VIEW_BYTES)
 # Ad-hoc passthrough for run, e.g. EXTRA_FLAGS="--identity <path>"
 EXTRA_FLAGS ?=
 

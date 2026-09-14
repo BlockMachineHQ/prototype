@@ -2,13 +2,13 @@
 //!
 //! Implements the algorithm tier of the [Agave observer-bank parity design]
 //! (docs/design/agave-observer-bank-parity.md, "Phase 0"): shared pinned-Agave
-//! runtime consensus and locally adapted Tower selection. Public-contract
+//! runtime consensus. Public-contract
 //! integration tests and synthetic HSF fixtures cover sibling banks, exact-hash
 //! votes and duplicate versions. Vote-tally differential tests compare bm's
 //! `SlotConfirm` with the pinned `VoteStakeTracker`.
 //!
-//! The replay shadow selector consumes runtime HSF and adapted Tower selection;
-//! this crate also provides algorithm and transition-evidence harnesses.
+//! Production replay now consumes native core directly; this crate provides
+//! algorithm and transition-evidence harnesses.
 //! Source-cut and runtime acceptance are separate: `DEPENDENCIES.md` records
 //! the implemented cut and adaptations, and `SOURCE_MANIFEST.txt` pins the
 //! exact upstream source identities. Neither document claims a gate pass.
@@ -16,9 +16,9 @@
 //! ## Source policy
 //!
 //! [`vendored`] preserves historical consumer paths through runtime reexports.
-//! Only Tower selection retains an adapted local body and origin header.
-//! Current runtime implementations, native core reexports and adapted Tower
-//! projections have distinct provenance checks. Native dependency unit tests
+//! No locally adapted Tower implementation remains.
+//! Current runtime implementations and native core reexports have distinct
+//! provenance checks. Native dependency unit tests
 //! stay upstream and are not executed by bm's gate.
 //!
 //! ## Differential contract

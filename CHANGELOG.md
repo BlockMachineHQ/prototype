@@ -1,5 +1,41 @@
 # bm — changelog
 
+## 2026-09-15 (native executable, selection/checks and legacy removal, local)
+
+- Published production-shared Agave commitment/confirmation and replay-selection
+  seams, native block identity, landed duplicate helpers and snapshot metadata
+  accessors. Final immutable dependency pin is `ff6499c63276476a4a4d378132b67b5897243e77`.
+  BM uses the actual native Tower/HSF/progress and vote-listener/duplicate code;
+  full `solana-core` is a build dependency without starting validator services.
+- Wired native full/incremental acquisition, verified local genesis input,
+  installed scheduler, root-derived ingress, repair, fanout, worker supervision
+  and joined checkpoint persistence into `main.rs`. Resume checks native identity
+  and the new application contract before dirtying a clean store. Legacy and
+  interrupted stores are preserved/refused; no migration is added.
+- Removed the SVM-direct replay engine, adapted Tower, legacy epoch reconstruction,
+  executed-vote oracle and oracle checkpoint state. Replay source dropped from
+  68,561 to 8,577 physical lines including tests. Native execution/status and
+  external-store contract fixtures remain; obsolete implementation-copy tests are
+  deleted rather than counted as native coverage.
+- Review fixed confirmed ancestor notification order with a real-shred negative
+  control, partial spool cleanup, pre-mutation block-ID checking and gossip join
+  ordering. Frozen duplicate replacement is automatic; dead-bank/ancestor-hash
+  recovery remains outside BM's fail-closed execution adapter.
+- Dashboard v26 removes obsolete engine/oracle views and exposes four native
+  boundary metric families. Validated 129 PromQL queries and 99 emitter-backed
+  metric families. Startup flags now require genesis directory/hash; native-view
+  budgeting replaces the old replay read-cache flag.
+- Final `CC=/usr/bin/clang CXX=/usr/bin/clang++ make gate` passed **461 tests,
+  2 ignored**, formatting, all-target checks, strict Clippy and release build.
+  This includes replay55, binary36/1 ignored, native-store48, snapshot58 and
+  shred103. Initial full-gate failures found an obsolete cross-crate status-cache
+  fixture and an unused method in the external-store fixture; both were fixed.
+- Dependency audit preserved all 749 baseline registry identities/checksums;
+  70 added identities are reachable through native core. No registry version
+  upgrade was required. The operator subsequently authorized BM commit/push on
+  `bm-native-driver-cutover`. No host deployment, live or 32-GB acceptance.
+  [Detailed evidence and remaining boundaries](docs/reports/2026-09-15-native-executable-cutover.md).
+
 ## 2026-09-14 (native installed scheduler and persistent captures, local)
 
 - Added `NativeExecution::Unified` to driver/feed construction using Agave's

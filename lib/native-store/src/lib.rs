@@ -6,6 +6,7 @@ mod checkpoint;
 mod provenance;
 mod snapshot;
 use bm_store::{AccountWrite, AccountsStore};
+pub use checkpoint::NativeCheckpointInfo;
 #[cfg(feature = "dev-context-only-utils")]
 pub use provenance::{SnapshotTransferProof, TransferFileIdentity};
 pub use snapshot::VERIFICATION_SCRATCH_BYTES;

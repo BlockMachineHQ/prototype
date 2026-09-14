@@ -80,6 +80,14 @@ pub struct CliArgs {
     )]
     pub identity: Arc<Keypair>,
 
+    /// Local directory containing the network's actual genesis.bin.
+    #[arg(long, env = "GENESIS_DIR", help_heading = "Snapshot", value_parser = parse_path)]
+    pub genesis_dir: PathBuf,
+
+    /// Independently obtained network genesis hash; checked before store access.
+    #[arg(long, env = "EXPECTED_GENESIS_HASH", help_heading = "Snapshot")]
+    pub expected_genesis_hash: solana_hash::Hash,
+
     /// How long to let the CRDS table populate before each phase proceeds.
     #[arg(
         long,
@@ -110,9 +118,8 @@ pub struct CliArgs {
     )]
     pub snapshot_archives_dir: PathBuf,
 
-    /// Directory for the unpacked ledger. `<ledger_dir>/extracted/db/` holds
-    /// the mmap+delta AccountsStore; presence + non-zero bank_slot triggers
-    /// reuse instead of a fresh download.
+    /// Native account/checkpoint directory. Existing output must be a compatible
+    /// clean native checkpoint; interrupted and legacy stores are refused.
     #[arg(
         long,
         env = "LEDGER_DIR",
@@ -122,7 +129,8 @@ pub struct CliArgs {
     )]
     pub ledger_dir: PathBuf,
 
-    /// Ignore any clean reusable store and download a fresh network snapshot.
+    /// Download a network snapshot into an unused ledger directory. Existing
+    /// stores are refused, never deleted or migrated.
     #[arg(long, env = "FRESH_SNAPSHOT", help_heading = "Snapshot")]
     pub fresh_snapshot: bool,
 
@@ -289,10 +297,8 @@ pub struct CliArgs {
     )]
     pub repair_validators: Vec<Pubkey>,
 
-    /// Worker threads for the parallel SVM replay-execution pool (`bmReplayExec`).
+    /// Native unified-scheduler handlers and verification-pool threads.
     /// 0 = auto (available parallelism minus a small reserve for gossip/ingest).
-    /// Each non-conflicting entry group is executed across this pool, then
-    /// committed in entry order.
     #[arg(
         long,
         env = "REPLAY_EXEC_THREADS",
@@ -301,28 +307,15 @@ pub struct CliArgs {
     )]
     pub replay_exec_threads: usize,
 
-    /// Byte budget for the W2 base read cache (agave `ReadOnlyAccountsCache`):
-    /// hot base-store accounts are kept deserialized so repeated reads are an
-    /// Arc-clone instead of an mmap base read + re-parse. `0` disables it (the
-    /// A/B baseline). Default 4 GiB.
-    ///
-    /// Sizing (S3): at 2 GiB a live soak measured 83.6% hit with ~290k evicts —
-    /// under-budget for the working set (and S2 made the parent-value read
-    /// `store.get` hit this cache too). Raise via `REPLAY_READ_CACHE_BYTES` on a
-    /// larger-RAM host and watch `base_cache_hit / (hit+miss)` and
-    /// `base_cache_evicts` — grow the budget until evicts flatten and the hit
-    /// rate plateaus (the box's real-RAM headroom over the ~7 GiB live set is the
-    /// ceiling; the mmap base is page-cache-backed, not counted here).
-    /// A short 32-GiB-host run exercised an 8-GiB override with no observed
-    /// memory pressure or evictions, but did not compare it against 4 GiB, so
-    /// the portable default remains 4 GiB.
+    /// Native account-view budget, including retained fork writes and restore
+    /// scratch. Must be positive. This is not a whole-process RSS limit.
     #[arg(
         long,
-        env = "REPLAY_READ_CACHE_BYTES",
+        env = "NATIVE_VIEW_BYTES",
         help_heading = "TVU",
         default_value_t = 4 * 1024 * 1024 * 1024
     )]
-    pub read_cache_bytes: usize,
+    pub native_view_bytes: usize,
 
     // ---- Spool bootstrap (parallel snapshot+TVU). On the network-fetch path,
     //      TVU spools live turbine into the shred window while the snapshot
@@ -465,6 +458,10 @@ mod tests {
             "127.0.0.1:8001".to_string(),
             "--identity".to_string(),
             identity.to_string(),
+            "--genesis-dir".to_string(),
+            dir.path().display().to_string(),
+            "--expected-genesis-hash".to_string(),
+            solana_hash::Hash::new_unique().to_string(),
         ];
         args.extend(extra.iter().map(|s| (*s).to_string()));
         CliArgs::try_parse_from(args)

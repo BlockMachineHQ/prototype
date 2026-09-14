@@ -22,7 +22,7 @@ use crate::{
 pub(crate) struct BankPublisher {
     bridge: Arc<bm_bridge::Bridge>,
     pub obligation: Option<FrozenBankIdentity>,
-    notified: std::collections::BTreeSet<u64>,
+    last_notified_confirmed_slot: u64,
     confirmed: bm_bridge::BankSelection,
     finalized_slot: u64,
     backend: Option<Arc<bm_native_store::View>>,
@@ -65,6 +65,7 @@ impl BankPublisher {
             bridge
                 .publish_bank(level, bank.clone(), None)
                 .map_err(|e| e.to_string())?;
+            crate::native_metrics::published(level, root.slot, bridge.serving_stopped());
         }
         bridge.view.advance_processed_slot(root.slot);
         bridge.view.advance_cluster_confirmed_slot(root.slot);
@@ -73,7 +74,7 @@ impl BankPublisher {
         Ok(Self {
             bridge,
             obligation: None,
-            notified: std::collections::BTreeSet::from([root.slot]),
+            last_notified_confirmed_slot: root.slot,
             confirmed: bm_bridge::BankSelection {
                 bank,
                 attested: None,
@@ -86,7 +87,7 @@ impl BankPublisher {
 
     pub fn capture_root(
         &self,
-        proposal: &crate::shadow::native_policy::NativeRootAuthorization,
+        proposal: &crate::native_policy::NativeRootAuthorization,
     ) -> Result<RootPublication, String> {
         if self.pending_root.is_some() {
             return Err("previous root publication is pending".into());
@@ -162,6 +163,11 @@ impl BankPublisher {
         self.bridge
             .publish_bank(Processed, snapshot(selections.processed)?, None)
             .map_err(|e| e.to_string())?;
+        crate::native_metrics::published(
+            Processed,
+            selections.processed.slot,
+            self.bridge.serving_stopped(),
+        );
         self.bridge
             .view
             .advance_processed_slot(selections.processed.slot);
@@ -178,6 +184,11 @@ impl BankPublisher {
                 self.bridge
                     .publish_bank(Confirmed, current.bank.clone(), attested)
                     .map_err(|e| e.to_string())?;
+                crate::native_metrics::published(
+                    Confirmed,
+                    current.bank.slot(),
+                    self.bridge.serving_stopped(),
+                );
                 self.confirmed = bm_bridge::BankSelection {
                     bank: current.bank,
                     attested,
@@ -189,6 +200,11 @@ impl BankPublisher {
                 self.bridge
                     .publish_bank(Confirmed, bank.clone(), attested)
                     .map_err(|e| e.to_string())?;
+                crate::native_metrics::published(
+                    Confirmed,
+                    bank.slot(),
+                    self.bridge.serving_stopped(),
+                );
                 self.confirmed = bm_bridge::BankSelection { bank, attested };
                 if !self.bridge.serving_stopped() {
                     self.obligation = (identity.slot > root.slot).then_some(identity);
@@ -202,6 +218,7 @@ impl BankPublisher {
             self.bridge
                 .publish_bank(Finalized, bank.clone(), None)
                 .map_err(|e| e.to_string())?;
+            crate::native_metrics::published(Finalized, bank.slot(), self.bridge.serving_stopped());
             self.bridge
                 .view
                 .advance_cluster_finalized_slot(identity.slot);
@@ -210,6 +227,11 @@ impl BankPublisher {
                 self.bridge
                     .publish_bank(Confirmed, bank.clone(), None)
                     .map_err(|e| e.to_string())?;
+                crate::native_metrics::published(
+                    Confirmed,
+                    bank.slot(),
+                    self.bridge.serving_stopped(),
+                );
                 self.confirmed = bm_bridge::BankSelection {
                     bank,
                     attested: None,
@@ -220,12 +242,12 @@ impl BankPublisher {
         if self.obligation.is_some_and(|id| id.slot <= root.slot) {
             self.obligation = None; // feed checked exact lineage before application
         }
-        self.notified.retain(|slot| *slot >= root.slot);
-        for (slot, _) in driver
+        for slot in driver
             .visible_confirmations()
-            .filter(|(slot, _)| *slot >= root.slot)
+            .filter(|slot| *slot >= root.slot)
         {
-            if self.notified.insert(slot) {
+            if slot > self.last_notified_confirmed_slot {
+                self.last_notified_confirmed_slot = slot;
                 self.bridge.view.advance_cluster_confirmed_slot(slot);
                 self.bridge.hub.publish(BridgeEvent::Slot(SlotEvent::new(
                     slot,
@@ -363,6 +385,7 @@ mod tests {
                 vote_transactions: cap,
                 epoch_contexts: cap,
             },
+            Pubkey::new_unique(),
         )
         .unwrap();
         let identity = driver.root().unwrap();

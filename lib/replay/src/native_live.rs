@@ -19,13 +19,43 @@ use solana_hash::Hash;
 use solana_leader_schedule::SlotLeader;
 
 use crate::{
+    GossipVoteBatch,
     native::FrozenBankIdentity,
     native_driver::NativeDriver,
     native_feed::{
         NativeFeed, NativeFeedCandidate, NativeFeedCheckpoint, NativeFeedError, NativeFeedProgress,
     },
-    shadow::GossipVoteBatch,
 };
+
+/// Incompatible with the retired executed-vote oracle checkpoint contract.
+pub const NATIVE_CHECKS_CHECKPOINT_SECTION: &str = "bm_native_checks_v1";
+
+/// BM transport collector used while native snapshot bootstrap is in progress.
+/// Completions remain hints: the live runner revalidates exact window versions.
+pub fn spawn_spool_collector(
+    rx: Receiver<SlotComplete>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<BTreeMap<u64, u64>> {
+    std::thread::Builder::new()
+        .name("bmSpoolCollect".into())
+        .spawn(move || {
+            let mut slots = BTreeMap::new();
+            while !stop.load(Ordering::Relaxed) {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(complete) => {
+                        slots.entry(complete.slot).or_insert(complete.parent_slot);
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            while let Ok(complete) = rx.try_recv() {
+                slots.entry(complete.slot).or_insert(complete.parent_slot);
+            }
+            slots
+        })
+        .expect("spawn spool collector")
+}
 
 /// Keep BM's spool open through the observed tip with the existing 1024-slot
 /// margin; a cold tip still admits 1024 slots beyond the applied frontier.
@@ -148,12 +178,13 @@ pub struct NativeLiveLimits {
 }
 
 /// Caller keeps all producers alive through the returned handoff, then joins
-/// them before persisting its Bank and oracle in the same store generation.
+/// them before persisting its native Bank/status state.
 /// `fatal` is also checked during the confirmed-root drain.
 pub struct NativeLiveInputs {
     pub completed: Receiver<SlotComplete>,
     pub gossip: Receiver<GossipVoteBatch>,
-    /// Explicit policy/operator authorizations only; use `never()` if absent.
+    /// Optional explicit requests. Native duplicate repair also drives automatic
+    /// replacement from completed originals; use `never()` if no external sender.
     pub replacements: Receiver<NativeReplacementRequest>,
     pub stop: Arc<AtomicBool>,
     pub fatal: Arc<AtomicBool>,
@@ -170,7 +201,7 @@ pub struct NativeReplacementRequest {
     pub originals: bm_shred::window::CompletedSlotVersion,
 }
 
-/// A native root/oracle handoff whose required input workers joined cleanly.
+/// A native root handoff whose required input workers joined cleanly.
 /// Construction is private so the convenience persistence path cannot bypass
 /// the runner's worker joins. Restore/bootstrap remains the caller's boundary.
 pub struct NativeLiveCheckpoint {
@@ -182,9 +213,9 @@ impl NativeLiveCheckpoint {
         FrozenBankIdentity::of(&self.checkpoint.bank).expect("joined native checkpoint is frozen")
     }
 
-    /// Serialize the executed oracle alongside native Bank/status state in the
-    /// backend's single clean-store commit. `byte_limit` covers the combined
-    /// oracle plus Bank/status captured bytes, not native packaging RSS.
+    /// Serialize native Bank/status state and its explicit application marker in
+    /// the backend's single clean-store commit. The budget covers captured bytes,
+    /// not native packaging RSS.
     pub fn persist(
         self,
         backend: &bm_native_store::View,
@@ -192,35 +223,26 @@ impl NativeLiveCheckpoint {
         scratch_dir: &std::path::Path,
         byte_limit: usize,
     ) -> Result<(), String> {
-        let oracle = self.checkpoint.oracle;
-        let identity = bincode::serialize(&(oracle.slot, oracle.bank_hash, oracle.block_id))
-            .map_err(|e| e.to_string())?;
-        let bytes = oracle
-            .oracle_blob
-            .len()
-            .checked_add(identity.len())
-            .ok_or("native combined checkpoint size overflow")?;
-        let remaining = byte_limit
-            .checked_sub(bytes)
-            .ok_or("native combined checkpoint budget exhausted")?;
-        backend
-            .checkpoint_native(
-                &self.checkpoint.bank,
-                genesis,
-                scratch_dir,
-                remaining,
-                vec![
-                    (
-                        crate::native_oracle::IDENTITY_CHECKPOINT_SECTION.into(),
-                        identity,
-                    ),
-                    (
-                        crate::native_oracle::CHECKPOINT_SECTION.into(),
-                        oracle.oracle_blob,
-                    ),
-                ],
-            )
-            .map_err(|e| e.to_string())
+        let result = (|| {
+            let remaining = byte_limit
+                .checked_sub(1)
+                .ok_or("native combined checkpoint budget exhausted")?;
+            backend
+                .checkpoint_native(
+                    &self.checkpoint.bank,
+                    genesis,
+                    scratch_dir,
+                    remaining,
+                    vec![(NATIVE_CHECKS_CHECKPOINT_SECTION.into(), b"1".to_vec())],
+                )
+                .map_err(|e| e.to_string())
+        })();
+        metrics::gauge!(crate::native_metrics::CHECKPOINT_SUCCESS).set(if result.is_ok() {
+            1.0
+        } else {
+            0.0
+        });
+        result
     }
 }
 
@@ -375,7 +397,8 @@ impl<I: NativeLiveIngress> NativeLive<I> {
 
     /// One bounded input/scheduling iteration. Missing-parent and capacity hints
     /// remain queued. Round-robin traversal prevents an orphan from starving
-    /// executable siblings. Conflicting versions remain explicit policy work.
+    /// executable siblings. Native duplicate evidence authorizes replacement;
+    /// conflicting arrivals alone remain queued without retirement authority.
     fn tick(&mut self, pool: &rayon::ThreadPool) -> Result<bool, NativeFeedError> {
         self.busy = false;
         if self.inputs.fatal.load(Ordering::Acquire) {
@@ -407,18 +430,16 @@ impl<I: NativeLiveIngress> NativeLive<I> {
                             "native gossip batch exceeds event budget".into(),
                         ));
                     }
-                    for (voter, slot, hash) in batch {
-                        match self.feed.observe_verified_gossip(voter, slot, hash) {
-                            Ok(_) => {}
-                            Err(NativeFeedError::Driver(
-                                crate::native_driver::NativeDriverError::Capacity,
-                            )) => {
-                                // Optional gossip pressure cannot halt executed evidence.
-                                metrics::counter!("bm_votelistener_shadow_send_dropped_total")
-                                    .increment(1);
-                            }
-                            Err(error) => return Err(error),
+                    match self.feed.observe_gossip_transactions(&batch) {
+                        Ok(_) => {}
+                        Err(NativeFeedError::Driver(
+                            crate::native_driver::NativeDriverError::Capacity,
+                        )) => {
+                            // Optional gossip pressure cannot halt executed evidence.
+                            metrics::counter!("bm_votelistener_native_send_dropped_total")
+                                .increment(batch.len() as u64);
                         }
+                        Err(error) => return Err(error),
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -517,6 +538,18 @@ impl<I: NativeLiveIngress> NativeLive<I> {
         {
             self.refresh()?;
         }
+        if let NativeFeedProgress::ReplacementRequired {
+            retained,
+            requested,
+        } = step.progress
+            && let Some(proposal) = self.feed.propose_native_replacement(retained, requested)?
+        {
+            self.feed.retire_replacement(&proposal)?;
+            self.refresh()?;
+            // Keep the exact completion queued for the next bounded execution
+            // iteration. A frozen replacement must match the native target hash.
+            self.busy = true;
+        }
         Ok(false)
     }
 
@@ -569,7 +602,7 @@ impl<I: NativeLiveIngress> NativeLive<I> {
         }
     }
 
-    /// The persistence-capable entry point: no root/oracle handoff escapes until
+    /// The persistence-capable entry point: no native root handoff escapes until
     /// every required producer has stopped and joined successfully. Errors and
     /// panics still stop/join the producer group, and never authorize checkpoint.
     pub fn run_joined(

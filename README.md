@@ -1,22 +1,24 @@
 # BlockMachine: `bm`
 
-> **4.23 slots/s measured mainnet replay on 12 vCPU. One Rust process streams a
-> snapshot, ingests live shreds, repairs gaps, and drives `solana-svm` without
-> JSON-RPC.**
+> **Native Agave replay over BM account storage, streaming bootstrap, shred
+> ingress/spooling and fanout.**
 
-`bm` turns a Solana snapshot and a live shred stream into retained exact-parent
-SVM replay and rooted persistent account state. It uses an mmap'd
-account store instead of a RocksDB account database, has no tokio hot path, and
-stops on a reconciled bank-hash mismatch rather than continuing past divergence.
+`bm` restores a native Solana Bank from a snapshot and replays original shreds
+through Agave's ledger, runtime and consensus implementation. BM supplies an
+mmap account store with bounded external account views, bootstrap orchestration,
+shred transport and serving adapters. Agave supplies execution, Tower/HSF selection,
+commitment and confirmation/duplicate checks.
 
-This is a substrate prototype, **not a validator**: no voting, turbine
-retransmit, shred blockstore, or snapshot production. Opt-in RPC and streaming
-plugins serve commitment-pinned banks and bounded subscriptions.
+This is a **non-voting replayer**. A session-local native Blockstore supplies
+replay scratch; account durability and clean restart use BM storage plus native
+Bank/status serialization. Opt-in RPC and streaming plugins serve pinned Banks
+and bounded subscriptions. Current acceptance and recovery limits live in
+[`STATUS.md`](STATUS.md).
 
 ## Mainnet numbers
 
-These are measured results from immutable reports, not estimates or current
-branch status.
+These are historical measurements of earlier engines, not performance claims
+for the native cutover. Each immutable report identifies its revision and scope.
 
 | Measure | Result | Evidence |
 |---|---|---|
@@ -31,29 +33,28 @@ branch status.
 Measurement scope: the runs above used mainnet on a Nuremberg 12-vCPU AMD EPYC
 host with 31 GiB RAM unless a report says otherwise. Every report pins the exact
 build, ingress, epoch, and slot range. The 4.230 slots/s result is a 317-second
-live-slot window, not a demonstrated sustained 5 slots/s result. `mismatched=0`
-always means among oracle-reconciled slots; coverage is bounded and explicitly
-counted ([P0-1](STATUS.md#known-problems)). Snapshot contents remain
-trusted rather than cryptographically verified ([P0-5](STATUS.md#known-problems)),
-and block identity, duplicate handling and retention still require acceptance
-evidence ([P0-10](STATUS.md#known-problems)).
+live-slot window, not a demonstrated sustained 5 slots/s result. Historical
+`mismatched=0` means among that run's oracle-reconciled slots. The independent BM
+oracle was retired with the native cutover; its historical coverage accounting
+must not be inferred from native confirmation metrics. Current acceptance is
+owned by [`STATUS.md`](STATUS.md).
 
 ## From wire to state
 
 ```text
-mainnet snapshot + live shreds (F1 ingress)
-    -> streaming extract + mmap AccountsStore
+verified genesis + snapshot + live shreds (F1 ingress)
+    -> streaming extract + native Bank over BM external account storage
     -> prefilter -> sigverify -> FEC -> resident shred ring + UDP repair
-    -> complete payload -> retained exact-parent solana-svm replay + bank hash
-    -> HSF/Tower selection over retained frozen banks
-    -> selected-root ancestry -> rooted-only durability + account updates
-    -> rooted-lineage vote oracle -> controlled-shutdown checkpoint
+    -> original shreds -> native Blockstore -> Agave Bank execution/verification
+    -> native HSF/Tower selection + confirmation/duplicate handling
+    -> native root barrier -> BM durable accounts + fanout updates
+    -> joined controlled shutdown -> native Bank/status + accounts checkpoint
 ```
 
 The `AccountsStore` is an immutable append-vec snapshot base plus a bounded
-slab/free-list delta. Replay uses one entry-granularity continuous-dataflow
-scheduler against exact retained parent state. Frozen banks and their account
-deltas remain in RAM until selected-root ancestry authorizes durability; a freeze
+slab/free-list delta. Replay uses the native installed scheduler against exact
+parent Banks. Competing account writes and old-reader preservation stay in bounded
+RAM views until native rooting authorizes durability; a freeze
 alone is neither a processed-bank selection nor a durable commit. RPC and stream
 unary queries pin one immutable bank for the requested commitment, including its
 account state and context. Account subscriptions publish rooted net slot deltas,
@@ -66,17 +67,11 @@ no 52% subtree latch or raw-descendant vote harvest ahead of execution. The
 the served confirmed bank remains slot-selected, so the attested hash and actual
 bank pin are distinct observations.
 
-The vote oracle accounts only for the rooted selected lineage, including its
-trusted bootstrap seed. It cross-checks computed hashes against exact-hash
-**>52% epoch-stake** attestations carried by successfully executed votes in
-rooted banks. This verification threshold remains separate from both the removed
-subtree latch and Solana's `confirmed` commitment. Hashes without oracle coverage
-age out visibly at the retention bound; they are never silently called verified.
-
-The operator-approved cutover is an architecture change, not independent-reference
-parity (S6) or sustained post-cutover acceptance (S8). Decode owns the only
-completion sender and main supervises replay; remaining correctness, supervision
-and acceptance gaps are tracked in [`STATUS.md`](STATUS.md).
+Native local Tower roots, supermajority roots and published finalized commitment
+are distinct. Native confirmation/duplicate checks replace the former BM
+executed-vote verification contract. Decode owns completion transport and main
+supervises replay and worker joins. Remaining acceptance and recovery gaps are
+tracked in [`STATUS.md`](STATUS.md).
 
 ## Milestones
 
@@ -129,10 +124,14 @@ before doing so.
 cargo build --locked --offline
 ```
 
-**Reuse is clean-only.** If `<ledger_dir>/extracted/db/` holds a current-schema
-clean checkpoint, `bm` resumes it. A dirty, interrupted, mismatched, or incompatible
-store fails closed with a fresh-snapshot requirement; it is not replaced
-automatically. The operator must explicitly authorize and select the fresh path.
+Startup requires a local genesis directory and its expected network hash through
+`--genesis-dir` / `GENESIS_DIR` and `--expected-genesis-hash` /
+`EXPECTED_GENESIS_HASH`. Genesis is validated before opening the account store.
+
+**Reuse is clean-only.** A compatible native-checks application checkpoint can
+resume. Legacy SVM-direct and oracle-contract checkpoints are incompatible.
+Dirty, interrupted or mismatched stores are preserved and refused; selecting
+`--fresh-snapshot` requires an unused ledger directory rather than deleting them.
 
 For graceful shutdown and the timed Ctrl+C confirmation, see
 [stop inputs](docs/development/hosts.md#stop-inputs).
@@ -151,9 +150,10 @@ Metric names and HELP semantics are defined in `bin/bm/src/metrics.rs` and the
 queries are consumers, not metric definitions.
 
 The important interpretation boundary is stable: ingest edge, gossip-vote tip,
-fork-choice state, execution frontier, and highest oracle match are different
-measurements. The highest exact oracle match is not contiguous verified coverage,
-and asynchronously sampled gauges are not an aligned latency measurement.
+native published commitment slots and durable root are different measurements.
+Gossip-tip gaps are not independent verification, and asynchronously sampled
+gauges are not an aligned latency measurement. The dashboard exposes actual
+native execution, publication and checkpoint boundaries.
 
 ## Workspace layout
 
@@ -163,7 +163,8 @@ lib/gossip/         ClusterInfo + GossipService wrapper
 lib/snapshot/       discover / fetch / unpack a snapshot into the store base
 lib/store/          mmap AccountsStore: snapshot append-vec base + bounded slab/free-list delta
 lib/shred/          TVU substrate + FEC + repair + frontier-anchored resident shred ring
-lib/replay/         solana-svm replay, bank hash, fees, sysvars, vote oracle
+lib/native-store/   native external account backend, read pins, checkpoint/restore
+lib/replay/         native replay/consensus integration and BM lifetime/transport adapters
 lib/metrics/        Prometheus recorder + std-only HTTP responder
 lib/bridge/         commitment-aware view and subscription handoff
 fanout/rpc/         JSON-RPC serving plugin
@@ -209,13 +210,13 @@ See [`CLAUDE.md`](CLAUDE.md) for the code source map and agent policy.
 
 ## Fidelity discipline
 
-`bm` aims to be a **bit-faithful** Agave replayer using retained exact-parent
-execution and HSF/Tower bank selection. The design requires protocol-touching code
-to be a verbatim port of agave (constants, order of operations, byte layout),
-cross-referenced to agave `file:line`. The current feed hard-halts on a bank-hash
-mismatch or a shared execution/storage invariant failure. Invalid candidate banks
-are rejected without granting them durable state; missing required real values
-are hard errors rather than guessed defaults. Current conformance gaps remain in
+`bm` uses native exact-parent execution and HSF/Tower selection. Protocol
+implementation belongs to the pinned production Agave caller or a helper shared
+with that caller. Storage and integration invariant failures refuse clean
+checkpoint publication. Execution failures currently stop the session instead
+of entering Agave's dead-bank recovery loop; frozen-bank duplicate replacement
+is a separate supported path. Missing required real values are errors rather
+than guessed defaults. Current conformance gaps remain in
 [`STATUS.md`](STATUS.md#known-problems), while
 [`CLAUDE.md`](CLAUDE.md#mvp-discipline) defines the agent's fidelity and scope
 discipline. Current mechanisms come from code.
