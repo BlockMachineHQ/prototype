@@ -85,7 +85,7 @@ fn main() -> Result<()> {
 
 fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Result<()> {
     // Verify independent network identity before even acquiring the store lock.
-    let genesis = native_bootstrap::load_genesis(&args.genesis_dir, args.expected_genesis_hash)?;
+    let (genesis, mut network) = native_bootstrap::prepare_genesis(&args, &stop)?;
     if args.native_view_bytes == 0 {
         return Err("--native-view-bytes must be positive".into());
     }
@@ -98,7 +98,8 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
     let extract_dir = args.ledger_dir.join("extracted");
     let _lifecycle = bm_snapshot::lock_store_lifecycle(&extract_dir)?;
     let runtime = solana_runtime::runtime_config::RuntimeConfig::default();
-    let (bootstrap, warm) = native_bootstrap::acquire(&args, &genesis, &runtime, stop.clone())?;
+    let (bootstrap, warm) =
+        native_bootstrap::acquire(&args, &genesis, &runtime, stop.clone(), &mut network)?;
     let bm_snapshot::native::NativeBootstrap { backend, bank } = bootstrap;
     let slot = bank.slot();
     metrics::set_bank_slot(slot);
@@ -109,7 +110,7 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
         solana_shred_version::compute_shred_version(&genesis.hash(), Some(&bank.hard_forks()));
     let mut transport = match warm {
         Some(transport) => transport,
-        None => native_bootstrap::Transport::cold(&args, slot)?,
+        None => native_bootstrap::Transport::cold(&args, slot, &mut network)?,
     };
     if transport.gossip().my_shred_version() != shred_version {
         return Err("gossip shred version differs from verified genesis/native hard forks".into());

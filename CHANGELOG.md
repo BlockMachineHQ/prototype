@@ -1,5 +1,25 @@
 # bm — changelog
 
+## 2026-09-15 (automatic genesis acquisition, local)
+
+- Mainnet startup now defaults to the canonical genesis hash and a hash-keyed
+  cache. Missing genesis uses existing RPC candidates and pinned Agave
+  `download_then_check_genesis_hash`; verified staged bytes publish without
+  overwriting existing input. Cached genesis loads without discovery/RPC, while
+  invalid local genesis is preserved/refused before account-store admission.
+- Network bootstrap retains its snapshot discovery and gossip connection across
+  genesis acquisition. Local snapshot/resume can fetch missing genesis without
+  requiring a current snapshot from the peer. Genesis CLI/env overrides remain.
+- `cargo test -p bm genesis --offline` passed six focused tests, covering defaults,
+  overrides, loopback download/fallback, archive/RPC hash mismatch, malformed
+  archive, cache reuse, local-input preservation, cancellation and pre-store
+  rejection. Full `make gate` passed **466 tests, 2 ignored**, formatting,
+  all-target checks, strict Clippy and release build. The first gate attempt
+  exceeded the shell's 200-second limit during tests; the longer rerun passed.
+- Cargo.lock adds only direct BM dependency edges; all package versions and
+  source pins remain unchanged. No host/live validation was performed. The
+  inherited archive timeout/cancellation boundary is recorded in `STATUS.md`.
+
 ## 2026-09-15 (native executable, selection/checks and legacy removal, local)
 
 - Published production-shared Agave commitment/confirmation and replay-selection

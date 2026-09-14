@@ -40,7 +40,7 @@ LEDGER_DIR   ?= ~/.blockmachine/ledger
 SNAPSHOT_DIR ?= ~/.blockmachine/snapshots
 
 # ── Launch flags ────────────────────────────────────────────────────
-# Supply GENESIS_DIR and EXPECTED_GENESIS_HASH in the environment (required).
+# Mainnet genesis is acquired/cached automatically; genesis flags are overrides.
 # EXTRA_FLAGS="--fresh-snapshot" requires an unused ledger directory.
 BM_FLAGS ?= --ingress jito \
 	--ledger-dir $(LEDGER_DIR) \

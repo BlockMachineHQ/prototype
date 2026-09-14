@@ -126,6 +126,7 @@ fn cli_local_archive_restores_actual_native_bank_then_clean_resumes() {
         &genesis,
         &RuntimeConfig::default(),
         Arc::new(AtomicBool::new(false)),
+        &mut Default::default(),
     )
     .unwrap();
     assert!(spool.is_none());
@@ -156,6 +157,7 @@ fn cli_local_archive_restores_actual_native_bank_then_clean_resumes() {
         &genesis,
         &RuntimeConfig::default(),
         Arc::new(AtomicBool::new(false)),
+        &mut Default::default(),
     )
     .unwrap();
     assert_eq!(resumed.bank.hash(), control.hash());
@@ -339,12 +341,14 @@ fn native_joined_shutdown_resumes_through_executable_acquisition() {
     drop(backend);
     let args = args(dir.path(), &genesis);
     let verified =
-        native_bootstrap::load_genesis(&args.genesis_dir, args.expected_genesis_hash).unwrap();
+        native_bootstrap::load_genesis(&args.genesis_directory(), args.expected_genesis_hash)
+            .unwrap();
     let (bootstrap, spool) = native_bootstrap::acquire(
         &args,
         &verified,
         &RuntimeConfig::default(),
         Arc::new(AtomicBool::new(false)),
+        &mut Default::default(),
     )
     .unwrap();
     assert!(spool.is_none());

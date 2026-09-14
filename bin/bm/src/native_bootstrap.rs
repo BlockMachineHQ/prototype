@@ -5,7 +5,9 @@ use bm_gossip::GossipTable;
 use bm_shred::{ShredStage, ShredWindow, SlotComplete, WindowConfig};
 use bm_snapshot::native::NativeBootstrap;
 use solana_genesis_config::GenesisConfig;
+use solana_genesis_utils::{MAX_GENESIS_ARCHIVE_UNPACKED_SIZE, download_then_check_genesis_hash};
 use solana_hash::Hash;
+use solana_rpc_client::rpc_client::RpcClient;
 use solana_runtime::{runtime_config::RuntimeConfig, serde_snapshot::decode_snapshot_file};
 use std::{
     collections::BTreeMap,
@@ -30,6 +32,140 @@ pub fn load_genesis(directory: &Path, expected: Hash) -> Result<GenesisConfig> {
     }
     Ok(genesis)
 }
+
+/// Retain discovery and gossip when genesis acquisition needed the network.
+#[derive(Default)]
+pub struct PreparedNetwork {
+    gossip: Option<GossipOwner>,
+    pair: Option<bm_snapshot::SnapshotPair>,
+}
+
+pub fn prepare_genesis(
+    args: &CliArgs,
+    stop: &AtomicBool,
+) -> Result<(GenesisConfig, PreparedNetwork)> {
+    let mut network = PreparedNetwork::default();
+    let genesis = ensure_genesis(
+        &args.genesis_directory(),
+        args.expected_genesis_hash,
+        args.snapshot_probe_timeout,
+        stop,
+        || {
+            let gossip = connect(args)?;
+            // Read-only planning; acquire() rechecks under the lifecycle lock.
+            let peers = if select(
+                &args.ledger_dir.join("extracted"),
+                &args.snapshot_archives_dir,
+                args.fresh_snapshot,
+            )? == Acquisition::Network
+            {
+                let pair = discover(args, &gossip)?;
+                let peers = pair.peers.iter().map(|(_, rpc)| *rpc).collect();
+                network.pair = Some(pair);
+                peers
+            } else {
+                // A local snapshot or checkpoint does not require a peer to
+                // serve snapshots just to supply its missing genesis.
+                let mut peers: Vec<_> = args.snapshot_peer.iter().map(|peer| peer.rpc).collect();
+                if !args.snapshot_peer_only {
+                    for (peer, _) in gossip.all_peers() {
+                        if let Some(rpc) = peer.rpc()
+                            && !peers.contains(&rpc)
+                        {
+                            peers.push(rpc);
+                        }
+                    }
+                }
+                peers
+            };
+            network.gossip = Some(gossip);
+            Ok(peers)
+        },
+    )?;
+    Ok((genesis, network))
+}
+
+fn ensure_genesis(
+    directory: &Path,
+    expected: Hash,
+    rpc_timeout: Duration,
+    stop: &AtomicBool,
+    candidates: impl FnOnce() -> Result<Vec<std::net::SocketAddr>>,
+) -> Result<GenesisConfig> {
+    let destination = directory.join("genesis.bin");
+    match std::fs::symlink_metadata(&destination) {
+        Ok(_) => return load_genesis(directory, expected),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Err("genesis acquisition cancelled".into());
+    }
+    let candidates = candidates()?;
+    std::fs::create_dir_all(directory)?;
+    let mut last_error = String::from("no eligible RPC candidates");
+    for rpc in candidates {
+        if stop.load(Ordering::Relaxed) {
+            return Err("genesis acquisition cancelled".into());
+        }
+        let staging = tempfile::Builder::new()
+            .prefix(".genesis-")
+            .tempdir_in(directory)?;
+        let client = RpcClient::new_with_timeout(format!("http://{rpc}"), rpc_timeout);
+        tracing::info!(%rpc, %expected, "downloading genesis");
+        if let Err(error) = download_then_check_genesis_hash(
+            &rpc,
+            staging.path(),
+            &mut Some(expected),
+            MAX_GENESIS_ARCHIVE_UNPACKED_SIZE,
+            false,
+            false,
+            &client,
+        ) {
+            tracing::warn!(%rpc, %error, "genesis candidate failed");
+            last_error = error;
+            continue;
+        }
+        load_genesis(staging.path(), expected)?;
+        if stop.load(Ordering::Relaxed) {
+            return Err("genesis acquisition cancelled".into());
+        }
+        // Publish a complete verified file atomically, without replacing a
+        // concurrent writer. Staging is on the same filesystem and self-cleans.
+        let source = staging.path().join("genesis.bin");
+        std::fs::File::open(&source)?.sync_all()?;
+        match std::fs::hard_link(source, &destination) {
+            Ok(()) => std::fs::File::open(directory)?.sync_all()?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let genesis = load_genesis(directory, expected)?;
+        tracing::info!(path = %destination.display(), %expected, "verified genesis cached");
+        return Ok(genesis);
+    }
+    Err(format!("genesis acquisition failed: {last_error}").into())
+}
+
+fn discover(args: &CliArgs, gossip: &GossipTable) -> Result<bm_snapshot::SnapshotPair> {
+    match args.snapshot_peer {
+        Some(peer) => match bm_snapshot::discover_pinned(
+            &[(peer.pubkey, peer.rpc)],
+            args.snapshot_probe_timeout,
+        ) {
+            Ok(pair) => Ok(pair),
+            Err(error) if args.snapshot_peer_only => Err(error.into()),
+            Err(error) => {
+                tracing::warn!(%error, "pinned snapshot unavailable; using gossip discovery");
+                Ok(bm_snapshot::discover(gossip, args.snapshot_probe_timeout)?)
+            }
+        },
+        None => Ok(bm_snapshot::discover(gossip, args.snapshot_probe_timeout)?),
+    }
+}
+
+#[cfg(test)]
+#[path = "genesis_test.rs"]
+mod genesis_test;
 
 /// New application contract deliberately refuses both prior SVM checkpoints
 /// and native checkpoints carrying the retired executed-vote oracle.
@@ -92,6 +228,7 @@ pub fn acquire(
     genesis: &GenesisConfig,
     runtime: &RuntimeConfig,
     stop: Arc<AtomicBool>,
+    network: &mut PreparedNetwork,
 ) -> Result<(NativeBootstrap, Option<Transport>)> {
     let extract = args.ledger_dir.join("extracted");
     match select(&extract, &args.snapshot_archives_dir, args.fresh_snapshot)? {
@@ -126,21 +263,14 @@ pub fn acquire(
             metrics::set_snapshot_acquisition(metrics::SnapshotAcquisition::Network);
             metrics::set_phase(metrics::Phase::Gossip);
             metrics::set_stage(metrics::stage::GOSSIP, true);
-            let gossip = connect(args)?;
+            let gossip = match network.gossip.take() {
+                Some(gossip) => gossip,
+                None => connect(args)?,
+            };
             metrics::set_phase(metrics::Phase::Discover);
-            let pair = match args.snapshot_peer {
-                Some(peer) => match bm_snapshot::discover_pinned(
-                    &[(peer.pubkey, peer.rpc)],
-                    args.snapshot_probe_timeout,
-                ) {
-                    Ok(pair) => pair,
-                    Err(error) if args.snapshot_peer_only => return Err(error.into()),
-                    Err(error) => {
-                        tracing::warn!(%error, "pinned snapshot unavailable; using gossip discovery");
-                        bm_snapshot::discover(&gossip, args.snapshot_probe_timeout)?
-                    }
-                },
-                None => bm_snapshot::discover(&gossip, args.snapshot_probe_timeout)?,
+            let pair = match network.pair.take() {
+                Some(pair) => pair,
+                None => discover(args, &gossip)?,
             };
             let (manifest_tx, manifest_rx) = crossbeam_channel::bounded(1);
             metrics::set_phase(metrics::Phase::Extract);
@@ -235,8 +365,12 @@ impl Transport {
         &self.gossip
     }
 
-    pub fn cold(args: &CliArgs, root: u64) -> Result<Self> {
-        Self::start(args, connect(args)?, root)
+    pub fn cold(args: &CliArgs, root: u64, network: &mut PreparedNetwork) -> Result<Self> {
+        let gossip = match network.gossip.take() {
+            Some(gossip) => gossip,
+            None => connect(args)?,
+        };
+        Self::start(args, gossip, root)
     }
 
     fn start(args: &CliArgs, gossip: GossipOwner, root: u64) -> Result<Self> {

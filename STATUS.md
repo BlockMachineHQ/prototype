@@ -1,5 +1,17 @@
 # bm v0.1 project tracker
 
+**Automatic genesis acquisition implemented (2026-09-15, local):** mainnet startup
+defaults to the independently pinned genesis hash and a hash-keyed cache. Missing
+genesis uses the existing RPC candidates and pinned Agave download/hash helper;
+network bootstrap retains discovery and gossip for snapshot/transport reuse.
+Cached genesis verifies locally, and invalid existing genesis remains refused.
+Account-store admission still follows genesis verification. Focused genesis
+fixtures and full local `make gate` pass (466 tests, 2 ignored). Network timing
+remains unproved:
+Agave's archive downloader exposes no request deadline/cancellation hook here;
+BM checks cancellation between attempts and before publication, and bounds the
+separate JSON-RPC hash request. Startup usage belongs in `README.md`/`bm --help`.
+
 **Native executable cutover implemented and locally gated (2026-09-15):**
 `main.rs` now runs native Bank bootstrap/resume, installed scheduling, production
 Agave HSF/Tower selection, confirmation/duplicate checks, BM fanout and joined
@@ -14,8 +26,8 @@ deferral and executable-cutover-pending entries below.
 
 The operator chose **native checks instead of BM executed-vote verification**;
 historical oracle-coverage gates are retired, not satisfied by confirmation
-metrics. Startup requires verified local genesis input. Clean resume requires
-the native-checks application marker and native identity; legacy SVM/oracle
+metrics. Startup requires verified genesis (automatically acquired when missing).
+Clean resume requires the native-checks application marker and native identity; legacy SVM/oracle
 checkpoints and interrupted stores are refused and preserved. BM retains account
 storage/views, shred ingress/spooling/transport, bootstrap orchestration and fanout.
 

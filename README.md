@@ -124,9 +124,16 @@ before doing so.
 cargo build --locked --offline
 ```
 
-Startup requires a local genesis directory and its expected network hash through
-`--genesis-dir` / `GENESIS_DIR` and `--expected-genesis-hash` /
-`EXPECTED_GENESIS_HASH`. Genesis is validated before opening the account store.
+Startup defaults to the mainnet-beta genesis hash. Missing genesis is downloaded
+from existing RPC candidates using Agave's genesis helper and cached in
+`~/.blockmachine/genesis/<expected hash>/genesis.bin`. Cached genesis is verified
+locally; no genesis RPC request is needed on subsequent starts. Both downloaded
+genesis and the source RPC must match the expected hash before cache publication.
+Genesis is validated before opening the account store.
+
+Override the cache with `--genesis-dir` / `GENESIS_DIR`. For another network,
+set `--expected-genesis-hash` / `EXPECTED_GENESIS_HASH` along with its gossip
+entrypoints. Existing invalid genesis is refused and preserved.
 
 **Reuse is clean-only.** A compatible native-checks application checkpoint can
 resume. Legacy SVM-direct and oracle-contract checkpoints are incompatible.

@@ -6,6 +6,8 @@ package.edition = "2024"
 
 [workspace.dependencies]
 solana-genesis-config = "=4.0.0"
+solana-genesis-utils = { version = "=4.2.1", features = ["agave-unstable-api"] }
+solana-rpc-client = { version = "=4.2.1", features = ["agave-unstable-api"] }
 bm-gossip = { path = "lib/gossip" }
 bm-metrics = { path = "lib/metrics" }
 # Sync-only bridge between the replayer substrate and the API plugins

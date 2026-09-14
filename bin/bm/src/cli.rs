@@ -80,12 +80,18 @@ pub struct CliArgs {
     )]
     pub identity: Arc<Keypair>,
 
-    /// Local directory containing the network's actual genesis.bin.
+    /// Genesis cache directory (default: ~/.blockmachine/genesis/<expected hash>).
     #[arg(long, env = "GENESIS_DIR", help_heading = "Snapshot", value_parser = parse_path)]
-    pub genesis_dir: PathBuf,
+    pub genesis_dir: Option<PathBuf>,
 
-    /// Independently obtained network genesis hash; checked before store access.
-    #[arg(long, env = "EXPECTED_GENESIS_HASH", help_heading = "Snapshot")]
+    /// Network genesis hash; defaults to mainnet-beta, checked before store access.
+    // https://docs.anza.xyz/clusters/available#mainnet-beta
+    #[arg(
+        long,
+        env = "EXPECTED_GENESIS_HASH",
+        help_heading = "Snapshot",
+        default_value = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+    )]
     pub expected_genesis_hash: solana_hash::Hash,
 
     /// How long to let the CRDS table populate before each phase proceeds.
@@ -439,6 +445,14 @@ pub fn expand_tilde(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+impl CliArgs {
+    pub fn genesis_directory(&self) -> PathBuf {
+        self.genesis_dir.clone().unwrap_or_else(|| {
+            expand_tilde("~/.blockmachine/genesis").join(self.expected_genesis_hash.to_string())
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,13 +472,39 @@ mod tests {
             "127.0.0.1:8001".to_string(),
             "--identity".to_string(),
             identity.to_string(),
-            "--genesis-dir".to_string(),
-            dir.path().display().to_string(),
-            "--expected-genesis-hash".to_string(),
-            solana_hash::Hash::new_unique().to_string(),
         ];
         args.extend(extra.iter().map(|s| (*s).to_string()));
         CliArgs::try_parse_from(args)
+    }
+
+    #[test]
+    fn genesis_defaults_and_overrides() {
+        let args = parse(&[]).unwrap();
+        assert_eq!(
+            args.expected_genesis_hash.to_string(),
+            "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+        );
+        assert_eq!(
+            args.genesis_directory(),
+            expand_tilde("~/.blockmachine/genesis").join(args.expected_genesis_hash.to_string())
+        );
+        let hash = solana_hash::Hash::new_unique().to_string();
+        let args = parse(&["--expected-genesis-hash", &hash]).unwrap();
+        assert_eq!(
+            args.genesis_directory(),
+            expand_tilde("~/.blockmachine/genesis").join(&hash)
+        );
+        let args = parse(&[
+            "--genesis-dir",
+            "/tmp/custom-genesis",
+            "--expected-genesis-hash",
+            &hash,
+        ])
+        .unwrap();
+        assert_eq!(
+            args.genesis_directory(),
+            PathBuf::from("/tmp/custom-genesis")
+        );
     }
 
     #[test]

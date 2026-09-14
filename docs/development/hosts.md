@@ -89,10 +89,10 @@ Reuse is clean-only. Read `lib/native-store/src/checkpoint.rs`,
 `bin/bm/src/native_bootstrap.rs`, `lib/store/src/store.rs` and the current
 `Makefile` before operating a run.
 
-Native startup requires a provisioned directory containing `genesis.bin` and its
-expected network hash. Supply `GENESIS_DIR` and `EXPECTED_GENESIS_HASH` in the
-run environment, or the corresponding CLI flags shown by `bm --help`. The binary
-checks genesis before store access. The Makefile's current view-memory input is
+Native startup automatically acquires and caches missing mainnet genesis from
+RPC candidates, checking it before opening the account store. See the
+[startup defaults and overrides](../../README.md#local-build) and `bm --help`.
+The Makefile's current view-memory input is
 `NATIVE_VIEW_BYTES`, not the retired replay read-cache setting.
 
 - `make run` no longer forces a fresh snapshot (`35d8c11`); the Makefile owns
