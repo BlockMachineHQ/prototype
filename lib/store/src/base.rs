@@ -665,7 +665,7 @@ impl Base {
         &self,
         keys: impl IntoIterator<Item = &'a Pubkey>,
     ) -> Result<()> {
-        self.prefetch_indices_budget(keys, &mut (64 * 1024 * 1024))
+        self.prefetch_indices_budget(keys, &mut (64 * 1024 * 1024), "preparation")
     }
 
     /// Every root membership check is required. Stream the complete set through
@@ -675,18 +675,19 @@ impl Base {
         keys: impl IntoIterator<Item = &'a Pubkey>,
     ) -> Result<()> {
         let mut remaining = usize::MAX;
-        self.prefetch_indices_budget(keys, &mut remaining)
+        self.prefetch_indices_budget(keys, &mut remaining, "required_preparation")
     }
 
     fn prefetch_indices_budget<'a>(
         &self,
         keys: impl IntoIterator<Item = &'a Pubkey>,
         remaining: &mut usize,
+        purpose: &'static str,
     ) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(io) = &self.index_io {
             use crate::index_io::{Plan, WIDTH};
-            io.check_health()?;
+            io.check_health(purpose, "index")?;
             let mut plans: Vec<Plan> = Vec::with_capacity(WIDTH);
             // Preparation is optional work. Bound bytes per call as well as
             // in-flight memory; later keys retain the ordinary demand path.
@@ -703,21 +704,27 @@ impl Base {
                 }
                 if let Some(plan) = Plan::new(*key, lo, hi) {
                     if plan.read_len() > *remaining {
+                        crate::read_metrics::count(
+                            "bm_store_prepare_budget_stops_total",
+                            purpose,
+                            "index",
+                            1,
+                        );
                         break;
                     }
                     *remaining -= plan.read_len();
                     plans.push(plan);
                     if plans.len() == WIDTH {
-                        io.read_batch(&plans)?;
+                        io.read_batch_for(&plans, purpose)?;
                         plans.clear();
                     }
                 }
             }
-            io.read_batch(&plans)?;
+            io.read_batch_for(&plans, purpose)?;
             return Ok(());
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = (keys, remaining);
+        let _ = (keys, remaining, purpose);
         Ok(())
     }
 
@@ -1109,7 +1116,8 @@ mod tests {
         let mut base = Base::load(dir.path(), false).unwrap().unwrap();
         base.configure_index_io(dir.path(), 8 << 20).unwrap();
         let key = Pubkey::new_from_array(key);
-        base.prefetch_indices_budget([&key], &mut 0).unwrap();
+        base.prefetch_indices_budget([&key], &mut 0, "preparation")
+            .unwrap();
         assert!(
             base.index_io
                 .as_ref()

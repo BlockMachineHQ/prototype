@@ -15,9 +15,11 @@ blake3 = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+metrics = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+bm-metrics = { workspace = true }
 tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]

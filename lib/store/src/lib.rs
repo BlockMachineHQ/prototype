@@ -24,6 +24,7 @@ mod error;
 mod index_cache;
 #[cfg(target_os = "linux")]
 mod index_io;
+pub mod read_metrics;
 mod store;
 mod write_trace;
 

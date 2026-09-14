@@ -216,6 +216,23 @@ pub const OVERLAY_BASE_CACHE_SEED: &str = "bm_overlay_base_cache_seed_total";
 /// Register HELP/TYPE metadata for every replay metric. Call once, after the
 /// global recorder is installed.
 pub fn describe() {
+    bm_store::read_metrics::describe();
+    describe_counter!(
+        "bm_replay_account_prepare_ns_total",
+        "Opt-in slot account preparation elapsed ns, including errors; included in execute time on successful slots"
+    );
+    describe_counter!(
+        "bm_replay_account_prepare_calls_total",
+        "Opt-in slot account preparation attempts, including errors and unwinds"
+    );
+    describe_counter!(
+        "bm_replay_account_prepare_keys_total",
+        "Opt-in preparation key occurrences by outcome; not unique accounts"
+    );
+    describe_counter!(
+        "bm_replay_account_prefetch_cache_total",
+        "Opt-in prefetch cache lifecycle events; unused resident entries remain unresolved"
+    );
     describe_gauge!(
         REPLAY_EXECUTED_FRONTIER,
         "Highest retained frozen execution slot; not the selected processed bank or durable root"

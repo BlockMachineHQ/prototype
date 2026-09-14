@@ -3322,6 +3322,7 @@ fn execute_slot_dataflow(
     // message keys without selecting account versions or changing native FIFO
     // dependencies. The ordinary scratch/parent/delta/value-cache path remains.
     if driver.store.index_prefetch_enabled() {
+        let _prepare_timer = crate::wait_metrics::AccountPrepareTimer::new();
         let scratch = driver.active_scratch();
         driver.store.prefetch_read_indices(
             entry_txs
@@ -3329,9 +3330,14 @@ fn execute_slot_dataflow(
                 .flatten()
                 .flat_map(|tx| tx.account_keys().iter())
                 .filter(|key| {
-                    !scratch
+                    let private = scratch
                         .as_ref()
-                        .is_some_and(|scratch| scratch.has_private_account(key))
+                        .is_some_and(|scratch| scratch.has_private_account(key));
+                    if private && crate::wait_metrics::enabled() {
+                        counter!("bm_replay_account_prepare_keys_total", "outcome" => "scratch")
+                            .increment(1);
+                    }
+                    !private
                 }),
         )?;
     }

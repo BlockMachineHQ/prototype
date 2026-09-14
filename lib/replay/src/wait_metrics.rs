@@ -69,6 +69,24 @@ impl Drop for Timer {
     }
 }
 
+/// Inclusive slot preparation boundary, including error returns and unwinds.
+pub(crate) struct AccountPrepareTimer(Option<Instant>);
+
+impl AccountPrepareTimer {
+    pub(crate) fn new() -> Self {
+        Self(start())
+    }
+}
+
+impl Drop for AccountPrepareTimer {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            metrics::counter!("bm_replay_account_prepare_ns_total").increment(elapsed(self.0));
+            metrics::counter!("bm_replay_account_prepare_calls_total").increment(1);
+        }
+    }
+}
+
 /// One coordinator-local accumulator. No metric lookup/atomic per transaction.
 #[derive(Default)]
 pub(crate) struct ExecutionWaits {
@@ -99,6 +117,23 @@ impl Drop for ExecutionWaits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_attempt_is_recorded_on_unwind_only_when_enabled() {
+        let collector = bm_metrics::Collector::default();
+        metrics::with_local_recorder(&collector, || {
+            let _ = std::panic::catch_unwind(|| {
+                let _timer = AccountPrepareTimer::new();
+                panic!("preparation failed");
+            });
+        });
+        let text = collector.render();
+        assert_eq!(
+            text.contains("bm_replay_account_prepare_calls_total 1\n"),
+            enabled(),
+            "{text}"
+        );
+    }
 
     #[test]
     fn process_opt_in_controls_clocks_and_per_thread_sampling() {

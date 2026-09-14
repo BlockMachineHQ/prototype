@@ -23,6 +23,12 @@ measure missing boundaries; they do not establish a cause for that historical ru
 
 ## Counters and boundaries
 
+For the additional slot-account preparation, explicit storage I/O and prefetch
+cache lifecycle counters controlled by the same opt-in, see
+[account-lookahead metrics](account-lookahead-metrics.md). Their private cache
+provenance field is also present and budget-accounted when disabled. The
+default-off field inventory above describes the original channel instrumentation.
+
 `bm_replay_wait_attribution_ns_total{stage}` and
 `bm_replay_wait_attribution_observations_total{stage}` are measured elapsed sums
 and matching observation counts. Stages are fixed in code:

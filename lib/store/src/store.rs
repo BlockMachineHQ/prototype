@@ -1599,7 +1599,28 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn prefetched_accounts_match_mmap_including_chunked_eof_record() {
-        base_round_trip(true, true);
+        let collector = bm_metrics::Collector::default();
+        metrics::with_local_recorder(&collector, || base_round_trip(true, true));
+        let text = collector.render();
+        if crate::read_metrics::enabled() {
+            for purpose in ["demand", "preparation"] {
+                for name in [
+                    "bm_store_read_requests_total",
+                    "bm_store_read_bytes_total",
+                    "bm_store_read_scratch_wait_ns_total",
+                ] {
+                    assert!(
+                        text.lines()
+                            .any(|line| line.starts_with(&format!("{name}{{"))
+                                && line.contains("kind=\"payload\"")
+                                && line.contains(&format!("purpose=\"{purpose}\""))),
+                        "{text}"
+                    );
+                }
+            }
+        } else {
+            assert!(!text.contains("bm_store_read_"), "{text}");
+        }
     }
 
     fn base_round_trip(prefetch: bool, accounts_prefetch: bool) {

@@ -1392,11 +1392,15 @@ impl OverlayStore {
     ) -> Result<()> {
         if self.inner.base.index_prefetch_enabled() {
             let keys = keys.into_iter().filter(|key| {
-                !self
+                let cached = self
                     .inner
                     .read_cache
                     .as_ref()
-                    .is_some_and(|cache| cache.contains(key))
+                    .is_some_and(|cache| cache.contains(key));
+                if crate::wait_metrics::enabled() {
+                    metrics::counter!("bm_replay_account_prepare_keys_total", "outcome" => if cached { "cached" } else { "submitted" }).increment(1);
+                }
+                !cached
             });
             if self.inner.base.account_prefetch_enabled() && self.inner.read_cache.is_some() {
                 self.inner
@@ -1416,11 +1420,14 @@ impl OverlayStore {
         // or tombstone. Pending writes are visible in hot before the sole writer
         // mutates delta. Holding hot through refill prevents stale resurrection.
         if hot.entries.contains_key(&key) || self.inner.base.has_delta_entry(&key) {
+            if crate::wait_metrics::enabled() {
+                metrics::counter!("bm_replay_account_prefetch_cache_total", "event" => "rejected_newer_state").increment(1);
+            }
             return;
         }
         if let Some(cache) = &self.inner.read_cache {
             let value = account_from_view(view);
-            cache.store(key, value.account, value.slot);
+            cache.store_prefetched(key, value.account, value.slot);
         }
     }
 
@@ -1811,6 +1818,8 @@ mod tests {
 
     #[test]
     fn delayed_base_prefetch_cannot_overwrite_hot_delta_or_tombstones() {
+        let collector = bm_metrics::Collector::default();
+        let _recorder = metrics::set_default_local_recorder(&collector);
         let written = Pubkey::new_unique();
         let deleted = Pubkey::new_unique();
         let unchanged = Pubkey::new_unique();
@@ -1860,6 +1869,15 @@ mod tests {
         drop(rx);
         drop(base);
         std::fs::remove_dir_all(dir).unwrap();
+        if crate::wait_metrics::enabled() {
+            let text = collector.render();
+            assert!(
+                text.contains(
+                    "bm_replay_account_prefetch_cache_total{event=\"rejected_newer_state\"} 4\n"
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]

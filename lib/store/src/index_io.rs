@@ -184,6 +184,7 @@ impl IndexIo {
             .collect();
         let mut rows = Vec::with_capacity(count);
         self.read_ranges(
+            "scan",
             &requests,
             |_| open_direct(&self.directory.join(format!("shard_{shard:03}.idx"))),
             |id, bytes| {
@@ -205,7 +206,7 @@ impl IndexIo {
         mut lo: usize,
         mut hi: usize,
     ) -> io::Result<Option<IndexEntry>> {
-        self.check_health()?;
+        self.check_health("demand", "index")?;
         if let Some(value) = self.cache.get(&key) {
             return Ok(value);
         }
@@ -246,6 +247,7 @@ impl IndexIo {
     ) -> io::Result<()> {
         let needed = plan.leading + plan.entries * size_of::<IndexEntry>();
         self.read_ranges(
+            "demand",
             &[RangeRead {
                 file: FileKey::Index(plan.key[0]),
                 offset: plan.offset,
@@ -269,11 +271,14 @@ impl IndexIo {
     pub(crate) fn read_count(&self) -> u64 {
         self.state.lock().unwrap().as_ref().unwrap().io_reads
     }
-    pub(crate) fn check_health(&self) -> io::Result<()> {
+    pub(crate) fn check_health(&self, purpose: &'static str, kind: &'static str) -> io::Result<()> {
+        let lock_wait =
+            crate::read_metrics::Timer::new("bm_store_read_lock_wait_ns_total", purpose, kind);
         let state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("index I/O mutex poisoned"))?;
+        drop(lock_wait);
         if state.is_none() {
             return Err(io::Error::other("index I/O previously failed"));
         }
@@ -319,7 +324,12 @@ impl IndexIo {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn read_batch(&self, plans: &[Plan]) -> io::Result<()> {
+        self.read_batch_for(plans, "preparation")
+    }
+
+    pub(crate) fn read_batch_for(&self, plans: &[Plan], purpose: &'static str) -> io::Result<()> {
         if plans.len() > WIDTH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -351,6 +361,7 @@ impl IndexIo {
             owners.push(id);
         }
         self.read_ranges(
+            purpose,
             &requests,
             |key| {
                 let FileKey::Index(shard) = key else {
@@ -380,6 +391,7 @@ impl IndexIo {
     /// decode/copy bytes; callers must publish values only after this returns.
     pub(crate) fn read_ranges(
         &self,
+        purpose: &'static str,
         requests: &[RangeRead],
         mut open: impl FnMut(FileKey) -> io::Result<File>,
         mut consume: impl FnMut(usize, &[u8]) -> io::Result<()>,
@@ -387,6 +399,28 @@ impl IndexIo {
         if requests.is_empty() {
             return Ok(());
         }
+        let kind = match requests[0].file {
+            FileKey::Index(_) => "index",
+            FileKey::Account(_) => "payload",
+        };
+        // Declared before lock/Flight so error cleanup completes before emission.
+        struct Outcome(&'static str, &'static str, bool, u64);
+        impl Drop for Outcome {
+            fn drop(&mut self) {
+                if self.3 != 0 {
+                    crate::read_metrics::count(
+                        "bm_store_read_requests_total",
+                        self.0,
+                        self.1,
+                        self.3,
+                    );
+                }
+                if !self.2 {
+                    crate::read_metrics::count("bm_store_read_errors_total", self.0, self.1, 1);
+                }
+            }
+        }
+        let mut outcome = Outcome(purpose, kind, false, 0);
         if requests.len() > WIDTH
             || requests.iter().any(|r| {
                 r.len == 0
@@ -402,10 +436,13 @@ impl IndexIo {
                 "invalid direct read batch",
             ));
         }
+        let lock_wait =
+            crate::read_metrics::Timer::new("bm_store_read_lock_wait_ns_total", purpose, kind);
         let mut owner = self
             .state
             .lock()
             .map_err(|_| io::Error::other("index I/O mutex poisoned"))?;
+        drop(lock_wait);
         let state = owner
             .take()
             .ok_or_else(|| io::Error::other("index I/O previously failed"))?;
@@ -440,6 +477,7 @@ impl IndexIo {
             });
         }
         let start = Instant::now();
+        let io_timer = crate::read_metrics::Timer::new("bm_store_read_io_ns_total", purpose, kind);
         flight.armed = true;
         for (id, read) in state.reads.iter().enumerate() {
             let entry = opcode::Read::new(
@@ -453,6 +491,7 @@ impl IndexIo {
             // SAFETY: Flight owns fds/buffers through completion or cancellation.
             unsafe { state.ring.submission().push(&entry) }
                 .map_err(|_| io::Error::other("unexpected full index submission queue"))?;
+            outcome.3 += 1;
         }
         let mut completed = [None; WIDTH];
         let mut left = state.reads.len();
@@ -472,9 +511,23 @@ impl IndexIo {
             }
         }
         flight.armed = false;
+        drop(io_timer);
         state.calls += 1;
         state.io_reads += state.reads.len() as u64;
         state.io_ns += start.elapsed().as_nanos();
+        // Count all successful CQEs even if validation/decoding of an earlier
+        // request fails. Negative and impossible oversized results add no bytes.
+        let bytes = state
+            .reads
+            .iter()
+            .zip(completed)
+            .filter_map(|(read, result)| {
+                result
+                    .filter(|n| *n >= 0 && *n as usize <= read.request.len)
+                    .map(|n| n as u64)
+            })
+            .sum();
+        crate::read_metrics::count("bm_store_read_bytes_total", purpose, kind, bytes);
         for (id, (read, result)) in state.reads.iter().zip(completed).enumerate() {
             let result = result.expect("every read completed");
             if result < 0 {
@@ -500,13 +553,14 @@ impl IndexIo {
                 reads = state.io_reads,
                 bytes = state.io_bytes,
                 io_ms = (state.io_ns / 1_000_000) as u64,
-                "snapshot direct prefetch totals"
+                "snapshot direct read totals"
             );
         }
         for read in state.reads.drain(..) {
             state.buffers.push(read.buffer);
         }
         *owner = flight.state.take();
+        outcome.2 = true;
         Ok(())
     }
 }
@@ -523,6 +577,111 @@ pub(crate) fn open_direct(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "manual release instrumentation overhead measurement; not replay throughput"]
+    fn direct_read_attribution_overhead() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Vec<_> = (0..1024u64)
+            .map(|n| {
+                let mut key = [0; 32];
+                key[8..16].copy_from_slice(&n.to_be_bytes());
+                IndexEntry {
+                    pubkey: key,
+                    av_index: 0,
+                    _pad: 0,
+                    offset: n,
+                }
+            })
+            .collect();
+        crate::base::write_shard_index(dir.path(), 0, &rows).unwrap();
+        let reader = IndexIo::new(dir.path(), 8 << 20).unwrap();
+        let plan = Plan::new(rows[0].pubkey, 0, rows.len()).unwrap();
+        let collector = bm_metrics::Collector::default();
+        metrics::with_local_recorder(&collector, || {
+            for _ in 0..100 {
+                reader.read_batch(&[plan]).unwrap();
+            }
+            for sample in 0..5 {
+                let start = Instant::now();
+                for _ in 0..2000 {
+                    reader.read_batch(&[plan]).unwrap();
+                }
+                println!(
+                    "direct_read_attribution enabled={} sample={} batches=2000 elapsed_ns={}",
+                    crate::read_metrics::enabled(),
+                    sample,
+                    start.elapsed().as_nanos()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn read_metrics_separate_purposes_and_count_failed_batches() {
+        let collector = bm_metrics::Collector::default();
+        metrics::with_local_recorder(&collector, || {
+            let dir = tempfile::tempdir().unwrap();
+            let row = IndexEntry {
+                pubkey: [0; 32],
+                av_index: 0,
+                _pad: 0,
+                offset: 7,
+            };
+            crate::base::write_shard_index(dir.path(), 0, &[row]).unwrap();
+            let reader = IndexIo::new(dir.path(), 8 << 20).unwrap();
+            assert_eq!(reader.lookup([0; 32], 0, 1).unwrap().unwrap().offset, 7);
+            reader
+                .read_batch_for(&[Plan::new([0; 32], 0, 1).unwrap()], "required_preparation")
+                .unwrap();
+            reader
+                .read_batch(&[Plan::new([0; 32], 0, 1).unwrap()])
+                .unwrap();
+            assert!(
+                reader
+                    .read_batch(&[Plan::new([0; 32], 1, 2).unwrap()])
+                    .is_err()
+            );
+            assert!(
+                reader
+                    .read_batch(&[Plan::new([0; 32], 0, 1).unwrap()])
+                    .is_err()
+            );
+            // An empty no-op is neither an attempt nor an error.
+            reader.read_batch(&[]).unwrap();
+        });
+        let text = collector.render();
+        if !crate::read_metrics::enabled() {
+            assert!(!text.contains("bm_store_read_"), "{text}");
+            return;
+        }
+        let value = |name: &str, purpose: &str| -> u64 {
+            text.lines()
+                .find(|line| {
+                    line.starts_with(&format!("{name}{{"))
+                        && line.contains(&format!("purpose=\"{purpose}\""))
+                })
+                .unwrap_or_else(|| panic!("missing {name}/{purpose}: {text}"))
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(value("bm_store_read_requests_total", "demand"), 1);
+        assert_eq!(
+            value("bm_store_read_requests_total", "required_preparation"),
+            1
+        );
+        assert_eq!(value("bm_store_read_requests_total", "preparation"), 2);
+        assert_eq!(value("bm_store_read_errors_total", "preparation"), 2);
+        assert_eq!(
+            value("bm_store_read_bytes_total", "demand"),
+            size_of::<IndexEntry>() as u64
+        );
+        assert!(value("bm_store_read_lock_wait_ns_total", "demand") > 0);
+        assert!(value("bm_store_read_io_ns_total", "demand") > 0);
+    }
 
     #[test]
     fn direct_index_windows_preserve_present_absent_and_eof_results() {
@@ -684,6 +843,6 @@ mod tests {
         }));
         assert!(result.is_err());
         assert!(entered.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(reader.check_health().is_err());
+        assert!(reader.check_health("demand", "index").is_err());
     }
 }

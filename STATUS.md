@@ -1,5 +1,16 @@
 # bm v0.1 project tracker
 
+**Account-lookahead attribution implemented locally (2026-09-14):** opt-in slot
+preparation timing, demand/preparation index/payload I/O and mutex waits, budget
+refusals and bounded cache-use provenance are available on the direct-I/O branch.
+Linux explicit-mode replay465/3 ignored and store61/2 passed; focused default-off
+checks and strict store/replay Clippy passed. A noisy local direct-read experiment
+had enabled median+7.64%; whole-replay instrumentation overhead is unproved.
+Representative fixed-input baseline and live deployment remain pending. Next:
+measure exposed preparation versus demand/reader waits before choosing lookahead.
+[Boundaries](docs/development/account-lookahead-metrics.md),
+[validation and experiment](docs/reports/2026-09-14-account-lookahead-metrics.md).
+
 **D1 hybrid deployed and measured (2026-09-14,14:47UTC):**806c1be is live/clean
 on `/home/bm/prototype`, PID1652950/tmux `bm-direct-806c1be`, same approved clean
 store and4GiB combined index/payload/cache settings. D1 full gate passed. Base

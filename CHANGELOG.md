@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-14 (local account-lookahead instrumentation validation)
+
+- Added opt-in account preparation, direct-read demand/preparation/scan attribution,
+  reader/scratch mutex waits and prefetch-cache first-use/unused-outcome counters.
+  Corrected the shared direct-reader log name. Cache provenance stays in existing
+  budget-accounted entries; no per-account metric labels or tracking map.
+- Linux store and explicit-mode replay suites passed; strict store/replay Clippy
+  and disabled-mode focused checks passed. The direct-read overhead experiment
+  was noisy and showed enabled median+7.64%; no replay speedup is established.
+  [Evidence and remaining work](docs/reports/2026-09-14-account-lookahead-metrics.md).
+
 ## 2026-09-14 (D1 hybrid deployment and comparison)
 
 - Published806c1be, clean-stopped6473117, verified its checkpoint, passed full D1

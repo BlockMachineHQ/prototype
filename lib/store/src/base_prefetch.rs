@@ -132,12 +132,18 @@ impl Base {
             .account_prefetch
             .as_ref()
             .expect("configured account reader");
+        let scratch_wait = crate::read_metrics::Timer::new(
+            "bm_store_read_scratch_wait_ns_total",
+            "demand",
+            "payload",
+        );
         let _scratch = config
             .scratch_gate
             .lock()
             .map_err(|_| io::Error::other("account I/O scratch mutex poisoned"))?;
+        drop(scratch_wait);
         let reader = self.index_io.as_ref().expect("configured index reader");
-        reader.check_health()?;
+        reader.check_health("demand", "payload")?;
         let av = self
             .append_vecs
             .get(file as usize)
@@ -158,6 +164,7 @@ impl Base {
         let mut needed = 0;
         let mut copied = 0;
         reader.read_ranges(
+            "demand",
             &[RangeRead {
                 file: FileKey::Account(plan.file),
                 offset,
@@ -205,6 +212,7 @@ impl Base {
                 });
             }
             reader.read_ranges(
+                "demand",
                 &requests,
                 |file| config.open(file),
                 |id, bytes| {
@@ -235,28 +243,49 @@ impl Base {
             .index_io
             .as_ref()
             .expect("account prefetch requires index reader");
-        io.check_health()?;
+        io.check_health("preparation", "payload")?;
         let mut remaining = MAX_CALL_BYTES;
         let mut keys = keys.into_iter();
         loop {
+            let scratch_wait = crate::read_metrics::Timer::new(
+                "bm_store_read_scratch_wait_ns_total",
+                "preparation",
+                "payload",
+            );
             let scratch = config
                 .scratch_gate
                 .lock()
                 .map_err(|_| io::Error::other("account I/O scratch mutex poisoned"))?;
+            drop(scratch_wait);
             let mut chunk = Vec::with_capacity(WIDTH);
             for key in keys.by_ref().take(WIDTH) {
                 if !chunk.contains(key) {
                     chunk.push(*key);
                 }
             }
-            if chunk.is_empty() || remaining < ALIGN {
+            if chunk.is_empty() {
                 break;
             }
-            self.prefetch_indices_budget(chunk.iter(), &mut remaining)?;
+            if remaining < ALIGN {
+                crate::read_metrics::count(
+                    "bm_store_prepare_budget_stops_total",
+                    "preparation",
+                    "payload",
+                    1,
+                );
+                break;
+            }
+            self.prefetch_indices_budget(chunk.iter(), &mut remaining, "preparation")?;
             let mut plans = Vec::with_capacity(WIDTH);
             let mut requests = Vec::with_capacity(WIDTH);
             for key in chunk {
                 if remaining < ALIGN {
+                    crate::read_metrics::count(
+                        "bm_store_prepare_budget_stops_total",
+                        "preparation",
+                        "payload",
+                        1,
+                    );
                     break;
                 }
                 // An unprepared/oversized index window retains the demand path.
@@ -272,6 +301,12 @@ impl Base {
                 let minimum = leading + appendvec::STORE_META_OVERHEAD;
                 let len = minimum.div_ceil(ALIGN) * ALIGN;
                 if len > remaining {
+                    crate::read_metrics::count(
+                        "bm_store_prepare_budget_stops_total",
+                        "preparation",
+                        "payload",
+                        1,
+                    );
                     break;
                 }
                 remaining -= len;
@@ -293,6 +328,7 @@ impl Base {
             let mut ready = Vec::with_capacity(WIDTH);
             let mut large = Vec::with_capacity(WIDTH);
             io.read_ranges(
+                "preparation",
                 &requests,
                 |key| config.open(key),
                 |id, bytes| {
@@ -330,13 +366,25 @@ impl Base {
             }
             for (plan, needed, aligned) in large {
                 if aligned > remaining {
+                    crate::read_metrics::count(
+                        "bm_store_prepare_budget_stops_total",
+                        "preparation",
+                        "payload",
+                        1,
+                    );
                     continue;
                 }
                 remaining -= aligned;
+                let scratch_wait = crate::read_metrics::Timer::new(
+                    "bm_store_read_scratch_wait_ns_total",
+                    "preparation",
+                    "payload",
+                );
                 let scratch = config
                     .scratch_gate
                     .lock()
                     .map_err(|_| io::Error::other("account I/O scratch mutex poisoned"))?;
+                drop(scratch_wait);
                 let mut data = vec![0; aligned];
                 let mut position = 0;
                 while position < aligned {
@@ -353,6 +401,7 @@ impl Base {
                         });
                     }
                     io.read_ranges(
+                        "preparation",
                         &reads,
                         |key| config.open(key),
                         |id, bytes| {

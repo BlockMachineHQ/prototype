@@ -68,6 +68,14 @@ struct CacheEntry {
     modification_slot: Slot,
     /// ns since cache start; the LRU key for sampled eviction.
     last_update_time: AtomicU64,
+    /// Cleared by the first real load; contains() is only a preparation hint.
+    prefetched_unused: bool,
+}
+
+fn prefetch_event(event: &'static str) {
+    if crate::wait_metrics::enabled() {
+        metrics::counter!("bm_replay_account_prefetch_cache_total", "event" => event).increment(1);
+    }
 }
 
 struct Inner {
@@ -150,15 +158,19 @@ impl ReadCache {
     /// Look up `pubkey`. On a hit, refresh its LRU timestamp and return an
     /// Arc-clone of the account (no re-deserialize); on a miss, return `None`.
     pub fn load(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
-        let shard = self.inner.shard(pubkey).lock().unwrap();
-        match shard.get(pubkey) {
+        let mut shard = self.inner.shard(pubkey).lock().unwrap();
+        match shard.get_mut(pubkey) {
             Some(entry) => {
                 entry
                     .last_update_time
                     .store(self.inner.timestamp(), Ordering::Relaxed);
                 let account = entry.account.clone();
                 let modification_slot = entry.modification_slot;
+                let first_use = std::mem::take(&mut entry.prefetched_unused);
                 drop(shard);
+                if first_use {
+                    prefetch_event("used");
+                }
                 self.inner.hits.fetch_add(1, Ordering::Relaxed);
                 Some((account, modification_slot))
             }
@@ -181,6 +193,30 @@ impl ReadCache {
 
     /// Populate (or refresh) `pubkey`'s cached value, updating the byte budget.
     pub fn store(&self, pubkey: Pubkey, account: AccountSharedData, modification_slot: Slot) {
+        self.store_inner(pubkey, account, modification_slot, false);
+    }
+
+    pub(crate) fn store_prefetched(
+        &self,
+        pubkey: Pubkey,
+        account: AccountSharedData,
+        modification_slot: Slot,
+    ) {
+        self.store_inner(
+            pubkey,
+            account,
+            modification_slot,
+            crate::wait_metrics::enabled(),
+        );
+    }
+
+    fn store_inner(
+        &self,
+        pubkey: Pubkey,
+        account: AccountSharedData,
+        modification_slot: Slot,
+        prefetched: bool,
+    ) {
         let new_size = account_size(&account);
         let ts = self.inner.timestamp();
         let mut shard = self.inner.shard(&pubkey).lock().unwrap();
@@ -193,6 +229,7 @@ impl ReadCache {
                 account,
                 modification_slot,
                 last_update_time: AtomicU64::new(ts),
+                prefetched_unused: prefetched,
             },
         );
         let old_size = old.as_ref().map(|e| account_size(&e.account));
@@ -216,6 +253,12 @@ impl ReadCache {
         // Publish under the shard lock: removal/replacement must not subtract
         // an insertion charge before it exists. Destroy displaced data outside.
         drop(shard);
+        if old.as_ref().is_some_and(|entry| entry.prefetched_unused) {
+            prefetch_event("replaced_unused");
+        }
+        if prefetched {
+            prefetch_event("installed");
+        }
         drop(old);
     }
 
@@ -227,6 +270,9 @@ impl ReadCache {
                 .data_size
                 .fetch_sub(account_size(&entry.account), Ordering::Relaxed);
             drop(shard);
+            if entry.prefetched_unused {
+                prefetch_event("invalidated_unused");
+            }
         }
     }
 
@@ -306,6 +352,9 @@ fn evict(inner: &Inner, rng: &mut SmallRng) {
                     .fetch_sub(account_size(&entry.account), Ordering::Relaxed);
                 inner.evicts.fetch_add(1, Ordering::Relaxed);
                 drop(shard);
+                if entry.prefetched_unused {
+                    prefetch_event("evicted_unused");
+                }
             }
         }
     }
@@ -314,6 +363,56 @@ fn evict(inner: &Inner, rng: &mut SmallRng) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_provenance_counts_first_use_and_distinct_unused_outcomes() {
+        let collector = bm_metrics::Collector::default();
+        metrics::with_local_recorder(&collector, || {
+            let mut cache = ReadCache::new(1);
+            cache.exit.store(true, Ordering::Relaxed);
+            cache.evictor.take().unwrap().join().unwrap();
+            let key = Pubkey::new_unique();
+            cache.store_prefetched(key, account(7, b"x"), 1);
+            assert!(cache.contains(&key));
+            cache.load(&key).unwrap();
+            cache.load(&key).unwrap();
+            cache.remove(&key);
+            cache.store_prefetched(key, account(7, b"x"), 1);
+            cache.store(key, account(8, b"y"), 2);
+            cache.store_prefetched(key, account(7, b"x"), 1);
+            cache.remove(&key);
+            // Put the eviction victim in the first deterministically sampled shard.
+            let mut rng = SmallRng::seed_from_u64(17);
+            let shard: usize = rng.clone().random_range(0..NUM_SHARDS);
+            let mut bytes = [0; 32];
+            bytes[..2].copy_from_slice(&(shard as u16).to_be_bytes());
+            cache.store_prefetched(Pubkey::new_from_array(bytes), account(7, b"x"), 1);
+            evict(&cache.inner, &mut rng);
+            assert_eq!(cache.take_stats().data_size, 0);
+        });
+        let text = collector.render();
+        if !crate::wait_metrics::enabled() {
+            assert!(
+                !text.contains("bm_replay_account_prefetch_cache_total"),
+                "{text}"
+            );
+            return;
+        }
+        for (event, count) in [
+            ("installed", 4),
+            ("used", 1),
+            ("replaced_unused", 1),
+            ("invalidated_unused", 1),
+            ("evicted_unused", 1),
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "bm_replay_account_prefetch_cache_total{{event=\"{event}\"}} {count}\n"
+                )),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn concurrent_replacement_and_removal_publish_accounting_under_shard_lock() {
