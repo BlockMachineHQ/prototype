@@ -14,12 +14,12 @@ are resolved in this experiment's lockfile, not copied from Agave's lockfile.
 From this directory on the tested macOS/Homebrew machine:
 
 ```sh
-CFLAGS=-fno-lto CXXFLAGS=-fno-lto \
+CFLAGS=-fno-lto CXXFLAGS='-fno-lto -include cstdlib -include sys/types.h' \
 RUSTFLAGS='-C link-arg=-Wl,-lto_library,/opt/homebrew/opt/llvm/lib/libLTO.dylib' \
 CARGO_TARGET_DIR=../../../agave-storage-boundary/target \
 cargo test --locked -- --test-threads=1
 
-CFLAGS=-fno-lto CXXFLAGS=-fno-lto \
+CFLAGS=-fno-lto CXXFLAGS='-fno-lto -include cstdlib -include sys/types.h' \
 RUSTFLAGS='-C link-arg=-Wl,-lto_library,/opt/homebrew/opt/llvm/lib/libLTO.dylib' \
 CARGO_TARGET_DIR=../../../agave-storage-boundary/target \
 cargo clippy --locked --all-targets --no-deps -- -D warnings
@@ -30,6 +30,28 @@ cargo fmt --check
 The shared target was verified against the paired checkout before use. Avoid
 concurrent builds into it. The first independent resolution rebuilt dependencies;
 sharing the directory does not guarantee artifact reuse.
+
+The replay tests now compile native ledger/RocksDB too. The command-local C++
+header includes above address the previously observed local RocksDB missing
+`pid_t`/`free` declarations; they do not patch dependency source.
+
+## Native replay integration
+
+`tests/replay.rs` compiles the actual production
+[`lib/replay/src/native.rs`](../../lib/replay/src/native.rs) module against this
+paired dependency graph. It exercises the native production full-slot processor
+on genuine entry/shred fixtures, with bm-store on the target and an independent
+AccountsDb control. The ordinary BM workspace separately compiles that module
+against its production pin. The module owns the replay API contract; the
+[first-slice report](../../docs/reports/2026-09-14-native-replay-first-slice.md)
+records its original seven tests. The
+[scheduler/event follow-up](../../docs/reports/2026-09-14-native-replay-scheduler-metrics.md)
+adds three tests for native scheduler ownership/draining and real native event
+streams. Test channels have one-element capacity and concurrent consumers.
+Scheduler observers hold only Weak references: native BankForks teardown waits
+for external pool owners to release. Idle handler Bank contexts remain charged
+until their actual final release. These are finite integration tests; the live
+feed still uses the existing driver.
 
 ## Storage and ownership
 

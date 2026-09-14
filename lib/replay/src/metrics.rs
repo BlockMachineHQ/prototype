@@ -93,10 +93,6 @@ pub const REPLAY_CRITICAL_PATH_DAG_NS: &str = "bm_replay_transaction_critical_pa
 // parent reads; not a base-store or read-cache-only measurement.
 pub const REPLAY_SVM_LOAD_NS: &str = "bm_replay_svm_load_ns_total";
 pub const REPLAY_SVM_LOAD_COUNT: &str = "bm_replay_svm_load_count_total";
-/// Returned SVM calls, including subsequently rejected/unretained banks. Stages
-/// overlap; these are summed handler elapsed times, not disjoint CPU or slot wall.
-pub const REPLAY_SVM_TIMING_NS: &str = "bm_replay_svm_timing_ns_total";
-pub const REPLAY_SVM_TIMING_BATCHES: &str = "bm_replay_svm_timing_batches_total";
 // Selected operation timings, not an exhaustive or additive wall partition.
 // Lifecycle wall metrics account separately for failed/deferred work.
 pub const REPLAY_TRANSACTION_LOCKS_NS: &str = "bm_replay_transaction_locks_ns_total";
@@ -425,28 +421,12 @@ pub fn describe() {
         "Completed lifecycle attempts by fixed outcome, including deferrals, errors and unwinds; feed counts sessions, REPLAY_HEARTBEAT counts iterations"
     );
     describe_counter!(
-        "bm_replay_native_cache_events_total",
-        "Native scalar shared-cache counter deltas across slot execution and verification join, including failed work; excludes between-bank pruning and poisoned samples; hits/misses are native extraction counts, not transaction counts"
-    );
-    describe_counter!(
-        "bm_replay_native_cache_samples_total",
-        "Slot execution cache samples by outcome; poisoned samples are omitted without scanning or recovering cache state"
-    );
-    describe_counter!(
         "bm_replay_rebase_detail_ns_total",
         "Sum of elapsed nanoseconds for rebase execution attempts reaching detail emission (accounts view, pure stake history rebase, retained charge); parallel stake worker intervals overlap, so these are not wall-time partitions or additive to root rebase wall; retries after snapshot reservation failure may emit again"
     );
     describe_counter!(
         "bm_replay_rebase_detail_total",
         "Rebase work per execution attempt reaching detail emission: descendant attempts, inherited stake undo entries and stake/vote/exception override keys; not unique published descendants, since retries including those after snapshot reservation failure may count again"
-    );
-    describe_counter!(
-        REPLAY_SVM_TIMING_NS,
-        "Returned SVM batch handler nanoseconds by fixed stage and mode; includes rejected/retried work, excludes panics; execute includes program_cache, filtering and execution; program_cache includes loading/compilation/locks/cooperative waits; load measures transaction-account loading and account_lookup overlaps multiple stages; not additive CPU/slot wall or pure wait; 13 pinned upstream microsecond stages scaled to ns, plus call and account_lookup measured natively in ns"
-    );
-    describe_counter!(
-        REPLAY_SVM_TIMING_BATCHES,
-        "Returned SVM calls by mode, including later transaction rejection and retention refusal; emitted at worker exit, still counts calls rather than flushes; denominator for svm_timing stages; excludes panicking calls"
     );
     describe_counter!(
         REPLAY_TAKE_SLOT_NS,

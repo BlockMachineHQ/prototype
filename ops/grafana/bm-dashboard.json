@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "Question-led operator console: useful advancement, catch-up, blocked replay, exclusive wall costs, program reuse, repair, database efficiency and exact-hash coverage. Operator-reported 300 ms nominal pace and future 200 ms readiness are references, not benchmark claims.",
+  "description": "Question-led operator console: useful advancement, catch-up, blocked replay, BM execution boundaries, exclusive wall costs, repair, database efficiency and exact-hash coverage. Agave program-cache and VM internals are not re-exported as BM-owned metrics. Operator-reported 300 ms nominal pace and future 200 ms readiness are references, not benchmark claims.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -139,7 +139,7 @@
   "timezone": "",
   "title": "BM metrics",
   "uid": "bm-substrate",
-  "version": 23,
+  "version": 24,
   "weekStart": "",
   "panels": [
     {
@@ -4907,7 +4907,7 @@
     {
       "id": 2103,
       "type": "row",
-      "title": "04 · Are scheduling and program reuse improving?",
+      "title": "04 · Is execution scheduling effective?",
       "collapsed": true,
       "gridPos": {
         "x": 0,
@@ -4917,136 +4917,10 @@
       },
       "panels": [
         {
-          "id": 2009,
-          "type": "timeseries",
-          "title": "Native cache churn per replayed work",
-          "description": "Native scalar event deltas divided by replay-work count. Extraction hits/misses are not transactions, unique programs, or actual JIT counts. Interval includes execution and verification join; between-bank pruning is outside it.\n\nSection guide:\n**Success is less execute wall cost and more forward progress.** Realized concurrency is elapsed overlap, not CPU utilization. The DAG ceiling covers SVM lock dependencies only. Native extraction events are not transactions or JIT counts. Program residency uses native count-based eviction, not BM byte quotas. Compare churn per replayed work, not raw event rates alone. The account/base read cache lives in row 06.",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "suffix:events/slot",
-              "noValue": "No data",
-              "decimals": 2,
-              "color": {
-                "mode": "palette-classic"
-              },
-              "custom": {
-                "drawStyle": "line",
-                "lineWidth": 2,
-                "fillOpacity": 0,
-                "showPoints": "never",
-                "spanNulls": false
-              }
-            },
-            "overrides": []
-          },
-          "options": {
-            "legend": {
-              "displayMode": "table",
-              "placement": "bottom",
-              "showLegend": true,
-              "calcs": [
-                "lastNotNull",
-                "mean"
-              ]
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum by (stat)(rate(bm_replay_native_cache_events_total{instance=\"$instance\"}[$window])) / scalar(sum(rate(bm_replay_slots_total{instance=\"$instance\"}[$window])) > 0)",
-              "legendFormat": "{{stat}} / slot"
-            }
-          ],
-          "interval": "5s",
-          "maxDataPoints": 2000,
-          "gridPos": {
-            "x": 0,
-            "y": 179,
-            "w": 12,
-            "h": 9
-          }
-        },
-        {
-          "id": 2010,
-          "type": "timeseries",
-          "title": "SVM internal elapsed — overlapping stages (thread-ms/s)",
-          "description": "Returned SVM calls including later rejected/unretained banks. Stages overlap; do not stack or add. Includes handler waits, not CPU time. mode preserves the emitting population.",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "suffix:thread-ms/s",
-              "noValue": "No data",
-              "decimals": 2,
-              "color": {
-                "mode": "palette-classic"
-              },
-              "custom": {
-                "drawStyle": "line",
-                "lineWidth": 2,
-                "fillOpacity": 0,
-                "showPoints": "never",
-                "spanNulls": false
-              }
-            },
-            "overrides": []
-          },
-          "options": {
-            "legend": {
-              "displayMode": "table",
-              "placement": "bottom",
-              "showLegend": true,
-              "calcs": [
-                "lastNotNull",
-                "mean"
-              ]
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum by (mode, stage)(rate(bm_replay_svm_timing_ns_total{instance=\"$instance\"}[$window])) / 1e6",
-              "legendFormat": "{{mode}} / {{stage}}"
-            }
-          ],
-          "interval": "5s",
-          "maxDataPoints": 2000,
-          "gridPos": {
-            "x": 12,
-            "y": 179,
-            "w": 12,
-            "h": 9
-          }
-        },
-        {
           "id": 2035,
           "type": "timeseries",
           "title": "Execution batch shape and write work (/s)",
-          "description": "Batch/group/call/write counts are distinct work units, not threads or throughput acceptance. Use to explain a workload/scheduler shape change alongside tx/slot and execute wall cost.",
+          "description": "Batch/group/call/write counts are distinct work units, not threads or throughput acceptance. Use to explain a workload/scheduler shape change alongside tx/slot and execute wall cost.\n\nSection guide:\n**Success is less execute wall cost and more forward progress.** Realized concurrency is elapsed overlap, not CPU utilization. The DAG ceiling covers SVM lock dependencies only. BM reports its execution boundary and dispatch work; Agave owns program-cache and VM internals. The account/base read cache lives in row 06.",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -5124,23 +4998,13 @@
               "editorMode": "code",
               "expr": "sum(rate(bm_replay_staged_writes_total{instance=\"$instance\"}[$window]))",
               "legendFormat": "staged writes"
-            },
-            {
-              "refId": "E",
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum by (mode)(rate(bm_replay_svm_timing_batches_total{instance=\"$instance\"}[$window]))",
-              "legendFormat": "SVM timing batches {{mode}}"
             }
           ],
           "interval": "5s",
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 188,
+            "y": 179,
             "w": 12,
             "h": 9
           }
@@ -5155,7 +5019,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 188,
+            "y": 179,
             "w": 12,
             "h": 9
           },
@@ -5269,7 +5133,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 197,
+            "y": 188,
             "w": 12,
             "h": 9
           },
@@ -5339,209 +5203,6 @@
           ],
           "interval": "5s",
           "maxDataPoints": 2000
-        },
-        {
-          "type": "timeseries",
-          "title": "Native program-cache events (/s)",
-          "description": "Deltas of the nine public native scalar cache counters across slot execution and the verification join: misses vs hits shows how often execution extracts cold or reloaded programs; insertions/reloads accompany (re)population; one_hit_wonders and prunes flag churn. Hits/misses are native extraction counts, not transactions or unique programs. Between-bank pruning is outside this interval; per-program eviction-map values are not sampled.",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "gridPos": {
-            "x": 12,
-            "y": 197,
-            "w": 12,
-            "h": 9
-          },
-          "id": 1105,
-          "fieldConfig": {
-            "defaults": {
-              "color": {
-                "mode": "palette-classic"
-              },
-              "custom": {
-                "drawStyle": "line",
-                "fillOpacity": 0,
-                "lineWidth": 2,
-                "showPoints": "never",
-                "spanNulls": false
-              },
-              "mappings": [],
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "color": "green",
-                    "value": null
-                  }
-                ]
-              },
-              "unit": "ops",
-              "noValue": "No data"
-            },
-            "overrides": []
-          },
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "targets": [
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum by (stat) (rate(bm_replay_native_cache_events_total{instance=\"$instance\"}[$window]))",
-              "legendFormat": "{{stat}}",
-              "refId": "A"
-            }
-          ],
-          "interval": "5s",
-          "maxDataPoints": 2000
-        },
-        {
-          "type": "stat",
-          "title": "Cache samples ok (/s)",
-          "description": "Completed native cache scalar samples per second (one per slot execution attempt boundary). Healthy replay tracks the frozen-attempt rate.",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "gridPos": {
-            "x": 0,
-            "y": 206,
-            "w": 12,
-            "h": 4
-          },
-          "id": 1106,
-          "fieldConfig": {
-            "defaults": {
-              "color": {
-                "mode": "thresholds"
-              },
-              "mappings": [],
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "color": "green",
-                    "value": null
-                  }
-                ]
-              },
-              "unit": "ops",
-              "decimals": 2,
-              "noValue": "No data"
-            },
-            "overrides": []
-          },
-          "options": {
-            "colorMode": "value",
-            "graphMode": "area",
-            "justifyMode": "auto",
-            "orientation": "auto",
-            "reduceOptions": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "fields": "",
-              "values": false
-            },
-            "textMode": "auto"
-          },
-          "targets": [
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(bm_replay_native_cache_samples_total{instance=\"$instance\",outcome=\"ok\"}[$window]))",
-              "legendFormat": "ok samples",
-              "refId": "A"
-            }
-          ],
-          "interval": "5s"
-        },
-        {
-          "type": "stat",
-          "title": "Poisoned cache samples (/s)",
-          "description": "Native cache samples omitted because the cache lock was poisoned. Must stay at zero; a nonzero value means slot accounting is being skipped for poisoned cache state — investigate the originating panic.",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "gridPos": {
-            "x": 12,
-            "y": 206,
-            "w": 12,
-            "h": 4
-          },
-          "id": 1107,
-          "fieldConfig": {
-            "defaults": {
-              "color": {
-                "mode": "thresholds"
-              },
-              "mappings": [],
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "color": "green",
-                    "value": null
-                  },
-                  {
-                    "color": "red",
-                    "value": 0.001
-                  }
-                ]
-              },
-              "unit": "ops",
-              "decimals": 2,
-              "noValue": "No data"
-            },
-            "overrides": []
-          },
-          "options": {
-            "colorMode": "background",
-            "graphMode": "none",
-            "justifyMode": "auto",
-            "orientation": "auto",
-            "reduceOptions": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "fields": "",
-              "values": false
-            },
-            "textMode": "auto"
-          },
-          "targets": [
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(bm_replay_native_cache_samples_total{instance=\"$instance\",outcome=\"poisoned\"}[$window]))",
-              "legendFormat": "poisoned samples",
-              "refId": "A"
-            }
-          ],
-          "interval": "5s"
         }
       ]
     },
@@ -5552,7 +5213,7 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 210,
+        "y": 197,
         "w": 24,
         "h": 1
       },
@@ -5635,7 +5296,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 211,
+            "y": 198,
             "w": 12,
             "h": 9
           }
@@ -5698,7 +5359,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 211,
+            "y": 198,
             "w": 12,
             "h": 9
           }
@@ -5771,7 +5432,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 220,
+            "y": 207,
             "w": 12,
             "h": 9
           }
@@ -5786,7 +5447,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 220,
+            "y": 207,
             "w": 12,
             "h": 9
           },
@@ -5956,7 +5617,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 229,
+            "y": 216,
             "w": 12,
             "h": 9
           },
@@ -6057,7 +5718,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 229,
+            "y": 216,
             "w": 12,
             "h": 9
           },
@@ -6171,7 +5832,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 238,
+            "y": 225,
             "w": 12,
             "h": 9
           },
@@ -6316,7 +5977,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 238,
+            "y": 225,
             "w": 12,
             "h": 9
           },
@@ -6457,7 +6118,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 247,
+            "y": 234,
             "w": 12,
             "h": 9
           },
@@ -6578,7 +6239,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 247,
+            "y": 234,
             "w": 12,
             "h": 9
           },
@@ -6685,7 +6346,7 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 256,
+        "y": 243,
         "w": 24,
         "h": 1
       },
@@ -6768,7 +6429,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 257,
+            "y": 244,
             "w": 12,
             "h": 9
           }
@@ -6861,7 +6522,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 257,
+            "y": 244,
             "w": 12,
             "h": 9
           }
@@ -6944,7 +6605,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 266,
+            "y": 253,
             "w": 12,
             "h": 9
           }
@@ -7007,7 +6668,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 266,
+            "y": 253,
             "w": 12,
             "h": 9
           }
@@ -7070,7 +6731,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 275,
+            "y": 262,
             "w": 12,
             "h": 9
           }
@@ -7153,7 +6814,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 275,
+            "y": 262,
             "w": 12,
             "h": 9
           }
@@ -7168,7 +6829,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 284,
+            "y": 271,
             "w": 12,
             "h": 9
           },
@@ -7312,7 +6973,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 284,
+            "y": 271,
             "w": 12,
             "h": 9
           },
@@ -7401,7 +7062,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 293,
+            "y": 280,
             "w": 12,
             "h": 9
           },
@@ -7533,7 +7194,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 293,
+            "y": 280,
             "w": 12,
             "h": 9
           },
@@ -7641,7 +7302,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 302,
+            "y": 289,
             "w": 12,
             "h": 9
           },
@@ -7751,7 +7412,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 302,
+            "y": 289,
             "w": 12,
             "h": 9
           },
@@ -7831,7 +7492,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 311,
+            "y": 298,
             "w": 12,
             "h": 4
           },
@@ -7902,7 +7563,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 311,
+            "y": 298,
             "w": 12,
             "h": 9
           },
@@ -7993,7 +7654,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 320,
+            "y": 307,
             "w": 12,
             "h": 9
           },
@@ -8074,7 +7735,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 320,
+            "y": 307,
             "w": 12,
             "h": 4
           },
@@ -8157,7 +7818,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 329,
+            "y": 316,
             "w": 12,
             "h": 9
           },
@@ -8251,7 +7912,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 329,
+            "y": 316,
             "w": 12,
             "h": 9
           },
@@ -8376,7 +8037,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 338,
+            "y": 325,
             "w": 12,
             "h": 9
           },
@@ -8520,7 +8181,7 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 347,
+        "y": 334,
         "w": 24,
         "h": 1
       },
@@ -8613,7 +8274,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 348,
+            "y": 335,
             "w": 12,
             "h": 9
           }
@@ -8713,7 +8374,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 348,
+            "y": 335,
             "w": 12,
             "h": 9
           }
@@ -8806,7 +8467,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 357,
+            "y": 344,
             "w": 12,
             "h": 9
           }
@@ -8879,7 +8540,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 357,
+            "y": 344,
             "w": 12,
             "h": 9
           }
@@ -8962,7 +8623,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 366,
+            "y": 353,
             "w": 12,
             "h": 9
           }
@@ -9035,7 +8696,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 366,
+            "y": 353,
             "w": 12,
             "h": 9
           }
@@ -9148,7 +8809,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 375,
+            "y": 362,
             "w": 12,
             "h": 9
           }
@@ -9261,7 +8922,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 375,
+            "y": 362,
             "w": 12,
             "h": 9
           }
@@ -9354,7 +9015,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 384,
+            "y": 371,
             "w": 12,
             "h": 9
           }
@@ -9427,7 +9088,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 384,
+            "y": 371,
             "w": 12,
             "h": 9
           }
@@ -9442,7 +9103,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 393,
+            "y": 380,
             "w": 12,
             "h": 9
           },
@@ -9513,7 +9174,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 393,
+            "y": 380,
             "w": 12,
             "h": 9
           },
@@ -9604,7 +9265,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 402,
+            "y": 389,
             "w": 12,
             "h": 9
           },
@@ -9695,7 +9356,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 402,
+            "y": 389,
             "w": 12,
             "h": 9
           },
@@ -9882,7 +9543,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 411,
+            "y": 398,
             "w": 12,
             "h": 4
           },
@@ -9970,7 +9631,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 411,
+            "y": 398,
             "w": 12,
             "h": 9
           },
@@ -10082,7 +9743,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 420,
+            "y": 407,
             "w": 12,
             "h": 9
           },
@@ -10269,7 +9930,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 420,
+            "y": 407,
             "w": 12,
             "h": 9
           },
@@ -10409,7 +10070,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 429,
+            "y": 416,
             "w": 12,
             "h": 9
           },
@@ -10524,7 +10185,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 429,
+            "y": 416,
             "w": 12,
             "h": 4
           },
@@ -10601,7 +10262,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 438,
+            "y": 425,
             "w": 12,
             "h": 9
           },
@@ -10755,7 +10416,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 438,
+            "y": 425,
             "w": 12,
             "h": 9
           },
@@ -10946,7 +10607,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 447,
+            "y": 434,
             "w": 12,
             "h": 9
           },
@@ -11134,7 +10795,7 @@
           "type": "timeseries",
           "gridPos": {
             "x": 12,
-            "y": 447,
+            "y": 434,
             "w": 12,
             "h": 9
           },
@@ -11189,7 +10850,7 @@
           "type": "timeseries",
           "gridPos": {
             "x": 0,
-            "y": 456,
+            "y": 443,
             "w": 12,
             "h": 9
           },
@@ -11243,7 +10904,7 @@
           "type": "timeseries",
           "gridPos": {
             "x": 12,
-            "y": 456,
+            "y": 443,
             "w": 12,
             "h": 9
           },
@@ -11306,7 +10967,7 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 465,
+        "y": 452,
         "w": 24,
         "h": 1
       },
@@ -11419,7 +11080,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 0,
-            "y": 466,
+            "y": 453,
             "w": 12,
             "h": 9
           }
@@ -11482,7 +11143,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 466,
+            "y": 453,
             "w": 12,
             "h": 9
           }
@@ -11497,7 +11158,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 475,
+            "y": 462,
             "w": 12,
             "h": 4
           },
@@ -11568,7 +11229,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 475,
+            "y": 462,
             "w": 12,
             "h": 4
           },
@@ -11640,7 +11301,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 479,
+            "y": 466,
             "w": 12,
             "h": 4
           },
@@ -11711,7 +11372,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 479,
+            "y": 466,
             "w": 12,
             "h": 4
           },
@@ -11774,7 +11435,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 483,
+            "y": 470,
             "w": 12,
             "h": 9
           },
@@ -12023,7 +11684,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 483,
+            "y": 470,
             "w": 12,
             "h": 9
           },
@@ -12104,7 +11765,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 492,
+            "y": 479,
             "w": 12,
             "h": 4
           },
@@ -12228,7 +11889,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 492,
+            "y": 479,
             "w": 12,
             "h": 9
           },
@@ -12336,7 +11997,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 501,
+            "y": 488,
             "w": 12,
             "h": 9
           },
@@ -12458,7 +12119,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 501,
+            "y": 488,
             "w": 12,
             "h": 9
           },
@@ -12582,7 +12243,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 510,
+            "y": 497,
             "w": 12,
             "h": 4
           },
@@ -12645,7 +12306,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 510,
+            "y": 497,
             "w": 12,
             "h": 4
           },
@@ -12708,7 +12369,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 514,
+            "y": 501,
             "w": 12,
             "h": 4
           },
@@ -12771,7 +12432,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 514,
+            "y": 501,
             "w": 12,
             "h": 4
           },
@@ -12834,7 +12495,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 518,
+            "y": 505,
             "w": 12,
             "h": 4
           },
@@ -12897,7 +12558,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 518,
+            "y": 505,
             "w": 12,
             "h": 9
           },
@@ -13085,7 +12746,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 527,
+            "y": 514,
             "w": 12,
             "h": 9
           },
@@ -13182,7 +12843,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 527,
+            "y": 514,
             "w": 12,
             "h": 9
           },
@@ -13349,7 +13010,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 536,
+            "y": 523,
             "w": 12,
             "h": 9
           },
@@ -13436,7 +13097,7 @@
           },
           "gridPos": {
             "x": 12,
-            "y": 536,
+            "y": 523,
             "w": 12,
             "h": 9
           },
@@ -13546,7 +13207,7 @@
       "collapsed": true,
       "gridPos": {
         "x": 0,
-        "y": 545,
+        "y": 532,
         "w": 24,
         "h": 1
       },
@@ -13592,7 +13253,7 @@
           "interval": "5s",
           "gridPos": {
             "x": 0,
-            "y": 546,
+            "y": 533,
             "w": 12,
             "h": 9
           }
@@ -13655,7 +13316,7 @@
           "maxDataPoints": 2000,
           "gridPos": {
             "x": 12,
-            "y": 546,
+            "y": 533,
             "w": 12,
             "h": 9
           }

@@ -1,5 +1,38 @@
 # bm — changelog
 
+## 2026-09-14 (native replay scheduler/events and metric retirement, local)
+
+- Wired native installed-scheduler ownership and native replay vote, transaction
+  status and entry notification sinks into `native::NativeReplay`. Explicitly
+  drain both execution and verification on early errors; native unwind leaves
+  the coordinator terminal instead of exposing an interrupted Bank.
+- Added native scheduled success/rejection/continuation and teardown tests, real
+  TowerSync output through one-element concurrently drained channels, status and
+  entry ordering/identity checks, and native-admission panic refusal.
+- Removed four BM metric families for native cache/VM internals, their TLS timing
+  aggregation and cache sampling, and the corresponding dashboard panels/queries.
+  Dashboard v24 retains BM execution boundaries, account I/O and fidelity views.
+- Paired experiment37 passed (replay10), strict Clippy/formatting passed; full BM
+  gate871 passed/4 ignored, release build included. Three obsolete metric tests
+  and one ignored metric benchmark retired; protocol regressions remain.
+  [Failure diagnosis, source identity, measured reduction and limits](docs/reports/2026-09-14-native-replay-scheduler-metrics.md).
+
+## 2026-09-14 (lib/replay native Bank first slice, local)
+
+- Added `native::NativeReplay`: frozen-root initialization, complete-slot and
+  Bank-count admission, exact native parent construction, production ledger
+  verification/execution/freeze and caller-selected native root application.
+  Early errors drain asynchronous verification and remove the failed candidate.
+- Added seven paired bm-store/native replay regressions using genuine entry/shred
+  fixtures and an independent AccountsDb-backed production replay control.
+  Includes successful and failed instructions, invalid PoH/signatures/ticks,
+  duplicate transactions, chained block mismatch, old readers and partial-root abort.
+- Full experiment34 passed; experiment strict Clippy/formatting and full BM
+  gate874 passed/5 ignored, including release build. Production module compiles
+  at63bca54; paired external storage tests use unchanged Agave d87c816.
+  Live feed cutover, native restart and resource acceptance remain open.
+  [Source identity, commands, failures and limits](docs/reports/2026-09-14-native-replay-first-slice.md).
+
 ## 2026-09-14 (paired boundary source publication)
 
 - Committed Agave backend/root/snapshot seams at
@@ -93,6 +126,15 @@
   [Implementation](docs/reports/2026-09-13-native-bank-root-experiment.md),
   [P1 first attempt](docs/reports/2026-09-13-native-bank-p1.md),
   [P1 corrected pass](docs/reports/2026-09-13-native-bank-p1-retry.md).
+
+## 2026-09-13 (D1 preparation-enabled diagnostic resume)
+
+- Verified operator clean stop/checkpoint at446727345 on `6473117`; resumed the
+  same store with128MiB index +128MiB payload preparation and wait attribution1,
+  reducing account cache to3.75GiB to retain the4GiB combined configured budget.
+- Confirmed PID1092630 replay/root progress and active flush-stage timings;
+  mismatch/flush errors0, inherited oracle age-outs21. Warmed performance pending.
+  [Launch and verification](docs/reports/2026-09-13-d1-prefetch-resume.md).
 
 ## 2026-09-13 (Agave boundary branches and direct native reuse)
 

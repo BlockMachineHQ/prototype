@@ -3076,14 +3076,6 @@ pub(crate) fn replay_slot(
     let tick_params = driver.tick_verification_params(slot);
     let poh_start_hash = exec_env.poh_start_hash();
     let mut svm_ns_by_transaction = vec![0u64; transaction_locks.len()];
-    let cache_sample = crate::svm_metrics::CacheSample::new(
-        driver
-            .processor
-            .read()
-            .unwrap()
-            .global_program_cache
-            .clone(),
-    );
     wall.enter(3);
     let execution_result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
         let entries_ref: &[Entry] = &entries;
@@ -3127,10 +3119,9 @@ pub(crate) fn replay_slot(
             .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
         Ok(())
     });
-    // post_execute covers native cache sample emission and execution-result
-    // propagation. Stage indices are labels, not chronological ordering.
+    // post_execute covers execution-result propagation. Stage indices are
+    // labels, not chronological ordering.
     wall.enter(6);
-    drop(cache_sample);
     execution_result?;
     // freeze includes DAG-job/outcome construction and vote projection as well
     // as finalize_slot; keep this scope through the successful return.
@@ -3388,7 +3379,6 @@ fn execute_slot_dataflow(
                         #[cfg(test)]
                         let _lifetime = HandlerLifetimeGuard::new(lifetime_hook);
                         let _dispatch = tracing::dispatcher::set_default(&dispatch);
-                        let _svm_timings = crate::svm_metrics::WorkerTimings::new();
                     while let Ok(ExecJob { id, task, entry_index, transaction_index, dispatched }) = job_rx.recv() {
                         let dispatch_ns = crate::wait_metrics::elapsed(dispatched);
                         // A handler runs on its own thread, outside the feed's

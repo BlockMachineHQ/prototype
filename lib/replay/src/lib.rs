@@ -13,6 +13,8 @@ pub mod fee_governor;
 pub mod feed;
 mod frozen_banks;
 pub mod metrics;
+/// Native Bank replay integration; the existing feed has not switched to it yet.
+pub mod native;
 pub mod overlay;
 pub mod slot_params;
 pub mod stakes;
@@ -64,7 +66,6 @@ mod read_cache;
 mod rewards;
 mod scheduler;
 pub mod shadow;
-mod svm_metrics;
 mod sysvars;
 mod timestamp;
 mod wait_metrics;

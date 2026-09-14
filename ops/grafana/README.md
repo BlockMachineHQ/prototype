@@ -16,7 +16,7 @@ metric explanations.
 | 01 | Is bm delivering useful replay? | Signed processed/executed advancement, network pace, net gain, tip distance, change versus the previous equal window, wall cost and fidelity. |
 | 02 | Is replay starved, blocked, or busy? | Feed idle/work/wait shares, lifecycle outcomes, missing-parent stall, retained-budget pressure, supply and queue growth. Buffered payloads are not necessarily ready to execute. |
 | 03 | Where does replay time go? | Exclusive lifecycle stages, amortized cost per replayed slot/transaction, workload shape, verification overlap and accounting closure. |
-| 04 | Are scheduling and program reuse improving? | Execute concurrency diagnostics, overlapping SVM internals and native shared-cache extraction churn per replayed work. |
+| 04 | Is execution scheduling effective? | BM execution-boundary concurrency diagnostics, dispatch work and batch/write shape. |
 | 05 | Is repair closing the gaps replay needs? | Target composition and dispatch markers, stale-selection suppression, requests/responses/expiry, peers/budget, hand-off losses and repair completions. |
 | 06 | What does the database cost? | Account read paths, cache activity, flush/barrier costs, root rebase, backlog, allocation reuse, fragmentation, retained bytes and disk runway. |
 | 07 | Is progress trustworthy and durable? | Exact-hash coverage and age-outs, selection/root events, retained evidence, commitment/admission pressure and invariant events. |
@@ -74,7 +74,7 @@ perfect restart isolation because there is no exported process/build identity.
   [STATUS.md](../../STATUS.md). A live bm graph cannot establish superiority over
   Agave under different workloads or hardware.
 - Stack only exclusive stages **within one scope**. Feed, candidate, parent,
-  slot, root and root-write scopes are nested. SVM internals and verification may
+  slot, root and root-write scopes are nested. Execution and verification may
   overlap; summed handler elapsed includes waits and is not CPU time. Per-slot
   and per-transaction ratios are amortized costs, not latency percentiles.
 - Idle and buffered work do not classify starvation. Existing metrics lack a
@@ -83,10 +83,12 @@ perfect restart isolation because there is no exported process/build identity.
   replay. Request/response ratios are not cohort success probabilities.
 - The legacy ETA/progress panels in row 08 use bm's in-process catch-up model;
   work-rate-derived ETA is not a measured processed-frontier closing forecast.
-- Native extraction misses/reloads are not direct per-program JIT counts.
-  Program residency uses Agave's count-based eviction; BM's custom cache quotas,
-  discovery, ranking history and admission panels have been removed. Retained
-  account/bank bytes exclude this native cache and are not process RSS.
+- Agave owns program-cache policy and VM internals. Their internal counters and
+  stage timings are no longer re-exported as BM metrics or shown in dedicated
+  panels. BM retains execution-boundary elapsed, account I/O, backlog and fidelity
+  measurements. Retained account/bank bytes exclude the native program cache and
+  are not process RSS. Further driver-specific metrics retire with their callers
+  as the live feed moves to native replay.
 - Database callback time includes scratch/retained reads. Flush-worker elapsed
   overlaps the coordinator's barrier wait. Physical disk I/O amplification,
   whole-process CPU/RSS and hardware efficiency are not established by these

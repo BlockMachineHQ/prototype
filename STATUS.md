@@ -1,5 +1,36 @@
 # bm v0.1 project tracker
 
+**Native replay scheduling/events and metric retirement validated locally
+(2026-09-14):** operator approved continued `lib/replay` slimming and removal of
+metrics for Agave-owned internals. NativeReplay now accepts the native scheduler
+pool and native vote/status/entry sinks, drains execution plus verification on
+rejection, and refuses reuse after native unwind. Paired replay10 and full
+experiment37 passed; strict Clippy and BM gate871/4 ignored passed. Four BM
+cache/VM-internal metric families and their sampling adapter are removed;
+dashboard v24 drops five panels and validates240 referenced metric families.
+Net replay-source reduction since the first slice is411 physical lines
+(approximately169 non-test); the proposed ~8k non-test endpoint remains a sizing
+target, not achieved integration. Native pool ownership and idle Bank-context
+retention are now tested. Live feed/driver replacement, same-slot identities,
+ingress, selection/commitment, native checkpoint/bootstrap and32-GB acceptance
+remain open. Production pins remain63bca54; paired Agave d87c816 is unchanged.
+[Scope, failures, exact validation and reduction](docs/reports/2026-09-14-native-replay-scheduler-metrics.md).
+
+**Native replay first slice implemented locally (2026-09-14):** operator set
+`lib/replay` as the primary boundary target. New `native::NativeReplay` uses
+Agave's existing production `process_single_slot` and BankForks over admitted
+native Blockstore data; verification/commit/freeze remain native. Paired tests7
+cover real entries, sibling isolation, selected roots, next-child continuation,
+fee/status handling, malformed input, admission and terminal partial-root abort.
+Whole experiment34 passed; strict Clippy and full BM gate874/5 ignored passed.
+Production pins remain63bca54; paired external-storage tests use unchanged
+Agave d87c816. This is a compiled replay API, not the live feed cutover. Next is
+driver/feed Bank-lifetime and ingress integration, then selection/commitment and
+native checkpoint/bootstrap wiring. Native Blockstore is a finite integration
+choice, not a measured32-GB ledger decision. Same-slot replacement, unified
+scheduler integration, live vote/oracle publication, restart and performance
+acceptance remain open. [Implementation and exact validation](docs/reports/2026-09-14-native-replay-first-slice.md).
+
 **Boundary source committed for publication (2026-09-14):** the paired Agave
 implementation is `d87c81640020fe23dd77db3d1848a20f39621fb9` on
 `bm-4.2.1-storage-boundary`. BM's `bm-agave-boundary` experiment documents that
@@ -66,6 +97,15 @@ checkpoint/reopen, active partitioned-reward snapshot restoration, archive
 acquisition integration and production/performance acceptance remain open.
 Production dependency files and native sources were not changed by this work.
 [Implementation, failures, exact validation and limits](docs/reports/2026-09-14-native-bank-snapshot-attachment.md).
+
+**D1 resumed with explicit preparation and root diagnostics (2026-09-13,15:07UTC):**
+operator clean-stopped `6473117` at446727345, then authorized same-store resume.
+PID1092630 now runs that revision from `/home/bm/prototype`, tmux
+`bm-base-io-4:3`:128MiB index +128MiB payload preparation,3.75GiB account cache
+(4GiB combined), wait attribution1. Environment, enable logs and emitting flush
+timings verified; selected446727475,99 roots applied, mismatch/flush errors0,
+inherited oracle age-outs21. Warmed root/throughput comparison remains open.
+[Checkpoint, command, launch retry and live handoff](docs/reports/2026-09-13-d1-prefetch-resume.md).
 
 ## Product direction — operator clarification, 2026-09-13
 

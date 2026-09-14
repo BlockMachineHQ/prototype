@@ -65,7 +65,7 @@ ROWS = [
     "01 · Is bm delivering useful replay?",
     "02 · Is replay starved, blocked, or busy?",
     "03 · Where does replay time go?",
-    "04 · Are scheduling and program reuse improving?",
+    "04 · Is execution scheduling effective?",
     "05 · Is repair closing the gaps replay needs?",
     "06 · What does the database cost?",
     "07 · Is progress trustworthy and durable?",
@@ -89,9 +89,9 @@ GUIDES = [
     "execution; its exposed join tail is the blocking remainder. Per-slot figures are amortized costs, "
     "not latency percentiles. Worker elapsed includes waits and is not CPU time.",
     "**Success is less execute wall cost and more forward progress.** Realized concurrency is elapsed "
-    "overlap, not CPU utilization. The DAG ceiling covers SVM lock dependencies only. Native extraction "
-    "events are not transactions or JIT counts. Program residency uses native count-based eviction, not BM byte quotas. "
-    "Compare churn per replayed work, not raw event rates alone. The account/base read cache lives in row 06.",
+    "overlap, not CPU utilization. The DAG ceiling covers SVM lock dependencies only. "
+    "BM reports its execution boundary and dispatch work; Agave owns program-cache and VM internals. "
+    "The account/base read cache lives in row 06.",
     "**Read as a funnel:** missing target → request → response → hand-off → completion → replay progress. "
     "Rates are not a joined request cohort; a response/request ratio can exceed 100%. Repair completions "
     "are not proof that the blocked parent was repaired. Correlate target range and parent stall; "
@@ -185,16 +185,6 @@ def supplemental():
             "amortized cost, not per-attempt latency. Nested scopes must not be added. Empty when denominator is zero.", [
                 ("{{stage}}", f"{rate('bm_replay_wall_stage_ns_total', scope_filter, 'stage')} / scalar({rate('bm_replay_slots_total')} > 0) / 1e6"),
             ], "suffix:ms/slot")
-    add(3, 2009, "Native cache churn per replayed work",
-        "Native scalar event deltas divided by replay-work count. Extraction hits/misses are not transactions, unique programs, "
-        "or actual JIT counts. Interval includes execution and verification join; between-bank pruning is outside it.", [
-            ("{{stat}} / slot", f"{rate('bm_replay_native_cache_events_total', by='stat')} / scalar({rate('bm_replay_slots_total')} > 0)"),
-        ], "suffix:events/slot")
-    add(3, 2010, "SVM internal elapsed — overlapping stages (thread-ms/s)",
-        "Returned SVM calls including later rejected/unretained banks. Stages overlap; do not stack or add. "
-        "Includes handler waits, not CPU time. mode preserves the emitting population.", [
-            ("{{mode}} / {{stage}}", f"{rate('bm_replay_svm_timing_ns_total', by='mode, stage')} / 1e6"),
-        ], "suffix:thread-ms/s")
     add(4, 2014, "Gap-closing output vs replay work (/s)",
         "Completions and replay work are distinct populations, not a conversion ratio. Repair completion does not identify "
         "which dependency was unblocked. Correlate target range, parent stall and processed advancement.", [
@@ -344,7 +334,6 @@ def supplemental():
             ("execution groups", rate("bm_replay_exec_groups_total")),
             ("apply-write calls", rate("bm_replay_apply_writes_calls_total")),
             ("staged writes", rate("bm_replay_staged_writes_total")),
-            ("SVM timing batches {{mode}}", rate("bm_replay_svm_timing_batches_total", by="mode")),
         ], "ops")
     add(6, 2036, "Additional vote evidence losses and invariant events (/s)",
         "Future-bound vote rejection and shadow hand-off loss can affect evidence availability; "
@@ -408,6 +397,8 @@ def flatten(panels, origin=""):
 
 
 def destination(title, origin):
+    if origin == "04 · Are scheduling and program reuse improving?":
+        return 3
     if title in {"Replay wall cost per slot", "Feed loop wall breakdown (ms/s)"}:
         return 0
     if origin in ROWS:
@@ -418,8 +409,6 @@ def destination(title, origin):
         return 0
     if title in {"Replay output & workload shape", "Replay bottleneck ratios"}:
         return 2
-    if "Native program-cache" in title or "cache samples" in title.lower() or "Cache samples" in title:
-        return 3
     if "parallelism" in title or "Serial fractions" in title:
         return 3
     if "Base read-cache" in title or "Overlay reads" in title or "Overlay queues" in title:
@@ -449,7 +438,9 @@ def compose(original):
     # legacy EMA net gain and percentage/ETA from the landing screen.
     retired = {"Are we gaining? - replay rate vs tip rates", "Replay slots/s",
                "Candidate attempt outcomes (/s)", "Throughput — tx/s & entries/s",
-               "Catch-up distances and buffered work", "Replay backlog - buffered / parent stall"}
+               "Catch-up distances and buffered work", "Replay backlog - buffered / parent stall",
+               "Native program-cache events (/s)", "Cache samples ok (/s)",
+               "Poisoned cache samples (/s)"}
     for p, origin in flatten(d["panels"]):
         if 2000 <= p["id"] < 2200 or p["title"] in retired:
             continue
@@ -537,8 +528,8 @@ def compose(original):
          "refresh": 2, "sort": 1, "multi": False, "includeAll": False, "options": []},
     ]
     d["templating"]["list"] = variables
-    d.update({"title": "BM metrics", "version": 23,
-              "description": "Question-led operator console: useful advancement, catch-up, blocked replay, exclusive wall costs, program reuse, repair, database efficiency and exact-hash coverage. Operator-reported 300 ms nominal pace and future 200 ms readiness are references, not benchmark claims.",
+    d.update({"title": "BM metrics", "version": 24,
+              "description": "Question-led operator console: useful advancement, catch-up, blocked replay, BM execution boundaries, exclusive wall costs, repair, database efficiency and exact-hash coverage. Agave program-cache and VM internals are not re-exported as BM-owned metrics. Operator-reported 300 ms nominal pace and future 200 ms readiness are references, not benchmark claims.",
               "refresh": "5s"})
     return d
 

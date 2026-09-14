@@ -46,6 +46,7 @@ solana-loader-v3-interface = { workspace = true }
 # SlotLeader (identity + vote address) for the SIMD-0232 fee-collector path.
 solana-leader-schedule = { workspace = true }
 solana-lattice-hash = { workspace = true }
+solana-ledger = { workspace = true }
 solana-last-restart-slot = { workspace = true }
 solana-message = { workspace = true }
 solana-nonce = { workspace = true }
@@ -103,6 +104,3 @@ tracing-subscriber = { workspace = true }
 bm-metrics = { workspace = true }
 solana-keypair = { workspace = true }
 solana-signer = { workspace = true }
-# Blocker-4 regression test: real Shredder-built shreds to seed a completion
-# map hole in a live ShredWindow (already in-tree via bm-shred).
-solana-ledger = { workspace = true }

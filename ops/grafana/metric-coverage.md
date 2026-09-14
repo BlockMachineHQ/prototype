@@ -150,8 +150,6 @@ Every exported `bm_*` family is selectable in row 09, including optional series 
 | `bm_replay_identity_retained` | gauge | Retained bank and view populations |
 | `bm_replay_identity_rooted_total` | counter | Exact-identity dispositions (/s) |
 | `bm_replay_lag_slots` | gauge | Catch-up ETA — projected seconds to vote tip; Catch-up distances & parent stall |
-| `bm_replay_native_cache_events_total` | counter | Native cache churn per replayed work; Native program-cache events (/s) |
-| `bm_replay_native_cache_samples_total` | counter | Cache samples ok (/s); Poisoned cache samples (/s) |
 | `bm_replay_observer_bank_count` | gauge | Retained bank and view populations |
 | `bm_replay_observer_dead_ledger` | gauge | Retained observer candidates & confirmation chain |
 | `bm_replay_observer_evicted_total` | counter | Retained execution and selection outcomes (/s) |
@@ -185,7 +183,7 @@ Every exported `bm_*` family is selectable in row 09, including optional series 
 | `bm_replay_shadow_veto_voted_total` | counter | Retained execution and selection outcomes (/s) |
 | `bm_replay_sibling_completions_total` | counter | Sibling-version input and completion work (/s) |
 | `bm_replay_slots_per_sec` | gauge | Replay work/s — compare with advancement, not a substitute |
-| `bm_replay_slots_total` | counter | Gap-closing output vs replay work (/s); Native cache churn per replayed work; Per-slot cost — flush commit & vote-timestamp (µs/slot); Replay output & workload shape; Replay wall cost per slot; Replay work/s — compare with advancement, not a substitute; Replay worker cost per slot; feed exclusive stage cost per replayed work (ms/slot); root_write exclusive stage cost per replayed work (ms/slot); slot exclusive stage cost per replayed work (ms/slot) |
+| `bm_replay_slots_total` | counter | Gap-closing output vs replay work (/s); Per-slot cost — flush commit & vote-timestamp (µs/slot); Replay output & workload shape; Replay wall cost per slot; Replay work/s — compare with advancement, not a substitute; Replay worker cost per slot; feed exclusive stage cost per replayed work (ms/slot); root_write exclusive stage cost per replayed work (ms/slot); slot exclusive stage cost per replayed work (ms/slot) |
 | `bm_replay_speculative_executed_total` | counter | Retained execution and selection outcomes (/s) |
 | `bm_replay_speculative_failed_total` | counter | Retained execution and selection outcomes (/s) |
 | `bm_replay_speculative_skipped_total` | counter | Retained execution and selection outcomes (/s) |
@@ -193,8 +191,6 @@ Every exported `bm_*` family is selectable in row 09, including optional series 
 | `bm_replay_stale_sets_total` | counter | Wasted ingest |
 | `bm_replay_svm_load_count_total` | counter | Read-cache maintenance and callback work (/s); Serial fractions — SVM load & feed dispatch |
 | `bm_replay_svm_load_ns_total` | counter | Replay bottleneck ratios; Serial fractions — SVM load & feed dispatch; Storage-related elapsed per replayed transaction |
-| `bm_replay_svm_timing_batches_total` | counter | Execution batch shape and write work (/s) |
-| `bm_replay_svm_timing_ns_total` | counter | SVM internal elapsed — overlapping stages (thread-ms/s) |
 | `bm_replay_take_slot_ns_total` | counter | Recorded stage elapsed time (thread-seconds/s); Replay cost per transaction (µs/tx); Replay wall cost per slot |
 | `bm_replay_transaction_critical_path_dag_ns_total` | counter | Execution parallelism: realized × vs transaction-DAG ceiling ×; Replay bottleneck ratios |
 | `bm_replay_transaction_dag_calc_ns_total` | counter | Replay worker cost per slot |

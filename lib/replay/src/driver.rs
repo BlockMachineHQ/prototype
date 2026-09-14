@@ -5354,16 +5354,6 @@ impl ReplayDriver {
             )
         };
         let svm_ns = elapsed_ns(svm_start);
-        record_svm_timings(
-            &output,
-            svm_ns,
-            cb.load_ns.load(Ordering::Relaxed),
-            if self.is_speculative() {
-                "speculative"
-            } else {
-                "canonical"
-            },
-        );
 
         // Pinned ledger/blockstore_processor::get_first_error runs before batch
         // commit. Outer errors reject the bank; inner execution errors and
@@ -7393,62 +7383,6 @@ impl ReplayDriver {
     }
 }
 
-/// Consume already-collected pinned SVM details without per-program labels or
-/// extra timers. Emit before rejection: cold loading in discarded work matters.
-fn record_svm_timings(
-    output: &solana_svm::transaction_processor::LoadAndExecuteSanitizedTransactionsOutput,
-    call_ns: u64,
-    account_lookup_ns: u64,
-    mode: &'static str,
-) {
-    let timings = &output.execute_timings;
-    let details = &timings.details;
-    use solana_svm_timings::ExecuteTimingType;
-    // Pinned ExecuteUs includes ProgramCacheUs (load/compile/locks/cooperative
-    // waits), filtering and execution. LoadUs is transaction-account loading;
-    // callback lookups also occur in other stages. Do not add these scopes.
-    let micros = [
-        (
-            "program_cache",
-            timings.metrics[ExecuteTimingType::ProgramCacheUs].0,
-        ),
-        ("load", timings.metrics[ExecuteTimingType::LoadUs].0),
-        ("execute", timings.metrics[ExecuteTimingType::ExecuteUs].0),
-        (
-            "program_register_syscalls",
-            details.create_executor_register_syscalls_us.0,
-        ),
-        ("program_load_elf", details.create_executor_load_elf_us.0),
-        (
-            "program_verify_code",
-            details.create_executor_verify_code_us.0,
-        ),
-        (
-            "program_jit_compile",
-            details.create_executor_jit_compile_us.0,
-        ),
-        (
-            "get_or_create_executor",
-            details.get_or_create_executor_us.0,
-        ),
-        ("vm_create", details.create_vm_us.0),
-        ("vm_execute_inner", details.execute_us.0),
-        ("serialize", details.serialize_us.0),
-        ("deserialize", details.deserialize_us.0),
-        (
-            "process_message",
-            timings.execute_accessories.process_message_us.0,
-        ),
-    ];
-    let mut values = [0; 15];
-    for (value, (_, micros)) in values.iter_mut().zip(micros) {
-        *value = micros.saturating_mul(1000);
-    }
-    values[13] = call_ns;
-    values[14] = account_lookup_ns;
-    crate::svm_metrics::record(values, mode);
-}
-
 fn elapsed_ns(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
@@ -8016,71 +7950,6 @@ mod tests {
                 assert_eq!(entries[0].effective_slot, 0);
             }
         }
-    }
-
-    #[test]
-    fn svm_timing_metrics_preserve_units_modes_and_overlapping_scopes() {
-        use solana_svm_timings::ExecuteTimingType;
-        let mut output =
-            solana_svm::transaction_processor::LoadAndExecuteSanitizedTransactionsOutput {
-                error_metrics: Default::default(),
-                execute_timings: Default::default(),
-                processing_results: vec![Err(TransactionError::AccountNotFound)],
-                balance_collector: None,
-            };
-        output
-            .execute_timings
-            .saturating_add_in_place(ExecuteTimingType::ProgramCacheUs, 17);
-        output
-            .execute_timings
-            .saturating_add_in_place(ExecuteTimingType::LoadUs, 19);
-        output
-            .execute_timings
-            .saturating_add_in_place(ExecuteTimingType::ExecuteUs, 37);
-        output.execute_timings.details.create_executor_load_elf_us.0 = 3;
-        output
-            .execute_timings
-            .details
-            .create_executor_verify_code_us
-            .0 = 5;
-        output
-            .execute_timings
-            .details
-            .create_executor_jit_compile_us
-            .0 = 7;
-        output.execute_timings.details.execute_us.0 = 11;
-        output
-            .execute_timings
-            .execute_accessories
-            .process_message_us
-            .0 = 13;
-        let collector = bm_metrics::Collector::default();
-        ::metrics::with_local_recorder(&collector, || {
-            record_svm_timings(&output, 99_999, 123, "speculative");
-            record_svm_timings(&output, 99_999, 123, "speculative");
-            record_svm_timings(&output, 4, 2, "canonical");
-        });
-        let text = collector.render();
-        for (stage, expected) in [
-            ("program_cache", 34_000),
-            ("load", 38_000),
-            ("execute", 74_000),
-            ("program_load_elf", 6000),
-            ("program_verify_code", 10_000),
-            ("program_jit_compile", 14_000),
-            ("vm_execute_inner", 22_000),
-            ("process_message", 26_000),
-            ("account_lookup", 246),
-            ("call", 199_998),
-            ("vm_create", 0),
-        ] {
-            assert!(text.contains(&format!("bm_replay_svm_timing_ns_total{{stage=\"{stage}\",mode=\"speculative\"}} {expected}\n")), "{text}");
-        }
-        assert!(text.contains("bm_replay_svm_timing_batches_total{mode=\"speculative\"} 2\n"));
-        assert!(text.contains("bm_replay_svm_timing_batches_total{mode=\"canonical\"} 1\n"));
-        assert!(
-            text.contains("bm_replay_svm_timing_ns_total{stage=\"call\",mode=\"canonical\"} 4\n")
-        );
     }
 
     #[test]
@@ -10414,24 +10283,13 @@ mod tests {
                     let costs = format!("{:?}", driver.branch.actual_cost_tracker.lock().unwrap());
                     let recipient_before =
                         driver.active_view(&recipient, 3).unwrap().unwrap().account;
-                    let timings = bm_metrics::Collector::default();
                     assert!(matches!(
-                        ::metrics::with_local_recorder(&timings, || driver.execute_entry(
+                        driver.execute_entry(
                             &env,
                             3,
                             &[sanitize(signed[0].clone()), sanitize(signed[3].clone())]
-                        )),
-                        Err(TransactionError::AccountNotFound)
-                    ));
-                    let timings = timings.render();
-                    assert!(
-                        timings.contains(
-                            "bm_replay_svm_timing_batches_total{mode=\"speculative\"} 1\n"
                         ),
-                        "{timings}"
-                    );
-                    assert!(timings.contains(
-                        "bm_replay_svm_timing_ns_total{stage=\"call\",mode=\"speculative\"}"
+                        Err(TransactionError::AccountNotFound)
                     ));
                     assert_eq!(
                         format!("{:?}", driver.branch.actual_cost_tracker.lock().unwrap()),
