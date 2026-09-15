@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-15 (on-host profiling report and session defaults)
+
+- Added `make profile-render`: renders the self-contained HTML report and
+  numeric summary on-host from a session's `export.json` into
+  `<session>/report/`, keeping derived artifacts out of the raw evidence
+  directory; it fails closed when `make profile-export` has not run.
+- `make profile-export` and `make profile-render` now default an unset
+  `PROFILE_DIR` to the newest `profile-*` session, printing the selection.
+  Updated the attach wrapper's next-steps guidance and the host profiling
+  procedure accordingly.
+
 ## 2026-09-15 (profiling harness live P1 validation)
 
 - Validated the harness against the running P1 bm (d37c52e, healthy replay,

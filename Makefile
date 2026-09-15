@@ -61,7 +61,7 @@ EXTRA_FLAGS ?=
 STOP_TIMEOUT ?= 900
 
 .PHONY: help all build run stop test clean fmt-check check clippy gate \
-	profile profile-export profile-selftest
+	profile profile-export profile-render profile-selftest
 
 help: ## show this help
 	@awk 'BEGIN { FS = ":.*## " } \
@@ -152,10 +152,34 @@ profile: ## attach profiler to running bm (MODE=full|joint|cpu|scheduler|switch-
 
 # Opt-in on-host decode (bounded sudo perf script); produces export.json inside
 # the session directory. Capture and export are separate so the sudo decode is
-# never an automatic side effect of profiling.
-profile-export: ## decode+filter session captures into export.json (PROFILE_DIR=<session dir>)
-	@test -n "$(PROFILE_DIR)" || { echo "ERROR: set PROFILE_DIR=<profile-* session directory>"; exit 1; }
-	python3 ops/profile-replay-analyze.py export $(PROFILE_DIR)
+# never an automatic side effect of profiling. An unset PROFILE_DIR selects the
+# newest profile-* session (stamp-named directories sort chronologically).
+profile-export: ## decode+filter session captures into export.json (PROFILE_DIR=<session dir>, default newest)
+	@set -u; \
+	dir='$(PROFILE_DIR)'; \
+	if [ -z "$$dir" ]; then \
+	  dir=$$(ls -1d /home/bm/.blockmachine/logs/profile-* 2>/dev/null | sort | tail -n 1); \
+	  [ -n "$$dir" ] || { echo "ERROR: no profile-* session under /home/bm/.blockmachine/logs"; exit 1; }; \
+	  echo "profile session: $$dir"; \
+	fi; \
+	python3 ops/profile-replay-analyze.py export "$$dir"
+
+# On-host report: renders the self-contained HTML and numeric summary from the
+# session's export.json into <session>/report/. Derived artifacts only; the raw
+# evidence directory is not modified.
+profile-render: ## render session report into <session>/report/ (PROFILE_DIR=<session dir>, default newest)
+	@set -u; \
+	dir='$(PROFILE_DIR)'; \
+	if [ -z "$$dir" ]; then \
+	  dir=$$(ls -1d /home/bm/.blockmachine/logs/profile-* 2>/dev/null | sort | tail -n 1); \
+	  [ -n "$$dir" ] || { echo "ERROR: no profile-* session under /home/bm/.blockmachine/logs"; exit 1; }; \
+	  echo "profile session: $$dir"; \
+	fi; \
+	[ -s "$$dir/export.json" ] || { echo "ERROR: no export.json in $$dir; run 'make profile-export' first"; exit 1; }; \
+	mkdir -p "$$dir/report"; \
+	cp "$$dir/export.json" "$$dir/report/profile.json"; \
+	python3 ops/profile-replay-analyze.py render "$$dir/report" --final-only --quiet; \
+	echo "report: $$dir/report/index.html"
 
 profile-selftest: ## run profiler collector/analyzer self-tests (no host access)
 	python3 ops/profile-replay-capture.py self-test

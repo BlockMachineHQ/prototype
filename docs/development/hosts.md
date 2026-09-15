@@ -100,8 +100,12 @@ same unchanged checkout:
   directory under `/home/bm/.blockmachine/logs/profile-<stamp>-<host>`.
   Single modes are available via `PROFILE_MODE=` and bounded 1–30 s windows via
   `PROFILE_SECONDS=` (scheduler parts of `joint` are capped at 10 s).
-- `make profile-export PROFILE_DIR=<session>` — opt-in on-host decode and
-  BM-filtered `export.json` (bounded `sudo perf script`, 128 MiB export cap).
+- `make profile-export` — opt-in on-host decode and BM-filtered `export.json`
+  (bounded `sudo perf script`, 128 MiB export cap). An unset `PROFILE_DIR`
+  selects the newest `profile-*` session.
+- `make profile-render` — on-host self-contained HTML report and numeric
+  summary from the session's `export.json`, written to `<session>/report/`
+  (derived artifacts only; the raw evidence directory is not modified).
 - Locally: `python3 ops/profile-replay-analyze.py fetch <report-dir>
   --remote-directory <session>` then `render <report-dir>` produce flamegraphs,
   Speedscope and Perfetto views for a dated `docs/reports/` entry.

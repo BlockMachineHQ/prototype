@@ -74,6 +74,8 @@ esac
 
 echo
 echo "session directory: ${PROFILE_DIR}"
-echo "next on-host:      make profile-export PROFILE_DIR=${PROFILE_DIR}"
-echo "then locally:      python3 ops/profile-replay-analyze.py fetch <report-dir> --remote-directory ${PROFILE_DIR}"
-echo "                   python3 ops/profile-replay-analyze.py render <report-dir>"
+echo "next on-host:      make profile-export   # defaults to this session"
+echo "                   make profile-render   # self-contained HTML report"
+echo "report:            ${PROFILE_DIR}/report/index.html"
+echo "local alternative: python3 ops/profile-replay-analyze.py fetch <report-dir> --remote-directory ${PROFILE_DIR}"
+echo "                   python3 ops/profile-replay-analyze.py render <report-dir>   # full auxiliary exports"
