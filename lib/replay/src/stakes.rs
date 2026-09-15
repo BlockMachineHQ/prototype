@@ -58,6 +58,61 @@ pub type ReplayVoteAccounts = HashMap<Pubkey, (u64, VoteAccount)>;
 pub type ReplayDelegatedStakes = HashMap<Pubkey, u64>;
 pub type ReplayStakesActivation = (StakeHistory, ReplayVoteAccounts, ReplayDelegatedStakes);
 
+/// Local Fx-style hasher for rebase-ephemeral `Pubkey` maps and sets. Pubkeys
+/// are 32 already-uniform bytes, so keyed SipHash mixing is pure overhead in
+/// the per-root rebase hot path. Only delta-local and ephemeral collections
+/// may use it: the live `ReplayStakes` maps and `ReplayVoteAccounts` stay on
+/// the vendored std hasher because `clone_and_filter_vote_accounts_for_vat`
+/// hands `Arc<ReplayVoteAccounts>` across that type boundary, and checkpoint
+/// output must remain a function of semantic state only (all durable
+/// consumers sort before serializing).
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+type FxBuildHasher = std::hash::BuildHasherDefault<PubkeyFxHasher>;
+
+#[derive(Default)]
+struct PubkeyFxHasher {
+    hash: u64,
+}
+
+impl PubkeyFxHasher {
+    #[inline]
+    fn add_to_hash(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+    }
+}
+
+impl std::hash::Hasher for PubkeyFxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add_to_hash(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add_to_hash(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64);
+            bytes = &bytes[4..];
+        }
+        for &byte in bytes {
+            self.add_to_hash(byte as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, byte: u8) {
+        self.add_to_hash(byte as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, word: usize) {
+        self.add_to_hash(word as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
 pub(crate) use solana_runtime::stake_delegation::{
     delegation_activation_status, delegation_effective_stake,
 };
@@ -170,16 +225,17 @@ impl PartialEq for HistoricalStakes {
 
 /// Cumulative cache images relative to an exact historical canonical cache.
 /// Missing keys inherit that pinned baseline; `None` removes membership.
-/// Cloning shares VoteAccount and AccountSharedData payloads through their Arcs.
+/// Cloning shares VoteAccount and AccountSharedData payloads through their Arcs,
+/// and the stake history through this struct's own Arc.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BranchStakesDelta {
     epoch: Epoch,
-    stake_history: StakeHistory,
+    stake_history: Arc<StakeHistory>,
     historical: Option<Arc<HistoricalStakes>>,
-    vote_accounts: HashMap<Pubkey, Option<(u64, VoteAccount)>>,
-    stake_accounts: HashMap<Pubkey, Option<CachedStakeAccount>>,
-    delegated_stakes: HashMap<Pubkey, Option<u64>>,
-    exception_candidates: HashMap<Pubkey, Option<()>>,
+    vote_accounts: HashMap<Pubkey, Option<(u64, VoteAccount)>, FxBuildHasher>,
+    stake_accounts: HashMap<Pubkey, Option<CachedStakeAccount>, FxBuildHasher>,
+    delegated_stakes: HashMap<Pubkey, Option<u64>, FxBuildHasher>,
+    exception_candidates: HashMap<Pubkey, Option<()>, FxBuildHasher>,
 }
 
 /// Optional work owns its reservation through ordered publication (including
@@ -189,10 +245,18 @@ pub(crate) struct RebasedStakesBatch {
     _charge: RetainedCharge,
 }
 
+/// Batch-constant rebase sizing inputs, computed once from the shared
+/// baseline history instead of once per bank.
+struct RebaseWorkspaceCtx {
+    entries_len: usize,
+    entries_vote_bytes: usize,
+    entries_stake_bytes: usize,
+}
+
 impl BranchStakesDelta {
     /// Conservative budget charge, counting shared account allocations in full.
     pub(crate) fn retained_bytes(&self) -> usize {
-        fn map_bytes<T>(map: &HashMap<Pubkey, T>) -> usize {
+        fn map_bytes<T, S>(map: &HashMap<Pubkey, T, S>) -> usize {
             // Allow for hash-table slack, control bytes and allocation headers.
             map.capacity()
                 .saturating_mul(2)
@@ -376,12 +440,12 @@ impl ReplayStakesCache {
         state.historical.push(Arc::downgrade(&historical));
         Ok(BranchStakesDelta {
             epoch: state.epoch,
-            stake_history: state.stake_history.clone(),
+            stake_history: Arc::new(state.stake_history.clone()),
             historical: Some(historical),
-            vote_accounts: HashMap::new(),
-            stake_accounts: HashMap::new(),
-            delegated_stakes: HashMap::new(),
-            exception_candidates: HashMap::new(),
+            vote_accounts: HashMap::default(),
+            stake_accounts: HashMap::default(),
+            delegated_stakes: HashMap::default(),
+            exception_candidates: HashMap::default(),
         })
     }
 
@@ -446,7 +510,15 @@ impl ReplayStakesCache {
         pool: &rayon::ThreadPool,
         budget: &Arc<crate::overlay::RetainedBudget>,
     ) -> Option<RebasedStakesBatch> {
-        self.try_rebase_histories_with(banks, root, pool, budget, Self::rebase_history_view)
+        self.try_rebase_histories_with(
+            banks,
+            root,
+            pool,
+            budget,
+            |bank, root, state, entries, shared_keys| {
+                Self::rebase_history_view_with_keys(bank, root, state, entries, shared_keys)
+            },
+        )
     }
 
     fn try_rebase_histories_with<'a>(
@@ -460,6 +532,7 @@ impl ReplayStakesCache {
             &BranchStakesDelta,
             &ReplayStakes,
             Option<&HashMap<Pubkey, HistoricalEntry>>,
+            &[Pubkey],
         ) -> BranchStakesDelta
         + Sync,
     ) -> Option<RebasedStakesBatch> {
@@ -492,8 +565,13 @@ impl ReplayStakesCache {
             return None;
         }
         let entries = history.entries.lock().ok()?;
+        // The entries map is batch-constant (single shared baseline, guarded
+        // above), so its sizing inputs and key universe are computed once and
+        // reused by every bank instead of being re-walked per bank.
+        let workspace = Self::rebase_workspace_ctx(&entries)?;
+        let shared_keys: Vec<Pubkey> = entries.keys().copied().collect();
         let bytes = banks.clone().try_fold(4096usize, |total, bank| {
-            total.checked_add(Self::rebase_workspace_bytes(bank?, &entries)?)
+            total.checked_add(Self::rebase_workspace_bytes(bank?, &workspace)?)
         })?;
         let limit = budget.limit();
         let charge = budget
@@ -511,12 +589,13 @@ impl ReplayStakesCache {
             let inputs: Vec<_> = banks.map(Option::unwrap).collect();
             let state = &*state;
             let entries = &*entries;
+            let shared_keys = &shared_keys;
             pool.install(|| {
                 inputs
                     .par_iter()
                     .map(|bank| {
                         let start = std::time::Instant::now();
-                        let delta = transform(bank, root, state, Some(entries));
+                        let delta = transform(bank, root, state, Some(entries), shared_keys);
                         let ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                         (delta, ns)
                     })
@@ -530,12 +609,38 @@ impl ReplayStakesCache {
         })
     }
 
+    /// Batch-constant sizing inputs shared by every bank in a rebase batch:
+    /// the baseline entry count and the conservative payload allowances for
+    /// the baseline's vote/stake preimages. The per-bank remainder lives in
+    /// [`Self::rebase_workspace_bytes`]; together they add exactly the same
+    /// addends the former per-bank walk did, so the charged total is
+    /// unchanged.
+    fn rebase_workspace_ctx(
+        entries: &HashMap<Pubkey, HistoricalEntry>,
+    ) -> Option<RebaseWorkspaceCtx> {
+        let mut vote_bytes = 0usize;
+        for vote in entries.values().filter_map(|entry| entry.vote.as_ref()) {
+            vote_bytes =
+                vote_bytes.checked_add(1024usize.checked_add(vote.1.account().capacity())?)?;
+        }
+        let mut stake_bytes = 0usize;
+        for stake in entries.values().filter_map(|entry| entry.stake.as_ref()) {
+            stake_bytes =
+                stake_bytes.checked_add(64usize.checked_add(stake.account.capacity())?)?;
+        }
+        Some(RebaseWorkspaceCtx {
+            entries_len: entries.len(),
+            entries_vote_bytes: vote_bytes,
+            entries_stake_bytes: stake_bytes,
+        })
+    }
+
     fn rebase_workspace_bytes(
         bank: &BranchStakesDelta,
-        entries: &HashMap<Pubkey, HistoricalEntry>,
+        workspace: &RebaseWorkspaceCtx,
     ) -> Option<usize> {
         let keys = [
-            entries.len(),
+            workspace.entries_len,
             bank.vote_accounts.len(),
             bank.stake_accounts.len(),
             bank.delegated_stakes.len(),
@@ -557,8 +662,9 @@ impl ReplayStakesCache {
         let mut bytes = slots
             .checked_mul(per_key)?
             .checked_add(4096 + size_of::<BranchStakesDelta>())?;
-        // StakeHistory clones its Vec (it is not Arc-backed). Account for its
-        // full allocation independently of the map/payload allowance.
+        // StakeHistory materializes a fresh Vec at publication (it is not
+        // Arc-backed in the live cache). Account for its full allocation
+        // independently of the map/payload allowance.
         bytes = bytes.checked_add(
             bank.stake_history
                 .len()
@@ -568,21 +674,15 @@ impl ReplayStakesCache {
                 )>())?
                 .checked_add(64)?,
         )?;
+        bytes = bytes.checked_add(workspace.entries_vote_bytes)?;
         // Outputs only clone overrides or inherited preimages; live fallbacks
         // compare equal and are not emitted. Conservatively count shared raw
         // payloads in full, just as retained_bytes does at publication.
-        for vote in entries
-            .values()
-            .filter_map(|entry| entry.vote.as_ref())
-            .chain(bank.vote_accounts.values().filter_map(Option::as_ref))
-        {
+        for vote in bank.vote_accounts.values().filter_map(Option::as_ref) {
             bytes = bytes.checked_add(1024usize.checked_add(vote.1.account().capacity())?)?;
         }
-        for stake in entries
-            .values()
-            .filter_map(|entry| entry.stake.as_ref())
-            .chain(bank.stake_accounts.values().filter_map(Option::as_ref))
-        {
+        bytes = bytes.checked_add(workspace.entries_stake_bytes)?;
+        for stake in bank.stake_accounts.values().filter_map(Option::as_ref) {
             bytes = bytes.checked_add(64usize.checked_add(stake.account.capacity())?)?;
         }
         Some(bytes)
@@ -596,6 +696,27 @@ impl ReplayStakesCache {
         state: &ReplayStakes,
         entries: Option<&HashMap<Pubkey, HistoricalEntry>>,
     ) -> BranchStakesDelta {
+        let collected;
+        let shared_keys: &[Pubkey] = match entries {
+            Some(entries) => {
+                collected = entries.keys().copied().collect::<Vec<_>>();
+                &collected
+            }
+            None => &[],
+        };
+        Self::rebase_history_view_with_keys(bank, root, state, entries, shared_keys)
+    }
+
+    /// `shared_keys` is the baseline history's entry keys, pre-collected once
+    /// per parallel batch; the serial path collects them itself. Same key
+    /// universe, same per-key resolution as collecting per bank.
+    fn rebase_history_view_with_keys(
+        bank: &BranchStakesDelta,
+        root: &BranchStakesDelta,
+        state: &ReplayStakes,
+        entries: Option<&HashMap<Pubkey, HistoricalEntry>>,
+        shared_keys: &[Pubkey],
+    ) -> BranchStakesDelta {
         // The bank's absolute value for a key its lineage touches: its own
         // override first, then its inherited undo-entry before-image, else the
         // live (root) value it never changed. Emission mirrors
@@ -603,16 +724,34 @@ impl ReplayStakesCache {
         // override keys of those maps, stake/exception diffs over the entry,
         // stake-override and exception keys (the begin-time undo journal's
         // exactly-recorded key set).
+        let visited_capacity = shared_keys.len()
+            + bank.vote_accounts.len()
+            + bank.delegated_stakes.len()
+            + bank.stake_accounts.len()
+            + bank.exception_candidates.len();
         let mut delta = BranchStakesDelta {
             epoch: bank.epoch,
             stake_history: bank.stake_history.clone(),
             historical: root.historical.clone(),
-            vote_accounts: HashMap::new(),
-            stake_accounts: HashMap::new(),
-            delegated_stakes: HashMap::new(),
-            exception_candidates: HashMap::new(),
+            vote_accounts: HashMap::with_capacity_and_hasher(
+                shared_keys.len() + bank.vote_accounts.len(),
+                FxBuildHasher::default(),
+            ),
+            stake_accounts: HashMap::with_capacity_and_hasher(
+                shared_keys.len() + bank.stake_accounts.len(),
+                FxBuildHasher::default(),
+            ),
+            delegated_stakes: HashMap::with_capacity_and_hasher(
+                shared_keys.len() + bank.delegated_stakes.len(),
+                FxBuildHasher::default(),
+            ),
+            exception_candidates: HashMap::with_capacity_and_hasher(
+                shared_keys.len() + bank.exception_candidates.len(),
+                FxBuildHasher::default(),
+            ),
         };
-        let mut visited = HashSet::new();
+        let mut visited =
+            HashSet::with_capacity_and_hasher(visited_capacity, FxBuildHasher::default());
         let mut visit = |key: &Pubkey, delta: &mut BranchStakesDelta| {
             if !visited.insert(*key) {
                 return;
@@ -673,8 +812,8 @@ impl ReplayStakesCache {
                 }
             }
         };
-        if let Some(entries) = entries {
-            for key in entries.keys() {
+        if entries.is_some() {
+            for key in shared_keys {
                 visit(key, &mut delta);
             }
         }
@@ -731,16 +870,19 @@ impl ReplayStakesCache {
                 state.speculative_undo.is_none(),
                 "root adoption during execution"
             );
-            let mut keys: HashSet<_> = bank
-                .historical
-                .as_ref()
-                .unwrap()
-                .entries
-                .lock()
-                .unwrap()
-                .keys()
-                .copied()
-                .collect();
+            let history_entries = bank.historical.as_ref().unwrap().entries.lock().unwrap();
+            let mut keys: HashSet<Pubkey, FxBuildHasher> = HashSet::with_capacity_and_hasher(
+                history_entries.len()
+                    + bank.vote_accounts.len()
+                    + bank.stake_accounts.len()
+                    + bank.delegated_stakes.len()
+                    + bank.exception_candidates.len(),
+                FxBuildHasher::default(),
+            );
+            for key in history_entries.keys() {
+                keys.insert(*key);
+            }
+            drop(history_entries);
             keys.extend(
                 bank.vote_accounts
                     .keys()
@@ -815,7 +957,7 @@ impl ReplayStakesCache {
             }
         }
         state.epoch = parent.epoch;
-        state.stake_history = parent.stake_history.clone();
+        state.stake_history = (*parent.stake_history).clone();
 
         // Save canonical before-images before installing ANY inherited images.
         for pubkey in parent
@@ -871,7 +1013,7 @@ impl ReplayStakesCache {
         fn overrides<T: Clone + PartialEq>(
             current: &HashMap<Pubkey, T>,
             before: &HashMap<Pubkey, T>,
-        ) -> HashMap<Pubkey, Option<T>> {
+        ) -> HashMap<Pubkey, Option<T>, FxBuildHasher> {
             current
                 .keys()
                 .chain(before.keys().filter(|key| !current.contains_key(*key)))
@@ -901,12 +1043,12 @@ impl ReplayStakesCache {
         }
         let mut delta = BranchStakesDelta {
             epoch: state.epoch,
-            stake_history: state.stake_history.clone(),
+            stake_history: Arc::new(state.stake_history.clone()),
             historical: undo.historical.clone(),
             vote_accounts: overrides(&state.vote_accounts, &before_votes),
-            stake_accounts: HashMap::new(),
+            stake_accounts: HashMap::default(),
             delegated_stakes: overrides(&state.delegated_stakes, &before_delegated),
-            exception_candidates: HashMap::new(),
+            exception_candidates: HashMap::default(),
         };
         for (&pubkey, (before, was_exception)) in &undo.entries {
             let (before, was_exception) = history
@@ -2212,11 +2354,17 @@ mod tests {
             &root,
             &pool,
             &budget,
-            |bank, root, state, entries| {
+            |bank, root, state, entries, shared_keys| {
                 if std::ptr::eq(bank, &right) {
                     panic!("injected pure worker failure");
                 }
-                ReplayStakesCache::rebase_history_view(bank, root, state, entries)
+                ReplayStakesCache::rebase_history_view_with_keys(
+                    bank,
+                    root,
+                    state,
+                    entries,
+                    shared_keys,
+                )
             },
         );
         assert!(result.is_none());
@@ -2253,6 +2401,148 @@ mod tests {
         drop((expected, base, left, right, root, cache, overlay));
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rebase_and_adopt_checkpoint_bytes_match_across_serial_and_parallel() {
+        // Durable checkpoint bytes must be a function of semantic stakes state
+        // only. Two caches built from the same seed (independent map instances,
+        // therefore independent internal iteration orders) drive an identical
+        // bank/adoption sequence, rebase one side serially and the other via
+        // the parallel batch, adopt the same rebased descendant, and must
+        // produce identical checkpoint bytes. This pins the rebase-ephemeral
+        // hasher/presizing/batch-hoisting optimizations against any leak of
+        // iteration order or content divergence into durable output.
+        let (seed, accounts, voter, stake, _) = one_stake_fixture(42);
+        let serial = load_cache(seed.clone(), &accounts).unwrap();
+        let parallel = load_cache(seed, &accounts).unwrap();
+        assert_eq!(
+            serial.checkpoint_blob(100),
+            parallel.checkpoint_blob(100),
+            "seeded caches must serialize identically"
+        );
+
+        let dir_serial =
+            std::env::temp_dir().join(format!("bm-rebase-bytes-serial-{}", Pubkey::new_unique()));
+        let dir_parallel =
+            std::env::temp_dir().join(format!("bm-rebase-bytes-parallel-{}", Pubkey::new_unique()));
+        let (overlay_serial, worker_serial) = crate::overlay::OverlayStore::spawn(
+            Arc::new(bm_store::AccountsStore::open(&dir_serial).unwrap()),
+            0,
+        );
+        let (overlay_parallel, worker_parallel) = crate::overlay::OverlayStore::spawn(
+            Arc::new(bm_store::AccountsStore::open(&dir_parallel).unwrap()),
+            0,
+        );
+
+        let build_siblings = |cache: &ReplayStakesCache, overlay: &crate::overlay::OverlayStore| {
+            let base = cache.pin_history(overlay.pin_current().unwrap()).unwrap();
+            cache.begin_speculative_from(&base);
+            cache.check_and_store(
+                &stake,
+                &stake_account(bootstrap_delegation(voter, 84), 85),
+                None,
+                false,
+            );
+            let left = cache.capture_speculative();
+            cache.end_speculative();
+            cache.begin_speculative_from(&base);
+            cache.check_and_store(&stake, &AccountSharedData::default(), None, false);
+            cache.check_and_store(&voter, &AccountSharedData::default(), None, false);
+            let right = cache.capture_speculative();
+            cache.end_speculative();
+            cache.adopt_root(&left).unwrap();
+            (base, left, right)
+        };
+        let (base_s, left_s, right_s) = build_siblings(&serial, &overlay_serial);
+        let (base_p, left_p, right_p) = build_siblings(&parallel, &overlay_parallel);
+
+        let root_serial = serial
+            .pin_history(overlay_serial.pin_current().unwrap())
+            .unwrap();
+        let inputs_serial = [&base_s, &left_s, &right_s];
+        let rebased_serial: Vec<_> = inputs_serial
+            .iter()
+            .map(|bank| serial.rebase_history(bank, &root_serial))
+            .collect();
+        serial.adopt_root(&rebased_serial[2]).unwrap();
+
+        let root_parallel = parallel
+            .pin_history(overlay_parallel.pin_current().unwrap())
+            .unwrap();
+        let inputs_parallel = [&base_p, &left_p, &right_p];
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let budget = overlay_parallel.retention_budget();
+        let mut batch = parallel
+            .try_rebase_histories(
+                inputs_parallel.iter().copied().map(Some),
+                &root_parallel,
+                &pool,
+                &budget,
+            )
+            .unwrap();
+        let rebased_parallel: Vec<_> = batch.deltas.by_ref().map(|(delta, _)| delta).collect();
+        drop(batch);
+        parallel.adopt_root(&rebased_parallel[2]).unwrap();
+
+        // `BranchStakesDelta`'s derived eq compares the historical baseline by
+        // identity, and each cache pinned its own root history, so compare the
+        // rebased deltas field-wise (each side's historical must alias its own
+        // root's history, checked separately).
+        for (side, root) in [
+            (&rebased_serial, &root_serial),
+            (&rebased_parallel, &root_parallel),
+        ] {
+            for delta in side {
+                assert!(Arc::ptr_eq(
+                    delta.historical.as_ref().unwrap(),
+                    root.historical.as_ref().unwrap()
+                ));
+            }
+        }
+        for (serial_delta, parallel_delta) in rebased_serial.iter().zip(&rebased_parallel) {
+            assert_eq!(serial_delta.epoch, parallel_delta.epoch);
+            assert_eq!(serial_delta.stake_history, parallel_delta.stake_history);
+            assert_eq!(serial_delta.vote_accounts, parallel_delta.vote_accounts);
+            assert_eq!(serial_delta.stake_accounts, parallel_delta.stake_accounts);
+            assert_eq!(
+                serial_delta.delegated_stakes,
+                parallel_delta.delegated_stakes
+            );
+            assert_eq!(
+                serial_delta.exception_candidates,
+                parallel_delta.exception_candidates
+            );
+        }
+        assert_eq!(
+            serial.checkpoint_blob(101),
+            parallel.checkpoint_blob(101),
+            "rebase+adopt must not leak map order or content into checkpoint bytes"
+        );
+
+        drop((
+            rebased_serial,
+            rebased_parallel,
+            base_s,
+            left_s,
+            right_s,
+            base_p,
+            left_p,
+            right_p,
+            root_serial,
+            root_parallel,
+            serial,
+            parallel,
+            overlay_serial,
+            overlay_parallel,
+        ));
+        worker_serial.join().unwrap();
+        worker_parallel.join().unwrap();
+        std::fs::remove_dir_all(dir_serial).unwrap();
+        std::fs::remove_dir_all(dir_parallel).unwrap();
     }
 
     #[test]
@@ -2564,10 +2854,9 @@ mod tests {
         assert_eq!(removed.stake_accounts[&stake_key], None);
         assert_eq!(removed.vote_accounts[&voter], None);
         assert_eq!(removed.delegated_stakes[&voter], None);
-        assert_eq!(
-            removed.exception_candidates,
-            HashMap::from([(voter, Some(())), (stake_key, Some(())),])
-        );
+        let expected_exceptions: HashMap<Pubkey, Option<()>, FxBuildHasher> =
+            HashMap::from_iter([(voter, Some(())), (stake_key, Some(()))]);
+        assert_eq!(removed.exception_candidates, expected_exceptions);
         cache.end_speculative();
 
         cache.begin_speculative_from(&removed);
@@ -2843,7 +3132,7 @@ mod tests {
         cache.activate_epoch(old_epoch + 1, history.clone(), votes, delegated);
         let delta = cache.capture_speculative();
         assert_eq!(delta.epoch, old_epoch + 1);
-        assert_eq!(delta.stake_history, history);
+        assert_eq!(delta.stake_history.as_ref(), &history);
         cache.end_speculative();
         assert_eq!(cache.epoch(), old_epoch);
         assert_eq!(cache.history(), StakeHistory::default());
