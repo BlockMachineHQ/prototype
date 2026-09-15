@@ -152,6 +152,22 @@ def cpu_profile(events,observations,checkpoints=None,hz=100):
             'execute_entry_timeline' in f or 'execute_and_commit_entry' in f or
             'load_and_execute_sanitized_transactions' in f for f in frames):
             r='Transaction handlers (stack-inferred)'; quality['role_from_stack']+=1
+        # Anonymous executable memory in this process is produced only by the
+        # rBPF JIT (crates.io solana-sbpf 0.21.1 with the unified "jit"
+        # feature): an exhaustive enumeration of the dependency graph at bm
+        # fa69331 / agave pin 39fe69b found no other PROT_EXEC anonymous
+        # mapping (builtins/precompiles are native code in the file-backed bm
+        # DSO). perf itself renames anonymous exec mappings to
+        # /tmp/perf-<pid>.map and, because nothing writes that file, resolves
+        # their IPs to "[unknown] (perf-...map)". A perf-map leaf on an
+        # execution-pool (or unidentified) thread is therefore JIT-compiled
+        # SBF program execution whose host stack was truncated by the
+        # CFI-less JIT region — not rebase/helper work. The inference is
+        # enumeration-based, not definitional: re-verify when dependencies
+        # change. unresolved_leaf_weight_ns below still counts these leaves,
+        # so the honest data-quality metric is unchanged.
+        if r in ('Unknown thread role','Exec pool / rebase / helpers') and frames[0].startswith('[unknown] (perf-'):
+            r='SBF execution (JIT leaf, unwound-truncated)'; quality['role_from_perf_map_leaf']+=1
         weight=e['period']
         assert weight>0
         roles[r]+=weight; leaf[frames[0]]+=weight
@@ -162,7 +178,9 @@ def cpu_profile(events,observations,checkpoints=None,hz=100):
         # Categories are exclusive stack-based buckets; preserve uncategorized
         # and unresolved work. Inclusive frame costs remain in flamegraphs.
         joined='\n'.join(frames)
-        if '[unknown]' in frames[0]: cat='Unresolved leaf / generated code'
+        if r=='SBF execution (JIT leaf, unwound-truncated)':
+            cat='SBF execution (JIT leaf, truncated)'
+        elif '[unknown]' in frames[0]: cat='Unresolved leaf / generated code'
         elif r=='Verification': cat='Verification thread CPU'
         elif 'JitCompiler' in joined or 'jit_compile' in joined: cat='JIT compilation path'
         elif 'program_loader' in joined or 'program_cache_entry' in joined: cat='Other program loading path'
@@ -404,8 +422,10 @@ def render(directory, quiet=False, final_only=False):
     allcpu=expanded(data,cpu,'stacks')
     blocked=expanded(data,sched,'blocked_stacks') if sched else []
     is_replay=lambda s: s[0] in ('Transaction handlers','Transaction handlers (stack-inferred)',
-        'Feed / coordinator (shared name)','Verification','Flush','Exec pool / rebase / helpers','Other replay')
-    is_worker=lambda s: s[0].startswith('Transaction handlers') or s[0]=='Exec pool / rebase / helpers'
+        'Feed / coordinator (shared name)','Verification','Flush','Exec pool / rebase / helpers',
+        'SBF execution (JIT leaf, unwound-truncated)','Other replay')
+    is_worker=lambda s: s[0].startswith('Transaction handlers') or s[0] in (
+        'Exec pool / rebase / helpers','SBF execution (JIT leaf, unwound-truncated)')
     worker_role=('Transaction handlers' if 'Transaction handlers' in sched['roles'] else 'Exec pool / rebase / helpers') if sched else None
     groups=[('cpu-all','All bm CPU',allcpu,'sampled CPU-clock period weight'),
             ('cpu-replay','Replay CPU',[x for x in allcpu if is_replay(x[0])],'sampled CPU-clock period weight'),
@@ -597,6 +617,15 @@ def self_test():
     assert pooled['roles']=={'Transaction handlers (stack-inferred)':5}
     idle=cpu_profile([dict(t=1,period=5,tid=1,comm='bmReplayExec00',stack=['rayon_core::sleep (bm)'])],[])
     assert idle['roles']=={'Exec pool / rebase / helpers':5}
+    jit=cpu_profile([dict(t=1,period=5,tid=1,comm='bmReplayExec00',stack=['[unknown] (perf-123.map)'])],[])
+    assert jit['roles']=={'SBF execution (JIT leaf, unwound-truncated)':5}
+    assert jit['categories']=={'SBF execution (JIT leaf, truncated)':5}
+    assert jit['quality']['unresolved_leaf_weight_ns']==5
+    libc=cpu_profile([dict(t=1,period=5,tid=1,comm='bmReplayExec00',stack=['[unknown] (libc.so.6)'])],[])
+    assert libc['roles']=={'Exec pool / rebase / helpers':5}
+    assert libc['categories']=={'Unresolved leaf / generated code':5}
+    kern=cpu_profile([dict(t=1,period=5,tid=1,comm='bmReplayExec00',stack=['[unknown] ([kernel.kallsyms])'])],[])
+    assert kern['roles']=={'Exec pool / rebase / helpers':5}
     for record,log in [({'returncode':1},''),({'returncode':0,'bound_stop':'timeout'},''),
                        ({'returncode':0,'unsupported_option':True},''),({'returncode':0},'lost 1 chunks')]:
         try: validate_capture('fixture',record,log)
