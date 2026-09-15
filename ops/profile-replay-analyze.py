@@ -9,6 +9,7 @@ from datetime import datetime
 import hashlib
 import html
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -60,8 +61,11 @@ def perf_script(path, stacks=True, max_stack=None, trace=False):
     if stacks:
         fields += ',period,ip,sym,dso'
     opts=['--max-stack',str(max_stack)] if max_stack else []
+    # Full-stack symbolization of ~300MB captures on a busy replay host
+    # legitimately exceeds 180s; keep a fail-loud ceiling, allow longer.
+    decode_timeout=int(os.environ.get('BM_PERF_DECODE_TIMEOUT','900'))
     proc = subprocess.run(['sudo','-n','perf','script','--ns',*opts,'-i',str(path),'-F',fields],
-                          capture_output=True,text=True,timeout=180)
+                          capture_output=True,text=True,timeout=decode_timeout)
     if proc.returncode:
         raise RuntimeError(proc.stderr)
     if re.search(r'\b(?:LOST|lost \d+)\b',proc.stderr):
