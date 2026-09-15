@@ -1,5 +1,14 @@
 # bm — changelog
 
+## 2026-09-15 (first sustained catch-up and tip-hold, P1 @772ea5e)
+
+- Live P1 leg (post barrier decoupling) caught up 11.7k lag and held tip
+  for 1h49m (lag 31–43), zero mismatches across ~99k computed; a heavy
+  slot window briefly drifted lag to ~615 before above-tip pace resumed
+  (3.70/s vs tip 3.07/s). Attribution limited; 48h gate and >tip headroom
+  open; leg soaks at tip by operator decision.
+  [Evidence](docs/reports/2026-09-15-p1-tip-hold-772ea5e.md)
+
 ## 2026-09-15 (root flush-barrier decoupling, live P1 validation)
 
 - Root adoption no longer drains the FIFO flush queue synchronously: the

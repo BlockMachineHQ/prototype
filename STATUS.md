@@ -1,5 +1,18 @@
 # bm v0.1 project tracker
 
+**First sustained catch-up and tip-hold (2026-09-15, P1 @772ea5e):** after
+the root flush-barrier decoupling, the live P1 leg caught up 11.7k lag and
+held tip (lag 31–43, never above ~63) for 1h49m continuous, with zero bank
+hash mismatches across ~99k computed and bounded unreconciled; a heavier
+slot window then drifted lag to ~615 before the leg resumed above-tip pace
+(3.70/s vs tip 3.07/s). Attribution is limited (pace crossed above-tip only
+after ~1.7h warm-up; margin is thin — remaining root costs rebase 18.2 /
+submit 9.5 / adopt 6.0 ms per application are the ranked headroom items).
+48-hour acceptance, oracle-coverage attribution and durable >tip headroom
+remain open. Operator decision: the leg soaks at tip; queued root-cost
+follow-ups must not interrupt it without a new decision.
+[Evidence](docs/reports/2026-09-15-p1-tip-hold-772ea5e.md).
+
 **Root flush-barrier decoupled (2026-09-15, local + P1):** root adoption
 now requires only a sealed root path; the durable `bank_slot` watermark is
 enforced at checkpoint/fatal-evidence barriers, with a backlog-bounded
