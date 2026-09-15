@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-15 (root flush-barrier decoupling, live P1 validation)
+
+- Root adoption no longer drains the FIFO flush queue synchronously: the
+  gate requires a sealed root path, durability stays enforced at
+  checkpoint/fatal-evidence barriers, a backlog >= 8 conditional barrier
+  bounds queued charges, and a post-adopt flush-error check fails closed
+  (`772ea5e`). Full `make gate` passed with stalled-worker and
+  backpressure regressions. P1 measured flush_barrier 37–56 ms → ~0.9 µs
+  per application and root wall share ~21% → 12.3%; zero mismatches.
+  [Evidence](docs/reports/2026-09-15-root-flush-barrier-decoupling.md)
+
 ## 2026-09-15 (on-host profiling report and session defaults)
 
 - Added `make profile-render`: renders the self-contained HTML report and

@@ -1,5 +1,17 @@
 # bm v0.1 project tracker
 
+**Root flush-barrier decoupled (2026-09-15, local + P1):** root adoption
+now requires only a sealed root path; the durable `bank_slot` watermark is
+enforced at checkpoint/fatal-evidence barriers, with a backlog-bounded
+conditional barrier and post-adopt fail-closed flush check (`772ea5e`,
+full `make gate` passed). Live P1 window measured flush_barrier
+37–56 ms → ~0.9 µs per application, root wall share ~21% → 12.3%, zero
+mismatches; sustained catch-up remains open — remaining per-application
+cost ranks rebase (~18 ms) > submit (~9.5 ms) > adopt (~6 ms).
+[Evidence](docs/reports/2026-09-15-root-flush-barrier-decoupling.md).
+The first `772ea5e` P1 leg exited cleanly at 03:32:43Z without a logged
+stop request (cause unattributed); the replacement leg `bm772` is live.
+
 **Replay profiling harness landed (2026-09-15, local):** the attach-only
 collector is now a first-class harness: `make profile` (on-host, beside
 `make run`) runs the bounded baseline→joint→memory recipe against the running
