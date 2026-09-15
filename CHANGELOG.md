@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-15 (profiling harness live P1 validation)
+
+- Validated the harness against the running P1 bm (d37c52e, healthy replay,
+  phase 9 throughout): baseline → joint → memory attached via the streamed
+  collector, `make profile-export` discovered the joint-only session from its
+  records, and local fetch/render produced flamegraphs/Speedscope/Perfetto
+  views (593 CPU samples over 10 s, 89 scheduler threads, 89.3% of blocked
+  duration stack-matched, 4.05% unresolved CPU leaf). bm kept advancing, no
+  perf process remained, 193 MB bounded session. `make profile`'s fail-closed
+  checkout gate fired as designed.
+- Fixed the observed refusal: the cleanliness gate now ignores untracked files
+  (`--untracked-files=no`), which are normal evidence directories on the hosts
+  and cannot change the running binary's identity; tracked modifications and
+  revision/executable identity still fail closed.
+
 ## 2026-09-15 (replay profiling harness)
 
 - Landed the on-host attach flow: `make profile` runs `ops/profile-attach.sh`

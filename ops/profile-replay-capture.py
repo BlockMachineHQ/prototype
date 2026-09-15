@@ -195,7 +195,9 @@ def main():
     identity=stat(proc/'stat')['starttime']
     verify_target(pid,identity)
     revision=run(['git','-C','/home/bm/prototype','rev-parse','HEAD'])
-    worktree=run(['git','-C','/home/bm/prototype','status','--porcelain'])
+    # Untracked evidence directories are normal on the hosts and cannot change
+    # the running binary's identity; only tracked modifications are source drift.
+    worktree=run(['git','-C','/home/bm/prototype','status','--porcelain','--untracked-files=no'])
     if revision['returncode'] or worktree['returncode'] or worktree['stdout'] or revision['stdout'].strip()!=args.expected_revision:
         raise RuntimeError('Expected a clean checkout at the selected revision')
     directory=Path(args.directory) if args.directory else BASE/('profile-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+os.uname().nodename)
