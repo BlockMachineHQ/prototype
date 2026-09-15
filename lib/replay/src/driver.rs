@@ -1340,6 +1340,8 @@ impl ReplayDriver {
     /// with sparse historical preimages; neither final-account reconstruction
     /// nor canonical replay occurs.
     pub(crate) fn adopt_observer_root(&self, bank: &FrozenBank) -> Result<(), String> {
+        let mut wall =
+            crate::wall_metrics::Wall::new("root_adopt", crate::wall_metrics::ROOT_ADOPT);
         self.validate_observer_bank(bank, true)?;
         if self.store.require_canonical_authority().is_ok()
             || self.is_speculative()
@@ -1350,6 +1352,7 @@ impl ReplayDriver {
         if self.store.sealed_floor() < bank.id.slot || self.store.unsealed_slots() != 0 {
             return Err("selected root accounts are not sealed through the sole writer".into());
         }
+        wall.enter(1);
         self.ready_stakes_cache()
             .ok_or("stake cache unavailable")?
             .adopt_root(
@@ -1358,6 +1361,7 @@ impl ReplayDriver {
                     .ok_or("frozen raw stake context unavailable")?,
             )
             .map_err(|e| e.to_string())?;
+        wall.enter(2);
         self.select_program_cache_bank(Some(bank.id));
         let mut processor = self
             .processor
@@ -1394,16 +1398,20 @@ impl ReplayDriver {
             programs.set_fork_graph(SvmArc::downgrade(&self.fork_graph));
         }
         register_builtins(&processor, &bank.state.epoch.feature_set);
+        wall.enter(3);
         self.install_branch_state(bank.state.clone());
         *self.processor.write().unwrap() = processor;
         self.canonical_block.lock().unwrap().take();
         #[cfg(test)]
         self.branch.slot_write_delta.lock().unwrap().clear();
+        wall.enter(4);
         self.advance_status_root(bank)?;
         self.set_applied_root(bank.id.slot);
         self.publish_retained_root_epoch_artifacts(bank, (bank.id.slot, bank.hash))?;
+        wall.enter(5);
         self.refresh_sysvar_cache(bank.id.slot);
         *self.program_cache_bank.lock().unwrap() = Some(bank.id);
+        wall.outcome("adopted");
         Ok(())
     }
 

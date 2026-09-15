@@ -413,7 +413,10 @@ impl<'a> ObserverRootWriter<'a> {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<(), RootWriteError> {
                 wall.enter(2);
+                let mut submit_wall =
+                    crate::wall_metrics::Wall::new("root_submit", crate::wall_metrics::ROOT_SUBMIT);
                 for bank in &root_path {
+                    submit_wall.enter(0);
                     let mut writes: Vec<_> = bank
                         .accounts
                         .root_delta()
@@ -433,12 +436,15 @@ impl<'a> ObserverRootWriter<'a> {
                         })
                         .collect();
                     writes.sort_unstable_by_key(|(key, _)| *key);
+                    submit_wall.enter(1);
                     self.driver.store.commit_observer_bank(
                         &self.authority,
                         bank.id.slot,
                         writes,
                     )?;
                 }
+                submit_wall.outcome("staged");
+                drop(submit_wall);
                 wall.enter(3);
                 // Sealing above already satisfies the adoption precondition;
                 // the durable watermark advances asynchronously and is enforced
@@ -3275,6 +3281,15 @@ mod tests {
                 });
                 let timings = timings.render();
                 crate::wall_metrics::assert_partition(&timings, "root_write");
+                crate::wall_metrics::assert_partition(&timings, "root_submit");
+                crate::wall_metrics::assert_partition(&timings, "root_commit");
+                crate::wall_metrics::assert_partition(&timings, "root_adopt");
+                assert!(
+                    timings.contains("scope=\"root_submit\",outcome=\"staged\"} 1\n")
+                        && timings.contains("scope=\"root_commit\",outcome=\"committed\"} 1\n")
+                        && timings.contains("scope=\"root_adopt\",outcome=\"adopted\"} 1\n"),
+                    "{timings}"
+                );
                 assert!(
                     timings.contains("scope=\"root_write\",outcome=\"applied\"} 1\n"),
                     "{timings}"

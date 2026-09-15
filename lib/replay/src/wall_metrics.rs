@@ -33,6 +33,19 @@ pub(crate) const ROOT_WRITE: &[&str] = &[
     "pin",
     "finish",
 ];
+// Sibling scopes attributing inside the root_write submit/adopt stages. They
+// are separate metric series, not added to ROOT_WRITE: each partitions its own
+// window, so the outer stage totals remain the authoritative wall census.
+pub(crate) const ROOT_SUBMIT: &[&str] = &["materialize", "commit"];
+pub(crate) const ROOT_COMMIT: &[&str] = &["gates", "reserve", "preimages", "publish", "seal"];
+pub(crate) const ROOT_ADOPT: &[&str] = &[
+    "validate",
+    "stakes",
+    "processor",
+    "branch",
+    "status",
+    "sysvars",
+];
 pub(crate) const VERIFY: &[&str] = &["ticks", "poh", "signatures"];
 pub(crate) const SLOT: &[&str] = &[
     "prepare",

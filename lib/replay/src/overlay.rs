@@ -953,13 +953,14 @@ impl OverlayStore {
                 "canonical staging is disabled for observer-root authority",
             ));
         }
-        self.stage_commit_inner(slot, writes)
+        self.stage_commit_inner(slot, writes, None)
     }
 
     fn stage_commit_inner(
         &self,
         slot: Slot,
         writes: Vec<(Pubkey, AccountSharedData)>,
+        mut wall: Option<&mut crate::wall_metrics::Wall>,
     ) -> Result<()> {
         if self.inner.checkpointed.load(Ordering::Acquire) {
             return Err(OverlayError::Authority(
@@ -982,6 +983,9 @@ impl OverlayStore {
         let mut hot = self.inner.writes.write().unwrap();
         // Reserve the complete unsealed batch before changing pins, hot state,
         // or pending writes. Charges follow the single writer through flush.
+        if let Some(wall) = &mut wall {
+            wall.enter(1);
+        }
         let mut charges = HashMap::new();
         for (pubkey, account) in &writes {
             charges.insert(
@@ -996,6 +1000,9 @@ impl OverlayStore {
             .generation
             .checked_add(1)
             .expect("staging generation overflow");
+        if let Some(wall) = &mut wall {
+            wall.enter(2);
+        }
         if !hot.anchors.is_empty() {
             let mut anchors = Vec::new();
             hot.anchors.retain(|(anchor, _)| {
@@ -1063,6 +1070,9 @@ impl OverlayStore {
                         .insert(pubkey, entry);
                 }
             }
+        }
+        if let Some(wall) = &mut wall {
+            wall.enter(3);
         }
         let pending_slot = pending.entry(slot).or_default();
         pending_slot.charges.extend(charges);
@@ -1231,6 +1241,8 @@ impl OverlayStore {
         slot: Slot,
         writes: Vec<(Pubkey, AccountSharedData)>,
     ) -> Result<()> {
+        let mut wall =
+            crate::wall_metrics::Wall::new("root_commit", crate::wall_metrics::ROOT_COMMIT);
         let authority = self.inner.authority.lock().unwrap();
         if !matches!(&*authority, WriteAuthority::Observer(id) if Arc::ptr_eq(id, &token.0)) {
             return Err(OverlayError::Authority("foreign observer-root writer"));
@@ -1240,8 +1252,11 @@ impl OverlayStore {
                 "observer root mixed with pending writes",
             ));
         }
-        self.stage_commit_inner(slot, writes)?;
-        self.seal_slot_inner(slot)
+        self.stage_commit_inner(slot, writes, Some(&mut wall))?;
+        wall.enter(4);
+        self.seal_slot_inner(slot)?;
+        wall.outcome("committed");
+        Ok(())
     }
 
     pub(crate) fn checkpoint_observer(
