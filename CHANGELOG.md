@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-15 (root-cost iteration 2: submit/adopt sub-stage attribution, P1 live)
+
+- Sibling wall scopes `root_submit`/`root_commit`/`root_adopt` attribute
+  inside the root_write submit/adopt stages (`4433296`); partitions and
+  outcomes asserted in tests; no behavior change. P1 lagging-window
+  measurement: submit is 95% commit, dominated by anchor-preimage capture
+  (55%) and the per-write publish loop (38%); adopt is dominated by status
+  advance (61%), not processor rebuild (12%). Iteration-3 targets ranked
+  accordingly.
+  [Evidence](docs/reports/2026-09-15-p1-root-cost-iteration2.md)
+
 ## 2026-09-15 (root-cost iteration 1: rebase hot-path, P1 live)
 
 - Rebase-ephemeral stake maps/sets now use a local Fx-style hasher with
