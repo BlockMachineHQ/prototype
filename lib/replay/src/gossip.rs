@@ -163,7 +163,7 @@ pub(crate) struct Gossip {
     confirmation_verifier:
         solana_core::optimistic_confirmation_verifier::OptimisticConfirmationVerifier,
     latest: std::collections::HashMap<Pubkey, Slot>,
-    retained: std::collections::HashSet<(Pubkey, Slot, Hash)>,
+    retained: std::collections::BTreeSet<(Slot, Pubkey, Hash)>,
     cap: usize,
 }
 
@@ -186,6 +186,11 @@ impl Gossip {
             cap,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn retained_len(&self) -> usize {
+        self.retained.len()
+    }
     pub(crate) fn root(
         &mut self,
         bank: &solana_runtime::bank::Bank,
@@ -196,7 +201,7 @@ impl Gossip {
             .verify_for_unrooted_optimistic_slots(bank, ledger);
         solana_core::optimistic_confirmation_verifier::OptimisticConfirmationVerifier::log_unrooted_optimistic_slots(bank, &self.tracker, &unrooted);
         self.tracker.progress_with_new_root_bank(bank);
-        self.retained.retain(|(_, slot, _)| *slot >= bank.slot());
+        self.retained.retain(|(slot, _, _)| *slot >= bank.slot());
     }
     pub(crate) fn process(
         &mut self,
@@ -224,7 +229,7 @@ impl Gossip {
         }
         let (gossip, _) = ClusterInfoVoteListener::filter_verified_votes(gossip, packets, &banks);
         let root = banks.root();
-        let mut additions = std::collections::HashSet::new();
+        let mut additions = std::collections::BTreeSet::new();
         let mut validators = std::collections::HashSet::new();
         for (voter, vote, _, _) in gossip
             .iter()
@@ -236,19 +241,38 @@ impl Gossip {
             }
             for slot in vote.slots() {
                 if slot >= root.slot() {
-                    let key = (voter, slot, vote.hash());
+                    let key = (slot, voter, vote.hash());
                     if !self.retained.contains(&key) {
                         additions.insert(key);
                     }
                 }
             }
         }
-        if self.retained.len().saturating_add(additions.len()) > self.cap
-            || self.latest.len().saturating_add(validators.len()) > self.cap
-        {
+        if self.latest.len().saturating_add(validators.len()) > self.cap {
             return Err(DriverError::Capacity);
         }
-        self.retained.extend(additions);
+        // The retained set is a bounded cache of not-yet-frozen vote evidence,
+        // not protocol state: at the cap it evicts the highest-slot entries so
+        // a restart backlog of far-ahead votes cannot displace matchable ones.
+        let mut evicted = 0u64;
+        for key in additions {
+            while self.retained.len() >= self.cap {
+                match self.retained.last() {
+                    Some(&last) if last.0 > key.0 => {
+                        self.retained.pop_last();
+                        evicted += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if self.retained.len() < self.cap {
+                self.retained.insert(key);
+            } else {
+                evicted += 1;
+            }
+        }
+        metrics::counter!(crate::metrics::PARKED_EVICTED, "set" => "retained").increment(evicted);
+        metrics::gauge!(crate::metrics::RETAINED_KEYS).set(self.retained.len() as f64);
         let (gossip_sender, gossip_receiver) = crossbeam_channel::bounded(1);
         let (duplicate_sender, duplicate_receiver) = crossbeam_channel::bounded(1);
         let (slots_sender, slots_receiver) = crossbeam_channel::bounded(1);

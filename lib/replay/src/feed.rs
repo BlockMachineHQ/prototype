@@ -412,6 +412,33 @@ mod tests {
     }
 
     #[test]
+    fn gossip_capacity_pressure_leaves_feed_usable() {
+        let mut f = Fixture::new(2);
+        f.refresh();
+        let root = f.feed.root().unwrap();
+        f.feed.set_vote_transaction_cap(nz(1));
+        let tower_tx = |slots: Vec<u64>, hash| {
+            solana_vote::vote_transaction::new_tower_sync_transaction(
+                TowerSync::new_from_slots(slots, hash, None),
+                f.last_hash,
+                &f.leader,
+                &f.vote,
+                &f.vote,
+                None,
+            )
+        };
+        let first = tower_tx(vec![1_000], Hash::new_unique());
+        let second = tower_tx(vec![1_001], Hash::new_unique());
+        f.feed
+            .observe_gossip_transactions(std::slice::from_ref(&first))
+            .unwrap();
+        f.feed.observe_gossip_transactions(&[second]).unwrap();
+        assert!(!f.feed.is_terminal());
+        f.feed.observe_gossip_transactions(&[first]).unwrap();
+        assert_eq!(f.feed.root().unwrap(), root);
+    }
+
+    #[test]
     fn authorized_replacement_retires_descendants_preserves_old_pin_and_rejects_stale_plan() {
         use solana_account::ReadableAccount;
         let mut f = Fixture::with_backend(16, true);
@@ -1114,6 +1141,11 @@ impl Feed {
 
     pub fn is_terminal(&self) -> bool {
         self.terminal || self.driver.is_terminal()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_vote_transaction_cap(&mut self, cap: std::num::NonZeroUsize) {
+        self.driver.set_vote_transaction_cap(cap);
     }
 
     fn ready(&self) -> Result<(), FeedError> {

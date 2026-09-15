@@ -267,6 +267,50 @@ fn live_out_of_order_completion_recovers_parent_without_losing_child() {
     );
 }
 
+/// Reproduces the a1 fatal exit: a gossip capacity refusal must be droppable
+/// pressure, never a latched Terminal on the next feed call.
+#[test]
+fn live_gossip_capacity_pressure_is_dropped_not_terminal() {
+    let mut f = Fixture::new(8);
+    let root = f.live.feed.root().unwrap();
+    let block = f.live.feed.bank(root).unwrap().block_id;
+    f.live.feed.set_vote_transaction_cap(nz(1));
+    let vote_tx = |slot, hash| {
+        solana_vote::vote_transaction::new_tower_sync_transaction(
+            solana_vote_program::vote_state::TowerSync::new_from_slots(vec![slot], hash, None),
+            f.hash,
+            &f.leader,
+            &f.vote,
+            &f.vote,
+            None,
+        )
+    };
+    let parked = vote_tx(1_000, Hash::new_unique());
+    f.gossip.send(vec![parked.clone()]).unwrap();
+    assert!(!f.live.tick(&f.pool).unwrap());
+    f.gossip
+        .send(vec![vote_tx(1_001, Hash::new_unique())])
+        .unwrap();
+    assert!(
+        !f.live.tick(&f.pool).unwrap(),
+        "capacity pressure must be swallowed, not returned as Terminal"
+    );
+    assert!(!f.live.feed.is_terminal());
+    f.gossip
+        .send(vec![vote_tx(1_002, Hash::new_unique())])
+        .unwrap();
+    assert!(!f.live.tick(&f.pool).unwrap());
+    f.gossip.send(vec![parked]).unwrap();
+    assert!(!f.live.tick(&f.pool).unwrap());
+    assert!(!f.live.feed.is_terminal());
+    let (one, _) = f.shreds(1, 0, block, None);
+    f.completed.send(one).unwrap();
+    f.live.tick(&f.pool).unwrap();
+    assert!(f.live.pending.is_empty());
+    assert_eq!(f.live.feed.selected().unwrap().unwrap().slot, 1);
+    assert_eq!(f.live.feed.root().unwrap(), root);
+}
+
 #[test]
 fn duplicate_evidence_drives_replacement_without_operator_requests() {
     let mut f = Fixture::with_publication(8, crate::driver::Execution::Rayon, false);

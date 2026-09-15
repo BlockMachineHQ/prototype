@@ -1,5 +1,23 @@
 # bm v0.1 project tracker
 
+**A1 fatal `Error: Terminal` exit diagnosed and fixed locally (2026-09-15):**
+the a1 soak (`1b68c78`) died ~4 s after entering live replay at root
+447102266 (~1,651 slots behind tip): the post-restart CRDS vote backlog
+overflowed the 262,144-key parked-evidence caps, and the capacity refusal
+latched the driver/feed terminal while the live runner swallowed it, so the
+next feed call exited with a cause-less bare `Terminal`. Gossip-intake
+capacity is now droppable pressure (never a latch, with a throttled warn),
+and both parked sets are bounded caches that evict highest-slot entries for
+nearer evidence instead of refusing; native confirmation logic is unchanged.
+New series: `bm_votelistener_parked_evicted_total{set}`,
+`bm_votelistener_retained_keys`, `bm_votelistener_pending_gossip_keys`.
+Driver/feed/live regressions reproduce the exact a1 sequence; full local
+`make gate` passed **373 tests, 2 ignored** (one known-flaky genesis loopback
+timeout on the first run; focused retry and full gate passed). The a1 store
+from the fatal exit is interrupted (no checkpoint published) and stays
+excluded from clean reuse; A1 disposition and live retry are the next step.
+[Diagnosis, fix and validation](docs/reports/2026-09-15-a1-gossip-capacity-terminal.md).
+
 **Incremental archive inventory fix locally gated (2026-09-15):** operator log
 through `2026-09-14T20:58:42Z` ended after merge with `native archive storage slot
 outside supported snapshot interval`. Production-order fixtures reproduce that

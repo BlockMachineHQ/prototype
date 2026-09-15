@@ -17,7 +17,7 @@
 //! repair. Only successfully frozen Banks enter the duplicate verifier here.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::NonZeroUsize,
     sync::Arc,
 };
@@ -207,9 +207,10 @@ pub struct Driver {
     limits: DriverLimits,
     ledger_bytes: usize,
     ledger_payloads: HashMap<u64, usize>,
-    // Verified gossip waiting for its exact frozen hash. The transaction cap
-    // also bounds this set; overflow refuses before commitment/policy mutation.
-    pending_gossip: HashSet<(Pubkey, u64, Hash)>,
+    // Verified gossip waiting for its exact frozen hash, bounded by the
+    // vote-transaction cap with highest-slot eviction. The transaction cap
+    // also bounds this set; overflow drops the unadmittable remainder.
+    pending_gossip: BTreeSet<(u64, Pubkey, Hash)>,
     // Each pending target reserves one Bank admission position. Retain only the
     // selected input, not an additional copy of every dumped descendant identity.
     replacements: BTreeMap<u64, PendingReplacement>,
@@ -288,7 +289,7 @@ impl Driver {
             limits,
             ledger_bytes: 0,
             ledger_payloads: HashMap::new(),
-            pending_gossip: HashSet::new(),
+            pending_gossip: BTreeSet::new(),
             replacements: BTreeMap::new(),
             terminal: false,
         })
@@ -296,6 +297,11 @@ impl Driver {
 
     pub fn is_terminal(&self) -> bool {
         self.terminal
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_vote_transaction_cap(&mut self, cap: NonZeroUsize) {
+        self.limits.vote_transactions = cap;
     }
 
     fn ready(&self) -> Result<(), DriverError> {
@@ -465,7 +471,7 @@ impl Driver {
         self.replacements
             .retain(|_, pending| !proposal.invalidation.retired.contains(&pending.parent));
         // These are parked gossip inputs, not the HSF's protocol vote history.
-        self.pending_gossip.retain(|(_, slot, hash)| {
+        self.pending_gossip.retain(|(slot, _, hash)| {
             !proposal
                 .invalidation
                 .retired
@@ -611,6 +617,8 @@ impl Driver {
     }
 
     /// Full transactions preserve native authorization, history and ordering.
+    /// Gossip-intake capacity pressure drops the batch instead of poisoning
+    /// the driver; every other failure remains terminal.
     pub fn observe_gossip_transactions(
         &mut self,
         transactions: &[solana_transaction::Transaction],
@@ -618,21 +626,44 @@ impl Driver {
         self.ready()?;
         self.terminal = true;
         let events =
-            self.gossip
-                .process(&self.replay, &self.ledger, transactions.to_vec(), vec![])?;
-        self.commitment
-            .observe_confirmations(events.optimistic, events.duplicate);
-        for (voter, slot, hash) in events.gossip {
-            if !self.policy.hsf().contains_block(&(slot, hash)) {
-                if self.pending_gossip.len() >= self.limits.vote_transactions.get()
-                    && !self.pending_gossip.contains(&(voter, slot, hash))
-                {
+            match self
+                .gossip
+                .process(&self.replay, &self.ledger, transactions.to_vec(), vec![])
+            {
+                Ok(events) => events,
+                Err(DriverError::Capacity) => {
+                    self.terminal = false;
                     return Err(DriverError::Capacity);
                 }
-                self.pending_gossip.insert((voter, slot, hash));
+                Err(error) => return Err(error),
+            };
+        self.commitment
+            .observe_confirmations(events.optimistic, events.duplicate);
+        let mut evicted = 0u64;
+        for (voter, slot, hash) in events.gossip {
+            if !self.policy.hsf().contains_block(&(slot, hash)) {
+                let key = (slot, voter, hash);
+                if !self.pending_gossip.contains(&key) {
+                    while self.pending_gossip.len() >= self.limits.vote_transactions.get() {
+                        match self.pending_gossip.last() {
+                            Some(&last) if last.0 > slot => {
+                                self.pending_gossip.pop_last();
+                                evicted += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if self.pending_gossip.len() < self.limits.vote_transactions.get() {
+                        self.pending_gossip.insert(key);
+                    } else {
+                        evicted += 1;
+                    }
+                }
             }
             self.policy.observe_gossip(voter, slot, hash);
         }
+        metrics::counter!(crate::metrics::PARKED_EVICTED, "set" => "pending").increment(evicted);
+        metrics::gauge!(crate::metrics::PENDING_GOSSIP_KEYS).set(self.pending_gossip.len() as f64);
         self.policy
             .check_duplicates(&self.replay, &self.ledger, &self.commitment)?;
         self.terminal = false;
@@ -805,7 +836,7 @@ impl Driver {
         // root application may extend the shared commitment/gossip authority.
         self.policy.admit(&self.replay, identity)?;
         self.pending_gossip
-            .retain(|(_, slot, hash)| (*slot, *hash) != (identity.slot, identity.hash));
+            .retain(|(slot, _, hash)| (*slot, *hash) != (identity.slot, identity.hash));
         self.commitment.note_frozen(identity.slot);
         let events = self
             .gossip
@@ -923,7 +954,7 @@ impl Driver {
         self.duplicate_repairs
             .retain(|slot, _| *slot > proposal.root.slot);
         self.pending_gossip
-            .retain(|(_, slot, _)| *slot >= proposal.root.slot);
+            .retain(|(slot, _, _)| *slot >= proposal.root.slot);
         self.prune_ledger()?;
         self.terminal = false;
         Ok(RootApplication::Applied)
@@ -2354,11 +2385,74 @@ mod tests {
         let hash = Hash::new_unique();
         f.gossip(2, hash).unwrap();
         assert_eq!(f.driver.pending_gossip.len(), 1);
+        f.gossip(3, Hash::new_unique()).unwrap();
+        assert_eq!(
+            f.driver.pending_gossip.len(),
+            1,
+            "a higher-slot key is dropped, not admitted over nearer evidence"
+        );
+        assert!(!f.driver.is_terminal());
+        assert_eq!(f.driver.root().unwrap(), root);
+    }
+
+    #[test]
+    fn parked_gossip_evicts_highest_slot_at_the_cap() {
+        let mut f = Fixture::with_capture_limit(8, Execution::Rayon, 2);
+        f.gossip(40, Hash::new_unique()).unwrap();
+        f.gossip(50, Hash::new_unique()).unwrap();
+        assert_eq!(f.driver.pending_gossip.len(), 2);
+        assert_eq!(f.driver.gossip.retained_len(), 2);
+        f.gossip(60, Hash::new_unique()).unwrap();
+        assert_eq!(
+            f.driver
+                .pending_gossip
+                .iter()
+                .map(|(slot, _, _)| *slot)
+                .collect::<Vec<_>>(),
+            vec![40, 50],
+            "far-ahead evidence is dropped first"
+        );
+        f.gossip(30, Hash::new_unique()).unwrap();
+        assert_eq!(
+            f.driver
+                .pending_gossip
+                .iter()
+                .map(|(slot, _, _)| *slot)
+                .collect::<Vec<_>>(),
+            vec![30, 40],
+            "nearer evidence displaces the highest parked slot"
+        );
+        assert_eq!(f.driver.gossip.retained_len(), 2);
+        assert!(!f.driver.is_terminal());
+    }
+
+    #[test]
+    fn gossip_intake_capacity_pressure_never_latches_terminal() {
+        let mut f = Fixture::with_capture_limit(8, Execution::Rayon, 1);
+        let root = f.driver.root().unwrap();
+        let first = f.vote_transaction(1, Hash::new_unique());
+        let second = f.vote_transaction(2, Hash::new_unique());
         assert!(matches!(
-            f.gossip(3, Hash::new_unique()),
+            f.driver
+                .observe_gossip_transactions(&[first.clone(), second.clone()]),
             Err(DriverError::Capacity)
         ));
-        assert!(f.driver.is_terminal());
+        assert!(!f.driver.is_terminal());
+        f.driver
+            .observe_gossip_transactions(std::slice::from_ref(&first))
+            .unwrap();
+        assert_eq!(f.driver.pending_gossip.len(), 1);
+        f.driver.observe_gossip_transactions(&[second]).unwrap();
+        assert_eq!(
+            f.driver.pending_gossip.len(),
+            1,
+            "the saturated parked set drops the new key without failing"
+        );
+        assert!(!f.driver.is_terminal());
+        f.driver
+            .observe_gossip_transactions(std::slice::from_ref(&first))
+            .unwrap();
+        assert_eq!(f.driver.root().unwrap(), root);
     }
 
     #[test]

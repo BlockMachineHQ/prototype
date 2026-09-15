@@ -1,10 +1,13 @@
 //! Small BM-owned native boundary observations; no Bank retention or policy state.
-//! Four families / six series. Registration describes but never seeds samples.
+//! Seven families / ten series. Registration describes but never seeds samples.
 
 pub(crate) const EXECUTED_SLOTS: &str = "bm_replay_executed_slots_total";
 pub(crate) const APPLIED_ROOT_SLOT: &str = "bm_replay_applied_root_slot";
 const PUBLISHED_SLOT: &str = "bm_replay_published_slot";
 pub(crate) const CHECKPOINT_SUCCESS: &str = "bm_replay_checkpoint_success";
+pub(crate) const PARKED_EVICTED: &str = "bm_votelistener_parked_evicted_total";
+pub(crate) const RETAINED_KEYS: &str = "bm_votelistener_retained_keys";
+pub(crate) const PENDING_GOSSIP_KEYS: &str = "bm_votelistener_pending_gossip_keys";
 
 pub fn describe() {
     metrics::describe_counter!(
@@ -22,6 +25,18 @@ pub fn describe() {
     metrics::describe_gauge!(
         CHECKPOINT_SUCCESS,
         "Last consuming native checkpoint persistence result: 1 only after backend clean commit succeeds, 0 on returned preflight/backend error; absent before a result, panics and process termination may leave no sample"
+    );
+    metrics::describe_counter!(
+        PARKED_EVICTED,
+        "Bounded parked-vote evidence dropped at the cap: highest-slot entries evicted for nearer evidence (set=retained) or unadmittable additions dropped (set=pending); optional evidence only, never a protocol failure"
+    );
+    metrics::describe_gauge!(
+        RETAINED_KEYS,
+        "Bounded native gossip retained-evidence key count after the latest batch; evicts highest-slot keys at the vote-transaction cap"
+    );
+    metrics::describe_gauge!(
+        PENDING_GOSSIP_KEYS,
+        "Verified gossip keys parked waiting for their exact frozen hash; evicts highest-slot keys at the vote-transaction cap"
     );
 }
 

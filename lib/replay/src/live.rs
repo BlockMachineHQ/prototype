@@ -61,6 +61,24 @@ pub fn forward_prefilter_max(tip: u64, frontier: u64) -> u64 {
     tip.saturating_add(1024).max(frontier.saturating_add(1024))
 }
 
+/// At most one capacity-pressure warning per second: a restart backlog can
+/// drop batches for many consecutive ticks.
+fn warn_gossip_pressure(batch: usize) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 1_000
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(batch, "gossip batch dropped: parked-vote capacity pressure");
+    }
+}
+
 /// Application-owned authenticated ingress. Refresh must finish synchronously:
 /// install root-derived admission, leaders and gossip stake contexts before
 /// returning. A missing leader defers execution; a guessed leader is forbidden.
@@ -434,6 +452,7 @@ impl<I: LiveIngress> Live<I> {
                             // Optional gossip pressure cannot halt executed evidence.
                             metrics::counter!("bm_votelistener_native_send_dropped_total")
                                 .increment(batch.len() as u64);
+                            warn_gossip_pressure(batch.len());
                         }
                         Err(error) => return Err(error),
                     }

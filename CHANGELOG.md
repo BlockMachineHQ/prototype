@@ -1,5 +1,29 @@
 # bm — changelog
 
+## 2026-09-15 (gossip capacity pressure bounded and non-fatal, local)
+
+- Diagnosed the a1 `1b68c78` fatal `Error: Terminal` exit: post-restart CRDS
+  backlog overflowed the 262,144-key parked-vote caps within ~4 s of live
+  replay, and the capacity refusal latched the driver/feed terminal while
+  `Live::tick` swallowed it as droppable pressure; the next feed call exited
+  with bare `FeedError::Terminal` and no logged cause.
+- `Driver::observe_gossip_transactions` now unlatches before returning the
+  remaining `Gossip::process` capacity errors (batch-size, `latest` voter
+  caps); `Live::tick` drops such batches with a 1/s-throttled warn beside the
+  existing drop counter. All non-capacity failures keep latching.
+- `Gossip.retained` and `Driver.pending_gossip` are slot-keyed bounded caches:
+  at the cap they evict highest-slot entries to admit nearer evidence and
+  count the drops; neither set is protocol state and native confirmation
+  logic is unchanged. New series `bm_votelistener_parked_evicted_total{set}`,
+  `bm_votelistener_retained_keys`, `bm_votelistener_pending_gossip_keys`.
+- Regressions at driver/feed/live level, including the exact a1 sequence
+  (swallowed capacity then continued ticks, execution and unchanged root).
+  Full `make gate` passed **373 tests, 2 ignored**, strict Clippy and release
+  build; one initial gate run hit the known flaky genesis loopback timeout
+  and passed on retry. Landed as one commit: unlatch-only would have traded
+  the fatal exit for a catch-up livelock.
+  [Report](docs/reports/2026-09-15-a1-gossip-capacity-terminal.md).
+
 ## 2026-09-15 (native incremental archive inventory compatibility, local)
 
 - Reproduced the operator's post-merge interval error by correcting archive
