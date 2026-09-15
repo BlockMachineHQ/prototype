@@ -60,7 +60,8 @@ EXTRA_FLAGS ?=
 # escalates — a checkpoint stop can legitimately take tens of seconds.
 STOP_TIMEOUT ?= 900
 
-.PHONY: help all build run stop test clean fmt-check check clippy gate
+.PHONY: help all build run stop test clean fmt-check check clippy gate \
+	profile profile-export profile-selftest
 
 help: ## show this help
 	@awk 'BEGIN { FS = ":.*## " } \
@@ -71,7 +72,7 @@ help: ## show this help
 ##@ Local
 all: build test ## build + test
 
-gate: fmt-check check clippy test build ## full release gate (STATUS.md)
+gate: fmt-check check clippy test build profile-selftest ## full release gate (STATUS.md)
 
 build: ## cargo build (release, locked)
 	cargo build --workspace --release --locked
@@ -136,6 +137,29 @@ stop: ## signal bm directly (one SIGTERM), wait, verify its clean checkpoint
 	[ ! -e "$$db/state.bin.tmp" ] || { echo "ERROR: temporary checkpoint remains at $$db/state.bin.tmp"; exit 1; }; \
 	echo "$$exit_line"; \
 	echo "clean checkpoint verified: $$db/state.bin"
+
+##@ Profiling (on-host, beside `make run`; see docs/development/hosts.md)
+# Attach the bounded collector to the running bm process. Never stops/restarts
+# bm; the Python collector owns identity, revision, health and output bounds.
+# Run in a second tmux pane/window on the host, e.g. `make profile`.
+PROFILE_MODE    ?= full
+PROFILE_SECONDS ?= 30
+PROFILE_DIR     ?=
+
+profile: ## attach profiler to running bm (MODE=full|joint|cpu|scheduler|switch-stacks|memory|baseline|pilot, SECONDS=30)
+	PROFILE_SECONDS=$(PROFILE_SECONDS) PROFILE_DIR=$(PROFILE_DIR) \
+		ops/profile-attach.sh $(PROFILE_MODE)
+
+# Opt-in on-host decode (bounded sudo perf script); produces export.json inside
+# the session directory. Capture and export are separate so the sudo decode is
+# never an automatic side effect of profiling.
+profile-export: ## decode+filter session captures into export.json (PROFILE_DIR=<session dir>)
+	@test -n "$(PROFILE_DIR)" || { echo "ERROR: set PROFILE_DIR=<profile-* session directory>"; exit 1; }
+	python3 ops/profile-replay-analyze.py export $(PROFILE_DIR)
+
+profile-selftest: ## run profiler collector/analyzer self-tests (no host access)
+	python3 ops/profile-replay-capture.py self-test
+	python3 ops/profile-replay-analyze.py self-test
 
 test: ## cargo test (release, locked)
 	ulimit -n 65536 && cargo test --workspace --release --locked

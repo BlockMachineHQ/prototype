@@ -83,6 +83,40 @@ a synthetic drain using the production signal handler and Makefile, without
 launching replay or touching a ledger. It does not validate Linux `/proc` stop
 verification or live checkpoint publication.
 
+## Profiling
+
+The profiling harness attaches to an already-running bm; it never stops,
+restarts, rebuilds or re-checks-out the target. **Standing host access does not
+include it**: `perf record` runs through passwordless `sudo -n`, so each
+profiling session requires a separate operator decision naming the host,
+revision and purpose, as the D1 sessions did.
+
+Standard flow, in a second tmux pane/window beside the `make run` pane on the
+same unchanged checkout:
+
+- `make profile` — full recipe: an unprofiled `baseline` bracket window, a
+  `joint` attach (CPU sampling plus scheduler trace plus process-local
+  switch stacks), and a `memory` `/proc`+cgroup snapshot, all in one session
+  directory under `/home/bm/.blockmachine/logs/profile-<stamp>-<host>`.
+  Single modes are available via `PROFILE_MODE=` and bounded 1–30 s windows via
+  `PROFILE_SECONDS=` (scheduler parts of `joint` are capped at 10 s).
+- `make profile-export PROFILE_DIR=<session>` — opt-in on-host decode and
+  BM-filtered `export.json` (bounded `sudo perf script`, 128 MiB export cap).
+- Locally: `python3 ops/profile-replay-analyze.py fetch <report-dir>
+  --remote-directory <session>` then `render <report-dir>` produce flamegraphs,
+  Speedscope and Perfetto views for a dated `docs/reports/` entry.
+
+The collector (`ops/profile-replay-capture.py`, driven by
+`ops/profile-attach.sh`) is the authority for safety: single-bm discovery,
+executable/revision identity, healthy-replay gating (`bm_phase` 9, no fatals),
+30 s/384 MiB per-capture and 1.5 GiB per-session output bounds, refusal to
+overwrite captures, and sudo restricted to perf. Capture names and shapes are
+recorded per capture; the analyzer discovers them from those records, so no
+manual capture-name flags are needed for new sessions (explicit flags still
+reproduce the historical D1 reports). Raw scheduler traces stay on-host; only
+BM-filtered stacks are exported. Both scripts carry `self-test` modes wired
+into `make gate` and run no host commands.
+
 ## Data-state rules
 
 Reuse is clean-only. Read `lib/store/src/store.rs`, `bin/bm/src/main.rs`, and the

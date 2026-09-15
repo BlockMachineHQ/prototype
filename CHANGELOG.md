@@ -1,5 +1,24 @@
 # bm — changelog
 
+## 2026-09-15 (replay profiling harness)
+
+- Landed the on-host attach flow: `make profile` runs `ops/profile-attach.sh`
+  in a tmux pane beside `make run`, sequencing baseline → joint → memory
+  captures of the running bm into one bounded session directory. The wrapper
+  only fills the checkout revision; the existing Python collector remains the
+  authority for identity, health and output bounds. Added `make
+  profile-export` (opt-in on-host decode) and wired both scripts' self-tests
+  into `make gate`.
+- Generalized the analyzer: export now discovers cpu/joint/scheduler/switch-fp/
+  repeat captures from their recorded argv instead of requiring a fixed
+  five-capture session; ambiguous classes fail closed, scheduler attribution
+  requires its complete pair, unusable captures are reported, and render
+  tolerates sessions without scheduler or repeat captures. Historical
+  reproduction still works via the explicit `--*-name` flags.
+- Documented the flow, operator-gated sudo-perf prerequisite and evidence
+  handling in `docs/development/hosts.md`. No Rust change, no host access;
+  collector/analyzer self-tests and a CPU-only render smoke test passed.
+
 ## 2026-09-12 (degraded D1 capture and memory evidence)
 
 - At operator request, trimmed both local D1 reports to READMEs, numeric summaries,

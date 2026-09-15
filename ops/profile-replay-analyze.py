@@ -17,11 +17,14 @@ import bisect
 import gzip
 import xml.etree.ElementTree as ET
 
-CPU_NAME = 'cpu-124748'
-JOINT_CPU = 'cpu-124905'
-SCHED_NAME = 'scheduler-124905'
-STACK_NAME = 'switch-fp-124905'
-REPEAT_CPU = 'cpu-132056'
+# Optional explicit capture-name overrides, used to reproduce historical
+# sessions exactly. When unset, export discovers session captures from their
+# recorded argv and validates the selection; see select_captures.
+CPU_NAME = None
+JOINT_CPU = None
+SCHED_NAME = None
+STACK_NAME = None
+REPEAT_CPU = None
 HEADER = re.compile(r'^\s*(.*?)\s+(\d+)/(\d+)\s+(?:\[(\d+)\]\s+)?(\d+)\.(\d+):\s*(?:(\d+)\s+)?(cpu-clock|sched:\w+):\s*(.*)$')
 FRAME = re.compile(r'^\s+([0-9a-f]+)\s+(.*?)\s+\((.*)\)\s*$')
 
@@ -44,16 +47,16 @@ def role(name):
     return 'Other bm / '+name
 
 
-def perf_script(path, stacks=True, max_stack=None):
+def perf_script(path, stacks=True, max_stack=None, trace=False):
     print('Decoding '+path.name,file=sys.stderr,flush=True)
-    cache=path.with_suffix(f'.decoded-{int(stacks)}-{max_stack or 0}.json.gz')
-    fingerprint=[path.stat().st_size,path.stat().st_mtime_ns,3]
+    cache=path.with_suffix(f'.decoded-{int(stacks)}-{max_stack or 0}-{int(trace)}.json.gz')
+    fingerprint=[path.stat().st_size,path.stat().st_mtime_ns,4]
     if cache.exists():
         with gzip.open(cache,'rt') as stream:
             saved=json.load(stream)
         if saved['fingerprint']==fingerprint:
             return saved['events'],saved['warnings']
-    fields = 'comm,pid,tid,time,event' if path.name.startswith(('cpu-','pilot-')) else 'comm,pid,tid,cpu,time,event,trace'
+    fields = 'comm,pid,tid,cpu,time,event,trace' if trace else 'comm,pid,tid,time,event'
     if stacks:
         fields += ',period,ip,sym,dso'
     opts=['--max-stack',str(max_stack)] if max_stack else []
@@ -321,8 +324,10 @@ def compact(data):
         if name not in ids:
             ids[name]=len(frames); frames.append(name)
         return ids[name]
-    profiles=[(data['cpu'],'stacks'),(data['joint_cpu'],'stacks'),(data['scheduler'],'blocked_stacks')]
-    if 'cpu_repeat' in data: profiles.append((data['cpu_repeat'],'stacks'))
+    profiles=[(data['cpu'],'stacks')]
+    for key in ('joint_cpu','cpu_repeat'):
+        if key in data: profiles.append((data[key],'stacks'))
+    if 'scheduler' in data: profiles.append((data['scheduler'],'blocked_stacks'))
     for profile,key in profiles:
         profile[key]=[[[number(f) for f in stack],w] for stack,w in profile[key]]
     data['frames']=frames
@@ -391,13 +396,13 @@ def render(directory, quiet=False, final_only=False):
     data=compact(json.loads((directory/'profile.json').read_text()))
     if not final_only:
         (directory/'profile.json').write_text(json.dumps(data,separators=(',',':'))+'\n')
-    cpu,sched=data['cpu'],data['scheduler']
+    cpu,sched=data['cpu'],data.get('scheduler')
     allcpu=expanded(data,cpu,'stacks')
-    blocked=expanded(data,sched,'blocked_stacks')
+    blocked=expanded(data,sched,'blocked_stacks') if sched else []
     is_replay=lambda s: s[0] in ('Transaction handlers','Transaction handlers (stack-inferred)',
         'Feed / coordinator (shared name)','Verification','Flush','Exec pool / rebase / helpers','Other replay')
     is_worker=lambda s: s[0].startswith('Transaction handlers') or s[0]=='Exec pool / rebase / helpers'
-    worker_role='Transaction handlers' if 'Transaction handlers' in sched['roles'] else 'Exec pool / rebase / helpers'
+    worker_role=('Transaction handlers' if 'Transaction handlers' in sched['roles'] else 'Exec pool / rebase / helpers') if sched else None
     groups=[('cpu-all','All bm CPU',allcpu,'sampled CPU-clock period weight'),
             ('cpu-replay','Replay CPU',[x for x in allcpu if is_replay(x[0])],'sampled CPU-clock period weight'),
             ('cpu-handlers','Execution-worker CPU (transactions, rebase and helpers)',[x for x in allcpu if is_worker(x[0])],'sampled CPU-clock period weight'),
@@ -418,49 +423,55 @@ def render(directory, quiet=False, final_only=False):
         links='' if final_only else f'<p><a href="{name}.svg">Standalone SVG</a> · <a href="{name}.speedscope.json">Speedscope file</a> (use Left Heavy / Sandwich for aggregate samples)</p>'
         flame_sections.append(f'<section id="{name}"><h2>{title}</h2>{links}<div class="scroll">{svg}</div></section>')
     # Chrome trace-event export uses exact TID lanes; no merged handler lifetimes.
-    origin=sched['first_ns']; thread_by_id={r['tid']:r for r in sched['threads']}
-    events=[]
-    for r in sched['threads']:
-        events.append({'ph':'M','name':'thread_name','pid':data['manifest']['pid'],'tid':r['tid'],
-                       'args':{'name':r['name']+' / '+str(r['tid'])}})
-    for tid,a,b,state,cpu_id in sched['timeline']:
-        if b>a:
-            events.append({'ph':'X','name':state,'cat':'scheduler','pid':data['manifest']['pid'],'tid':tid,
-                           'ts':(a-origin)/1000,'dur':(b-a)/1000,'args':{'cpu':cpu_id}})
-    if not final_only:
-        (directory/'threads.perfetto.json').write_text(json.dumps({'traceEvents':events,'displayTimeUnit':'ms'},separators=(',',':'))+'\n')
+    if sched:
+        origin=sched['first_ns']
+        events=[]
+        for r in sched['threads']:
+            events.append({'ph':'M','name':'thread_name','pid':data['manifest']['pid'],'tid':r['tid'],
+                           'args':{'name':r['name']+' / '+str(r['tid'])}})
+        for tid,a,b,state,cpu_id in sched['timeline']:
+            if b>a:
+                events.append({'ph':'X','name':state,'cat':'scheduler','pid':data['manifest']['pid'],'tid':tid,
+                               'ts':(a-origin)/1000,'dur':(b-a)/1000,'args':{'cpu':cpu_id}})
+        if not final_only:
+            (directory/'threads.perfetto.json').write_text(json.dumps({'traceEvents':events,'displayTimeUnit':'ms'},separators=(',',':'))+'\n')
     states=('running','runnable','sleeping','uninterruptible','unknown')
     colors={'running':'#168977','runnable':'#df9418','sleeping':'#7e8fa8','uninterruptible':'#ca5365','unknown':'#cdd5dd'}
     rolerows=[]
-    for r,v in sorted(sched['roles'].items(),key=lambda x:-sum(x[1].values())):
-        total=sum(v.values()); pcs=[100*v.get(s,0)/total for s in states]
-        rolerows.append('<tr><th>'+html.escape(r)+'</th><td>'+f'{total/1e9:.3f}'+'</td>'+''.join(f'<td>{p:.2f}%</td>' for p in pcs)+'</tr>')
+    if sched:
+        for r,v in sorted(sched['roles'].items(),key=lambda x:-sum(x[1].values())):
+            total=sum(v.values()); pcs=[100*v.get(s,0)/total for s in states]
+            rolerows.append('<tr><th>'+html.escape(r)+'</th><td>'+f'{total/1e9:.3f}'+'</td>'+''.join(f'<td>{p:.2f}%</td>' for p in pcs)+'</tr>')
     # A compact timeline shows persistent replay workers and ten example handler
     # lifetimes. The Perfetto export retains every observed replay TID lane.
-    candidates=[r for r in sched['threads'] if r['name'].startswith('bmReplay')]
-    persistent=sorted([r for r in candidates if not r['name'].startswith('bmReplayFlow') and r['lifetime_ns']>5e9],key=lambda r:r['name'])
-    handlers=sorted([r for r in candidates if r['name'].startswith('bmReplayFlow')],key=lambda r:(r['born'],r['tid']))[:10]
-    selected=persistent+handlers
-    selected_ids={r['tid']:i for i,r in enumerate(selected)}
-    w,h=1800,110+len(selected)*25; left=285; plotw=w-left-25; span=sched['last_ns']-origin
-    timeline=[f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}"><style>text{{font:12px Arial;fill:#253746}}</style><rect width="{w}" height="{h}" fill="white"/><text x="12" y="24" style="font-size:20px">P1 scheduler timeline · selected exact thread lifetimes</text>']
-    for i in range(6):
-        x=left+i*plotw/5
-        timeline.append(f'<line x1="{x}" x2="{x}" y1="48" y2="{h-40}" stroke="#dae1e6"/><text x="{x}" y="44">{span/1e9*i/5:.2f}s</text>')
-    for r in selected:
-        yy=65+selected_ids[r['tid']]*25
-        timeline.append(f'<text x="10" y="{yy+12}">{r["name"]} / {r["tid"]}</text>')
-    for tid,a,b,state,cpuid in sched['timeline']:
-        if tid not in selected_ids: continue
-        x=left+(a-origin)/span*plotw; wid=(b-a)/span*plotw; yy=65+selected_ids[tid]*25
-        timeline.append(f'<rect x="{x:.4f}" y="{yy}" width="{wid:.4f}" height="18" fill="{colors[state]}"><title>{state}: {(b-a)/1e6:.3f} ms; CPU {cpuid}</title></rect>')
-    for i,s in enumerate(states):
-        timeline.append(f'<rect x="{left+i*235}" y="{h-24}" width="12" height="12" fill="{colors[s]}"/><text x="{left+18+i*235}" y="{h-13}">{s}</text>')
-    timeline.append('</svg>'); timeline=''.join(timeline)
-    timeline=timeline.replace('P1 scheduler timeline',html.escape(data['manifest'].get('host','bm'))+' scheduler timeline')
-    ET.fromstring(timeline)
-    if not final_only:
-        (directory/'thread-timeline.svg').write_text(timeline+'\n')
+    if sched:
+        candidates=[r for r in sched['threads'] if r['name'].startswith('bmReplay')]
+        persistent=sorted([r for r in candidates if not r['name'].startswith('bmReplayFlow') and r['lifetime_ns']>5e9],key=lambda r:r['name'])
+        handlers=sorted([r for r in candidates if r['name'].startswith('bmReplayFlow')],key=lambda r:(r['born'],r['tid']))[:10]
+        selected=persistent+handlers
+        selected_ids={r['tid']:i for i,r in enumerate(selected)}
+        w,h=1800,110+len(selected)*25; left=285; plotw=w-left-25; span=sched['last_ns']-origin
+        timeline=[f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}"><style>text{{font:12px Arial;fill:#253746}}</style><rect width="{w}" height="{h}" fill="white"/><text x="12" y="24" style="font-size:20px">P1 scheduler timeline · selected exact thread lifetimes</text>']
+        for i in range(6):
+            x=left+i*plotw/5
+            timeline.append(f'<line x1="{x}" x2="{x}" y1="48" y2="{h-40}" stroke="#dae1e6"/><text x="{x}" y="44">{span/1e9*i/5:.2f}s</text>')
+        for r in selected:
+            yy=65+selected_ids[r['tid']]*25
+            timeline.append(f'<text x="10" y="{yy+12}">{r["name"]} / {r["tid"]}</text>')
+        for tid,a,b,state,cpuid in sched['timeline']:
+            if tid not in selected_ids: continue
+            x=left+(a-origin)/span*plotw; wid=(b-a)/span*plotw; yy=65+selected_ids[tid]*25
+            timeline.append(f'<rect x="{x:.4f}" y="{yy}" width="{wid:.4f}" height="18" fill="{colors[state]}"><title>{state}: {(b-a)/1e6:.3f} ms; CPU {cpuid}</title></rect>')
+        for i,s in enumerate(states):
+            timeline.append(f'<rect x="{left+i*235}" y="{h-24}" width="12" height="12" fill="{colors[s]}"/><text x="{left+18+i*235}" y="{h-13}">{s}</text>')
+        timeline.append('</svg>'); timeline=''.join(timeline)
+        timeline=timeline.replace('P1 scheduler timeline',html.escape(data['manifest'].get('host','bm'))+' scheduler timeline')
+        ET.fromstring(timeline)
+        if not final_only:
+            (directory/'thread-timeline.svg').write_text(timeline+'\n')
+    else:
+        span=0
+        timeline='<p class="note">No scheduler or switch-stack capture in this session; thread-state and blocked-stack attribution requires the joint capture set.</p>'
     cpu_table=[]
     for name,weight in sorted(cpu['roles'].items(),key=lambda x:-x[1]):
         cpu_table.append(f'<tr><th>{html.escape(name)}</th><td>{weight/1e9:.3f}</td><td>{weight/cpu["period_weight_ns"]*100:.2f}%</td></tr>')
@@ -470,15 +481,16 @@ def render(directory, quiet=False, final_only=False):
     baselines=[]
     for name,r in sorted(data['envelopes'].items(),key=lambda x:x[1]['start']):
         baselines.append(f'<tr><th>{name}</th><td>{r["start"][11:19]}–{r["end"][11:19]}</td><td>{r["rate"]:.3f}</td><td>{r["cpu_cores"]:.3f}</td><td>{r["gap_end"]-r["gap_start"]:+.0f}</td></tr>')
-    worker_states=sched['roles'].get(worker_role,{})
+    worker_states=sched['roles'].get(worker_role,{}) if sched and worker_role else {}
     worker_total=sum(worker_states.values())
     quality=dict(cpu_samples=cpu['samples'],cpu_sample_span_s=(cpu['last_ns']-cpu['first_ns'])/1e9,
                  cpu_period_weight_s=cpu['period_weight_ns']/1e9,
                  unresolved_cpu_leaf_pct=100*cpu['quality'].get('unresolved_leaf_weight_ns',0)/cpu['period_weight_ns'],
-                 scheduler_span_s=span/1e9,scheduler_threads=sched['thread_count'],
-                 stack_matched_blocked_pct=100*sched['stack_matched_blocked_ns']/sched['blocked_ns'] if sched['blocked_ns'] else None,
-                 scheduler_quality=sched['quality'],worker_role=worker_role,worker_blocked_categories_ns=dict(handler_wait),
                  cpu_census_check=cpu.get('census_check'),repeat_leaf_only_census_check=data.get('cpu_repeat',{}).get('census_check'),env=data['manifest']['env'])
+    if sched:
+        quality.update(scheduler_span_s=span/1e9,scheduler_threads=sched['thread_count'],
+                  stack_matched_blocked_pct=100*sched['stack_matched_blocked_ns']/sched['blocked_ns'] if sched['blocked_ns'] else None,
+                  scheduler_quality=sched['quality'],worker_role=worker_role,worker_blocked_categories_ns=dict(handler_wait))
     quality['cpu_role_sample_percent']={r:100*w/cpu['period_weight_ns'] for r,w in cpu['roles'].items()}
     quality['worker_state_percent']={s:100*v/worker_total for s,v in worker_states.items()} if worker_total else {}
     quality['worker_job_wait_percent_of_lifetime']=100*handler_wait['Handler waiting for next job (dispatch cause unknown)']/worker_total if worker_total else None
@@ -502,6 +514,11 @@ def render(directory, quiet=False, final_only=False):
         **memory_fields(values.get('process_status'))} for side,values in endpoints.items()}
         for name,endpoints in data.get('resource_endpoints',{}).items()}
     (directory/'summary.json').write_text(json.dumps(quality,indent=2)+'\n')
+    coverage=(f'<p>CPU samples cover '+f'{quality["cpu_sample_span_s"]:.3f}s; unresolved leaf weight is {quality["unresolved_cpu_leaf_pct"]:.2f}%. Scheduler stream covers {quality["scheduler_span_s"]:.3f}s across {quality["scheduler_threads"]} thread lifetimes; {quality["stack_matched_blocked_pct"]:.2f}% of classified blocked duration has a matched stack.'+'</p>'
+              if sched else
+              f'<p>CPU samples cover '+f'{quality["cpu_sample_span_s"]:.3f}s; unresolved leaf weight is {quality["unresolved_cpu_leaf_pct"]:.2f}%. No scheduler or switch-stack capture in this session, so thread-state and blocked-stack attribution is absent.'+'</p>')
+    thread_links=('<p><a href="threads.perfetto.json">Complete replay-thread Perfetto trace</a> · <a href="thread-timeline.svg">Timeline SVG</a></p>' if sched else
+                  '<p>Thread-state views are absent because this session has no scheduler capture.</p>')
     page='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>P1 flamegraph profile · 12 September 2026</title><style>
 body{font:15px system-ui,sans-serif;background:#f3f6f8;color:#203746;margin:0;padding:28px}main{max-width:1800px;margin:auto}h1{font-size:34px;letter-spacing:-1px}p,li{line-height:1.65}section{margin:22px 0;padding:22px;border:1px solid #dce4e8;background:white;border-radius:7px}.scroll{overflow:auto}svg{width:100%;height:auto;min-width:1200px}a{color:#087887}table{border-collapse:collapse;width:100%;font-size:13px}th,td{padding:8px 12px;border-bottom:1px solid #dce4e8;text-align:right}th:first-child{text-align:left}.note{border-left:4px solid #ca8b24;padding:8px 16px;background:#fff7e8}nav{position:sticky;top:0;padding:14px 0;background:#f3f6f8;z-index:2}.badge{color:#087887;font-weight:700;letter-spacing:2px;font-size:12px}@page{size:A3 landscape;margin:12mm}@media print{body{padding:0;background:white;print-color-adjust:exact}nav{display:none}section{break-before:page;border:0;padding:0}svg{min-width:0}.scroll{overflow:visible}tr{break-inside:avoid}}
 </style><main><div class="badge">BLOCKMACHINE / P1 / 2026-09-12</div><h1>CPU work, blocked stacks and thread scheduling</h1>
@@ -509,7 +526,7 @@ body{font:15px system-ui,sans-serif;background:#f3f6f8;color:#203746;margin:0;pa
 <nav><a href="#cpu-all">CPU</a> · <a href="#cpu-handlers">Handler CPU</a> · <a href="#blocked-handlers">Handler blocked stacks</a> · <a href="#threading">Threading</a> · <a href="#quality">Evidence quality</a> · <a href="README.md">Report</a></nav>
 <p class="note"><strong>Different denominators.</strong> CPU widths are sampled CPU-clock period weights. Blocked widths are joined scheduler durations, excluding runnable delay but including idle parking. Neither is a partition of bank wall time. Missing task markers prevent separating every handler's idle parking from assigned-work waits.</p>
 <p class="note"><strong>Configuration differs from the old canaries.</strong> None of the allowlisted BM cache/read-ahead/timeline options was set in this process. This is the source-default configuration, not the earlier tier-3 / byte-ranking / absence-cache treatment.</p>
-'''+''.join(flame_sections)+'<section id="threading"><h2>Thread states</h2><p>Percentages use each role’s summed observed thread lifetimes. Sleeping may be expected parking; uninterruptible is not synonymous with storage. Unknown includes censored boundaries and inconsistent transitions. Thread names can be shared by the feed and scoped coordinator.</p><div class="scroll">'+timeline+'</div><p><a href="threads.perfetto.json">Complete replay-thread Perfetto trace</a> · <a href="thread-timeline.svg">Timeline SVG</a></p><table><tr><th>Role</th><th>Thread-seconds</th>'+''.join('<th>'+s+'</th>' for s in states)+'</tr>'+''.join(rolerows)+'</table></section><section><h2>CPU sample distribution</h2><p>Period-weighted samples, not an exact CPU census. The profile includes ephemeral handlers; user stacks can truncate and JIT code can remain unresolved.</p><table><tr><th>Role</th><th>Sample weight, seconds</th><th>Share</th></tr>'+''.join(cpu_table)+'</table></section><section id="quality"><h2>Evidence quality and capture envelopes</h2><p>The direct --off-cpu backend ignored the option (BPF skeletons absent). The system-wide DWARF switch pilot lost one chunk and is rejected. Selected captures have no recorder loss warning. Frame-pointer switch stacks provide kernel wait context but incomplete user ancestry. Only unique matches within 50 µs and blocked intervals ≥100 µs are attributed; the rest remain unattributed.</p><p>CPU samples cover '+f'{quality["cpu_sample_span_s"]:.3f}s; unresolved leaf weight is {quality["unresolved_cpu_leaf_pct"]:.2f}%. Scheduler stream covers {quality["scheduler_span_s"]:.3f}s across {quality["scheduler_threads"]} thread lifetimes; {quality["stack_matched_blocked_pct"]:.2f}% of classified blocked duration has a matched stack.'+'</p><p>The table below uses the complete collector envelope, including perf startup/finalization. It is not the exact CPU sampling interval. Different replayed slots and short windows prevent a causal overhead percentage.</p><table><tr><th>Capture</th><th>UTC envelope</th><th>Advanced slots/s</th><th>Process CPU cores</th><th>Gap change</th></tr>'+''.join(baselines)+'</table></section></main></html>'
+'''+''.join(flame_sections)+'<section id="threading"><h2>Thread states</h2><p>Percentages use each role’s summed observed thread lifetimes. Sleeping may be expected parking; uninterruptible is not synonymous with storage. Unknown includes censored boundaries and inconsistent transitions. Thread names can be shared by the feed and scoped coordinator.</p><div class="scroll">'+timeline+'</div>'+thread_links+'<table><tr><th>Role</th><th>Thread-seconds</th>'+''.join('<th>'+s+'</th>' for s in states)+'</tr>'+''.join(rolerows)+'</table></section><section><h2>CPU sample distribution</h2><p>Period-weighted samples, not an exact CPU census. The profile includes ephemeral handlers; user stacks can truncate and JIT code can remain unresolved.</p><table><tr><th>Role</th><th>Sample weight, seconds</th><th>Share</th></tr>'+''.join(cpu_table)+'</table></section><section id="quality"><h2>Evidence quality and capture envelopes</h2><p>The direct --off-cpu backend ignored the option (BPF skeletons absent). The system-wide DWARF switch pilot lost one chunk and is rejected. Selected captures have no recorder loss warning. Frame-pointer switch stacks provide kernel wait context but incomplete user ancestry. Only unique matches within 50 µs and blocked intervals ≥100 µs are attributed; the rest remain unattributed.</p>'+coverage+'<p>The table below uses the complete collector envelope, including perf startup/finalization. It is not the exact CPU sampling interval. Different replayed slots and short windows prevent a causal overhead percentage.</p><table><tr><th>Capture</th><th>UTC envelope</th><th>Advanced slots/s</th><th>Process CPU cores</th><th>Gap change</th></tr>'+''.join(baselines)+'</table></section></main></html>'
     host=html.escape(data['manifest'].get('host','bm-eu-p1'))
     date=html.escape(data['manifest']['utc'][:10])
     revision=data['manifest']['revision']['stdout'].strip()[:7]
@@ -537,8 +554,9 @@ body{font:15px system-ui,sans-serif;background:#f3f6f8;color:#203746;margin:0;pa
             assert sum(profile['weights'])==profile['endValue']-profile['startValue']
             assert all(0<=i<len(frames) for s in profile['samples'] for i in s)
     assert sum(cpu['roles'].values())==cpu['period_weight_ns']
-    assert sum(sched['wait_categories'].values())==sched['blocked_ns']
-    assert all(sum(t['states'].values())==t['lifetime_ns'] for t in sched['threads'])
+    if sched:
+        assert sum(sched['wait_categories'].values())==sched['blocked_ns']
+        assert all(sum(t['states'].values())==t['lifetime_ns'] for t in sched['threads'])
     if not quiet:
         print(json.dumps(quality,indent=2))
     for frames,weight in sorted(blocked,key=lambda x:-x[1]):
@@ -584,13 +602,130 @@ def self_test():
     try: export(Path('/tmp/foreign'))
     except ValueError: pass
     else: raise AssertionError('Foreign export directory accepted')
+    def fake_argv(shape,frequency='49'):
+        base=['sudo','-n','perf','record','--proc-map-timeout','60000','--clockid','mono','--no-buildid-cache','-m','256']
+        shapes={'cpu':['-e','cpu-clock','-F',frequency,'--sample-cpu','--call-graph','dwarf,8192','-p','123'],
+                'scheduler':['-a','-e','sched:sched_switch,sched:sched_wakeup,sched:sched_wakeup_new'],
+                'switch-fp':['-e','sched:sched_switch','-c','32','--call-graph','fp','-p','123'],
+                'off-cpu':['--off-cpu','-e','cpu-clock','-F','49','--call-graph','dwarf,8192','-p','123']}
+        return base+shapes[shape]+['-o','/home/bm/.blockmachine/logs/profile-fixture/'+shape+'-010203.data','--','sleep','30']
+    assert classify_capture('cpu-010203',fake_argv('cpu'))=='cpu'
+    assert classify_capture('cpu-010203',fake_argv('cpu',frequency='199'))=='repeat'
+    assert classify_capture('scheduler-010203',fake_argv('scheduler'))=='scheduler'
+    assert classify_capture('switch-fp-010203',fake_argv('switch-fp'))=='switch-fp'
+    assert classify_capture('off-cpu-010203',fake_argv('off-cpu'))=='off-cpu'
+    try: classify_capture('cpu-010203',['perf','record','-e','cycles','-p','1'])
+    except ValueError: pass
+    else: raise AssertionError('Unknown capture shape accepted')
+    def session(records):
+        files={name:{'argv':fake_argv(shape,frequency),'returncode':0} for name,shape,frequency in records}
+        return files,{name:'' for name in files}
+    # Joint-only session (the attach full recipe): the joint cpu serves as the
+    # primary CPU profile; the rejected off-cpu attempt is reported, not used.
+    joint=(('cpu-010203','cpu','49'),('scheduler-010203','scheduler','49'),('switch-fp-010203','switch-fp','49'))
+    files,logs=session(joint+(('off-cpu-010205','off-cpu','49'),))
+    files['off-cpu-010205']['unsupported_option']=True
+    files['baseline-010201']={'name':'baseline-010201'}
+    files['memory-010204']={'snapshot':{}}
+    selection,classified,rejected=select_captures(files,logs,{})
+    assert selection==dict(cpu='cpu-010203',joint='cpu-010203',scheduler='scheduler-010203',
+                           stacks='switch-fp-010203',repeat=None),selection
+    assert 'off-cpu-010205' in rejected and 'baseline-010201' not in classified
+    # D1-style session: standalone cpu plus the joint trio plus a 199 Hz repeat.
+    files,logs=session(joint+(('cpu-124748','cpu','49'),('cpu-132056','cpu','199')))
+    selection,_,_=select_captures(files,logs,{})
+    assert selection['cpu']=='cpu-124748' and selection['joint']=='cpu-010203' and selection['repeat']=='cpu-132056'
+    # Ambiguity and asymmetric scheduler pairs fail closed; overrides win.
+    files,logs=session(joint+(('cpu-124748','cpu','49'),('cpu-999999','cpu','49')))
+    try: select_captures(files,logs,{})
+    except RuntimeError: pass
+    else: raise AssertionError('Ambiguous cpu captures accepted')
+    files,logs=session((('cpu-010203','cpu','49'),('scheduler-010203','scheduler','49')))
+    try: select_captures(files,logs,{})
+    except RuntimeError: pass
+    else: raise AssertionError('Asymmetric scheduler pair accepted')
+    files,logs=session(joint+(('cpu-124748','cpu','49'),('cpu-999999','cpu','49')))
+    assert select_captures(files,logs,{'cpu':'cpu-999999'})[0]['cpu']=='cpu-999999'
+    try: select_captures(files,logs,{'cpu':'scheduler-010203'})
+    except RuntimeError: pass
+    else: raise AssertionError('Wrong-class override accepted')
     c=cpu_profile([dict(t=1,period=5,tid=1,comm='bmReplayFlow00',stack=['f (bm)'])],[])
     assert c['period_weight_ns']==5 and sum(c['roles'].values())==5
     svg=flamegraph([[['a','b'],3],[['a','c'],2]],'Fixture','test weight')
     ET.fromstring(svg)
     assert HEADER.match(' :123 10/123 [001] 123.000000001: 42 cpu-clock: ')
     assert HEADER.match(' :123 10/123 123.000000001: 42 cpu-clock: ')
-    print('Passed: blocked/runnable/CPU partition, missing transitions, ambiguous joins, weights and SVG parsing')
+    print('Passed: blocked/runnable/CPU partition, missing transitions, ambiguous joins, weights, SVG parsing and capture selection')
+
+
+def classify_capture(name, argv):
+    """Map a recorded capture argv to its decode role from its perf options."""
+    events=[argv[i+1] for i,flag in enumerate(argv) if flag=='-e']
+    if '--off-cpu' in argv:
+        return 'off-cpu'
+    if events==['cpu-clock'] and '-p' in argv:
+        # The collector's 199 Hz convention is the leaf-only repeat census.
+        frequency=int(argv[argv.index('-F')+1]) if '-F' in argv else 0
+        return 'repeat' if frequency==199 else 'cpu'
+    if events==['sched:sched_switch'] and '-p' in argv and 'fp' in argv:
+        return 'switch-fp'
+    if events and all(e.startswith('sched:') for e in events) and '-a' in argv:
+        return 'scheduler'
+    raise ValueError('Unclassified capture shape: '+name)
+
+
+def capture_stamp(name):
+    return name.rsplit('-',1)[1]
+
+
+def select_captures(files, logs, overrides):
+    """Pick one capture per role from a session directory's capture records.
+
+    Discovery is argv-classified and fail-closed: unusable captures are reported
+    rather than silently dropped, ambiguous classes require an explicit override,
+    and scheduler attribution needs its complete scheduler+switch-fp pair. The
+    joint trio (cpu/scheduler/switch-fp) shares one capture timestamp.
+    """
+    classified={name:classify_capture(name,record['argv']) for name,record in files.items() if 'argv' in record}
+    def rejection(name):
+        try:
+            validate_capture(name,files[name],logs.get(name,''))
+        except RuntimeError as failure:
+            return str(failure)
+        return None
+    rejected={name:rejection(name) for name in classified}
+    rejected={name:reason for name,reason in rejected.items() if reason}
+    joint_stamps=({capture_stamp(n) for n,c in classified.items() if c=='scheduler'}
+                  & {capture_stamp(n) for n,c in classified.items() if c=='switch-fp'}
+                  & {capture_stamp(n) for n,c in classified.items() if c=='cpu'})
+    def usable(expected,label,joint=None,override=None):
+        if override:
+            if override not in files or 'argv' not in files[override]:
+                raise RuntimeError(f'{label} override {override} is not a capture in this session')
+            if classify_capture(override,files[override]['argv'])!=expected:
+                raise RuntimeError(f'{label} override {override} is not a {expected} capture')
+            reason=rejection(override)
+            if reason:
+                raise RuntimeError(reason)
+            return override
+        candidates=[n for n,c in classified.items()
+                    if c==expected and n not in rejected
+                    and (joint is None or (capture_stamp(n) in joint_stamps)==joint)]
+        if len(candidates)>1:
+            raise RuntimeError(f'Ambiguous {label} captures {sorted(candidates)}; pass an explicit name flag')
+        return candidates[0] if candidates else None
+    selection={}
+    selection['cpu']=(usable('cpu','cpu',joint=False,override=overrides.get('cpu'))
+                      or usable('cpu','cpu',joint=True))
+    selection['joint']=usable('cpu','joint cpu',joint=True,override=overrides.get('joint'))
+    selection['scheduler']=usable('scheduler','scheduler',override=overrides.get('scheduler'))
+    selection['stacks']=usable('switch-fp','switch stacks',override=overrides.get('stacks'))
+    selection['repeat']=usable('repeat','repeat census',override=overrides.get('repeat'))
+    if not selection['cpu']:
+        raise RuntimeError('No valid cpu capture in this session')
+    if bool(selection['scheduler'])!=bool(selection['stacks']):
+        raise RuntimeError('Scheduler attribution needs both scheduler and switch-fp captures')
+    return selection,classified,rejected
 
 
 def validate_capture(name, record, log):
@@ -605,33 +740,40 @@ def export(directory):
         raise ValueError('Export only from the normal profiling directory')
     manifest=json.loads((directory/'manifest.json').read_text())
     files={p.stem:json.loads(p.read_text()) for p in directory.glob('*.json') if p.name!='manifest.json'}
-    required=[CPU_NAME,JOINT_CPU,SCHED_NAME,STACK_NAME,REPEAT_CPU]
     logs={p.stem:p.read_text() for p in directory.glob('*.log')}
-    for name in required:
-        validate_capture(name,files[name],logs[name])
-    cpu,errors=perf_script(directory/(CPU_NAME+'.data'))
-    joint,_=perf_script(directory/(JOINT_CPU+'.data'))
-    scheduler,_=perf_script(directory/(SCHED_NAME+'.data'),False)
-    stacks,_=perf_script(directory/(STACK_NAME+'.data'))
-    repeat,_=perf_script(directory/(REPEAT_CPU+'.data'),max_stack=1)
+    overrides=dict(cpu=CPU_NAME,joint=JOINT_CPU,scheduler=SCHED_NAME,stacks=STACK_NAME,repeat=REPEAT_CPU)
+    selection,classified,rejected=select_captures(files,logs,overrides)
+    selected=[n for n in (selection['cpu'],selection['joint'],selection['scheduler'],
+                          selection['stacks'],selection['repeat']) if n]
+    print(json.dumps({'capture_selection':selection,'rejected':rejected}),file=sys.stderr,flush=True)
+    cpu,errors=perf_script(directory/(selection['cpu']+'.data'))
+    joint=perf_script(directory/(selection['joint']+'.data'))[0] if selection['joint'] else []
+    scheduler=(perf_script(directory/(selection['scheduler']+'.data'),stacks=False,trace=True)[0]
+               if selection['scheduler'] else [])
+    stacks=perf_script(directory/(selection['stacks']+'.data'),trace=True)[0] if selection['stacks'] else []
+    repeat=perf_script(directory/(selection['repeat']+'.data'),max_stack=1)[0] if selection['repeat'] else []
     print('Demangling',file=sys.stderr,flush=True)
     demangle(cpu+joint+stacks+repeat)
     observations=[]
-    for name in required:
+    for name in selected:
         observations.extend(files[name].get('thread_observations',[]))
-    cpu_data=cpu_profile(cpu,observations,files[CPU_NAME].get('proc_checkpoints'),manifest['hz'])
-    joint_data=cpu_profile(joint,observations)
-    repeat_data=cpu_profile(repeat,observations,files[REPEAT_CPU].get('proc_checkpoints'),manifest['hz'])
+    cpu_data=cpu_profile(cpu,observations,files[selection['cpu']].get('proc_checkpoints'),manifest['hz'])
     print('Accounting scheduler intervals',file=sys.stderr,flush=True)
-    sched_data=scheduler_profile(scheduler,stacks,files[SCHED_NAME]['start']['threads'],manifest['pid'])
     # Only compact filtered evidence is transferred; system-wide raw sched data
-    # stays on P1. No stacks belonging to unrelated processes are exported.
+    # stays on the host. No stacks belonging to unrelated processes are exported.
     result=dict(manifest=manifest,source_directory=str(directory),logs=logs,
                  memory_snapshots={k:v for k,v in files.items() if k.startswith('memory-')},
                  resource_endpoints={k:{side:{field:v[side].get(field) for field in ('memory','process_status','process_io','pressure')} for side in ('start','end')} for k,v in files.items() if 'start' in v},
                  envelopes={k:metrics_summary(v,manifest['hz']) for k,v in files.items() if 'start' in v},
-                source_hashes={name:subprocess.check_output(['sudo','-n','sha256sum',str(directory/(name+'.data'))],text=True,timeout=20).split()[0] for name in required},
-                cpu=cpu_data,cpu_repeat=repeat_data,joint_cpu=joint_data,scheduler=sched_data,decode_warnings=errors)
+                capture_selection=dict(classes=classified,selected=selection,rejected=rejected),
+                source_hashes={name:subprocess.check_output(['sudo','-n','sha256sum',str(directory/(name+'.data'))],text=True,timeout=20).split()[0] for name in selected},
+                cpu=cpu_data,decode_warnings=errors)
+    if selection['joint'] and selection['joint']!=selection['cpu']:
+        result['joint_cpu']=cpu_profile(joint,observations)
+    if selection['repeat']:
+        result['cpu_repeat']=cpu_profile(repeat,observations,files[selection['repeat']].get('proc_checkpoints'),manifest['hz'])
+    if selection['scheduler']:
+        result['scheduler']=scheduler_profile(scheduler,stacks,files[selection['scheduler']]['start']['threads'],manifest['pid'])
     print('Serializing validated export',file=sys.stderr,flush=True)
     payload=json.dumps(compact(result),separators=(',',':'))
     if len(payload.encode()) > 128 << 20:
@@ -653,30 +795,33 @@ def main():
     parser.add_argument('--quiet',action='store_true')
     parser.add_argument('--final-only',action='store_true',help='render only self-contained HTML and summary, without links to auxiliary exports')
     parser.add_argument('--host',default='bm-eu-p1',choices=('bm-eu-p1','bm-eu-a1','bm-eu-d1'))
-    parser.add_argument('--cpu-name',default=CPU_NAME)
-    parser.add_argument('--joint-cpu-name',default=JOINT_CPU)
-    parser.add_argument('--scheduler-name',default=SCHED_NAME)
-    parser.add_argument('--stacks-name',default=STACK_NAME)
-    parser.add_argument('--repeat-cpu-name',default=REPEAT_CPU)
+    parser.add_argument('--cpu-name',default=None,help='explicit capture override; unset discovers from the session records')
+    parser.add_argument('--joint-cpu-name',default=None)
+    parser.add_argument('--scheduler-name',default=None)
+    parser.add_argument('--stacks-name',default=None)
+    parser.add_argument('--repeat-cpu-name',default=None)
     args=parser.parse_args()
     CPU_NAME,JOINT_CPU,SCHED_NAME,STACK_NAME,REPEAT_CPU=(args.cpu_name,args.joint_cpu_name,args.scheduler_name,args.stacks_name,args.repeat_cpu_name)
-    if not all(re.fullmatch(r'(?:cpu|scheduler|switch-fp)-\d{6}',n) for n in (CPU_NAME,JOINT_CPU,SCHED_NAME,STACK_NAME,REPEAT_CPU)):
+    overrides=[n for n in (CPU_NAME,JOINT_CPU,SCHED_NAME,STACK_NAME,REPEAT_CPU) if n]
+    if not all(re.fullmatch(r'(?:cpu|pilot|scheduler|switch-fp|switch-stacks|off-cpu)-\d{6}',n) for n in overrides):
         raise ValueError('Invalid capture basenames')
     if args.mode=='export': export(Path(args.directory))
     elif args.mode=='fetch':
         out=Path(args.directory); out.mkdir(exist_ok=True)
         if not args.remote_directory or not re.fullmatch(r'/home/bm/\.blockmachine/logs/profile-[A-Za-z0-9-]+',args.remote_directory):
             raise ValueError('Invalid remote profiling directory')
-        r=subprocess.run(['ssh','-o','BatchMode=yes','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3',args.host,'python3','-','export',args.remote_directory,
-                          '--cpu-name',CPU_NAME,'--joint-cpu-name',JOINT_CPU,'--scheduler-name',SCHED_NAME,
-                          '--stacks-name',STACK_NAME,'--repeat-cpu-name',REPEAT_CPU],
+        name_flags=[]
+        for flag,value in (('--cpu-name',CPU_NAME),('--joint-cpu-name',JOINT_CPU),('--scheduler-name',SCHED_NAME),
+                           ('--stacks-name',STACK_NAME),('--repeat-cpu-name',REPEAT_CPU)):
+            if value: name_flags += [flag,value]
+        r=subprocess.run(['ssh','-o','BatchMode=yes','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3',args.host,'python3','-','export',args.remote_directory,*name_flags],
                          input=Path(__file__).read_text(),capture_output=True,text=True,timeout=480)
         if r.returncode:
             raise RuntimeError(r.stderr)
         data=json.loads(r.stdout)
         (out/'profile.json').write_text(json.dumps(data,separators=(',',':'))+'\n')
         print('Exported',len(r.stdout),'bytes; CPU samples',data['cpu']['samples'],
-              'scheduler threads',data['scheduler']['thread_count'])
+              'scheduler threads',data['scheduler']['thread_count'] if 'scheduler' in data else None)
     elif args.mode=='render':
         render(Path(args.directory),args.quiet,args.final_only)
     else:

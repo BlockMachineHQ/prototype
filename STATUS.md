@@ -1,5 +1,14 @@
 # bm v0.1 project tracker
 
+**Replay profiling harness landed (2026-09-15, local):** the attach-only
+collector is now a first-class harness: `make profile` (on-host, beside
+`make run`) runs the bounded baseline→joint→memory recipe against the running
+bm, `make profile-export` decodes on-host, and the analyzer discovers session
+captures from their records. Self-tests are in `make gate`; flow and the
+operator-gated sudo-perf prerequisite are documented in
+`docs/development/hosts.md`. No host has been profiled; live P1/A1 use still
+requires a separate operator decision.
+
 **D1 soak degraded (2026-09-12, 19:47 UTC):** same clean f9bb453/PID408418
 survives, but processed gap12464/reported lag12492. Bounded degraded profile
 measured1.915/s versus earlier3.971/s; execution139→368ms and flush-barrier
