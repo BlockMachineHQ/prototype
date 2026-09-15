@@ -1,5 +1,18 @@
 # bm — changelog
 
+## 2026-09-15 (root-cost iteration 1: rebase hot-path, P1 live)
+
+- Rebase-ephemeral stake maps/sets now use a local Fx-style hasher with
+  presizing, `BranchStakesDelta` shares `StakeHistory` via `Arc`, and the
+  parallel rebase batch hoists shared-baseline sizing/key work (charged
+  bytes unchanged); new regression pins checkpoint bytes across
+  serial-vs-parallel rebase+adopt (`53684e8`). Profile analyzer now labels
+  truncated JIT-map leaves as SBF execution instead of rebase/helpers
+  (`cde382c`). Full gates passed. P1 measured at tip: root.rebase
+  16.13→13.73 ms, feed.root 41.27→35.36, adopt 8.15→6.27 per application;
+  zero mismatch. Leg live on `bm-replay-root-cost-experiment`.
+  [Evidence](docs/reports/2026-09-15-p1-root-cost-iteration1.md)
+
 ## 2026-09-15 (first sustained catch-up and tip-hold, P1 @772ea5e)
 
 - Live P1 leg (post barrier decoupling) caught up 11.7k lag and held tip

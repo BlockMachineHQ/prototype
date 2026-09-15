@@ -1,5 +1,8 @@
 # bm v0.1 project tracker
 
+**Root-cost iteration 1 landed (2026-09-15, local + P1, `53684e8` on branch `bm-replay-root-cost-experiment`):** operator authorized an iterative fix/measure/stop/analyze/resume loop on P1 against the profiled root-cost ranking. Rebase hot-path changes (Fx-style hasher + presizing on rebase-ephemeral collections, `Arc`-shared `StakeHistory` per delta, batch-hoisted shared-baseline work; charged bytes unchanged) plus a checkpoint-byte-stability regression passed full local and P1 Linux gates. P1 clean-stopped/resumed the default store; at-tip measurement: root.rebase 16.13→13.73 ms, feed.root 41.27→35.36 ms, adopt 8.15→6.27 ms per application, submit 10.66→9.23 (window-noise band), zero mismatch; leg is live on the experiment branch at tip. The analyzer now labels truncated JIT-map leaves as SBF execution (was mislabeled rebase/helpers). The proposed `VoteAccountInner::eq` pointer fast path was dropped: `Arc` eq already short-circuits; the remaining rebase cost is deep vote-account compares needing an interning design. Remaining ranked headroom: rebase ~13.7 > submit ~9.2 > adopt ~6.3 ms; next loop iteration is submit/adopt sub-stage attribution before further code changes.
+[Evidence](docs/reports/2026-09-15-p1-root-cost-iteration1.md).
+
 **First sustained catch-up and tip-hold (2026-09-15, P1 @772ea5e):** after
 the root flush-barrier decoupling, the live P1 leg caught up 11.7k lag and
 held tip (lag 31–43, never above ~63) for 1h49m continuous, with zero bank
