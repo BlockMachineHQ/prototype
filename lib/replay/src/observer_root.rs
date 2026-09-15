@@ -49,6 +49,14 @@ pub enum RootAuthorization {
     Tower { voted: SlotHashKey },
 }
 
+/// Backpressure bound for the root application's conditional flush barrier.
+/// Adoption requires only that the root path is sealed; durability is enforced
+/// at checkpoint/fatal-evidence barriers. Waiting only when the worker has
+/// fallen this far behind bounds queued `PendingWrite` charges (measured
+/// ~2.5 MB per queued slot at mainnet tip) inside the shared retained budget
+/// and keeps flush-failure detection within one application of the stall.
+const ROOT_FLUSH_BACKLOG_DRAIN_LIMIT: usize = 8;
+
 #[derive(Debug, Error)]
 pub enum RootWriteError {
     #[error("observer root validation: {0}")]
@@ -399,6 +407,9 @@ impl<'a> ObserverRootWriter<'a> {
         }
         // No mutation above. From the first submission onward, any failure is
         // terminal: a durable prefix must never acquire a reusable checkpoint.
+        // A flush failure may also surface after adoption (checked immediately
+        // below and at every later writer/store entry) — terminal poison, not
+        // rollback, is the contract either way.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<(), RootWriteError> {
                 wall.enter(2);
@@ -429,11 +440,20 @@ impl<'a> ObserverRootWriter<'a> {
                     )?;
                 }
                 wall.enter(3);
-                self.driver.store.drain_for_fatal_evidence()?;
+                // Sealing above already satisfies the adoption precondition;
+                // the durable watermark advances asynchronously and is enforced
+                // by the checkpoint/fatal-evidence barriers. Wait only under
+                // backpressure (charge bounding and flush-failure cadence).
+                if self.driver.store.flush_backlog() >= ROOT_FLUSH_BACKLOG_DRAIN_LIMIT {
+                    self.driver.store.drain_for_fatal_evidence()?;
+                }
                 wall.enter(4);
                 self.driver
                     .adopt_observer_root(root)
                     .map_err(RootWriteError::State)?;
+                // Fail closed if a flush failed while adoption raced it: the
+                // in-memory root must never outrun a doomed store silently.
+                self.driver.store.check_flush_error()?;
                 // Computed hashes stop at the root. Successfully executed source
                 // votes are projected onto that rooted interval, matching the
                 // verified proof above; losing branches never enter the checkpoint.
@@ -1329,6 +1349,9 @@ mod tests {
         }
 
         fn assert_root_accounts_hash(&self, driver: &ReplayDriver) {
+            // The durable delta is the flush worker's asynchronous contract:
+            // drain sealed root writes before hashing them.
+            driver.store.drain_for_fatal_evidence().unwrap();
             let mut accounts = self.accounts.clone();
             let delta = driver.store.base().delta_accounts().unwrap();
             for key in delta.tombstones {
@@ -2281,6 +2304,7 @@ mod tests {
             10,
             "real tower evictions applied beyond first root"
         );
+        writer.driver().store.drain_for_fatal_evidence().unwrap();
         assert_eq!(
             writer.driver().store.base().bank_slot(),
             10,
@@ -3383,6 +3407,7 @@ mod tests {
                 .apply_root(&winner, &source, &banks, &evidence)
                 .unwrap()
         );
+        writer.driver().store.drain_for_fatal_evidence().unwrap();
         assert_eq!(writer.driver().store.base().bank_slot(), 2);
         assert!(
             writer
@@ -3454,6 +3479,7 @@ mod tests {
                 .apply_root(&parent, &later_source, &later_banks, &later_evidence)
                 .unwrap()
         );
+        writer.driver().store.drain_for_fatal_evidence().unwrap();
         assert_eq!(
             writer.driver().store.base().bank_slot(),
             4,
@@ -3608,6 +3634,7 @@ mod tests {
                 .apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
                 .unwrap()
         );
+        writer.driver().store.drain_for_fatal_evidence().unwrap();
         assert_eq!(writer.driver().store.base().bank_slot(), 2);
         assert!(
             writer
@@ -3677,6 +3704,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(writer.driver().chain_head(), (100, future_hash));
+        writer.driver().store.drain_for_fatal_evidence().unwrap();
         assert_eq!(
             writer
                 .driver()
@@ -3857,9 +3885,11 @@ mod tests {
         assert!(metrics.render().contains("bm_bankhash_mismatched_total 1"));
         assert_eq!(writer.oracle.stats().computed, before_computed + 1);
         assert_eq!(writer.oracle.stats().mismatched, 1);
-        // The established sequence adopts the durable accounts before updating
-        // the persistent oracle. Failure must refuse a reusable checkpoint,
-        // not pretend the already-drained root writes were rolled back.
+        // The established sequence adopts the sealed root accounts before
+        // updating the persistent oracle. Failure must refuse a reusable
+        // checkpoint, not pretend the already-sealed root writes were rolled
+        // back; draining proves they reached the durable watermark.
+        writer.driver().store.drain_for_fatal_evidence().unwrap();
         assert_eq!(writer.driver().store.base().bank_slot(), root.id.slot);
         assert_eq!(writer.driver().chain_head(), (root.id.slot, root.hash));
         assert_eq!(writer.driver().store.unsealed_slots(), 0);
@@ -3917,6 +3947,9 @@ mod tests {
                     writer
                         .apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
                         .unwrap();
+                    // Pin the durable watermark before the negative capture:
+                    // the repeated application's flush may still be queued.
+                    writer.driver().store.drain_for_fatal_evidence().unwrap();
                 }
                 let before_slot = writer.driver().store.base().bank_slot();
                 let before_checkpoint = writer
@@ -4686,13 +4719,24 @@ mod tests {
             let result = metrics::with_local_recorder(&timings, || {
                 writer.apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
             });
-            assert!(result.is_err());
             let timings = timings.render();
             crate::wall_metrics::assert_partition(&timings, "root_write");
-            assert!(
-                timings.contains("scope=\"root_write\",outcome=\"failed\"} 1\n"),
-                "{timings}"
-            );
+            if result.is_err() {
+                assert!(
+                    timings.contains("scope=\"root_write\",outcome=\"failed\"} 1\n"),
+                    "{timings}"
+                );
+            } else {
+                // Adoption completed while the doomed request was still queued
+                // (the barrier is conditional). Surface the injected failure
+                // deterministically; every terminal assertion below must hold
+                // in either race outcome.
+                assert!(
+                    timings.contains("scope=\"root_write\",outcome=\"applied\"} 1\n"),
+                    "{timings}"
+                );
+                assert!(writer.driver().store.drain_for_fatal_evidence().is_err());
+            }
             assert!(
                 timings.contains("scope=\"root_write\",stage=\"flush_barrier\"}"),
                 "{timings}"
@@ -5125,6 +5169,11 @@ mod tests {
         writer
             .apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
             .unwrap();
+        // Adoption requires only a sealed root path; durability is the
+        // flush worker's asynchronous contract, enforced at the checkpoint
+        // barrier.
+        assert!(writer.driver().store.sealed_floor() >= 2);
+        writer.driver().store.drain_for_fatal_evidence().unwrap();
         assert_eq!(writer.driver().store.base().bank_slot(), 2);
         writer.driver().store.fail_next_flush();
         assert!(writer.finish().is_err());
@@ -5141,5 +5190,123 @@ mod tests {
             AccountsStore::open(&fixture.dir.join("db")),
             Err(bm_store::StoreError::FreshSnapshotRequired { .. })
         ));
+    }
+
+    #[test]
+    fn root_adoption_does_not_wait_for_a_stalled_flush_worker() {
+        let fixture = Fixture::new(32);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        let root = fixture.execute(
+            writer.driver(),
+            &base,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+        );
+        let middle = fixture.execute(writer.driver(), &root, 3, vec![]);
+        let source = fixture.execute(
+            writer.driver(),
+            &middle,
+            4,
+            vec![fixture.vote_root(&middle, 2)],
+        );
+        let evidence = fixture.evidence(writer.driver(), &source, 2);
+        let hold = writer.driver().store.hold_flush_worker();
+        assert!(
+            writer
+                .apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
+                .unwrap()
+        );
+        // The root path is sealed while the stalled worker has not made it
+        // durable: adoption proceeded without waiting for the flush. (The
+        // parked worker holds this application's request in flight, so the
+        // queue itself reads empty.)
+        assert!(writer.driver().store.sealed_floor() >= 2);
+        assert!(writer.driver().store.base().bank_slot() < 2);
+        assert_eq!(writer.driver().applied_root(), 2);
+        drop(hold);
+        writer.driver().store.drain_for_fatal_evidence().unwrap();
+        assert_eq!(writer.driver().store.base().bank_slot(), 2);
+        fixture.assert_root_accounts_hash(writer.driver());
+        drop((base, root, middle, source));
+        writer.finish().unwrap();
+        Fixture::persist_clean_shutdown(driver, worker);
+    }
+
+    #[test]
+    fn root_application_waits_for_the_flush_queue_only_under_backpressure() {
+        let fixture = Fixture::new(32);
+        let (mut driver, worker, _) = fixture.open();
+        let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
+        let base = writer.root().clone();
+        let bank2 = fixture.execute(
+            writer.driver(),
+            &base,
+            2,
+            vec![fixture.transfer(&fixture.payer, fixture.winner, 2_000_000, &base)],
+        );
+        let mut root_bank = bank2.clone();
+        let mut mid = fixture.execute(writer.driver(), &bank2, 3, vec![]);
+        let hold = writer.driver().store.hold_flush_worker();
+        // Below the backpressure threshold every application seals exactly
+        // one slot and returns while the worker is still stalled. The parked
+        // worker holds one request in flight, so after N applications the
+        // queue holds N-1: stop one short of the threshold.
+        for _ in 0..ROOT_FLUSH_BACKLOG_DRAIN_LIMIT {
+            let root_slot = root_bank.id.slot;
+            let source = fixture.execute(
+                writer.driver(),
+                &mid,
+                mid.id.slot + 2,
+                vec![fixture.vote_root(&mid, root_slot)],
+            );
+            let evidence = fixture.evidence(writer.driver(), &source, root_slot);
+            assert!(
+                writer
+                    .apply_root(&root_bank, &source, std::slice::from_ref(&mid), &evidence)
+                    .unwrap()
+            );
+            root_bank = mid;
+            mid = source;
+        }
+        assert_eq!(
+            writer.driver().store.flush_backlog(),
+            ROOT_FLUSH_BACKLOG_DRAIN_LIMIT - 1
+        );
+        assert!(writer.driver().store.base().bank_slot() < root_bank.id.slot);
+        // The threshold-crossing application must drain behind its own sealed
+        // slot: it cannot return before the releaser resumes the worker.
+        let root_slot = root_bank.id.slot;
+        let source = fixture.execute(
+            writer.driver(),
+            &mid,
+            mid.id.slot + 2,
+            vec![fixture.vote_root(&mid, root_slot)],
+        );
+        let evidence = fixture.evidence(writer.driver(), &source, root_slot);
+        std::thread::scope(|scope| {
+            let resumed = scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                drop(hold);
+            });
+            let started = std::time::Instant::now();
+            assert!(
+                writer
+                    .apply_root(&root_bank, &source, std::slice::from_ref(&mid), &evidence)
+                    .unwrap()
+            );
+            assert!(
+                started.elapsed() >= std::time::Duration::from_millis(100),
+                "backpressured application must wait for the FIFO drain"
+            );
+            assert_eq!(writer.driver().store.flush_backlog(), 0);
+            assert_eq!(writer.driver().store.base().bank_slot(), root_slot);
+            resumed.join().unwrap();
+        });
+        fixture.assert_root_accounts_hash(writer.driver());
+        drop((base, bank2, root_bank, mid, source));
+        writer.finish().unwrap();
+        Fixture::persist_clean_shutdown(driver, worker);
     }
 }

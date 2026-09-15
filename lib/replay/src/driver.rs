@@ -1333,9 +1333,12 @@ impl ReplayDriver {
         Ok((roots, total))
     }
 
-    /// Called only by the explicit observer-root writer after its FIFO account
-    /// flush. The same live cache is adopted with sparse historical preimages;
-    /// neither final-account reconstruction nor canonical replay occurs.
+    /// Called only by the explicit observer-root writer after its root path is
+    /// sealed into the FIFO flush queue (agave roots are metadata-only; the
+    /// durable watermark is the flush worker's asynchronous contract, enforced
+    /// at checkpoint/fatal-evidence barriers). The same live cache is adopted
+    /// with sparse historical preimages; neither final-account reconstruction
+    /// nor canonical replay occurs.
     pub(crate) fn adopt_observer_root(&self, bank: &FrozenBank) -> Result<(), String> {
         self.validate_observer_bank(bank, true)?;
         if self.store.require_canonical_authority().is_ok()
@@ -1344,8 +1347,8 @@ impl ReplayDriver {
         {
             return Err("root adoption requires exclusive observer authority between banks".into());
         }
-        if self.store.base().bank_slot() != bank.id.slot || self.store.unsealed_slots() != 0 {
-            return Err("selected root accounts have not drained through the sole writer".into());
+        if self.store.sealed_floor() < bank.id.slot || self.store.unsealed_slots() != 0 {
+            return Err("selected root accounts are not sealed through the sole writer".into());
         }
         self.ready_stakes_cache()
             .ok_or("stake cache unavailable")?

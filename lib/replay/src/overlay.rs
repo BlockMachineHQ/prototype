@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::str::FromStr as _;
+#[cfg(test)]
+use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{Builder, JoinHandle};
@@ -298,6 +300,8 @@ pub struct OverlayFlushWorker {
 struct OverlayInner {
     #[cfg(test)]
     fail_next_flush: AtomicBool,
+    #[cfg(test)]
+    hold_flush: Arc<(Mutex<bool>, Condvar)>,
     authority: Mutex<WriteAuthority>,
     checkpointed: AtomicBool,
     base: Arc<AccountsStore>,
@@ -661,6 +665,8 @@ impl OverlayStore {
         let inner = Arc::new(OverlayInner {
             #[cfg(test)]
             fail_next_flush: AtomicBool::new(false),
+            #[cfg(test)]
+            hold_flush: Arc::new((Mutex::new(false), Condvar::new())),
             authority: Mutex::new(WriteAuthority::Canonical),
             checkpointed: AtomicBool::new(false),
             base,
@@ -1358,6 +1364,22 @@ impl OverlayStore {
         self.flush_tx.len()
     }
 
+    /// Highest slot whose writes were sealed into the flush queue. Sealing
+    /// precedes durability: `base().bank_slot()` remains the durable
+    /// watermark, and the FIFO queue orders the two monotonically.
+    pub fn sealed_floor(&self) -> Slot {
+        self.inner.sealed_floor.load(Ordering::Acquire)
+    }
+
+    /// Test-only deterministic stall of the flush worker between requests:
+    /// sealed-but-unflushed queue state can then be observed without racing
+    /// the worker. Dropping the hold resumes the worker.
+    #[cfg(test)]
+    pub fn hold_flush_worker(&self) -> tests::FlushWorkerHold {
+        *self.inner.hold_flush.0.lock().unwrap() = true;
+        tests::FlushWorkerHold(self.inner.hold_flush.clone())
+    }
+
     /// Slots buffered in the unsealed RAM layer (committed above the
     /// applied root; Phase 5's root-lag window — the design's
     /// liveness-affecting retention surface under a sustained root stall).
@@ -1440,6 +1462,14 @@ fn run_flush_worker(inner: Arc<OverlayInner>, rx: Receiver<FlushRequest>) {
     // The bounded slab/free-list delta reuses freed slots in place, so there is
     // no periodic shrink/repack pass — capacity plateaus toward the live set.
     while let Ok(request) = rx.recv() {
+        #[cfg(test)]
+        {
+            let (held, cvar) = &*inner.hold_flush;
+            let mut held = held.lock().unwrap();
+            while *held {
+                held = cvar.wait(held).unwrap();
+            }
+        }
         if let Some(done) = &request.barrier {
             let _ = done.send(());
             continue;
@@ -1559,6 +1589,18 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    /// Releasable flush-worker stall acquired via
+    /// [`OverlayStore::hold_flush_worker`]. Drop (from any thread) resumes.
+    pub struct FlushWorkerHold(pub(super) Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for FlushWorkerHold {
+        fn drop(&mut self) {
+            let (held, cvar) = &*self.0;
+            *held.lock().unwrap() = false;
+            cvar.notify_all();
+        }
+    }
 
     #[test]
     fn birth_trace_requires_exact_opt_in() {
@@ -2604,6 +2646,7 @@ mod tests {
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
         let inner = Arc::new(OverlayInner {
             fail_next_flush: AtomicBool::new(false),
+            hold_flush: Arc::new((Mutex::new(false), Condvar::new())),
             authority: Mutex::new(WriteAuthority::Canonical),
             checkpointed: AtomicBool::new(false),
             base: base.clone(),
@@ -2734,6 +2777,7 @@ mod tests {
         let (flush_tx, flush_rx) = crossbeam_channel::unbounded();
         let inner = Arc::new(OverlayInner {
             fail_next_flush: AtomicBool::new(false),
+            hold_flush: Arc::new((Mutex::new(false), Condvar::new())),
             authority: Mutex::new(WriteAuthority::Canonical),
             checkpointed: AtomicBool::new(false),
             base,
