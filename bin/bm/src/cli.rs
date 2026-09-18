@@ -58,10 +58,12 @@ pub struct CliArgs {
     )]
     pub entrypoints: Vec<SocketAddr>,
 
-    /// Local UDP port to bind for gossip (0 = OS-assigned). IPv4 wildcard
-    /// because mainnet entrypoints are v4-only and macOS won't route v4
-    /// traffic over a v6 wildcard socket (Linux's dual-stack default hides
-    /// this; on darwin it surfaces as EAFNOSUPPORT during ip-echo).
+    /// Local UDP address to bind for gossip (port 0 = OS-assigned). IPv4
+    /// wildcard because mainnet entrypoints are v4-only and macOS won't route
+    /// v4 traffic over a v6 wildcard socket (Linux's dual-stack default hides
+    /// this; on darwin it surfaces as EAFNOSUPPORT during ip-echo). An
+    /// unspecified host binds the wildcard and advertises the public IP
+    /// discovered from the entrypoints' ip-echo servers.
     #[arg(
         long,
         env = "GOSSIP_HOST",

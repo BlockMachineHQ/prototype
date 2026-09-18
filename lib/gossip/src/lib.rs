@@ -18,8 +18,9 @@ use solana_signer::Signer;
 /// How often to poll CRDS while waiting for peers.
 const PEER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Connects to gossip to populate `ClusterInfo`. The caller supplies the bind
-/// and advertised address; this type does not discover or guarantee a public IP.
+/// Connects to gossip to populate `ClusterInfo`. An unspecified gossip host
+/// binds the wildcard and advertises the entrypoint-discovered public IP; a
+/// specific gossip host is both bind and advertised address.
 pub struct GossipTable {
     cluster_info: Arc<ClusterInfo>,
     handle: GossipService,
@@ -72,9 +73,41 @@ impl GossipTable {
 
         tracing::info!(shred_version, "discovered cluster shred_version");
 
+        // Bind and advertised address. An unspecified gossip host binds the
+        // wildcard (matching native validators) but ContactInfo must advertise
+        // a real IP or ContactInfo::gossip() stays None and turbine/repair
+        // peers cannot address us. Discover the public IP via the entrypoints'
+        // ip-echo servers, like Agave's validator does.
+        let (bind_addr, advertise_addr) = if gossip_host.ip().is_unspecified() {
+            let public_ip = entrypoints
+                .iter()
+                .find_map(|entrypoint| {
+                    match solana_net_utils::get_public_ip_addr_with_binding(
+                        entrypoint,
+                        gossip_host.ip(),
+                    ) {
+                        Ok(ip) => Some(ip),
+                        Err(e) => {
+                            tracing::warn!(%entrypoint, error = %e, "ip-echo probe failed");
+                            None
+                        }
+                    }
+                })
+                .ok_or_else(|| {
+                    std::io::Error::other(format!(
+                        "no entrypoint answered the ip-echo probe (tried {entrypoints:?}); \
+                         pass --gossip-host <public-ip>:<port> to advertise explicitly"
+                    ))
+                })?;
+            (gossip_host, SocketAddr::new(public_ip, gossip_host.port()))
+        } else {
+            (gossip_host, gossip_host)
+        };
+        tracing::info!(bind = %bind_addr, advertise = %advertise_addr, "gossip addresses");
+
         // get the shred version from the network
         // we don't compute ours but we may have to
-        let contact_info = ClusterInfo::gossip_contact_info(id_pk, gossip_host, shred_version);
+        let contact_info = ClusterInfo::gossip_contact_info(id_pk, advertise_addr, shred_version);
 
         // Configure and open a UDP socket
         let gossip_socket = {
@@ -87,7 +120,7 @@ impl GossipTable {
             sock.set_nonblocking(true)?;
 
             // Bind the socket
-            sock.bind(&socket2::SockAddr::from(gossip_host))?;
+            sock.bind(&socket2::SockAddr::from(bind_addr))?;
 
             // Convert to [std::new::UdpSocket]
             sock.into()
