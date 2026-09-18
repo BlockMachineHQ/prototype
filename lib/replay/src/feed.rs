@@ -1620,7 +1620,10 @@ impl Feed {
         // Publish freeze/confirmation transitions before root pruning can retire
         // their slots. Root-account batches remain fenced by successful rooting
         // and the required ingress refresh below.
+        let publish_started = std::time::Instant::now();
         self.publish_banks()?;
+        let publish_ms = publish_started.elapsed().as_millis() as u64;
+        let root_started = std::time::Instant::now();
         if let Some(proposal) = self.driver.propose_root()? {
             self.check_published_root(&proposal)?;
             let publication = self
@@ -1672,6 +1675,10 @@ impl Feed {
                     result.applied_root = Some(proposal);
                 }
             }
+        }
+        let root_ms = root_started.elapsed().as_millis() as u64;
+        if publish_ms + root_ms > 500 {
+            tracing::info!(publish_ms, root_ms, "slow feed publish/root phase");
         }
         Ok(())
     }

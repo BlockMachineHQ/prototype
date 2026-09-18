@@ -379,6 +379,7 @@ impl Replay {
             },
             ..ProcessOptions::default()
         };
+        let native_started = std::time::Instant::now();
         let result = process_single_slot(
             blockstore,
             &bank,
@@ -392,6 +393,10 @@ impl Replay {
             &mut timings,
             &migration,
         );
+        let native_ms = native_started.elapsed().as_millis() as u64;
+        if native_ms > 500 {
+            tracing::info!(slot, native_ms, "slow process_single_slot");
+        }
         // Native early errors can precede scheduler completion as well as
         // PoH/signature jobs. Drain BOTH before removing a candidate, even when
         // one fails. Completion on the successful native path has already taken
