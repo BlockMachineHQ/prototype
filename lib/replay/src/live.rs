@@ -79,6 +79,26 @@ fn warn_gossip_pressure(batch: usize) {
     }
 }
 
+/// At most one replay-progress observation per interval: sustained diagnostics
+/// for waits that otherwise log nothing (missing parents, leader authority,
+/// root refresh) while the frontier stalls.
+fn trace_replay_wait(fields: &[(&str, u64)]) {
+    const INTERVAL_MS: u64 = 5_000;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= INTERVAL_MS
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(frontend = ?fields, "replay wait observation");
+    }
+}
+
 /// Application-owned authenticated ingress. Refresh must finish synchronously:
 /// install root-derived admission, leaders and gossip stake contexts before
 /// returning. A missing leader defers execution; a guessed leader is forbidden.
@@ -534,6 +554,8 @@ impl<I: LiveIngress> Live<I> {
                 self.pending.remove(&key);
             }
         }
+        let step_started = Instant::now();
+        let candidate_slot = candidate.as_ref().map(|c| c.originals.slot);
         let step = self.feed.step(candidate, pool)?;
         if matches!(
             step.progress,
@@ -543,11 +565,32 @@ impl<I: LiveIngress> Live<I> {
                 self.pending.remove(&key);
             }
             self.busy = true;
+            if step_started.elapsed() > Duration::from_millis(500) {
+                tracing::info!(
+                    slot = candidate_slot.unwrap_or_default(),
+                    elapsed_ms = step_started.elapsed().as_millis() as u64,
+                    "slow native slot execution"
+                );
+            }
+        } else if !self.busy {
+            trace_replay_wait(&[
+                ("pending", self.pending.len() as u64),
+                ("cursor", self.cursor.map(|cursor| cursor.0).unwrap_or(0)),
+                ("root", root.slot),
+                ("tip", self.inputs.tip.load(Ordering::Relaxed)),
+                ("candidate", candidate_slot.unwrap_or(0)),
+                ("step_ms", step_started.elapsed().as_millis() as u64),
+            ]);
         }
+        let refresh_started = Instant::now();
         if step.applied_root.is_some()
             || matches!(step.progress, FeedProgress::AwaitingRootRefresh(_))
         {
             self.refresh()?;
+        }
+        let refresh_ms = refresh_started.elapsed().as_millis() as u64;
+        if refresh_ms > 500 {
+            tracing::info!(refresh_ms, "slow native root refresh");
         }
         if let FeedProgress::ReplacementRequired {
             retained,
