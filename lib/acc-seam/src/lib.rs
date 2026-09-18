@@ -13,7 +13,7 @@ use solana_pubkey::Pubkey;
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
 };
 
 type Value = Option<(AccountSharedData, Slot)>;
@@ -171,7 +171,7 @@ impl Inner {
 
 pub struct View {
     id: BankIdentity,
-    inner: Arc<Mutex<Inner>>,
+    inner: Arc<RwLock<Inner>>,
 }
 impl std::fmt::Debug for View {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -180,7 +180,7 @@ impl std::fmt::Debug for View {
 }
 impl Drop for View {
     fn drop(&mut self) {
-        self.inner.lock().unwrap().views.remove(&self.id);
+        self.inner.write().unwrap().views.remove(&self.id);
     }
 }
 impl View {
@@ -204,7 +204,7 @@ impl View {
         views.insert(id, State::default());
         Ok(Arc::new(Self {
             id,
-            inner: Arc::new(Mutex::new(Inner {
+            inner: Arc::new(RwLock::new(Inner {
                 disk,
                 views,
                 root: None,
@@ -223,25 +223,25 @@ impl View {
         }))
     }
     pub fn budget_used(&self) -> usize {
-        self.inner.lock().unwrap().used()
+        self.inner.read().unwrap().used()
     }
     pub fn durable_load(&self, key: &Pubkey) -> BackendResult<Value> {
-        let i = self.inner.lock().unwrap();
+        let i = self.inner.read().unwrap();
         i.healthy()?;
         i.disk_load(key)
     }
     /// Diagnostic counters remain readable after poison; they cannot mutate state.
     pub fn budget_peak(&self) -> usize {
-        self.inner.lock().unwrap().peak_reserved
+        self.inner.read().unwrap().peak_reserved
     }
     pub fn preflight_disk_reads(&self) -> usize {
-        self.inner.lock().unwrap().disk_reads
+        self.inner.read().unwrap().disk_reads
     }
     pub fn view_count(&self) -> usize {
-        self.inner.lock().unwrap().views.len()
+        self.inner.read().unwrap().views.len()
     }
     pub fn durable_slot(&self) -> Slot {
-        self.inner.lock().unwrap().disk.bank_slot()
+        self.inner.read().unwrap().disk.bank_slot()
     }
 
     /// Capture exact sealed per-Bank writes before rooting clears them. This is
@@ -251,7 +251,7 @@ impl View {
     /// Native account data and bridge conversion scratch remain charged until
     /// the returned receipt drops, including when oracle authorization defers.
     pub fn capture_root_updates(&self, path: &[BankIdentity]) -> BackendResult<RootUpdates> {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.write().unwrap();
         i.writable()?;
         let target = *path.last().ok_or("empty root update path")?;
         let mut parent = i.root;
@@ -304,18 +304,18 @@ impl View {
     }
     #[cfg(feature = "dev-context-only-utils")]
     pub fn inject_root_failure(&self, slot: Slot) {
-        self.inner.lock().unwrap().fail_slot = Some(slot);
+        self.inner.write().unwrap().fail_slot = Some(slot);
     }
     #[cfg(feature = "dev-context-only-utils")]
     pub fn observe_root_failure(&self, observer: impl Fn(Slot) + Send + Sync + 'static) {
-        self.inner.lock().unwrap().failure_observer = Some(Box::new(observer));
+        self.inner.write().unwrap().failure_observer = Some(Box::new(observer));
     }
 }
 
 /// Bounded write receipt, not root authorization. Failed/partial native rooting
 /// cannot pass verify_applied, and dropping an unpublished receipt refunds it.
 pub struct RootUpdates {
-    inner: Arc<Mutex<Inner>>,
+    inner: Arc<RwLock<Inner>>,
     target: BankIdentity,
     bytes: usize,
     batches: Vec<(BankIdentity, Vec<(Pubkey, AccountSharedData)>)>,
@@ -323,7 +323,7 @@ pub struct RootUpdates {
 
 impl RootUpdates {
     pub fn verify_applied(&self) -> BackendResult<()> {
-        let i = self.inner.lock().unwrap();
+        let i = self.inner.read().unwrap();
         i.writable()?;
         if i.root != Some(self.target)
             || i.disk.bank_slot() != self.target.slot
@@ -347,7 +347,7 @@ impl RootUpdates {
 impl Drop for RootUpdates {
     fn drop(&mut self) {
         drop(std::mem::take(&mut self.batches));
-        self.inner.lock().unwrap().capture_reserved -= self.bytes;
+        self.inner.write().unwrap().capture_reserved -= self.bytes;
     }
 }
 
@@ -358,10 +358,10 @@ impl ExternalAccountBackend for View {
         self.id
     }
     fn parent_identity(&self) -> Option<BankIdentity> {
-        self.inner.lock().unwrap().views[&self.id].parent
+        self.inner.read().unwrap().views[&self.id].parent
     }
     fn initialize_empty_genesis(&self) -> BackendResult<()> {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.write().unwrap();
         i.writable()?;
         if i.snapshot.is_some() {
             return Err("snapshot view cannot initialize genesis".into());
@@ -377,7 +377,7 @@ impl ExternalAccountBackend for View {
         &self,
         image: &solana_accounts_db::external_backend::VerifiedSnapshotImage,
     ) -> BackendResult<()> {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.write().unwrap();
         let result = snapshot::initialize(self.id, &mut i, image);
         if result.is_err() {
             i.poisoned = true;
@@ -385,10 +385,10 @@ impl ExternalAccountBackend for View {
         result
     }
     fn load(&self, key: &Pubkey) -> BackendResult<Value> {
-        self.inner.lock().unwrap().load(self.id, key)
+        self.inner.read().unwrap().load(self.id, key)
     }
     fn store(&self, accounts: &[(Pubkey, AccountSharedData)]) -> BackendResult<()> {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.write().unwrap();
         i.writable()?;
         if i.snapshot
             .as_ref()
@@ -425,7 +425,7 @@ impl ExternalAccountBackend for View {
         Ok(())
     }
     fn fork_child(&self, child: BankIdentity) -> BackendResult<Arc<dyn ExternalAccountBackend>> {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.write().unwrap();
         i.writable()?;
         let s = &i.views[&self.id];
         if !s.sealed
@@ -453,7 +453,7 @@ impl ExternalAccountBackend for View {
         }))
     }
     fn seal(&self) -> BackendResult<()> {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.write().unwrap();
         i.writable()?;
         let s = i.views.get_mut(&self.id).unwrap();
         if s.removed || !s.initialized || (s.released && !s.receipt) {
@@ -463,7 +463,7 @@ impl ExternalAccountBackend for View {
         Ok(())
     }
     fn apply_root(&self, path: &[BankIdentity]) -> BackendResult<()> {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.write().unwrap();
         i.writable()?;
         let result = Self::apply_root_inner(self.id, &mut i, path);
         // ALL root errors are contract-terminal, including validation/admission
@@ -474,7 +474,7 @@ impl ExternalAccountBackend for View {
         result
     }
     fn mark_root(&self) -> BackendResult<()> {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.write().unwrap();
         i.writable()?;
         let s = i.views.get_mut(&self.id).unwrap();
         if !s.receipt || !s.sealed || s.removed {
@@ -484,7 +484,7 @@ impl ExternalAccountBackend for View {
         Ok(())
     }
     fn remove_unrooted(&self, banks: &[BankIdentity]) -> BackendResult<()> {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.write().unwrap();
         i.healthy()?;
         for id in banks {
             if i.views.get(id).is_some_and(|s| s.receipt) {
@@ -501,7 +501,7 @@ impl ExternalAccountBackend for View {
     fn release_bank(&self) -> BackendResult<()> {
         // Cleanup is permitted after poison; it cannot make a view usable again.
         self.inner
-            .lock()
+            .write()
             .unwrap()
             .views
             .get_mut(&self.id)

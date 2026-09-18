@@ -73,7 +73,7 @@ impl View {
         byte_limit: usize,
         mut sections: Vec<(String, Vec<u8>)>,
     ) -> BackendResult<()> {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.write().unwrap();
         i.writable()?;
         let id = BankIdentity {
             slot: bank.slot(),
@@ -250,7 +250,7 @@ impl View {
         views.insert(id, State::default());
         let view = Arc::new(Self {
             id,
-            inner: Arc::new(Mutex::new(Inner {
+            inner: Arc::new(RwLock::new(Inner {
                 disk,
                 views,
                 root: None,

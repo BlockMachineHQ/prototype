@@ -49,7 +49,7 @@ fn receipt_preserves_multislot_writes_deletes_and_refunds_deferred_capture() {
         assert!(view.capture_root_updates(&[two_id]).is_err());
         let receipt = view.capture_root_updates(&path).unwrap();
         if fail {
-            view.inner.lock().unwrap().fail_slot = Some(2);
+            view.inner.write().unwrap().fail_slot = Some(2);
         }
         if fail {
             assert!(two.apply_root(&path).is_err());

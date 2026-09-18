@@ -153,7 +153,7 @@ impl View {
         views.insert(id, State::default());
         Arc::new(Self {
             id,
-            inner: Arc::new(Mutex::new(Inner {
+            inner: Arc::new(RwLock::new(Inner {
                 disk,
                 views,
                 root: None,
@@ -188,7 +188,7 @@ impl View {
         rewards: PartitionedEpochRewardsConfig,
     ) -> BackendResult<Bank> {
         let image = {
-            let mut i = self.inner.lock().unwrap();
+            let mut i = self.inner.write().unwrap();
             i.writable()?;
             if i.restore_attempted || i.snapshot.is_none() {
                 i.poisoned = true;
@@ -214,7 +214,7 @@ impl View {
                 )?,
             )
         })();
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.write().unwrap();
         if result.is_err() {
             i.poisoned = true;
         } else {
