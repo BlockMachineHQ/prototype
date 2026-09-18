@@ -157,7 +157,7 @@ crossbeam-channel = "=0.5.16"
 # statvfs (disk-runway gauge) + fallocate (reserve a new delta segment's blocks
 # before any mmap write, so segment growth can't SIGBUS on a full disk). Already
 # in tree at 1.1.4; pinning reuses that resolution.
-rustix = { version = "=1.1.4", features = ["fs"] }
+rustix = { version = "=1.1.4", features = ["fs", "process"] }
 # tar + zstd: BM streaming archive acquisition for native Bank bootstrap.
 # Both already in tree transitively via agave-snapshots; pinning to those
 # resolved versions avoids introducing duplicates. Archive admission uses the

@@ -42,6 +42,28 @@ fn nz(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).expect("positive resource limit")
 }
 
+/// Raise the process soft file-descriptor limit to its hard maximum, like an
+/// Agave validator at startup. A mainnet base plus delta segments, TVU/gossip/
+/// repair sockets and plugin listeners can exhaust a typical 1024 soft limit.
+fn raise_fd_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let Some(hard) = limit.maximum else {
+        return;
+    };
+    if limit.current.is_none_or(|current| current < hard)
+        && let Err(error) = setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(hard),
+                maximum: Some(hard),
+            },
+        )
+    {
+        tracing::warn!(%error, "could not raise RLIMIT_NOFILE");
+    }
+}
+
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let mut filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -65,6 +87,7 @@ fn init_tracing() {
 fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
     init_tracing();
+    raise_fd_limit();
     let args = cli::CliArgs::parse();
     let stop = Arc::new(AtomicBool::new(false));
     let fatal = Arc::new(AtomicBool::new(false));

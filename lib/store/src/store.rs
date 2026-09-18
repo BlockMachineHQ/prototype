@@ -16,6 +16,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::Duration;
 
 use bincode::Options;
 use serde::{Deserialize, Serialize};
@@ -1195,19 +1196,36 @@ fn ensure_resume_marker(dir: &Path) -> Result<()> {
 /// Take the exclusive advisory flock on `meta/lock`, held for the store's
 /// lifetime. Non-blocking: a second opener fails loud with [`StoreError::Locked`]
 /// instead of silently sharing (or waiting on) a store another process owns.
+///
+/// A short WOULDBLOCK retry window absorbs a transient false conflict: flock
+/// lives on the open file description, so between another thread's
+/// `posix_spawn`/fork and the child's `exec`, the child's duplicated descriptor
+/// keeps an already-dropped store's flock alive. The duplicate is CLOEXEC and
+/// vanishes at exec; a real second owner holds the lock indefinitely and still
+/// fails loud after the deadline.
 fn acquire_exclusive_lock(dir: &Path) -> Result<File> {
+    const RETRY_DEADLINE: Duration = Duration::from_millis(500);
+    const RETRY_SLEEP: Duration = Duration::from_millis(2);
     let path = meta_dir(dir).join(LOCK_FILE);
     let file = fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(&path)?;
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(file),
-        Err(rustix::io::Errno::WOULDBLOCK) => Err(StoreError::Locked {
-            dir: dir.to_path_buf(),
-        }),
-        Err(e) => Err(std::io::Error::from(e).into()),
+    let deadline = std::time::Instant::now() + RETRY_DEADLINE;
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(StoreError::Locked {
+                        dir: dir.to_path_buf(),
+                    });
+                }
+                std::thread::sleep(RETRY_SLEEP);
+            }
+            Err(e) => return Err(std::io::Error::from(e).into()),
+        }
     }
 }
 

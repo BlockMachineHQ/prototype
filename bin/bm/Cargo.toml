@@ -43,6 +43,7 @@ crossbeam-channel = { workspace = true }
 dotenvy = { workspace = true }
 metrics = { workspace = true }
 rayon = { workspace = true }
+rustix = { workspace = true }
 signal-hook = { workspace = true }
 tempfile = "3"
 tracing = { workspace = true }
