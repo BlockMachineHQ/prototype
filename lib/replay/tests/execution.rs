@@ -726,6 +726,7 @@ fn invalid_poh_signature_and_ticks_never_publish_a_bank() {
         }
         f.install(&child, &entries, true, false);
         let charged = f.view.budget_used();
+        let charged_cache = f.view.disk_cache_stats().bytes;
         assert!(
             matches!(f.replay(1), Err(ReplayError::Replay(_))),
             "{fault}"
@@ -733,7 +734,13 @@ fn invalid_poh_signature_and_ticks_never_publish_a_bank() {
         assert!(f.replay.bank(1).is_none());
         assert_eq!(f.replay.root(), 0);
         assert_eq!(f.view.durable_slot(), 0);
-        assert_eq!(f.view.budget_used(), charged, "failed Bank leaked: {fault}");
+        // Failed-attempt disk loads may fill the decoded-read cache and its
+        // writes may evict entries; views and durable state must not change.
+        assert_eq!(
+            f.view.budget_used() - f.view.disk_cache_stats().bytes,
+            charged - charged_cache,
+            "failed Bank leaked: {fault}"
+        );
         assert!(f.ledger.is_dead(1));
         assert!(f.replay.apply_selected_root(1, None).is_err());
         // Same poisoned ledger slot is not silently retried.
