@@ -1285,6 +1285,7 @@ dependencies = [
  "bincode",
  "bm-acc-seam",
  "bm-store",
+ "lru 0.18.2",
  "solana-account 4.3.1",
  "solana-accounts-db",
  "solana-bls-signatures",

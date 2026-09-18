@@ -2,6 +2,7 @@
 //! Native Bank owns protocol state; this crate owns bounded account views and
 //! the pre-publication rooted-storage barrier.
 mod checkpoint;
+mod disk_cache;
 mod snapshot;
 use bm_store::{AccountWrite, AccountsStore};
 pub use checkpoint::CheckpointInfo;
@@ -109,6 +110,11 @@ fn views_bytes(views: &Registry) -> usize {
 struct Inner {
     disk: AccountsStore,
     views: Registry,
+    /// Bounded cache of decoded disk reads. Loads are handler-hot: without it
+    /// every read-only account load re-decodes its record from the mmap'd
+    /// base/delta. Written keys are evicted so cached values always match the
+    /// durable single-version map.
+    disk_cache: crate::disk_cache::DiskCache,
     /// Cached sum of every view's `State.bytes`; maintained exactly by the
     /// write-lock mutation sites so `used()` stays O(1).
     views_bytes: usize,
@@ -141,7 +147,7 @@ impl Inner {
         Ok(())
     }
     fn used(&self) -> usize {
-        self.views_bytes + self.capture_reserved
+        self.views_bytes + self.capture_reserved + self.disk_cache.bytes()
     }
     fn admit(&self, extra: usize) -> BackendResult<()> {
         if extra > self.limit.saturating_sub(self.used()) {
@@ -155,6 +161,15 @@ impl Inner {
         Ok(())
     }
     fn disk_load(&self, key: &Pubkey) -> BackendResult<Value> {
+        if let Some(hit) = self.disk_cache.get(key) {
+            return Ok(hit);
+        }
+        let value = self.disk_load_uncached(key)?;
+        self.disk_cache.put(key, &value);
+        Ok(value)
+    }
+
+    fn disk_load_uncached(&self, key: &Pubkey) -> BackendResult<Value> {
         // Bounded store inputs and validated clean-checkpoint locations imply every delta Loc.size
         // is <= native max + record header. Delta::get/encode::read_record check
         // that exact Loc size against the disk data_len BEFORE rec.data.to_vec().
@@ -228,6 +243,7 @@ impl View {
             id,
             inner: Arc::new(RwLock::new(Inner {
                 disk,
+                disk_cache: disk_cache::DiskCache::new(limit / 2),
                 views,
                 views_bytes,
                 root: None,
@@ -247,6 +263,12 @@ impl View {
     }
     pub fn budget_used(&self) -> usize {
         self.inner.read().unwrap().used()
+    }
+    /// Decoded-read cache counters; hits/misses/bytes. Cache fill is a benign
+    /// read-path side effect and may advance `budget_used` without any
+    /// durable-state change.
+    pub fn disk_cache_stats(&self) -> crate::disk_cache::DiskCacheStats {
+        self.inner.read().unwrap().disk_cache.stats()
     }
     pub fn durable_load(&self, key: &Pubkey) -> BackendResult<Value> {
         let i = self.inner.read().unwrap();
@@ -440,6 +462,9 @@ impl ExternalAccountBackend for View {
             .sum();
         i.admit(extra)?;
         let mut views_delta = 0usize;
+        for (k, _) in accounts {
+            i.disk_cache.evict(k);
+        }
         {
             let s = i.views.get_mut(&self.id).unwrap();
             for (k, a) in accounts {
@@ -660,6 +685,9 @@ impl View {
                 && writes.is_empty())
             {
                 i.disk.commit_slot(id.slot, &live, &deletes, None)?;
+                for key in writes.keys() {
+                    i.disk_cache.evict(key);
+                }
             }
             // Rebase every surviving view, including losers and released-but-pinned readers.
             for s in i.views.values_mut() {

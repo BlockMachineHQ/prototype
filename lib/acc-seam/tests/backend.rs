@@ -353,7 +353,11 @@ fn root_preflight_refuses_before_any_slot_write() {
             .to_string()
             .contains("budget")
     );
-    assert_eq!(v.budget_used(), before);
+    // Preflight disk loads may fill the decoded-read cache; durable state and
+    // the refusal must be unchanged. budget_used may grow by exactly the
+    // cached value's bytes.
+    assert!(v.budget_used() >= before);
+    assert_eq!(v.budget_used() - before, v.disk_cache_stats().bytes);
     assert_eq!(v.durable_slot(), 0);
     assert!(v.durable_load(&key).is_err());
     assert!(

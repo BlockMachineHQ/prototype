@@ -158,6 +158,7 @@ impl View {
             id,
             inner: Arc::new(RwLock::new(Inner {
                 disk,
+                disk_cache: crate::disk_cache::DiskCache::new(limit / 2),
                 views,
                 views_bytes,
                 root: None,
