@@ -55,17 +55,17 @@ higher-authority source.
 
 ## Remote development machines
 
-The active operator-managed Debian hosts are `bm-eu-p1` for tests and non-soak
-diagnostics and `bm-eu-a1` for sustained soaks. Read
-`docs/development/hosts.md` and both active machine summaries before host work.
-`bm-eu-d1` and the alias `snapshot` are historical evidence context only. F1 is
-an external shred-forwarding dependency, not a development host.
+The active operator-managed Debian hosts are `bm-eu-p1` and `bm-eu-d1` for
+tests and non-soak diagnostics and `bm-eu-a1` for sustained soaks. Read
+`docs/development/hosts.md` and all active machine summaries before host work.
+The SSH alias `snapshot` for `bm-eu-d1` is historical evidence context only. F1
+is an external shred-forwarding dependency, not a development host.
 
-Bounded read-only inspection of P1 and A1 is allowed by default. Standing access
-also permits work in `/home/bm/prototype` on its checked-out task branch:
+Bounded read-only inspection of P1, A1, and D1 is allowed by default. Standing
+access also permits work in `/home/bm/prototype` on its checked-out task branch:
 
-- P1: `git pull`, `make gate`, and tmux-managed `make run`/`make stop` for tests
-  and non-soak diagnostics as required;
+- P1 and D1: `git pull`, `make gate`, and tmux-managed `make run`/`make stop`
+  for tests and non-soak diagnostics as required;
 - A1: the same checkout/gate operations and sustained tmux soaks without a fixed
   duration; a healthy soak may remain running after an explicit handoff; and
 - normal Makefile snapshot, ingress, disk, network, and
@@ -84,8 +84,7 @@ evidence, exclusions, and stop conditions.
 
 Reuse is clean-only. A dirty, interrupted, fatal, mismatched, incompatible, or
 unclassified store is a stop condition. Do not reopen, delete, move, repair, or
-replace it without a new operator decision. The historical D1 stores recorded in
-`STATUS.md` remain closed and are outside standing access.
+replace it without a new operator decision.
 
 ## MVP discipline
 
@@ -125,8 +124,8 @@ and patches must not change as a side effect of another task.
 | Production Agave source provenance | `ops/check-source-provenance.py`, `ops/agave-source-manifest.txt`, Makefile `provenance` target |
 | Commitment-bank capture contract | `bin/bm/src/bank_capture.rs` producer and tests; `lib/bridge/src/bank.rs`, `lib/bridge/tests/banks.rs`; native adapter `lib/replay/src/bridge.rs` |
 | Product dashboard | `ops/grafana/bm-dashboard.json` |
-| P1/A1 firewall | `ops/hosts/nftables.conf` |
-| Remote-host procedure and machine facts | `docs/development/hosts.md`, `docs/machines/bm-eu-p1.md`, `docs/machines/bm-eu-a1.md` |
+| P1/A1/D1 firewall | `ops/hosts/nftables.conf` |
+| Remote-host procedure and machine facts | `docs/development/hosts.md`, `docs/machines/bm-eu-p1.md`, `docs/machines/bm-eu-d1.md`, `docs/machines/bm-eu-a1.md` |
 | Current state, targets, blockers, problems, and gates | `STATUS.md` |
 | Landed changes and validation history | `CHANGELOG.md` |
 | Revision-specific runtime evidence | `docs/reports/` |
@@ -141,8 +140,9 @@ assume a hard-coded path or branch is current.
 - `STATUS.md`: current state, targets, urgent blockers, known problems, and
   milestone gates.
 - `CHANGELOG.md`: newest-first record of landed changes and validation events.
-- `docs/development/`: current P1/A1 procedure and safety policy.
-- `docs/machines/`: active P1/A1 facts and historical D1 identity.
+- `docs/development/`: current P1/A1/D1 procedure and safety policy.
+- `docs/machines/`: active P1/A1/D1 machine facts (the D1 page also records the
+  historical `snapshot` alias).
 - `docs/design/`: rationale for current or proposed designs. A proposal requires
   operator approval before implementation.
 - `docs/reference/`: external background, not bm implementation truth.

@@ -1,22 +1,24 @@
 # Remote host safety
 
-`bm-eu-p1` and `bm-eu-a1` are operator-managed Debian development machines.
-P1 is the default test and non-soak diagnostic host; A1 is the default sustained
-soak host. This guide defines the repository-side operating boundary. `CLAUDE.md`
-defines authorization, and `STATUS.md` owns current runtime state.
+`bm-eu-p1`, `bm-eu-d1`, and `bm-eu-a1` are operator-managed Debian development
+machines. P1 and D1 are the default test and non-soak diagnostic hosts; A1 is
+the default sustained soak host. This guide defines the repository-side
+operating boundary. `CLAUDE.md` defines authorization, and `STATUS.md` owns
+current runtime state.
 
 ## Authority
 
 - Runtime behavior and data-state rules: Rust code and tests.
 - Current failures, targets, live-run state, and gates: `STATUS.md`.
 - Remote-machine authorization: `CLAUDE.md`.
-- Machine facts: `docs/machines/bm-eu-p1.md` and
+- Machine facts: `docs/machines/bm-eu-p1.md`,
+  `docs/machines/bm-eu-d1.md`, and
   `docs/machines/bm-eu-a1.md`.
 - Shared firewall source: `ops/hosts/nftables.conf`.
 - Revision-specific observations: the reports linked from `STATUS.md`.
 
-`bm-eu-d1` and its historical SSH alias `snapshot` appear in dated evidence but
-are not active development-host names or authorization.
+The SSH alias `snapshot` for `bm-eu-d1` appears in dated evidence only; it is
+not a current access or identity name. Use the canonical host name.
 
 ## Standing workflow
 
@@ -24,9 +26,9 @@ The standing host scope is the checkout `/home/bm/prototype`, its checked-out
 task branch, the Makefile targets below, tmux, and the normal
 `/home/bm/.blockmachine` run directories.
 
-- On P1, agents may inspect the host, pull the checked-out task branch, run
-  `make gate`, and use tmux-managed `make run`/`make stop` for tests and non-soak
-  diagnostics as required.
+- On P1 and D1, agents may inspect the host, pull the checked-out task branch,
+  run `make gate`, and use tmux-managed `make run`/`make stop` for tests and
+  non-soak diagnostics as required.
 - On A1, agents may perform the same checkout and gate operations and run
   sustained soaks. A healthy soak may remain running without a fixed duration
   after the agent reports its host, revision, tmux session, log, paths, flags,
@@ -46,7 +48,7 @@ it, using `make stop` from the same unchanged checkout; never send Ctrl-C to the
 `make run` pane or escalate after a stop timeout.
 
 Standing access excludes secrets, package or service changes, firewall
-application, host administration, and using either machine for unrelated work.
+application, host administration, and using these machines for unrelated work.
 The shared firewall may be inspected read-only; applying it remains a separate
 operator action.
 

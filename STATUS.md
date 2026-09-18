@@ -1,5 +1,16 @@
 # bm v0.1 project tracker
 
+**D1 restored as an active test/diagnostic host (2026-09-18, operator
+decision):** `bm-eu-d1` now has the same standing access as P1 (read-only
+inspection by default; checkout/gate/run/stop in `/home/bm/prototype` for tests
+and non-soak diagnostics). Sustained soaks remain on A1. The special historical
+D1 store-closure carve-outs are removed: D1 stores are governed by the ordinary
+clean-only data-state rules. The SSH alias `snapshot` remains historical; use
+the canonical name. Machine facts were re-observed read-only on 2026-09-18
+(Netcup RS 4000 G12, 12 vCPU EPYC 9645, 31.34 GiB RAM, 1-TiB ext4 root,
+kernel 6.12.107; checkout present, no runtime directory). No D1 runtime state
+was changed.
+
 **A1 fatal `Error: Terminal` exit diagnosed and fixed locally (2026-09-15):**
 the a1 soak (`1b68c78`) died ~4 s after entering live replay at root
 447102266 (~1,651 slots behind tip): the post-restart CRDS vote backlog
@@ -1961,8 +1972,8 @@ pipeline, prevented checkpoint publication, and left the 528 GiB store dirty.
 That store is terminal and must not be reopened or reused. See the
 [terminal report](docs/reports/2026-08-21-d1-gossip-slot-port-rss-stop.md).
 
-The historical D1 extraction is clean and closed at slot `441110966`. It is not
-authorized for another reopen and is outside the active P1/A1 workflow. The
+The historical D1 extraction is clean and closed at slot `441110966`; its
+disposition is now governed by the ordinary clean-only data-state rules. The
 separate dirty D1 store remains terminal. The earlier 2026-08-16 dirty store and
 2026-08-19 diagnostic paths were removed.
 
@@ -2331,7 +2342,6 @@ current targets above supersede old-engine implementation and oracle gates.
 | COMMISSION | Implemented, partial validation | Pinned CCC accounting ported in `5d9d4c7` after observed epoch 1031 startup refusal. Fresh startup/replay and local active-reward clean reopen passed; independent reward-boundary runtime evidence remains open. See core-night handoff. |
 | SHRED-CAPS | Implemented, partial validation | Historical root-derived admission caps are published at bootstrap/root maintenance; signed boundary/recovery fixtures exist. Full independent intake/recovery corpus parity remains open. |
 | MEMORY | Open | The product-direction section owns the current machine target. Historical 32-GB P1 paging/lag remains evidence ([sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)), not a reason to substitute a larger product target. Whole-machine memory with bootstrap, native caches, retained views, spooling and serving load remains unproved; see blocker 7. Host roles remain governed by host policy. |
-| D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
 | INGRESS | Flowing (F1 selected) | Direct decode resumed during the 2026-09-06 A1 canary after an initial repair-only interval. Blocker 9 and the A1 handoff report own the bounded evidence and remaining attribution/continuity limits. |
 
 The authoritative baseline definitions for P0-1 through P0-10 remain in the
@@ -2368,9 +2378,9 @@ The authoritative baseline definitions for P0-1 through P0-10 remain in the
   hours, and cleanly stop again.
 - [ ] Review native runtime evidence before promotion.
 
-P1 is the test and non-soak diagnostic host. A1 is the sustained-soak and
-acceptance host. Historical D1 passes above remain evidence for their named
-revisions; they do not make D1 an active runtime host.
+P1 and D1 are the test and non-soak diagnostic hosts. A1 is the sustained-soak
+and acceptance host. Historical D1 passes above remain evidence for their named
+revisions.
 
 ### Follow-on work
 
@@ -2595,19 +2605,20 @@ revisions; they do not make D1 an active runtime host.
 
 ## Dependencies
 
-- P1 is the 32-GB-class test/diagnostic host and A1 is the 64-GB-class sustained
-  soak host. Machine facts live in
-  [`docs/machines/bm-eu-p1.md`](docs/machines/bm-eu-p1.md) and
+- P1 and D1 are the 32-GB-class test/diagnostic hosts and A1 is the 64-GB-class
+  sustained soak host. Machine facts live in
+  [`docs/machines/bm-eu-p1.md`](docs/machines/bm-eu-p1.md),
+  [`docs/machines/bm-eu-d1.md`](docs/machines/bm-eu-d1.md), and
   [`docs/machines/bm-eu-a1.md`](docs/machines/bm-eu-a1.md); standing procedure
   and exclusions live in [`CLAUDE.md`](CLAUDE.md#remote-development-machines)
   and [`docs/development/hosts.md`](docs/development/hosts.md).
-- Repository-owned P1/A1 firewall configuration is
+- Repository-owned P1/A1/D1 firewall configuration is
   [`ops/hosts/nftables.conf`](ops/hosts/nftables.conf). Applying it is outside
   standing host access.
 - Snapshot inputs and F1 shred/telemetry are external dependencies. A1 is a bm
   runtime host, not the current pinned snapshot provider.
-- D1 and its `snapshot` alias are historical evidence context only. Its closed
-  stores remain governed by the D1 state entry above.
+- D1 is an active test/non-soak diagnostic host; its `snapshot` alias is
+  historical evidence context only.
 - Jito announced ShredStream shutdown for 2026-09-05. Future validation must name
   an ingress source that is available at run time.
 

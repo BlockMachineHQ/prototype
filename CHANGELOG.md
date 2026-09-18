@@ -1,5 +1,25 @@
 # bm — changelog
 
+## 2026-09-18 (D1 restored as active test/diagnostic host)
+
+- Operator decision: `bm-eu-d1` is again an active operator-managed host with
+  the same standing access as P1 — read-only inspection by default, and
+  checkout/gate/run/stop work in `/home/bm/prototype` for tests and non-soak
+  diagnostics. Sustained soaks remain on A1.
+- Removed the special historical D1 store-closure carve-outs from
+  `CLAUDE.md`, `STATUS.md`, and the D1 machine page; D1 stores are now governed
+  by the ordinary clean-only data-state rules. The `snapshot` alias stays
+  historical; the canonical name is the only access name.
+- Updated `CLAUDE.md`, `docs/development/hosts.md`, `docs/README.md`,
+  `docs/machines/bm-eu-d1.md` (rewritten as an active machine page), and
+  `STATUS.md` (new dated entry; D1-STATE row and host-policy bullets updated).
+- Refreshed D1 machine facts with a bounded read-only SSH inspection
+  (2026-09-18): Netcup KVM `RS 4000 G12`, Debian 13 (`trixie`), kernel
+  `6.12.107+deb13-amd64`, 12 vCPU AMD EPYC 9645, 33,653,682,176 bytes RAM
+  (31.34 GiB, no swap), 1-TiB ext4 root; `/home/bm/prototype` checkout present
+  and no `/home/bm/.blockmachine` runtime directory. No D1 runtime state,
+  processes, or stores were changed.
+
 ## 2026-09-15 (gossip capacity pressure bounded and non-fatal, local)
 
 - Diagnosed the a1 `1b68c78` fatal `Error: Terminal` exit: post-restart CRDS
