@@ -247,12 +247,16 @@ impl View {
         disk.begin_runtime_session()?;
         let id = BankIdentity { slot, bank_id: 0 };
         let mut views = Registry::default();
-        views.insert(id, State::default());
+        let mut genesis_state = State::default();
+        genesis_state.sync_bytes();
+        views.insert(id, genesis_state);
+        let views_bytes = views_bytes(&views);
         let view = Arc::new(Self {
             id,
             inner: Arc::new(RwLock::new(Inner {
                 disk,
                 views,
+                views_bytes,
                 root: None,
                 limit,
                 poisoned: false,

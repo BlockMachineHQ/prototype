@@ -150,12 +150,16 @@ impl View {
             bank_id: 0,
         };
         let mut views = Registry::default();
-        views.insert(id, State::default());
+        let mut genesis = State::default();
+        genesis.sync_bytes();
+        views.insert(id, genesis);
+        let views_bytes = views_bytes(&views);
         Arc::new(Self {
             id,
             inner: Arc::new(RwLock::new(Inner {
                 disk,
                 views,
+                views_bytes,
                 root: None,
                 limit,
                 poisoned: false,

@@ -43,8 +43,8 @@ impl Registry {
     fn insert(&mut self, id: BankIdentity, state: State) {
         self.0.insert(identity_key(&id), state);
     }
-    fn remove(&mut self, id: &BankIdentity) {
-        self.0.remove(&identity_key(id));
+    fn remove(&mut self, id: &BankIdentity) -> Option<State> {
+        self.0.remove(&identity_key(id))
     }
     fn contains_key(&self, id: &BankIdentity) -> bool {
         self.0.contains_key(&identity_key(id))
@@ -80,10 +80,16 @@ struct State {
     anchors: Map,
     // Only this Bank's last ordered writes, never inherited writes.
     writes: Map,
+    /// Cached `State::bytes()`. Handler-hot `used()` accounting is O(1): the
+    /// per-scheduler-batch `admit()` under the write lock must never scan
+    /// every view's account maps.
+    bytes: usize,
 }
 impl State {
-    fn bytes(&self) -> usize {
-        VIEW_BYTES + map_bytes(&self.anchors) + map_bytes(&self.writes)
+    /// Recompute the cached byte total after wholesale map construction. All
+    /// incremental mutations keep the cache exact via `value_bytes` deltas.
+    fn sync_bytes(&mut self) {
+        self.bytes = VIEW_BYTES + map_bytes(&self.anchors) + map_bytes(&self.writes);
     }
 }
 fn value_bytes(v: &Value) -> usize {
@@ -92,10 +98,20 @@ fn value_bytes(v: &Value) -> usize {
 fn map_bytes(m: &Map) -> usize {
     m.values().map(value_bytes).sum()
 }
+fn views_bytes(views: &Registry) -> usize {
+    let mut total = 0;
+    for state in views.0.values() {
+        total += VIEW_BYTES + map_bytes(&state.anchors) + map_bytes(&state.writes);
+    }
+    total
+}
 
 struct Inner {
     disk: AccountsStore,
     views: Registry,
+    /// Cached sum of every view's `State.bytes`; maintained exactly by the
+    /// write-lock mutation sites so `used()` stays O(1).
+    views_bytes: usize,
     root: Option<BankIdentity>,
     limit: usize,
     poisoned: bool,
@@ -125,7 +141,7 @@ impl Inner {
         Ok(())
     }
     fn used(&self) -> usize {
-        self.views.values().map(State::bytes).sum::<usize>() + self.capture_reserved
+        self.views_bytes + self.capture_reserved
     }
     fn admit(&self, extra: usize) -> BackendResult<()> {
         if extra > self.limit.saturating_sub(self.used()) {
@@ -180,7 +196,10 @@ impl std::fmt::Debug for View {
 }
 impl Drop for View {
     fn drop(&mut self) {
-        self.inner.write().unwrap().views.remove(&self.id);
+        let mut i = self.inner.write().unwrap();
+        if let Some(state) = i.views.remove(&self.id) {
+            i.views_bytes -= state.bytes;
+        }
     }
 }
 impl View {
@@ -201,12 +220,16 @@ impl View {
             bank_id: 0,
         };
         let mut views = Registry::default();
-        views.insert(id, State::default());
+        let mut genesis = State::default();
+        genesis.sync_bytes();
+        views.insert(id, genesis);
+        let views_bytes = views_bytes(&views);
         Ok(Arc::new(Self {
             id,
             inner: Arc::new(RwLock::new(Inner {
                 disk,
                 views,
+                views_bytes,
                 root: None,
                 limit,
                 poisoned: false,
@@ -416,12 +439,26 @@ impl ExternalAccountBackend for View {
             .map(|(_, a)| 2 * (ENTRY_BYTES + a.data().len()))
             .sum();
         i.admit(extra)?;
-        let s = i.views.get_mut(&self.id).unwrap();
-        for (k, a) in accounts {
-            let v = (a.lamports() != 0).then(|| (a.clone(), self.id.slot));
-            s.anchors.insert(*k, v.clone());
-            s.writes.insert(*k, v);
+        let mut views_delta = 0usize;
+        {
+            let s = i.views.get_mut(&self.id).unwrap();
+            for (k, a) in accounts {
+                let v = (a.lamports() != 0).then(|| (a.clone(), self.id.slot));
+                let anchor_delta = match s.anchors.get(k) {
+                    Some(old) => value_bytes(&v).saturating_sub(value_bytes(old)),
+                    None => value_bytes(&v),
+                };
+                s.anchors.insert(*k, v.clone());
+                let write_delta = match s.writes.get(k) {
+                    Some(old) => value_bytes(&v).saturating_sub(value_bytes(old)),
+                    None => value_bytes(&v),
+                };
+                s.writes.insert(*k, v);
+                s.bytes += anchor_delta + write_delta;
+                views_delta += anchor_delta + write_delta;
+            }
         }
+        i.views_bytes += views_delta;
         Ok(())
     }
     fn fork_child(&self, child: BankIdentity) -> BackendResult<Arc<dyn ExternalAccountBackend>> {
@@ -438,15 +475,15 @@ impl ExternalAccountBackend for View {
         }
         i.admit(VIEW_BYTES + map_bytes(&s.anchors))?;
         let anchors = s.anchors.clone();
-        i.views.insert(
-            child,
-            State {
-                parent: Some(self.id),
-                initialized: true,
-                anchors,
-                ..State::default()
-            },
-        );
+        let mut child_state = State {
+            parent: Some(self.id),
+            initialized: true,
+            anchors,
+            ..State::default()
+        };
+        child_state.sync_bytes();
+        i.views_bytes += child_state.bytes;
+        i.views.insert(child, child_state);
         Ok(Arc::new(Self {
             id: child,
             inner: self.inner.clone(),
@@ -582,7 +619,13 @@ impl View {
             for key in writes.keys() {
                 let old = i.disk_load(key)?;
                 for s in i.views.values_mut() {
-                    s.anchors.entry(*key).or_insert_with(|| old.clone());
+                    if s.anchors.contains_key(key) {
+                        continue;
+                    }
+                    let bytes = value_bytes(&old);
+                    s.anchors.insert(*key, old.clone());
+                    s.bytes += bytes;
+                    i.views_bytes += bytes;
                 }
             }
             if i.fail_slot == Some(id.slot) {
@@ -622,11 +665,16 @@ impl View {
             for s in i.views.values_mut() {
                 for (key, new) in &writes {
                     if s.anchors.get(key) == Some(new) {
+                        let bytes = value_bytes(new);
                         s.anchors.remove(key);
+                        s.bytes -= bytes;
+                        i.views_bytes -= bytes;
                     }
                 }
             }
             let s = i.views.get_mut(id).unwrap();
+            i.views_bytes -= map_bytes(&s.writes);
+            s.bytes -= map_bytes(&s.writes);
             s.writes.clear();
             s.receipt = true;
             i.root = Some(*id);
