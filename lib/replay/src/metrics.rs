@@ -6,6 +6,9 @@ const PUBLISHED_SLOT: &str = "bm_replay_published_slot";
 pub(crate) const CHECKPOINT_SUCCESS: &str = "bm_replay_checkpoint_success";
 pub(crate) const PIPELINE_DROPPED: &str = "bm_replay_pipeline_dropped_total";
 pub(crate) const PIPELINE_IN_FLIGHT: &str = "bm_replay_pipeline_in_flight_slots";
+pub(crate) const PENDING_HINTS: &str = "bm_replay_pending_hints";
+pub(crate) const SCAN_HINTS: &str = "bm_replay_scan_hints_per_tick";
+pub(crate) const READY_HINTS: &str = "bm_replay_ready_hints_per_tick";
 pub(crate) const PARKED_EVICTED: &str = "bm_votelistener_parked_evicted_total";
 pub(crate) const RETAINED_KEYS: &str = "bm_votelistener_retained_keys";
 pub(crate) const PENDING_GOSSIP_KEYS: &str = "bm_votelistener_pending_gossip_keys";
@@ -34,6 +37,18 @@ pub fn describe() {
     metrics::describe_gauge!(
         PIPELINE_IN_FLIGHT,
         "Admitted replay attempts currently executing or awaiting coordinator settlement"
+    );
+    metrics::describe_gauge!(
+        PENDING_HINTS,
+        "Completion hints queued for the live runner after the latest tick"
+    );
+    metrics::describe_gauge!(
+        SCAN_HINTS,
+        "Pending hints the live runner examined in the latest tick while searching for parent-ready candidates"
+    );
+    metrics::describe_gauge!(
+        READY_HINTS,
+        "Parent-ready hints the live runner found in the latest tick scan"
     );
     metrics::describe_counter!(
         PARKED_EVICTED,

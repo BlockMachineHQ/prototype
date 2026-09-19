@@ -307,6 +307,7 @@ fn joined_shutdown(
             events_per_tick: nz(16),
             export_bytes: nz(SLOT_BYTES),
             pipeline: nz(1),
+            scan_hints_per_tick: nz(512),
             idle: Duration::from_millis(1),
             drain_timeout: Duration::from_secs(1),
         },

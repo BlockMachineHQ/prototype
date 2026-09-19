@@ -233,6 +233,7 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
             events_per_tick: nz(EVENTS_PER_TICK),
             export_bytes: nz(SLOT_BYTES),
             pipeline: nz(args.replay_pipeline.max(1)),
+            scan_hints_per_tick: nz(4096),
             idle: Duration::from_millis(10),
             drain_timeout: Duration::from_secs(600),
         },

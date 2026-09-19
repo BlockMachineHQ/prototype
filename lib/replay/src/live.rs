@@ -55,6 +55,11 @@ pub fn spawn_spool_collector(
         .expect("spawn spool collector")
 }
 
+/// Waiting hints export-verified per tick so every queued hint is
+/// integrity-checked within bounded time without paying export cost for the
+/// whole pending set each tick.
+const VERIFY_WAITS_PER_TICK: usize = 32;
+
 /// Keep BM's spool open through the observed tip with the existing 1024-slot
 /// margin; a cold tip still admits 1024 slots beyond the applied frontier.
 pub fn forward_prefilter_max(tip: u64, frontier: u64) -> u64 {
@@ -211,6 +216,9 @@ pub struct LiveLimits {
     pub export_bytes: NonZeroUsize,
     /// Candidates admitted per tick; feeds the driver's pipeline bound.
     pub pipeline: NonZeroUsize,
+    /// Pending hints examined per tick while searching for parent-ready
+    /// candidates (bounded work; the scan resumes where it stopped).
+    pub scan_hints_per_tick: NonZeroUsize,
     pub idle: Duration,
     pub drain_timeout: Duration,
 }
@@ -530,12 +538,21 @@ impl<I: LiveIngress> Live<I> {
                 self.inputs.tip.load(Ordering::Relaxed),
                 root.slot,
             ));
-        // Round-robin over pending completions, gathering up to the pipeline
-        // depth of executable candidates. Missing exports retire the stale
-        // hint; missing leader authority pauses the scan for this tick.
+        // Ascending bounded scan for parent-ready candidates. Repair fills
+        // the backlog scattered, so the executable hints cluster at the
+        // lowest pending slots while future tip hints pile above them; a
+        // one-hint-per-tick round-robin made the frontier wait a full
+        // rotation. Scan in slot order from the resume cursor, and verify a
+        // bounded number of still-waiting hints per tick so every queued
+        // hint is export-checked within bounded time (forged parents fail
+        // closed, stale exports retire) exactly as the rotation did.
         let mut candidates: Vec<FeedCandidate> = Vec::new();
-        for _ in 0..self.limits.pipeline.get() {
-            let Some(key) = self
+        let mut scanned = 0usize;
+        let mut ready = 0usize;
+        let mut verified_waits = 0usize;
+        let mut wrapped = false;
+        while candidates.len() < self.limits.pipeline.get() {
+            let entry = self
                 .cursor
                 .and_then(|cursor| {
                     self.pending
@@ -544,14 +561,30 @@ impl<I: LiveIngress> Live<I> {
                             std::ops::Bound::Unbounded,
                         ))
                         .next()
-                        .map(|(&key, _)| key)
                 })
-                .or_else(|| self.pending.first_key_value().map(|(&key, _)| key))
-            else {
-                break;
+                .or_else(|| self.pending.iter().next());
+            let Some((&key, &hint)) = entry else {
+                if wrapped {
+                    break;
+                }
+                wrapped = true;
+                self.cursor = None;
+                continue;
             };
             self.cursor = Some(key);
-            let hint = self.pending[&key];
+            scanned += 1;
+            if scanned > self.limits.scan_hints_per_tick.get() {
+                break;
+            }
+            // Cheap gate first: only pay for a window export when the
+            // declared parent Bank already exists, or when this waiting
+            // hint falls inside the per-tick integrity-verification budget
+            // (every queued hint is export-checked within bounded time, so
+            // forged parents fail closed and stale exports retire).
+            let parent_ready = self.feed.parent_executed(hint.parent_slot);
+            if !parent_ready && verified_waits >= VERIFY_WAITS_PER_TICK {
+                continue;
+            }
             let Some(originals) = self
                 .feed
                 .completed_hint(hint, self.limits.export_bytes.get())?
@@ -559,6 +592,14 @@ impl<I: LiveIngress> Live<I> {
                 self.pending.remove(&key);
                 continue;
             };
+            if !parent_ready {
+                if originals.parent_slot != hint.parent_slot {
+                    return Err(FeedError::Identity);
+                }
+                verified_waits += 1;
+                continue;
+            }
+            ready += 1;
             match self.ingress.leader(hint.slot).map_err(FeedError::Handoff)? {
                 Some(leader) => candidates.push(FeedCandidate {
                     originals,
@@ -604,9 +645,14 @@ impl<I: LiveIngress> Live<I> {
                 ("root", root.slot),
                 ("tip", self.inputs.tip.load(Ordering::Relaxed)),
                 ("candidate", candidate_slot.unwrap_or(0)),
+                ("scanned", scanned as u64),
+                ("ready", ready as u64),
                 ("step_ms", step_started.elapsed().as_millis() as u64),
             ]);
         }
+        metrics::gauge!(crate::metrics::PENDING_HINTS).set(self.pending.len() as f64);
+        metrics::gauge!(crate::metrics::SCAN_HINTS).set(scanned as f64);
+        metrics::gauge!(crate::metrics::READY_HINTS).set(ready as f64);
         let refresh_started = Instant::now();
         if step.applied_root.is_some()
             || matches!(step.progress, FeedProgress::AwaitingRootRefresh(_))

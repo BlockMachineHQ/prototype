@@ -135,6 +135,7 @@ impl Fixture {
                 events_per_tick: nz(64),
                 export_bytes: nz(1_000_000),
                 pipeline: nz(pipeline),
+                scan_hints_per_tick: nz(512),
                 idle: Duration::from_millis(1),
                 drain_timeout: Duration::from_secs(5),
             },

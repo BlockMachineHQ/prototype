@@ -1763,6 +1763,14 @@ impl Feed {
         Ok(())
     }
 
+    /// Cheap scheduling gate for the live runner's scan: a published parent
+    /// Bank at this slot exists, so a completion hint above it is worth a
+    /// window export and leader lookup. Exact block-id compatibility is
+    /// still checked by admission.
+    pub fn parent_executed(&self, parent_slot: u64) -> bool {
+        self.banks.contains_key(&parent_slot)
+    }
+
     /// True when no admitted attempt is executing. The live runner gates
     /// explicit replacement retirement on this; root application needs no
     /// such gate (pruning drops in-flight off-lineage attempts harmlessly).
