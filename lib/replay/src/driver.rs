@@ -1156,6 +1156,8 @@ pub(crate) fn admit_transactions<
 pub struct FatalTxCapture {
     pub slot: Slot,
     pub entry_index: usize,
+    /// Original within-entry coordinate; absent for captures without that context.
+    pub transaction_index: Option<usize>,
     pub signature: Option<solana_signature::Signature>,
     pub error: String,
     /// Serialized failing `VersionedTransaction` (wincode), hex-encoded in the
@@ -2237,6 +2239,11 @@ impl ReplayDriver {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fatal_tx_capture(&self) -> Option<FatalTxCapture> {
+        self.fatal_capture.lock().unwrap().clone()
+    }
+
     /// Write the P0-1 fatal-evidence quarantine artifact next to the mutated
     /// (now dirty) store: the failing-transaction capture (slot, entry,
     /// signature, error, raw tx bytes, referenced tables), every hot-tier
@@ -2310,6 +2317,9 @@ impl ReplayDriver {
                 writeln!(out, "fatal_slot={}", capture.slot).map_err(|e| e.to_string())?;
                 writeln!(out, "fatal_entry_index={}", capture.entry_index)
                     .map_err(|e| e.to_string())?;
+                if let Some(index) = capture.transaction_index {
+                    writeln!(out, "fatal_transaction_index={index}").map_err(|e| e.to_string())?;
+                }
                 writeln!(
                     out,
                     "fatal_signature={}",
@@ -2323,7 +2333,7 @@ impl ReplayDriver {
                 // failing tx through every tier — the payer's disappearance
                 // anatomy (hot tombstone with its deleting slot / delta /
                 // slab / absent) at the fatal moment.
-                if let Ok(tx) = bincode::deserialize::<
+                if let Ok(tx) = wincode::deserialize::<
                     solana_transaction::versioned::VersionedTransaction,
                 >(&capture.tx_bytes)
                 {
@@ -9573,6 +9583,7 @@ mod tests {
         driver.record_fatal_tx(FatalTxCapture {
             slot: 2,
             entry_index: 0,
+            transaction_index: None,
             signature: None,
             error: "canonical".into(),
             tx_bytes: vec![],
@@ -9642,6 +9653,7 @@ mod tests {
                             driver.record_fatal_tx(FatalTxCapture {
                                 slot: 3,
                                 entry_index: 0,
+                                transaction_index: None,
                                 signature: None,
                                 error: "candidate".into(),
                                 tx_bytes: vec![],
@@ -10161,6 +10173,7 @@ mod tests {
         let evidence = FatalTxCapture {
             slot: 2,
             entry_index: 0,
+            transaction_index: Some(0),
             signature: tx.signatures.first().copied(),
             tx_bytes: wincode::serialize(&tx).unwrap(),
             referenced_tables: vec![table],
@@ -13622,6 +13635,7 @@ mod tests {
         driver.record_fatal_tx(FatalTxCapture {
             slot: 2,
             entry_index: 3,
+            transaction_index: Some(1),
             signature: tx.signatures.first().copied(),
             error: "prior ALT invalid lookup index".into(),
             tx_bytes: tx_bytes.clone(),
@@ -13653,6 +13667,8 @@ mod tests {
         let artifact = std::fs::read_to_string(dir.join("fatal-evidence-slot-1.txt")).unwrap();
         assert!(artifact.starts_with("bm-fatal-evidence v1\n"));
         assert!(artifact.contains("fatal_error=prior ALT invalid lookup index"));
+        assert!(artifact.contains("fatal_transaction_index=1\n"));
+        assert!(artifact.contains(&format!("fatal_static_key_probe={payer} ")));
         assert!(artifact.contains(&format!("fatal_tx_wincode_hex={}", hex(&tx_bytes))));
         assert!(artifact.contains(&format!(
             "fatal_referenced_table_scratch={table} unavailable=poisoned_or_panicked"
@@ -13684,6 +13700,7 @@ mod tests {
         let first = FatalTxCapture {
             slot: 77,
             entry_index: 3,
+            transaction_index: Some(2),
             signature: Some(solana_signature::Signature::from([7u8; 64])),
             error: "Transaction loads an address table account that doesn't exist".into(),
             tx_bytes: vec![0xde, 0xad, 0xbe, 0xef],
@@ -13694,6 +13711,7 @@ mod tests {
         driver.record_fatal_tx(FatalTxCapture {
             slot: 99,
             entry_index: 0,
+            transaction_index: None,
             signature: None,
             error: "second".into(),
             tx_bytes: Vec::new(),

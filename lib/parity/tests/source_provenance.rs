@@ -138,6 +138,28 @@ fn native_bank_and_rent_collector_delegate_sysvar_updates() {
 }
 
 #[test]
+fn native_replay_uses_shared_indexed_sanitation() {
+    let root = source_root();
+    let entry = fs::read_to_string(root.join("entry/src/entry.rs")).unwrap();
+    let processor = fs::read_to_string(root.join("ledger/src/blockstore_processor.rs")).unwrap();
+    assert!(
+        body(&processor, "confirm_slot_entries", 0)
+            .contains("entry::validate_and_hash_transactions(")
+    );
+    assert!(
+        body(&entry, "validate_and_hash_transactions", 0)
+            .contains("validate_and_hash_transactions_with_indexes(")
+    );
+    let shared = compact(body(
+        &entry,
+        "validate_and_hash_transactions_with_indexes",
+        0,
+    ));
+    assert!(shared.contains("constPARALLEL_VERIFY_THRESHOLD:usize=200;"));
+    assert!(shared.contains(".into_par_iter().enumerate()"));
+}
+
+#[test]
 fn core_bpf_exports_share_bank_checks_and_rent_adapters() {
     let root = source_root();
     let exports = fs::read_to_string(root.join("runtime/src/lib.rs")).unwrap();

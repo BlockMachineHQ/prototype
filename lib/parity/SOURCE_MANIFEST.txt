@@ -1,5 +1,5 @@
 # Original source origin: BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
-# Resolved revision: 39fe69b77c82bd80b86a34ca5ad49ba2eaeedf72
+# Resolved revision: c39d0733c7dcb8bb4802f1dedef515177d6c54d7
 # Original Tower source blob: e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
 # Current Tower source differs from origin only by removal of an unused import.
 # Original repair reference blob: 63f8ebcd75194b75c5a564e6c6d11786642ff27c core/src/repair/cluster_slot_state_verifier.rs
@@ -58,3 +58,7 @@ a8e336e9dffd47b93d66ec8ce9ecd7bf822836dc unified-scheduler-logic/src/lib.rs
 5fe1fb4ca24fa6ab50cebdfb9801a9014409e3da unified-scheduler-logic/tests/schedule_next_task.rs
 # Unconditional preexisting-lock batch check.
 558bbee054f69dd53fa4bdde7a39ad18242fc332 accounts-db/src/account_locks.rs
+# Shared indexed entry sanitation, production caller and native SDK constructor.
+ad6e8e01473e1547d0aa0de1993493605561607a entry/src/entry.rs
+beafe9fdc618893e157de96b9d96a4c809b0c383 ledger/src/blockstore_processor.rs
+3288fd25f80641c18103415561409fc212442e0d runtime-transaction/src/runtime_transaction/sdk_transactions.rs

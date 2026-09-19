@@ -1,5 +1,18 @@
 # bm — changelog
 
+## 2026-09-19 (RA-2 indexed sanitation: native publication and local validation)
+
+- Published the shared indexed native sanitation seam as Agave `c39d0733` after
+  28 entry tests and production-library check passed. Native production delegates
+  to the same implementation; threshold and error-selection rules are preserved.
+- Local BM integration captures pre-callback failures and exact transaction
+  coordinates, reuses native transaction construction, removes an output-vector
+  allocation, and matches fatal-evidence decoding to its wincode encoder.
+- Updated the exact Agave pin/lock and source provenance together. Complete local
+  `make gate` passed, including 451 replay tests and six provenance tests. BM work
+  remains uncommitted; completed-range, admission, incremental lifecycle and live
+  gates remain open. [Evidence and remaining sequence](docs/reports/2026-09-19-ra2-indexed-sanitation.md).
+
 ## 2026-09-19 (A1 preimage experiment deployment and profiling)
 
 - Deployed `8b13cdb` after verified clean checkpoint at 448472751; A1 Linux gate

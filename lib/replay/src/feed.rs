@@ -22,7 +22,6 @@ use solana_runtime_transaction::runtime_transaction::RuntimeTransaction;
 use solana_runtime_transaction::transaction_meta::TransactionMeta;
 use solana_transaction::sanitized::MessageHash;
 use solana_transaction::versioned::TransactionVersion;
-use solana_transaction::versioned::sanitized::SanitizedVersionedTransaction;
 use thiserror::Error;
 
 use crate::ReplayTransaction;
@@ -244,8 +243,6 @@ impl Drop for DagWorker {
 struct DagState {
     worker: Option<DagWorker>,
 }
-
-type StaticTransaction = RuntimeTransaction<SanitizedVersionedTransaction>;
 
 impl DagState {
     fn new() -> (Self, Receiver<SlotProfile>) {
@@ -3612,11 +3609,15 @@ fn dispatch_runnable(
     }
 }
 
-fn create_static_transaction(
+/// Bank::verify_transaction_with_serialized_message(HashOnly) at Agave c39d0733,
+/// with BM's exact-bank AddressLoader. The public native constructor owns all
+/// instruction limits, static metadata, dynamic loading and reserved-key handling.
+fn create_replay_transaction(
     versioned_tx: solana_transaction::versioned::VersionedTransaction,
     serialized_message: &[u8],
     sanitize: &SanitizeParams,
-) -> Result<StaticTransaction, solana_transaction_error::TransactionError> {
+    address_loader: impl solana_message::AddressLoader,
+) -> Result<ReplayTransaction, solana_transaction_error::TransactionError> {
     if !sanitize.enable_tx_v1 && versioned_tx.version() == TransactionVersion::Number(1) {
         return Err(solana_transaction_error::TransactionError::UnsupportedVersion);
     }
@@ -3636,22 +3637,13 @@ fn create_static_transaction(
     {
         return Err(solana_transaction_error::TransactionError::SanitizeFailure);
     }
-    if sanitize.enable_instruction_accounts_limit
-        && versioned_tx
-            .message
-            .instructions()
-            .iter()
-            .any(|instruction| {
-                instruction.accounts.len()
-                    > solana_transaction_context::MAX_ACCOUNTS_PER_INSTRUCTION
-            })
-    {
-        return Err(solana_transaction_error::TransactionError::SanitizeFailure);
-    }
-    RuntimeTransaction::<SanitizedVersionedTransaction>::try_from(
-        SanitizedVersionedTransaction::try_from(versioned_tx)?,
+    RuntimeTransaction::try_create(
+        versioned_tx,
         MessageHash::Precomputed(VersionedMessage::hash_raw_message(serialized_message)),
         None,
+        address_loader,
+        &sanitize.reserved_account_keys,
+        sanitize.enable_instruction_accounts_limit,
     )
 }
 
@@ -3671,86 +3663,76 @@ fn sanitize_entry(
     // Pinned confirm_slot_entries rejects any sanitation/address-loading error;
     // never remove transactions from the block or its signature-verification set.
     let num_txs = entry.transactions.len();
-    // Transactions are visited serially within this single entry
-    // (`validate_and_hash_entry_transactions` maps in order over the one
-    // cloned entry), so the index recovers a FAILING transaction from the
-    // still-borrowed original without eagerly cloning every healthy
-    // transaction for fatal evidence. The recovered bytes are identical to
-    // the consumed clone.
-    let next_tx_index = std::sync::atomic::AtomicUsize::new(0);
-    let validated = entry::validate_and_hash_transactions(
+    let record_failure = |tx_index: usize, error: String| {
+        let evidence_tx = &entry.transactions[tx_index];
+        let transaction_signature = evidence_tx.signatures.first().copied();
+        tracing::warn!(
+            slot = address_loader.current_slot(),
+            entry_index = ?address_loader.entry_index(),
+            transaction_index = tx_index,
+            ?transaction_signature,
+            %error,
+            "transaction sanitation failed"
+        );
+        let referenced_tables = match &evidence_tx.message {
+            VersionedMessage::V0(message) => message
+                .address_table_lookups
+                .iter()
+                .map(|lookup| lookup.account_key)
+                .collect(),
+            _ => Vec::new(),
+        };
+        driver.record_fatal_tx(crate::driver::FatalTxCapture {
+            slot: address_loader.current_slot(),
+            entry_index: address_loader.entry_index().unwrap_or(0),
+            transaction_index: Some(tx_index),
+            signature: transaction_signature,
+            error,
+            tx_bytes: wincode::serialize(evidence_tx).unwrap_or_default(),
+            referenced_tables,
+        });
+    };
+    let validated = entry::validate_and_hash_transactions_with_indexes(
         vec![entry.clone()],
         num_txs,
         pool,
-        |versioned_tx, serialized_message| {
-            let tx_index = next_tx_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let transaction_signature = versioned_tx.signatures.first().copied();
-            let record_failure = |error: String| {
-                let evidence_tx = entry.transactions.get(tx_index);
-                let tx_bytes = evidence_tx
-                    .and_then(|tx| wincode::serialize(tx).ok())
-                    .unwrap_or_default();
-                let referenced_tables = match evidence_tx.map(|tx| &tx.message) {
-                    Some(solana_message::VersionedMessage::V0(message)) => message
-                        .address_table_lookups
-                        .iter()
-                        .map(|lookup| lookup.account_key)
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                driver.record_fatal_tx(crate::driver::FatalTxCapture {
-                    slot: address_loader.current_slot(),
-                    entry_index: address_loader.entry_index().unwrap_or(0),
-                    signature: transaction_signature,
-                    error,
-                    tx_bytes,
-                    referenced_tables,
-                });
-            };
+        |index, versioned_tx, serialized_message| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                create_static_transaction(versioned_tx, serialized_message, sanitize).and_then(
-                    |transaction| {
-                        ReplayTransaction::try_from(
-                            transaction,
-                            address_loader.clone(),
-                            &sanitize.reserved_account_keys,
-                        )
-                    },
+                create_replay_transaction(
+                    versioned_tx,
+                    serialized_message,
+                    sanitize,
+                    address_loader.clone(),
                 )
             }));
-            let result = match result {
+            match result {
                 Ok(result) => result,
                 Err(payload) => {
-                    record_failure("panic during transaction sanitation".into());
+                    record_failure(
+                        index.transaction_index,
+                        "panic during transaction sanitation".into(),
+                    );
                     std::panic::resume_unwind(payload);
                 }
-            };
-            if let Err(error) = &result {
-                tracing::warn!(
-                    slot = address_loader.current_slot(),
-                    entry_index = ?address_loader.entry_index(),
-                    ?transaction_signature,
-                    ?error,
-                    "transaction sanitation failed"
-                );
-                // P0-1 fatal-evidence: preserve the failing transaction's raw
-                // bytes and referenced lookup tables so the fatal can be
-                // reconstructed offline. First-wins inside the driver.
-                record_failure(error.to_string());
             }
-            result
         },
-    )?;
+    )
+    .map_err(|failure| {
+        // Capture only the error selected by native collection, including errors
+        // raised before its callback. Callback visitation order is not identity.
+        record_failure(failure.index.transaction_index, failure.error.to_string());
+        ReplayFeedError::Transaction(failure.error)
+    })?;
 
-    let mut sanitized = Vec::with_capacity(num_txs);
-    for entry in validated.entries {
-        match entry {
-            EntryType::Transactions(transactions) => {
-                sanitized.extend(transactions);
-            }
-            EntryType::Tick(_hash) => {}
-        }
-    }
+    let sanitized = match validated
+        .entries
+        .into_iter()
+        .next()
+        .expect("one input entry")
+    {
+        EntryType::Transactions(transactions) => transactions,
+        EntryType::Tick(_) => Vec::new(),
+    };
     Ok((sanitized, validated.unverified_signatures))
 }
 
@@ -10797,9 +10779,14 @@ mod tests {
     fn static_transaction(
         tx: VersionedTransaction,
         enable_tx_v1: bool,
-    ) -> Result<StaticTransaction, TransactionError> {
+    ) -> Result<ReplayTransaction, TransactionError> {
         let serialized_message = tx.message.serialize();
-        create_static_transaction(tx, &serialized_message, &sanitize_params(enable_tx_v1))
+        create_replay_transaction(
+            tx,
+            &serialized_message,
+            &sanitize_params(enable_tx_v1),
+            solana_message::SimpleAddressLoader::Enabled(v0::LoadedAddresses::default()),
+        )
     }
 
     fn signed_transactions_with_data(data_len: usize) -> [VersionedTransaction; 3] {
@@ -10852,8 +10839,13 @@ mod tests {
         let serialized_message = tx.message.serialize();
         let expected_hash = VersionedMessage::hash_raw_message(&serialized_message);
 
-        let runtime =
-            create_static_transaction(tx, &serialized_message, &sanitize_params(true)).unwrap();
+        let runtime = create_replay_transaction(
+            tx,
+            &serialized_message,
+            &sanitize_params(true),
+            solana_message::SimpleAddressLoader::Disabled,
+        )
+        .unwrap();
         assert_eq!(runtime.message_hash(), &expected_hash);
         let config = runtime
             .transaction_configuration(&agave_feature_set::FeatureSet::all_enabled())
@@ -10975,10 +10967,12 @@ mod tests {
         ]
         .into_iter()
         .map(|tx| {
-            ReplayTransaction::try_from(
-                static_transaction(tx, false).unwrap(),
+            let bytes = tx.message.serialize();
+            create_replay_transaction(
+                tx,
+                &bytes,
+                &sanitize_params(false),
                 driver.address_loader(1),
-                &HashSet::new(),
             )
             .unwrap()
         })
@@ -11742,7 +11736,8 @@ mod tests {
             driver.store.clone(),
             driver.current_slot(),
             std::sync::Arc::new(solana_slot_hashes::SlotHashes::new(&[])),
-        );
+        )
+        .with_entry_index(7);
         let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let sanitize = sanitize_params(false);
 
@@ -11783,7 +11778,7 @@ mod tests {
         let entry = Entry {
             num_hashes: 1,
             hash: Hash::new_unique(),
-            transactions: vec![v0_tx, legacy],
+            transactions: vec![legacy.clone(), v0_tx, legacy],
         };
         assert!(matches!(
             sanitize_entry(&entry, &loader, &sanitize, &pool, &driver),
@@ -11791,6 +11786,16 @@ mod tests {
                 solana_transaction_error::TransactionError::AddressLookupTableNotFound
             ))
         ));
+        let capture = driver
+            .fatal_tx_capture()
+            .expect("selected ALT error evidence");
+        assert_eq!(capture.entry_index, 7);
+        assert_eq!(capture.transaction_index, Some(1));
+        assert_eq!(capture.referenced_tables, vec![missing_table]);
+        assert_eq!(
+            capture.tx_bytes,
+            wincode::serialize(&entry.transactions[1]).unwrap()
+        );
         drop(loader);
         drop(pool);
         drop(driver);
@@ -11806,7 +11811,8 @@ mod tests {
             driver.store.clone(),
             driver.current_slot(),
             std::sync::Arc::new(solana_slot_hashes::SlotHashes::new(&[])),
-        );
+        )
+        .with_entry_index(9);
         let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let sanitize = sanitize_params(false);
         // num_required_signatures=2 but one account key → SanitizeFailure.
@@ -11833,6 +11839,16 @@ mod tests {
         };
         let result = sanitize_entry(&entry, &loader, &sanitize, &pool, &driver);
         assert!(result.is_err(), "non-ALT sanitize failures stay fatal");
+        let capture = driver
+            .fatal_tx_capture()
+            .expect("pre-callback failure must have evidence");
+        assert_eq!(capture.entry_index, 9);
+        assert_eq!(capture.transaction_index, Some(0));
+        assert_eq!(
+            capture.tx_bytes,
+            wincode::serialize(&entry.transactions[0]).unwrap()
+        );
+        assert_eq!(capture.error, TransactionError::SanitizeFailure.to_string());
         drop(loader);
         drop(pool);
         drop(driver);

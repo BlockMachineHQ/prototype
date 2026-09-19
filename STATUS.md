@@ -23,7 +23,7 @@ Historical handoffs and their permissions are not current instructions.
 | ID | Target | State / next gate |
 |---|---|---|
 | RA-1 | Root maintenance | Preimage batching deployed/profiled on A1; target cost lower, whole-root acceptance open; parity blockers remain |
-| RA-2 | Sanitation and preparation | Pending RA-1; native entry-segment processing and admission ordering |
+| RA-2 | Sanitation and preparation | Operator-selected parallel slice: shared indexed sanitation/evidence integrated locally; gate passed; entry ranges/admission/incremental input remain open |
 | RA-3 | Scheduler delivery and lifecycle | Pending RA-2; native submission, priority, reusable sessions, completion |
 | RA-4 | Verification orchestration | Pending RA-3; native tick/PoH/signature lifecycle and freeze barrier |
 | RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
@@ -35,7 +35,7 @@ results. A discovered correctness defect takes precedence over performance
 ordering. If its correction needs account-layer redesign, record the blocker and
 seek approval rather than widening scope.
 
-### Current slice and next action
+### RA-1 handoff (parallel operation)
 
 - **Slice:** RA-1 bounded preimage-lock batching experiment completed and profiled.
   Operator selected A1 before/after profiling, checkpoint stop, same-clean-store resume and
@@ -78,9 +78,36 @@ seek approval rather than widening scope.
 - **Evidence to inspect first:** [root-cost iteration 2](docs/reports/2026-09-15-p1-root-cost-iteration2.md)
   and [lag attribution](docs/reports/2026-09-15-p1-lag-episode-final-profile.md).
 
-Replace this bounded handoff at session end using the
+Replace each bounded handoff at session end using the
 [session contract](docs/design/agave-replay-alignment.md#multi-session-contract).
 Record exact checks and unfinished work; do not append another running history.
+
+### RA-2 current slice and next action
+
+- **Slice:** shared indexed sanitation/evidence and native constructor reuse;
+  locally validated first slice, not RA-2 closure. Operator explicitly selected
+  RA-2 implementation alongside RA-1 and authorized the paired Agave publication.
+- **Identity:** BM base `a4fc71a45fcb25fd6f42652cc9aecba40bafecb8`, local changes
+  uncommitted; Agave `c39d0733c7dcb8bb4802f1dedef515177d6c54d7` published and pinned.
+  No package-version or declared-feature changes.
+- **Changes/findings:** native-selected errors now retain exact transaction
+  coordinates, including failures before BM's callback. Native construction
+  replaces local glue. Whole-slot boundary loss and front-loaded admission remain
+  blockers; [audit, implementation and closure sequence](docs/reports/2026-09-19-ra2-indexed-sanitation.md).
+- **Validation:** 28 native entry tests, production entry check, focused BM
+  regressions and complete local `make gate` passed. Linux, independent full-Bank
+  differential replay, live correctness and performance/memory acceptance unrun.
+- **Next action:** preserve identity-bound completed entry-batch ranges from the
+  shred decoder, then integrate native batch preparation with explicit ownership,
+  evidence and budget contracts. RA-3/RA-4 session/barrier dependencies remain open.
+- **Runtime:** A1 inspected read-only September 19 18:15:54Z: clean checkout at
+  `8b13cdb`, PID 2406099 still running, exact executable digest verified. No
+  deployment or stop. This patch has no live validation. Report owns details.
+- **Boundary:** RA-1 parity remains independently open; ancestry/account design
+  remains RA-G/RA-5 gated. Operator now authorizes BM commit/push and A1 deployment
+  of this slice: unchanged-checkout clean stop, exact-revision Linux gate, then
+  same-clean-store resume with existing flags. Stop on failed checkpoint, dirty
+  or unclassified state; no repair/replacement or signal escalation is authorized.
 
 ## Current state
 
