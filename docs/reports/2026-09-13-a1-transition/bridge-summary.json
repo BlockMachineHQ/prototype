@@ -1,0 +1,2015 @@
+[
+  {
+    "utc": [
+      "2026-09-13T00:25:07.893653+00:00",
+      "2026-09-13T00:26:07.967907+00:00"
+    ],
+    "pace": 4.527729844834611,
+    "gap": [
+      1557.0,
+      1475.0
+    ],
+    "anon_gib": [
+      8.864601135253906,
+      8.842880249023438
+    ],
+    "owners_gib": {
+      "bm_overlay_base_cache_bytes": [
+        1.1982180206105113,
+        1.2767172986641526
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": [
+        0.08011579513549805,
+        0.1077122688293457
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": [
+        1.6837234497070312,
+        1.6837234497070312
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": [
+        1.0795891284942627e-05,
+        1.0795891284942627e-05
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": [
+        0.30544519424438477,
+        0.3919806480407715
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": [
+        0.024100899696350098,
+        0.024100899696350098
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": [
+        0.5572237707674503,
+        0.543171894736588
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": [
+        0.7776412963867188,
+        0.7505512237548828
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": [
+        6.854534149169922e-07,
+        6.854534149169922e-07
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": [
+        0.018337964080274105,
+        0.023930564522743225
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": [
+        0.0052816495299339294,
+        0.0052816495299339294
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": [
+        0.5896268282085657,
+        0.5895181614905596
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": [
+        0.005129098892211914,
+        0.005131244659423828
+      ]
+    },
+    "stages_ms": {
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 0.0033605514705882353,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 1.6066715220588237,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 1.6099804007352942,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 4.928256150735295,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 15.40557275367647,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 0.009259422794117646,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 2.2097884632352938,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 35.92225560294118,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 0.0008501213235294117,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 0.35061675,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 2.417474525735294,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 53.06024415808824,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 149.55855277205882,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 0.002816580882352941,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 12.05870543382353,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 22.338727044117647,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 6.491314952205882,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 0.1567653419117647,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 8.953314106617647,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 1.8088895147058823,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 0.1681936176470588,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 0.09847654044117647,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 1.2563726911764705,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 0.04681898529411765,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 0.5917944742647059,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 0.07685916544117648,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 1.9704069522058825,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 61.71344073529412,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 152.61890982352944,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 0.0019394669117647058,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 0.049488033088235295,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 0.00617302205882353,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 0.03975766176470588,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 0.014159632352941176,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 0.007992720588235294,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 5.624205727941177,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 0.060403518382352944,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 11.140829301470589,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 0.8989912536764706,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 7.26940894117647,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 165.5492813897059,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 125.75801307720589
+    },
+    "sources": [
+      "metrics",
+      "proc/stat",
+      "proc/status",
+      "proc/io",
+      "proc/schedstat",
+      "proc/cgroup",
+      "host/meminfo",
+      "host/stat",
+      "host/pressure/cpu",
+      "host/pressure/io",
+      "host/pressure/memory",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.high",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.events",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.pressure",
+      "cgroup/user.slice/user-1000.slice/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.max",
+      "cgroup/user.slice/user-1000.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/memory.current",
+      "cgroup/user.slice/user-1000.slice/memory.max",
+      "cgroup/user.slice/user-1000.slice/memory.high",
+      "cgroup/user.slice/user-1000.slice/memory.events",
+      "cgroup/user.slice/user-1000.slice/memory.stat",
+      "cgroup/user.slice/user-1000.slice/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/io.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/io.pressure",
+      "cgroup/user.slice/user-1000.slice/memory.pressure",
+      "cgroup/user.slice/cpu.stat",
+      "cgroup/user.slice/cpu.max",
+      "cgroup/user.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/memory.current",
+      "cgroup/user.slice/memory.max",
+      "cgroup/user.slice/memory.high",
+      "cgroup/user.slice/memory.events",
+      "cgroup/user.slice/memory.stat",
+      "cgroup/user.slice/memory.swap.current",
+      "cgroup/user.slice/io.stat",
+      "cgroup/user.slice/cpu.pressure",
+      "cgroup/user.slice/io.pressure",
+      "cgroup/user.slice/memory.pressure",
+      "cgroup/./cpu.stat",
+      "cgroup/./cpu.max",
+      "cgroup/./cpuset.cpus.effective",
+      "cgroup/./memory.current",
+      "cgroup/./memory.max",
+      "cgroup/./memory.high",
+      "cgroup/./memory.events",
+      "cgroup/./memory.stat",
+      "cgroup/./memory.swap.current",
+      "cgroup/./io.stat",
+      "cgroup/./cpu.pressure",
+      "cgroup/./io.pressure",
+      "cgroup/./memory.pressure"
+    ]
+  },
+  {
+    "utc": [
+      "2026-09-13T00:26:07.967907+00:00",
+      "2026-09-13T00:27:08.042969+00:00"
+    ],
+    "pace": 3.51227286336504,
+    "gap": [
+      1475.0,
+      1450.0
+    ],
+    "anon_gib": [
+      8.842880249023438,
+      8.987846374511719
+    ],
+    "owners_gib": {
+      "bm_overlay_base_cache_bytes": [
+        1.2767172986641526,
+        1.323089954443276
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": [
+        0.1077122688293457,
+        0.13646459579467773
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": [
+        1.6837234497070312,
+        1.6837234497070312
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": [
+        1.0795891284942627e-05,
+        1.0795891284942627e-05
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": [
+        0.3919806480407715,
+        0.48012208938598633
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": [
+        0.024100899696350098,
+        0.024100899696350098
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": [
+        0.543171894736588,
+        0.5435361051931977
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": [
+        0.7505512237548828,
+        0.7579078674316406
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": [
+        6.854534149169922e-07,
+        6.854534149169922e-07
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": [
+        0.023930564522743225,
+        0.017290256917476654
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": [
+        0.0052816495299339294,
+        0.0052816495299339294
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": [
+        0.5895181614905596,
+        0.5893047209829092
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": [
+        0.005131244659423828,
+        0.0051326751708984375
+      ]
+    },
+    "stages_ms": {
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 0.003295654028436019,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 1.6203545545023696,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 1.623998402843602,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 5.018527,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 15.944472056872039,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 0.009797265402843603,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 2.1917723791469195,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 37.24585720853081,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 0.0008357061611374407,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 0.3359184691943128,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 2.655052440758294,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 56.60195036492891,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 211.55856352132702,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 0.00290857345971564,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 12.329463578199052,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 23.244712573459715,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 6.826027549763033,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 0.19416037440758294,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 8.767165327014217,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 1.942819075829384,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 0.16283945971563982,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 0.09483369668246444,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 1.2461264265402845,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 0.04603218957345971,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 0.6207165829383886,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 0.07489698104265403,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 0.20590204739336493,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 62.41173436492891,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 214.62229348815168,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 0.0019903317535545023,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 0.047622322274881515,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 0.006090962085308057,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 0.039048241706161134,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 0.012940426540284359,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 0.007339582938388625,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 7.3268547061611375,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 0.06748288625592416,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 11.143379696682464,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 0.8953759857819906,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 9.007650450236968,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 229.9989430900474,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 187.63901328909952
+    },
+    "sources": [
+      "metrics",
+      "proc/stat",
+      "proc/status",
+      "proc/io",
+      "proc/schedstat",
+      "proc/cgroup",
+      "host/meminfo",
+      "host/stat",
+      "host/pressure/cpu",
+      "host/pressure/io",
+      "host/pressure/memory",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.high",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.events",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.pressure",
+      "cgroup/user.slice/user-1000.slice/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.max",
+      "cgroup/user.slice/user-1000.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/memory.current",
+      "cgroup/user.slice/user-1000.slice/memory.max",
+      "cgroup/user.slice/user-1000.slice/memory.high",
+      "cgroup/user.slice/user-1000.slice/memory.events",
+      "cgroup/user.slice/user-1000.slice/memory.stat",
+      "cgroup/user.slice/user-1000.slice/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/io.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/io.pressure",
+      "cgroup/user.slice/user-1000.slice/memory.pressure",
+      "cgroup/user.slice/cpu.stat",
+      "cgroup/user.slice/cpu.max",
+      "cgroup/user.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/memory.current",
+      "cgroup/user.slice/memory.max",
+      "cgroup/user.slice/memory.high",
+      "cgroup/user.slice/memory.events",
+      "cgroup/user.slice/memory.stat",
+      "cgroup/user.slice/memory.swap.current",
+      "cgroup/user.slice/io.stat",
+      "cgroup/user.slice/cpu.pressure",
+      "cgroup/user.slice/io.pressure",
+      "cgroup/user.slice/memory.pressure",
+      "cgroup/./cpu.stat",
+      "cgroup/./cpu.max",
+      "cgroup/./cpuset.cpus.effective",
+      "cgroup/./memory.current",
+      "cgroup/./memory.max",
+      "cgroup/./memory.high",
+      "cgroup/./memory.events",
+      "cgroup/./memory.stat",
+      "cgroup/./memory.swap.current",
+      "cgroup/./io.stat",
+      "cgroup/./cpu.pressure",
+      "cgroup/./io.pressure",
+      "cgroup/./memory.pressure"
+    ]
+  },
+  {
+    "utc": [
+      "2026-09-13T00:27:08.042969+00:00",
+      "2026-09-13T00:28:08.122608+00:00"
+    ],
+    "pace": 3.512005102452612,
+    "gap": [
+      1450.0,
+      1427.0
+    ],
+    "anon_gib": [
+      8.987846374511719,
+      9.053108215332031
+    ],
+    "owners_gib": {
+      "bm_overlay_base_cache_bytes": [
+        1.323089954443276,
+        1.3703093649819493
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": [
+        0.13646459579467773,
+        0.16452455520629883
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": [
+        1.6837234497070312,
+        1.6837234497070312
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": [
+        1.0795891284942627e-05,
+        1.0795891284942627e-05
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": [
+        0.48012208938598633,
+        0.5677547454833984
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": [
+        0.024100899696350098,
+        0.024100899696350098
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": [
+        0.5435361051931977,
+        0.5167036484926939
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": [
+        0.7579078674316406,
+        0.7837295532226562
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": [
+        6.854534149169922e-07,
+        6.854534149169922e-07
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": [
+        0.017290256917476654,
+        0.009803323075175285
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": [
+        0.0052816495299339294,
+        0.0052816495299339294
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": [
+        0.5893047209829092,
+        0.5849211867898703
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": [
+        0.0051326751708984375,
+        0.0050928592681884766
+      ]
+    },
+    "stages_ms": {
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 0.0031255450236966826,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 1.6093803033175353,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 1.6123695071090047,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 4.9534833554502375,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 15.537569360189574,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 0.010243317535545023,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 2.1423099478672984,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 42.13287838388626,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 0.0008274691943127962,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 0.33783290047393366,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 2.911065672985782,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 63.13153866350711,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 203.3840438957346,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 0.002777872037914692,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 11.872997236966825,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 28.1914658957346,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 6.8372174881516585,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 0.18783237914691944,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 8.989098530805686,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 1.8802722227488151,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 0.15591582938388623,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 0.09423784360189573,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 1.231991402843602,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 0.04934675355450237,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 0.6015107345971564,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 0.07409032701421801,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 0.7031474502369668,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 60.60715503317536,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 206.37143282464453,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 0.001795876777251185,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 0.0487522654028436,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 0.006295843601895734,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 0.038928663507109,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 0.012195748815165877,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 0.007725677725118483,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 8.98310474407583,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 0.06992771563981043,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 11.187998530805686,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 0.875626056872038,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 7.991996725118484,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 221.0119632085308,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 180.01816474407585
+    },
+    "sources": [
+      "metrics",
+      "proc/stat",
+      "proc/status",
+      "proc/io",
+      "proc/schedstat",
+      "proc/cgroup",
+      "host/meminfo",
+      "host/stat",
+      "host/pressure/cpu",
+      "host/pressure/io",
+      "host/pressure/memory",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.high",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.events",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.pressure",
+      "cgroup/user.slice/user-1000.slice/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.max",
+      "cgroup/user.slice/user-1000.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/memory.current",
+      "cgroup/user.slice/user-1000.slice/memory.max",
+      "cgroup/user.slice/user-1000.slice/memory.high",
+      "cgroup/user.slice/user-1000.slice/memory.events",
+      "cgroup/user.slice/user-1000.slice/memory.stat",
+      "cgroup/user.slice/user-1000.slice/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/io.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/io.pressure",
+      "cgroup/user.slice/user-1000.slice/memory.pressure",
+      "cgroup/user.slice/cpu.stat",
+      "cgroup/user.slice/cpu.max",
+      "cgroup/user.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/memory.current",
+      "cgroup/user.slice/memory.max",
+      "cgroup/user.slice/memory.high",
+      "cgroup/user.slice/memory.events",
+      "cgroup/user.slice/memory.stat",
+      "cgroup/user.slice/memory.swap.current",
+      "cgroup/user.slice/io.stat",
+      "cgroup/user.slice/cpu.pressure",
+      "cgroup/user.slice/io.pressure",
+      "cgroup/user.slice/memory.pressure",
+      "cgroup/./cpu.stat",
+      "cgroup/./cpu.max",
+      "cgroup/./cpuset.cpus.effective",
+      "cgroup/./memory.current",
+      "cgroup/./memory.max",
+      "cgroup/./memory.high",
+      "cgroup/./memory.events",
+      "cgroup/./memory.stat",
+      "cgroup/./memory.swap.current",
+      "cgroup/./io.stat",
+      "cgroup/./cpu.pressure",
+      "cgroup/./io.pressure",
+      "cgroup/./memory.pressure"
+    ]
+  },
+  {
+    "utc": [
+      "2026-09-13T00:28:08.122608+00:00",
+      "2026-09-13T00:29:07.801683+00:00"
+    ],
+    "pace": 3.267476758057483,
+    "gap": [
+      1427.0,
+      1425.0
+    ],
+    "anon_gib": [
+      9.053108215332031,
+      9.248416900634766
+    ],
+    "owners_gib": {
+      "bm_overlay_base_cache_bytes": [
+        1.3703093649819493,
+        1.3999676778912544
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": [
+        0.16452455520629883,
+        0.1875014305114746
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": [
+        1.6837234497070312,
+        1.6837234497070312
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": [
+        1.0795891284942627e-05,
+        1.0795891284942627e-05
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": [
+        0.5677547454833984,
+        0.6382198333740234
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": [
+        0.024100899696350098,
+        0.024100899696350098
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": [
+        0.5167036484926939,
+        0.5882581351324916
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": [
+        0.7837295532226562,
+        0.8169536590576172
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": [
+        6.854534149169922e-07,
+        6.854534149169922e-07
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": [
+        0.009803323075175285,
+        0.018948466517031193
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": [
+        0.0052816495299339294,
+        0.0052816495299339294
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": [
+        0.5849211867898703,
+        0.5890076272189617
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": [
+        0.0050928592681884766,
+        0.005115509033203125
+      ]
+    },
+    "stages_ms": {
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 0.003362405128205128,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 1.552523005128205,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 1.5950043743589744,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 5.085851625641026,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 16.793402543589746,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 0.009312646153846154,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 2.128514825641026,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 36.721699979487184,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 0.0008213794871794872,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 0.3196958461538461,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 2.6268956871794873,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 57.661369189743596,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 228.64749142051284,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 0.0027265179487179487,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 13.172114015384615,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 22.90914008205128,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 6.623876353846154,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 0.16414151794871795,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 8.782361020512822,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 2.123602041025641,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 0.15217856410256408,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 0.09124321538461538,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 1.2414365897435897,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 0.04290054358974359,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 0.6277980769230769,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 0.0749222564102564,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 1.2773939487179486,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 59.83765815384615,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 231.6439492102564,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 0.0017290410256410257,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 0.04605311794871795,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 0.0069389692307692315,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 0.038210523076923075,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 0.01229605641025641,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 0.0076228,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 10.43372807179487,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 0.0689607641025641,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 11.092006887179487,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 0.8398160358974358,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 8.146121671794871,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 243.08195386153847,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 204.35944953333333
+    },
+    "sources": [
+      "metrics",
+      "proc/stat",
+      "proc/status",
+      "proc/io",
+      "proc/schedstat",
+      "proc/cgroup",
+      "host/meminfo",
+      "host/stat",
+      "host/pressure/cpu",
+      "host/pressure/io",
+      "host/pressure/memory",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.high",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.events",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.pressure",
+      "cgroup/user.slice/user-1000.slice/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.max",
+      "cgroup/user.slice/user-1000.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/memory.current",
+      "cgroup/user.slice/user-1000.slice/memory.max",
+      "cgroup/user.slice/user-1000.slice/memory.high",
+      "cgroup/user.slice/user-1000.slice/memory.events",
+      "cgroup/user.slice/user-1000.slice/memory.stat",
+      "cgroup/user.slice/user-1000.slice/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/io.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/io.pressure",
+      "cgroup/user.slice/user-1000.slice/memory.pressure",
+      "cgroup/user.slice/cpu.stat",
+      "cgroup/user.slice/cpu.max",
+      "cgroup/user.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/memory.current",
+      "cgroup/user.slice/memory.max",
+      "cgroup/user.slice/memory.high",
+      "cgroup/user.slice/memory.events",
+      "cgroup/user.slice/memory.stat",
+      "cgroup/user.slice/memory.swap.current",
+      "cgroup/user.slice/io.stat",
+      "cgroup/user.slice/cpu.pressure",
+      "cgroup/user.slice/io.pressure",
+      "cgroup/user.slice/memory.pressure",
+      "cgroup/./cpu.stat",
+      "cgroup/./cpu.max",
+      "cgroup/./cpuset.cpus.effective",
+      "cgroup/./memory.current",
+      "cgroup/./memory.max",
+      "cgroup/./memory.high",
+      "cgroup/./memory.events",
+      "cgroup/./memory.stat",
+      "cgroup/./memory.swap.current",
+      "cgroup/./io.stat",
+      "cgroup/./cpu.pressure",
+      "cgroup/./io.pressure",
+      "cgroup/./memory.pressure"
+    ]
+  },
+  {
+    "utc": [
+      "2026-09-13T00:29:07.801683+00:00",
+      "2026-09-13T00:30:07.869640+00:00"
+    ],
+    "pace": 3.779053062446943,
+    "gap": [
+      1425.0,
+      1389.0
+    ],
+    "anon_gib": [
+      9.248416900634766,
+      9.245765686035156
+    ],
+    "owners_gib": {
+      "bm_overlay_base_cache_bytes": [
+        1.3999676778912544,
+        1.4349451698362827
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": [
+        0.1875014305114746,
+        0.18846416473388672
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": [
+        1.6837234497070312,
+        1.6837234497070312
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": [
+        1.0795891284942627e-05,
+        1.0795891284942627e-05
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": [
+        0.6382198333740234,
+        0.6187067031860352
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": [
+        0.024100899696350098,
+        0.024100899696350098
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": [
+        0.5882581351324916,
+        0.5630431268364191
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": [
+        0.8169536590576172,
+        0.8140888214111328
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": [
+        6.854534149169922e-07,
+        6.854534149169922e-07
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": [
+        0.018948466517031193,
+        0.01710839755833149
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": [
+        0.0052816495299339294,
+        0.0052816495299339294
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": [
+        0.5890076272189617,
+        0.5887854732573032
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": [
+        0.005115509033203125,
+        0.005135297775268555
+      ]
+    },
+    "stages_ms": {
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 0.003099903083700441,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 1.606502140969163,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 1.604410052863436,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 5.1971891674008805,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 15.907221246696034,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 0.01005615859030837,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 2.16373677092511,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 37.25901464757709,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 0.0009565022026431718,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 0.33019901762114534,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 2.674627616740088,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 60.63590647136564,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 187.26409463876652,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 0.0029168766519823788,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 11.982725572687226,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 23.24476659030837,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 6.688635207048458,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 0.08860198678414097,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 9.096058273127753,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 1.7437827488986786,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 0.1579815859030837,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 0.09348922466960354,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 1.2254494537444933,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 0.04287309691629956,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 0.6456838237885463,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 0.07663365198237886,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 1.7281360792951541,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 60.810986171806164,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 190.3214847136564,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 0.0017893700440528636,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 0.04921688105726872,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 0.007198647577092511,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 0.04038907488986784,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 0.012130352422907489,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 0.00842719383259912,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 11.020282105726873,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 0.07030608810572687,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 11.141193607929514,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 0.9068777533039647,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 6.848817365638767,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 204.5689882026432,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 164.20268338766522
+    },
+    "sources": [
+      "metrics",
+      "proc/stat",
+      "proc/status",
+      "proc/io",
+      "proc/schedstat",
+      "proc/cgroup",
+      "host/meminfo",
+      "host/stat",
+      "host/pressure/cpu",
+      "host/pressure/io",
+      "host/pressure/memory",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.high",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.events",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.pressure",
+      "cgroup/user.slice/user-1000.slice/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.max",
+      "cgroup/user.slice/user-1000.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/memory.current",
+      "cgroup/user.slice/user-1000.slice/memory.max",
+      "cgroup/user.slice/user-1000.slice/memory.high",
+      "cgroup/user.slice/user-1000.slice/memory.events",
+      "cgroup/user.slice/user-1000.slice/memory.stat",
+      "cgroup/user.slice/user-1000.slice/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/io.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/io.pressure",
+      "cgroup/user.slice/user-1000.slice/memory.pressure",
+      "cgroup/user.slice/cpu.stat",
+      "cgroup/user.slice/cpu.max",
+      "cgroup/user.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/memory.current",
+      "cgroup/user.slice/memory.max",
+      "cgroup/user.slice/memory.high",
+      "cgroup/user.slice/memory.events",
+      "cgroup/user.slice/memory.stat",
+      "cgroup/user.slice/memory.swap.current",
+      "cgroup/user.slice/io.stat",
+      "cgroup/user.slice/cpu.pressure",
+      "cgroup/user.slice/io.pressure",
+      "cgroup/user.slice/memory.pressure",
+      "cgroup/./cpu.stat",
+      "cgroup/./cpu.max",
+      "cgroup/./cpuset.cpus.effective",
+      "cgroup/./memory.current",
+      "cgroup/./memory.max",
+      "cgroup/./memory.high",
+      "cgroup/./memory.events",
+      "cgroup/./memory.stat",
+      "cgroup/./memory.swap.current",
+      "cgroup/./io.stat",
+      "cgroup/./cpu.pressure",
+      "cgroup/./io.pressure",
+      "cgroup/./memory.pressure"
+    ]
+  },
+  {
+    "utc": [
+      "2026-09-13T00:30:07.869640+00:00",
+      "2026-09-13T00:31:07.946160+00:00"
+    ],
+    "pace": 3.1293425947007485,
+    "gap": [
+      1389.0,
+      1394.0
+    ],
+    "anon_gib": [
+      9.245765686035156,
+      9.303985595703125
+    ],
+    "owners_gib": {
+      "bm_overlay_base_cache_bytes": [
+        1.4349451698362827,
+        1.4662166377529502
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": [
+        0.18846416473388672,
+        0.18917226791381836
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": [
+        1.6837234497070312,
+        1.6837234497070312
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": [
+        1.0795891284942627e-05,
+        1.0795891284942627e-05
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": [
+        0.6187067031860352,
+        0.6207337379455566
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": [
+        0.024100899696350098,
+        0.024100899696350098
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": [
+        0.5630431268364191,
+        0.5043711746111512
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": [
+        0.8140888214111328,
+        0.7824134826660156
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": [
+        6.854534149169922e-07,
+        6.854534149169922e-07
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": [
+        0.01710839755833149,
+        0.016355467960238457
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": [
+        0.0052816495299339294,
+        0.0052816495299339294
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": [
+        0.5887854732573032,
+        0.589313518255949
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": [
+        0.005135297775268555,
+        0.0051348209381103516
+      ]
+    },
+    "stages_ms": {
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 0.003781925531914894,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 1.742705425531915,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 1.6579226702127658,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 5.7204123457446805,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 15.825322058510638,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 0.011890212765957447,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 2.3364302925531915,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 40.431879574468084,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 0.0009165691489361703,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 0.3516633085106383,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 2.8251034521276597,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 64.67343487234042,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 236.14838034574467,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 0.003176909574468085,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 12.498852776595745,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 25.492234787234043,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 7.005969021276596,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 0.2515305585106383,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 9.619472329787234,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 2.154198223404255,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 0.1655498404255319,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 0.0976868085106383,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 1.3536193723404255,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 0.04592012234042553,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 0.6726144414893617,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 0.08151874468085106,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 0.10788485638297872,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 60.142221521276596,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 239.4191064787234,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 0.002010276595744681,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 0.05175785106382979,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 0.007877563829787234,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 0.042757446808510645,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 0.01426854255319149,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 0.007836398936170212,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 11.501067537234041,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 0.07562971276595745,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 11.225000260638298,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 0.9216714414893616,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 8.12761255319149,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 253.59155247340425,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 212.7834743882979
+    },
+    "sources": [
+      "metrics",
+      "proc/stat",
+      "proc/status",
+      "proc/io",
+      "proc/schedstat",
+      "proc/cgroup",
+      "host/meminfo",
+      "host/stat",
+      "host/pressure/cpu",
+      "host/pressure/io",
+      "host/pressure/memory",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.high",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.events",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.pressure",
+      "cgroup/user.slice/user-1000.slice/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.max",
+      "cgroup/user.slice/user-1000.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/memory.current",
+      "cgroup/user.slice/user-1000.slice/memory.max",
+      "cgroup/user.slice/user-1000.slice/memory.high",
+      "cgroup/user.slice/user-1000.slice/memory.events",
+      "cgroup/user.slice/user-1000.slice/memory.stat",
+      "cgroup/user.slice/user-1000.slice/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/io.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/io.pressure",
+      "cgroup/user.slice/user-1000.slice/memory.pressure",
+      "cgroup/user.slice/cpu.stat",
+      "cgroup/user.slice/cpu.max",
+      "cgroup/user.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/memory.current",
+      "cgroup/user.slice/memory.max",
+      "cgroup/user.slice/memory.high",
+      "cgroup/user.slice/memory.events",
+      "cgroup/user.slice/memory.stat",
+      "cgroup/user.slice/memory.swap.current",
+      "cgroup/user.slice/io.stat",
+      "cgroup/user.slice/cpu.pressure",
+      "cgroup/user.slice/io.pressure",
+      "cgroup/user.slice/memory.pressure",
+      "cgroup/./cpu.stat",
+      "cgroup/./cpu.max",
+      "cgroup/./cpuset.cpus.effective",
+      "cgroup/./memory.current",
+      "cgroup/./memory.max",
+      "cgroup/./memory.high",
+      "cgroup/./memory.events",
+      "cgroup/./memory.stat",
+      "cgroup/./memory.swap.current",
+      "cgroup/./io.stat",
+      "cgroup/./cpu.pressure",
+      "cgroup/./io.pressure",
+      "cgroup/./memory.pressure"
+    ]
+  },
+  {
+    "utc": [
+      "2026-09-13T00:31:07.946160+00:00",
+      "2026-09-13T00:32:08.011544+00:00"
+    ],
+    "pace": 2.930140164888201,
+    "gap": [
+      1394.0,
+      1404.0
+    ],
+    "anon_gib": [
+      9.303985595703125,
+      9.426322937011719
+    ],
+    "owners_gib": {
+      "bm_overlay_base_cache_bytes": [
+        1.4662166377529502,
+        1.482933628372848
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": [
+        0.18917226791381836,
+        0.19135427474975586
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": [
+        1.6837234497070312,
+        1.6837234497070312
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": [
+        1.0795891284942627e-05,
+        1.0795891284942627e-05
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": [
+        0.6207337379455566,
+        0.6263093948364258
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": [
+        0.024100899696350098,
+        0.024100899696350098
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": [
+        0.5043711746111512,
+        0.5746576758101583
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": [
+        0.7824134826660156,
+        0.7820682525634766
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": [
+        6.854534149169922e-07,
+        6.854534149169922e-07
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": [
+        0.016355467960238457,
+        0.013987173326313496
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": [
+        0.0052816495299339294,
+        0.0052816495299339294
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": [
+        0.589313518255949,
+        0.589199198409915
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": [
+        0.0051348209381103516,
+        0.005112648010253906
+      ]
+    },
+    "stages_ms": {
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 0.0038829545454545453,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 1.7235794886363636,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 1.7154040852272727,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 5.745026477272727,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 16.305491971590907,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 0.010350625,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 2.3391934659090907,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 39.19040223295455,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 0.0008590340909090909,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 0.3570038295454545,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 2.914514,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 63.19808782954545,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 258.0532859090909,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 0.0030201136363636363,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 13.620452534090909,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 23.991234857954545,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 7.445569659090909,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 0.25261686363636365,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 9.477706142045456,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 2.4017036193181815,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 0.1690287556818182,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 0.10102563636363637,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 1.3777996079545454,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 0.04668434090909091,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 0.6949306818181817,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 0.08476178409090909,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 0.01322172159090909,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 59.77028514204545,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 261.3557058125,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 0.0019457897727272726,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 0.053686625,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 0.007527886363636364,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 0.04200744886363636,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 0.014304795454545454,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 0.007437585227272727,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 11.498081630681819,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 0.07989139204545455,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 11.357882954545454,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 0.941918,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 7.860867971590909,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 277.37678125,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 234.61236575
+    },
+    "sources": [
+      "metrics",
+      "proc/stat",
+      "proc/status",
+      "proc/io",
+      "proc/schedstat",
+      "proc/cgroup",
+      "host/meminfo",
+      "host/stat",
+      "host/pressure/cpu",
+      "host/pressure/io",
+      "host/pressure/memory",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.high",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.events",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.pressure",
+      "cgroup/user.slice/user-1000.slice/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.max",
+      "cgroup/user.slice/user-1000.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/memory.current",
+      "cgroup/user.slice/user-1000.slice/memory.max",
+      "cgroup/user.slice/user-1000.slice/memory.high",
+      "cgroup/user.slice/user-1000.slice/memory.events",
+      "cgroup/user.slice/user-1000.slice/memory.stat",
+      "cgroup/user.slice/user-1000.slice/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/io.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/io.pressure",
+      "cgroup/user.slice/user-1000.slice/memory.pressure",
+      "cgroup/user.slice/cpu.stat",
+      "cgroup/user.slice/cpu.max",
+      "cgroup/user.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/memory.current",
+      "cgroup/user.slice/memory.max",
+      "cgroup/user.slice/memory.high",
+      "cgroup/user.slice/memory.events",
+      "cgroup/user.slice/memory.stat",
+      "cgroup/user.slice/memory.swap.current",
+      "cgroup/user.slice/io.stat",
+      "cgroup/user.slice/cpu.pressure",
+      "cgroup/user.slice/io.pressure",
+      "cgroup/user.slice/memory.pressure",
+      "cgroup/./cpu.stat",
+      "cgroup/./cpu.max",
+      "cgroup/./cpuset.cpus.effective",
+      "cgroup/./memory.current",
+      "cgroup/./memory.max",
+      "cgroup/./memory.high",
+      "cgroup/./memory.events",
+      "cgroup/./memory.stat",
+      "cgroup/./memory.swap.current",
+      "cgroup/./io.stat",
+      "cgroup/./cpu.pressure",
+      "cgroup/./io.pressure",
+      "cgroup/./memory.pressure"
+    ]
+  },
+  {
+    "utc": [
+      "2026-09-13T00:32:08.011544+00:00",
+      "2026-09-13T00:33:08.084749+00:00"
+    ],
+    "pace": 2.796587877629757,
+    "gap": [
+      1404.0,
+      1425.0
+    ],
+    "anon_gib": [
+      9.426322937011719,
+      9.58993148803711
+    ],
+    "owners_gib": {
+      "bm_overlay_base_cache_bytes": [
+        1.482933628372848,
+        1.5078122057020664
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": [
+        0.19135427474975586,
+        0.19134235382080078
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": [
+        1.6837234497070312,
+        1.6837234497070312
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": [
+        1.0795891284942627e-05,
+        1.0795891284942627e-05
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": [
+        0.6263093948364258,
+        0.6329202651977539
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": [
+        0.024100899696350098,
+        0.024100899696350098
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": [
+        0.5746576758101583,
+        0.5864306408911943
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": [
+        0.7820682525634766,
+        0.8110466003417969
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": [
+        6.854534149169922e-07,
+        6.854534149169922e-07
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": [
+        0.013987173326313496,
+        0.01631196029484272
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": [
+        0.0052816495299339294,
+        0.0052816495299339294
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": [
+        0.589199198409915,
+        0.5889790821820498
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": [
+        0.005112648010253906,
+        0.005138874053955078
+      ]
+    },
+    "stages_ms": {
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 0.003612220238095238,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 1.898387744047619,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 1.6320664583333333,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 5.79650605952381,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 16.13247192261905,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 0.011497166666666666,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 2.3043667380952377,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 42.80297435119048,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 0.000857797619047619,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 0.35797926190476187,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 2.9314845178571427,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 66.33876844642857,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 271.6158078392857,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 0.003713065476190476,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 13.185552351190475,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 27.35296742261905,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 7.176022464285714,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 0.23719973214285714,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 9.320384023809524,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 2.3842962083333337,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 0.16229851190476188,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 0.09689293452380952,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 1.338718130952381,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 0.046605428571428575,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 0.649560380952381,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 0.07898338095238094,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 0.001654392857142857,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 60.282727345238094,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 274.82562095833333,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 0.0018779166666666668,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 0.04913854166666667,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 0.007357630952380952,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 0.03989850595238095,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 0.012930005952380952,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 0.007115857142857143,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 11.534630476190475,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 0.07525248809523809,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 11.303381904761904,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 0.9077429880952381,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 8.47282907142857,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 290.857918875,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 247.680199375
+    },
+    "sources": [
+      "metrics",
+      "proc/stat",
+      "proc/status",
+      "proc/io",
+      "proc/schedstat",
+      "proc/cgroup",
+      "host/meminfo",
+      "host/stat",
+      "host/pressure/cpu",
+      "host/pressure/io",
+      "host/pressure/memory",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.high",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.events",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.pressure",
+      "cgroup/user.slice/user-1000.slice/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.max",
+      "cgroup/user.slice/user-1000.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/memory.current",
+      "cgroup/user.slice/user-1000.slice/memory.max",
+      "cgroup/user.slice/user-1000.slice/memory.high",
+      "cgroup/user.slice/user-1000.slice/memory.events",
+      "cgroup/user.slice/user-1000.slice/memory.stat",
+      "cgroup/user.slice/user-1000.slice/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/io.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/io.pressure",
+      "cgroup/user.slice/user-1000.slice/memory.pressure",
+      "cgroup/user.slice/cpu.stat",
+      "cgroup/user.slice/cpu.max",
+      "cgroup/user.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/memory.current",
+      "cgroup/user.slice/memory.max",
+      "cgroup/user.slice/memory.high",
+      "cgroup/user.slice/memory.events",
+      "cgroup/user.slice/memory.stat",
+      "cgroup/user.slice/memory.swap.current",
+      "cgroup/user.slice/io.stat",
+      "cgroup/user.slice/cpu.pressure",
+      "cgroup/user.slice/io.pressure",
+      "cgroup/user.slice/memory.pressure",
+      "cgroup/./cpu.stat",
+      "cgroup/./cpu.max",
+      "cgroup/./cpuset.cpus.effective",
+      "cgroup/./memory.current",
+      "cgroup/./memory.max",
+      "cgroup/./memory.high",
+      "cgroup/./memory.events",
+      "cgroup/./memory.stat",
+      "cgroup/./memory.swap.current",
+      "cgroup/./io.stat",
+      "cgroup/./cpu.pressure",
+      "cgroup/./io.pressure",
+      "cgroup/./memory.pressure"
+    ]
+  },
+  {
+    "utc": [
+      "2026-09-13T00:33:08.084749+00:00",
+      "2026-09-13T00:34:08.156244+00:00"
+    ],
+    "pace": 3.06301690763167,
+    "gap": [
+      1425.0,
+      1433.0
+    ],
+    "anon_gib": [
+      9.58993148803711,
+      9.614269256591797
+    ],
+    "owners_gib": {
+      "bm_overlay_base_cache_bytes": [
+        1.5078122057020664,
+        1.5323161035776138
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": [
+        0.19134235382080078,
+        0.1911149024963379
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": [
+        1.6837234497070312,
+        1.6837234497070312
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": [
+        1.0795891284942627e-05,
+        1.0795891284942627e-05
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": [
+        0.6329202651977539,
+        0.6355810165405273
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": [
+        0.024100899696350098,
+        0.024100899696350098
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": [
+        0.5864306408911943,
+        0.5212012268602848
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": [
+        0.8110466003417969,
+        0.7787837982177734
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": [
+        6.854534149169922e-07,
+        6.854534149169922e-07
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": [
+        0.01631196029484272,
+        0.024318309500813484
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": [
+        0.0052816495299339294,
+        0.0052816495299339294
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": [
+        0.5889790821820498,
+        0.5891354028135538
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": [
+        0.005138874053955078,
+        0.005143404006958008
+      ]
+    },
+    "stages_ms": {
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 0.003347179347826087,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 1.6569527554347827,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 1.5956120869565218,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 5.503314336956522,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 15.51861143478261,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 0.010279684782608696,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 2.2405841195652174,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 41.030647826086955,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 0.0008159836956521738,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 0.34036222282608697,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 2.8402044782608695,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 64.49398682065217,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 243.58890708152174,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 0.0029859347826086957,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 12.810580983695653,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 26.446959244565218,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 6.942303788043478,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 0.24356763586956523,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 8.880871402173913,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 2.1495408586956524,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 0.15860998913043478,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 0.09679483695652175,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 1.299445331521739,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 0.04784503260869566,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 0.6415130597826086,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 0.07893685869565217,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 1.237241831521739,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 60.05635128804348,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 246.7218035978261,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 0.0018842989130434782,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 0.04934782608695652,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 0.006218826086956522,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 0.04000123913043478,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 0.01356458152173913,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 0.007113570652173913,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 11.261310141304348,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 0.07361516304347826,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 11.096899065217391,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 0.8783478858695651,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 7.923292347826087,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 259.72885385869563,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 219.50256997826088
+    },
+    "sources": [
+      "metrics",
+      "proc/stat",
+      "proc/status",
+      "proc/io",
+      "proc/schedstat",
+      "proc/cgroup",
+      "host/meminfo",
+      "host/stat",
+      "host/pressure/cpu",
+      "host/pressure/io",
+      "host/pressure/memory",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.high",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.events",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.pressure",
+      "cgroup/user.slice/user-1000.slice/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.max",
+      "cgroup/user.slice/user-1000.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/memory.current",
+      "cgroup/user.slice/user-1000.slice/memory.max",
+      "cgroup/user.slice/user-1000.slice/memory.high",
+      "cgroup/user.slice/user-1000.slice/memory.events",
+      "cgroup/user.slice/user-1000.slice/memory.stat",
+      "cgroup/user.slice/user-1000.slice/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/io.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/io.pressure",
+      "cgroup/user.slice/user-1000.slice/memory.pressure",
+      "cgroup/user.slice/cpu.stat",
+      "cgroup/user.slice/cpu.max",
+      "cgroup/user.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/memory.current",
+      "cgroup/user.slice/memory.max",
+      "cgroup/user.slice/memory.high",
+      "cgroup/user.slice/memory.events",
+      "cgroup/user.slice/memory.stat",
+      "cgroup/user.slice/memory.swap.current",
+      "cgroup/user.slice/io.stat",
+      "cgroup/user.slice/cpu.pressure",
+      "cgroup/user.slice/io.pressure",
+      "cgroup/user.slice/memory.pressure",
+      "cgroup/./cpu.stat",
+      "cgroup/./cpu.max",
+      "cgroup/./cpuset.cpus.effective",
+      "cgroup/./memory.current",
+      "cgroup/./memory.max",
+      "cgroup/./memory.high",
+      "cgroup/./memory.events",
+      "cgroup/./memory.stat",
+      "cgroup/./memory.swap.current",
+      "cgroup/./io.stat",
+      "cgroup/./cpu.pressure",
+      "cgroup/./io.pressure",
+      "cgroup/./memory.pressure"
+    ]
+  },
+  {
+    "utc": [
+      "2026-09-13T00:34:08.156244+00:00",
+      "2026-09-13T00:35:07.823930+00:00"
+    ],
+    "pace": 3.1843032382339658,
+    "gap": [
+      1433.0,
+      1433.0
+    ],
+    "anon_gib": [
+      9.614269256591797,
+      9.559524536132812
+    ],
+    "owners_gib": {
+      "bm_overlay_base_cache_bytes": [
+        1.5323161035776138,
+        1.551616994664073
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": [
+        0.1911149024963379,
+        0.19037294387817383
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": [
+        1.6837234497070312,
+        1.6837234497070312
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": [
+        1.0795891284942627e-05,
+        1.0795891284942627e-05
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": [
+        0.6355810165405273,
+        0.6344919204711914
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": [
+        0.024100899696350098,
+        0.024100899696350098
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": [
+        0.5212012268602848,
+        0.5027172509580851
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": [
+        0.7787837982177734,
+        0.7526760101318359
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": [
+        6.854534149169922e-07,
+        6.854534149169922e-07
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": [
+        0.024318309500813484,
+        0.015785688534379005
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": [
+        0.0052816495299339294,
+        0.0052816495299339294
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": [
+        0.5891354028135538,
+        0.5861395262181759
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": [
+        0.005143404006958008,
+        0.005090951919555664
+      ]
+    },
+    "stages_ms": {
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 0.003208231578947368,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 1.6302466421052633,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 1.6009719315789475,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 5.32998402631579,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 15.335673489473685,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 0.009463805263157894,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 2.217400557894737,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 37.2731899,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 0.0008189947368421052,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 0.33840619473684214,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 2.7421782315789476,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 60.77131221052632,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 234.07359861578948,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 0.002792221052631579,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 12.14686092631579,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 23.053794015789475,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 6.751142184210527,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 0.22788153684210527,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 9.01397625263158,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 2.001067857894737,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 0.15442822631578948,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 0.09479181052631579,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 1.2447906894736842,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 0.047546857894736845,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 0.6336889421052632,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 0.07846326842105264,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 0.8337706684210526,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 60.77427272105263,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 237.17043719473685,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 0.0018792052631578947,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 0.04866777894736842,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 0.005909131578947368,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 0.040539136842105264,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 0.012579578947368423,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 0.007013736842105264,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 11.317758242105262,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 0.07183397368421052,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 10.683678210526315,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 0.8914151684210526,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 7.405037310526316,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 253.71177248947367,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 211.52528760526314
+    },
+    "sources": [
+      "metrics",
+      "proc/stat",
+      "proc/status",
+      "proc/io",
+      "proc/schedstat",
+      "proc/cgroup",
+      "host/meminfo",
+      "host/stat",
+      "host/pressure/cpu",
+      "host/pressure/io",
+      "host/pressure/memory",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.high",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.events",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.pressure",
+      "cgroup/user.slice/user-1000.slice/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.max",
+      "cgroup/user.slice/user-1000.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/memory.current",
+      "cgroup/user.slice/user-1000.slice/memory.max",
+      "cgroup/user.slice/user-1000.slice/memory.high",
+      "cgroup/user.slice/user-1000.slice/memory.events",
+      "cgroup/user.slice/user-1000.slice/memory.stat",
+      "cgroup/user.slice/user-1000.slice/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/io.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/io.pressure",
+      "cgroup/user.slice/user-1000.slice/memory.pressure",
+      "cgroup/user.slice/cpu.stat",
+      "cgroup/user.slice/cpu.max",
+      "cgroup/user.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/memory.current",
+      "cgroup/user.slice/memory.max",
+      "cgroup/user.slice/memory.high",
+      "cgroup/user.slice/memory.events",
+      "cgroup/user.slice/memory.stat",
+      "cgroup/user.slice/memory.swap.current",
+      "cgroup/user.slice/io.stat",
+      "cgroup/user.slice/cpu.pressure",
+      "cgroup/user.slice/io.pressure",
+      "cgroup/user.slice/memory.pressure",
+      "cgroup/./cpu.stat",
+      "cgroup/./cpu.max",
+      "cgroup/./cpuset.cpus.effective",
+      "cgroup/./memory.current",
+      "cgroup/./memory.max",
+      "cgroup/./memory.high",
+      "cgroup/./memory.events",
+      "cgroup/./memory.stat",
+      "cgroup/./memory.swap.current",
+      "cgroup/./io.stat",
+      "cgroup/./cpu.pressure",
+      "cgroup/./io.pressure",
+      "cgroup/./memory.pressure"
+    ]
+  },
+  {
+    "utc": [
+      "2026-09-13T00:35:07.823930+00:00",
+      "2026-09-13T00:36:07.892985+00:00"
+    ],
+    "pace": 2.680248500339621,
+    "gap": [
+      1433.0,
+      1463.0
+    ],
+    "anon_gib": [
+      9.559524536132812,
+      9.63330078125
+    ],
+    "owners_gib": {
+      "bm_overlay_base_cache_bytes": [
+        1.551616994664073,
+        1.5746953263878822
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"gossip\"}": [
+        0.19037294387817383,
+        0.19144725799560547
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"selection\"}": [
+        1.6837234497070312,
+        1.6837234497070312
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"frozen_view\"}": [
+        1.0795891284942627e-05,
+        1.0795891284942627e-05
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"commitment\"}": [
+        0.6344919204711914,
+        0.6449089050292969
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"other\"}": [
+        0.024100899696350098,
+        0.024100899696350098
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"scratch_write\"}": [
+        0.5027172509580851,
+        0.5244481358677149
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"pending_write\"}": [
+        0.0,
+        0.0
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"status_bank\"}": [
+        0.7526760101318359,
+        0.7614097595214844
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_meta\"}": [
+        6.854534149169922e-07,
+        6.854534149169922e-07
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"anchor_preimage\"}": [
+        0.015785688534379005,
+        0.017161223106086254
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"registry\"}": [
+        0.0052816495299339294,
+        0.0052816495299339294
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"bank_state\"}": [
+        0.5861395262181759,
+        0.5883229877799749
+      ],
+      "bm_replay_retained_bytes_owner{owner=\"evidence\"}": [
+        0.005090951919555664,
+        0.005138874053955078
+      ]
+    },
+    "stages_ms": {
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"eligibility\"}": 0.00379527950310559,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"integration\"}": 1.6881661180124226,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle_proof\"}": 1.6365680124223603,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"adopt\"}": 5.510594490683229,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"signatures\"}": 16.443393714285715,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"telemetry\"}": 0.010547993788819876,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"capture\"}": 2.3109846397515525,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"apply\"}": 40.09947399378883,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"supervision\"}": 0.0008259316770186336,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"oracle\"}": 0.3356217080745341,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"resolve\"}": 2.8199502608695655,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"root\"}": 63.59163210559006,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"idle\"}": 0.0,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"replay\"}": 290.6742832111801,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"completion\"}": 0.0029212422360248447,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"selection\"}": 12.785896621118013,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"flush_barrier\"}": 25.124593391304348,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"submit\"}": 7.286115627329192,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"votes\"}": 0.246690049689441,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"rebase\"}": 9.486465670807453,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"admission\"}": 2.2120205776397515,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"restore\"}": 0.1648018944099379,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"validate\"}": 0.0978151552795031,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"prepare\"}": 1.3383527453416149,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"finish\"}": 0.049482037267080746,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"save\"}": 0.679447403726708,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"install\"}": 0.08094483850931677,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"verify_join_tail\"}": 0.14162646583850932,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"poh\"}": 60.05752876397516,
+      "bm_replay_wall_stage_ns_total{scope=\"candidate\",stage=\"parent\"}": 293.9249980372671,
+      "bm_replay_wall_stage_ns_total{scope=\"parent\",stage=\"finish\"}": 0.0018630186335403729,
+      "bm_replay_wall_stage_ns_total{scope=\"root_write\",stage=\"pin\"}": 0.05042104968944099,
+      "bm_replay_wall_stage_ns_total{scope=\"verify\",stage=\"ticks\"}": 0.007215322981366459,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"publish\"}": 0.052222037267080745,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"selection\"}": 0.012106391304347826,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"post_execute\"}": 0.007932316770186337,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"retire\"}": 11.462354739130436,
+      "bm_replay_wall_stage_ns_total{scope=\"root\",stage=\"finish\"}": 0.07316558385093168,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"freeze\"}": 11.353123298136646,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"maintenance\"}": 0.8847311055900621,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"sanitize\"}": 7.980236118012423,
+      "bm_replay_wall_stage_ns_total{scope=\"feed\",stage=\"candidate\"}": 306.3498206459627,
+      "bm_replay_wall_stage_ns_total{scope=\"slot\",stage=\"execute\"}": 267.2262903167702
+    },
+    "sources": [
+      "metrics",
+      "proc/stat",
+      "proc/status",
+      "proc/io",
+      "proc/schedstat",
+      "proc/cgroup",
+      "host/meminfo",
+      "host/stat",
+      "host/pressure/cpu",
+      "host/pressure/io",
+      "host/pressure/memory",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.max",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.high",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.events",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.stat",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/io.pressure",
+      "cgroup/user.slice/user-1000.slice/session-233.scope/memory.pressure",
+      "cgroup/user.slice/user-1000.slice/cpu.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.max",
+      "cgroup/user.slice/user-1000.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/user-1000.slice/memory.current",
+      "cgroup/user.slice/user-1000.slice/memory.max",
+      "cgroup/user.slice/user-1000.slice/memory.high",
+      "cgroup/user.slice/user-1000.slice/memory.events",
+      "cgroup/user.slice/user-1000.slice/memory.stat",
+      "cgroup/user.slice/user-1000.slice/memory.swap.current",
+      "cgroup/user.slice/user-1000.slice/io.stat",
+      "cgroup/user.slice/user-1000.slice/cpu.pressure",
+      "cgroup/user.slice/user-1000.slice/io.pressure",
+      "cgroup/user.slice/user-1000.slice/memory.pressure",
+      "cgroup/user.slice/cpu.stat",
+      "cgroup/user.slice/cpu.max",
+      "cgroup/user.slice/cpuset.cpus.effective",
+      "cgroup/user.slice/memory.current",
+      "cgroup/user.slice/memory.max",
+      "cgroup/user.slice/memory.high",
+      "cgroup/user.slice/memory.events",
+      "cgroup/user.slice/memory.stat",
+      "cgroup/user.slice/memory.swap.current",
+      "cgroup/user.slice/io.stat",
+      "cgroup/user.slice/cpu.pressure",
+      "cgroup/user.slice/io.pressure",
+      "cgroup/user.slice/memory.pressure",
+      "cgroup/./cpu.stat",
+      "cgroup/./cpu.max",
+      "cgroup/./cpuset.cpus.effective",
+      "cgroup/./memory.current",
+      "cgroup/./memory.max",
+      "cgroup/./memory.high",
+      "cgroup/./memory.events",
+      "cgroup/./memory.stat",
+      "cgroup/./memory.swap.current",
+      "cgroup/./io.stat",
+      "cgroup/./cpu.pressure",
+      "cgroup/./io.pressure",
+      "cgroup/./memory.pressure"
+    ]
+  }
+]

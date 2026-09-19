@@ -1,0 +1,236 @@
+{
+  "rows": 121,
+  "source_errors": [],
+  "counter_decreases": [],
+  "start_ticks": [
+    "32580547"
+  ],
+  "phases": [
+    9.0
+  ],
+  "cgroup_membership_first": "881363\n2689293\n2689307\n2689309\n2689310\n",
+  "windows": {
+    "0-120": {
+      "bm_replay_apply_writes_ns_total": 11.2267,
+      "bm_replay_feed_dispatch_ns_total": 12.49472,
+      "bm_replay_svm_load_ns_total": 135.40612,
+      "bm_replay_svm_timing_ns_total{stage=\"get_or_create_executor\",mode=\"speculative\"}": 0.01577,
+      "bm_replay_svm_timing_ns_total{stage=\"program_jit_compile\",mode=\"speculative\"}": 10.28529,
+      "bm_replay_svm_timing_ns_total{stage=\"program_register_syscalls\",mode=\"speculative\"}": 3e-05,
+      "bm_replay_svm_timing_ns_total{stage=\"serialize\",mode=\"speculative\"}": 24.96334,
+      "bm_replay_svm_timing_ns_total{stage=\"vm_create\",mode=\"speculative\"}": 1.38112,
+      "bm_replay_svm_timing_ns_total{stage=\"execute\",mode=\"speculative\"}": 266.53921,
+      "bm_replay_svm_timing_ns_total{stage=\"call\",mode=\"speculative\"}": 418.5401,
+      "bm_replay_svm_timing_ns_total{stage=\"load\",mode=\"speculative\"}": 133.77233,
+      "bm_replay_svm_timing_ns_total{stage=\"account_lookup\",mode=\"speculative\"}": 135.07679,
+      "bm_replay_svm_timing_ns_total{stage=\"program_cache\",mode=\"speculative\"}": 24.04313,
+      "bm_replay_svm_timing_ns_total{stage=\"vm_execute_inner\",mode=\"speculative\"}": 190.27957,
+      "bm_replay_svm_timing_ns_total{stage=\"program_verify_code\",mode=\"speculative\"}": 0.73325,
+      "bm_replay_svm_timing_ns_total{stage=\"process_message\",mode=\"speculative\"}": 232.14997,
+      "bm_replay_svm_timing_ns_total{stage=\"deserialize\",mode=\"speculative\"}": 7.81495,
+      "bm_replay_svm_timing_ns_total{stage=\"program_load_elf\",mode=\"speculative\"}": 3.08277,
+      "bm_replay_transaction_critical_path_dag_ns_total": 141.62188,
+      "account_callback_us": 7.883279232927553,
+      "tx_per_slot": 1156.5769784172662,
+      "native_reload_per_slot": 2.0829736211031173,
+      "native_miss_per_slot": 2.289208633093525,
+      "cache_hit_fraction": 0.8897347145502427,
+      "identity_slots": {
+        "bm_bankhash_computed_total": [
+          5454.0,
+          7554.0
+        ],
+        "bm_bankhash_computed_unreconciled_total": [
+          0.0,
+          0.0
+        ],
+        "bm_bankhash_matched_total": [
+          5446.0,
+          7544.0
+        ],
+        "bm_bankhash_mismatched_total": [
+          0.0,
+          0.0
+        ],
+        "bm_replay_gossip_capacity_dropped_total": [
+          0.0,
+          0.0
+        ],
+        "bm_shred_prefetch_faults_total": [
+          0.0,
+          0.0
+        ],
+        "bm_bankhash_pending": [
+          8.0,
+          10.0
+        ],
+        "bm_overlay_flush_error": [
+          0.0,
+          0.0
+        ],
+        "bm_replay_shadow_processed_slot": [
+          446568487.0,
+          446570572.0
+        ],
+        "bm_tip_slot": [
+          446570138.0,
+          446572018.0
+        ],
+        "bm_tip_slots_per_sec": [
+          3.0752448450557264,
+          3.1253145769062423
+        ]
+      },
+      "host_idle_fraction": 0.7578672435019733,
+      "host_iowait_fraction": 0.01028847692676207
+    },
+    "0-60": {
+      "bm_replay_apply_writes_ns_total": 11.32943,
+      "bm_replay_feed_dispatch_ns_total": 12.25267,
+      "bm_replay_svm_load_ns_total": 151.54605,
+      "bm_replay_svm_timing_ns_total{stage=\"get_or_create_executor\",mode=\"speculative\"}": 0.01463,
+      "bm_replay_svm_timing_ns_total{stage=\"program_jit_compile\",mode=\"speculative\"}": 9.1942,
+      "bm_replay_svm_timing_ns_total{stage=\"program_register_syscalls\",mode=\"speculative\"}": 3e-05,
+      "bm_replay_svm_timing_ns_total{stage=\"serialize\",mode=\"speculative\"}": 23.9984,
+      "bm_replay_svm_timing_ns_total{stage=\"vm_create\",mode=\"speculative\"}": 1.2847,
+      "bm_replay_svm_timing_ns_total{stage=\"execute\",mode=\"speculative\"}": 252.14334,
+      "bm_replay_svm_timing_ns_total{stage=\"call\",mode=\"speculative\"}": 417.77588,
+      "bm_replay_svm_timing_ns_total{stage=\"load\",mode=\"speculative\"}": 147.79364,
+      "bm_replay_svm_timing_ns_total{stage=\"account_lookup\",mode=\"speculative\"}": 149.79205,
+      "bm_replay_svm_timing_ns_total{stage=\"program_cache\",mode=\"speculative\"}": 20.70577,
+      "bm_replay_svm_timing_ns_total{stage=\"vm_execute_inner\",mode=\"speculative\"}": 180.23294,
+      "bm_replay_svm_timing_ns_total{stage=\"program_verify_code\",mode=\"speculative\"}": 0.69852,
+      "bm_replay_svm_timing_ns_total{stage=\"process_message\",mode=\"speculative\"}": 221.47599,
+      "bm_replay_svm_timing_ns_total{stage=\"deserialize\",mode=\"speculative\"}": 7.9307,
+      "bm_replay_svm_timing_ns_total{stage=\"program_load_elf\",mode=\"speculative\"}": 2.69052,
+      "bm_replay_transaction_critical_path_dag_ns_total": 146.28468,
+      "account_callback_us": 8.991556056519368,
+      "tx_per_slot": 1158.491346153846,
+      "native_reload_per_slot": 1.9701923076923078,
+      "native_miss_per_slot": 2.2028846153846153,
+      "cache_hit_fraction": 0.8888347435171815,
+      "identity_slots": {
+        "bm_bankhash_computed_total": [
+          5454.0,
+          6518.0
+        ],
+        "bm_bankhash_computed_unreconciled_total": [
+          0.0,
+          0.0
+        ],
+        "bm_bankhash_matched_total": [
+          5446.0,
+          6509.0
+        ],
+        "bm_bankhash_mismatched_total": [
+          0.0,
+          0.0
+        ],
+        "bm_replay_gossip_capacity_dropped_total": [
+          0.0,
+          0.0
+        ],
+        "bm_shred_prefetch_faults_total": [
+          0.0,
+          0.0
+        ],
+        "bm_bankhash_pending": [
+          8.0,
+          9.0
+        ],
+        "bm_overlay_flush_error": [
+          0.0,
+          0.0
+        ],
+        "bm_replay_shadow_processed_slot": [
+          446568487.0,
+          446569527.0
+        ],
+        "bm_tip_slot": [
+          446570138.0,
+          446571084.0
+        ],
+        "bm_tip_slots_per_sec": [
+          3.0752448450557264,
+          3.1855304704271035
+        ]
+      },
+      "host_idle_fraction": 0.7595443311127003,
+      "host_iowait_fraction": 0.012907691085266454
+    },
+    "60-120": {
+      "bm_replay_apply_writes_ns_total": 11.12446,
+      "bm_replay_feed_dispatch_ns_total": 12.73561,
+      "bm_replay_svm_load_ns_total": 119.34342,
+      "bm_replay_svm_timing_ns_total{stage=\"get_or_create_executor\",mode=\"speculative\"}": 0.0169,
+      "bm_replay_svm_timing_ns_total{stage=\"program_jit_compile\",mode=\"speculative\"}": 11.37117,
+      "bm_replay_svm_timing_ns_total{stage=\"program_register_syscalls\",mode=\"speculative\"}": 3e-05,
+      "bm_replay_svm_timing_ns_total{stage=\"serialize\",mode=\"speculative\"}": 25.92366,
+      "bm_replay_svm_timing_ns_total{stage=\"vm_create\",mode=\"speculative\"}": 1.47707,
+      "bm_replay_svm_timing_ns_total{stage=\"execute\",mode=\"speculative\"}": 280.86621,
+      "bm_replay_svm_timing_ns_total{stage=\"call\",mode=\"speculative\"}": 419.30066,
+      "bm_replay_svm_timing_ns_total{stage=\"load\",mode=\"speculative\"}": 119.81811,
+      "bm_replay_svm_timing_ns_total{stage=\"account_lookup\",mode=\"speculative\"}": 120.43193,
+      "bm_replay_svm_timing_ns_total{stage=\"program_cache\",mode=\"speculative\"}": 27.36452,
+      "bm_replay_svm_timing_ns_total{stage=\"vm_execute_inner\",mode=\"speculative\"}": 200.27813,
+      "bm_replay_svm_timing_ns_total{stage=\"program_verify_code\",mode=\"speculative\"}": 0.76782,
+      "bm_replay_svm_timing_ns_total{stage=\"process_message\",mode=\"speculative\"}": 242.77289,
+      "bm_replay_svm_timing_ns_total{stage=\"deserialize\",mode=\"speculative\"}": 7.69976,
+      "bm_replay_svm_timing_ns_total{stage=\"program_load_elf\",mode=\"speculative\"}": 3.47315,
+      "bm_replay_transaction_critical_path_dag_ns_total": 136.98139,
+      "account_callback_us": 6.820818035015618,
+      "tx_per_slot": 1154.6717703349282,
+      "native_reload_per_slot": 2.1952153110047847,
+      "native_miss_per_slot": 2.3751196172248803,
+      "cache_hit_fraction": 0.8906061836350134,
+      "identity_slots": {
+        "bm_bankhash_computed_total": [
+          6518.0,
+          7554.0
+        ],
+        "bm_bankhash_computed_unreconciled_total": [
+          0.0,
+          0.0
+        ],
+        "bm_bankhash_matched_total": [
+          6509.0,
+          7544.0
+        ],
+        "bm_bankhash_mismatched_total": [
+          0.0,
+          0.0
+        ],
+        "bm_replay_gossip_capacity_dropped_total": [
+          0.0,
+          0.0
+        ],
+        "bm_shred_prefetch_faults_total": [
+          0.0,
+          0.0
+        ],
+        "bm_bankhash_pending": [
+          9.0,
+          10.0
+        ],
+        "bm_overlay_flush_error": [
+          0.0,
+          0.0
+        ],
+        "bm_replay_shadow_processed_slot": [
+          446569527.0,
+          446570572.0
+        ],
+        "bm_tip_slot": [
+          446571084.0,
+          446572018.0
+        ],
+        "bm_tip_slots_per_sec": [
+          3.1855304704271035,
+          3.1253145769062423
+        ]
+      },
+      "host_idle_fraction": 0.756188530680503,
+      "host_iowait_fraction": 0.007666724573495277
+    }
+  }
+}

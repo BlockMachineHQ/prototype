@@ -1,0 +1,181 @@
+Sun Sep 13 12:52:10 AM UTC 2026
+7e0679de99391b611533f61cf8c24039ea894aaf
+244942410482629e00012cda795109fd6b3d0b6908a0b81776cdbd273e84e571  /proc/2689309/exe
+244942410482629e00012cda795109fd6b3d0b6908a0b81776cdbd273e84e571  /home/bm/prototype/target/release/bm
+    PID                  STARTED     ELAPSED COMMAND
+2689309 Sun Sep 13 02:01:58 2026       50:11 ./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4294967296 --fresh-snapshot
+0 881364 bash
+0 1279810 bash
+bm-a1-7e0679d-fresh 2689292 bash
+bm-mon-fresh7e0679d-p2689309-0009 2689502 python3
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 2K of event 'cpu-clock'
+# Event count (approx.): 54163264602
+#
+# Overhead  Command          Shared Object    
+# ........  ...............  .................
+#
+    25.55%  bmReplayVerify0  bm               
+     6.56%  bmReplayFeed     bm               
+     2.56%  bmReplayExec02   bm               
+     2.45%  bmReplayExec00   bm               
+     2.41%  bmReplayExec01   bm               
+     2.34%  bmReplayExec04   bm               
+     2.34%  bmReplayExec08   bm               
+     2.30%  bmReplayExec11   bm               
+     2.26%  bmReplayExec05   bm               
+     2.26%  bmReplayExec06   bm               
+     2.15%  bmReplayExec03   bm               
+     2.15%  bmVoteListener   bm               
+     2.07%  bmReplayExec07   bm               
+     2.00%  bmReplayExec09   bm               
+     1.96%  bmReplayExec10   bm               
+     1.92%  bmReplayExec12   bm               
+     1.85%  bmReplayExec13   bm               
+     1.58%  solRspndrGossip  [kernel.kallsyms]
+     1.32%  bmReplayVerify0  [unknown]        
+     1.24%  bmReplayFlush    [kernel.kallsyms]
+     1.09%  solBlockMShredD  bm               
+     0.90%  solBlockMShredS  bm               
+     0.87%  bmReplayFeed     [unknown]        
+     0.79%  bmReplayExec09   [JIT] tid 2689309
+     0.79%  bmReplayExec12   [JIT] tid 2689309
+     0.75%  bmReplayExec07   [unknown]        
+     0.75%  bmReplayExec09   [unknown]        
+     0.72%  bmReplayExec00   [unknown]        
+     0.72%  bmReplayExec03   [unknown]        
+     0.68%  bmReplayExec04   [unknown]        
+     0.68%  bmReplayExec10   [JIT] tid 2689309
+     0.64%  bmReplayExec05   [JIT] tid 2689309
+     0.64%  bmReplayExec10   [unknown]        
+     0.64%  bmReplayExec12   [unknown]        
+     0.64%  bmReplayExec13   [unknown]        
+     0.57%  bmRepair         bm               
+     0.57%  bmReplayExec01   [unknown]        
+     0.57%  bmReplayExec08   [unknown]        
+     0.57%  bmReplayExec11   [unknown]        
+     0.57%  bmReplayFlush    bm               
+     0.57%  solBlockMShredS  [kernel.kallsyms]
+     0.53%  bmReplayExec02   [unknown]        
+     0.53%  bmReplayExec06   [unknown]        
+     0.53%  bmReplayExec08   [JIT] tid 2689309
+     0.53%  bmReplayExec13   [JIT] tid 2689309
+     0.49%  bmReplayExec01   [JIT] tid 2689309
+     0.49%  bmReplayExec03   [JIT] tid 2689309
+     0.49%  bmReplayExec04   [JIT] tid 2689309
+     0.49%  solBlockMShredR  [kernel.kallsyms]
+     0.45%  bmReplayExec00   [JIT] tid 2689309
+     0.45%  bmReplayExec02   [JIT] tid 2689309
+     0.45%  bmReplayExec06   [JIT] tid 2689309
+     0.45%  bmReplayExec06   [kernel.kallsyms]
+     0.45%  bmReplayFlush    [unknown]        
+     0.41%  bmReplayExec05   [unknown]        
+     0.41%  bmReplayExec11   [JIT] tid 2689309
+     0.41%  bmReplayExec13   [kernel.kallsyms]
+     0.38%  solGossipCons00  bm               
+     0.34%  bmReplayExec11   [kernel.kallsyms]
+     0.34%  bmReplayExec12   [kernel.kallsyms]
+     0.34%  solGossipCons02  bm               
+     0.30%  bmReplayExec07   [JIT] tid 2689309
+     0.30%  bmReplayExec07   [kernel.kallsyms]
+     0.30%  bmReplayExec10   [kernel.kallsyms]
+     0.30%  solGossipListen  bm               
+     0.26%  bmReplayExec00   [kernel.kallsyms]
+     0.26%  bmReplayExec01   [kernel.kallsyms]
+     0.26%  bmReplayExec02   [kernel.kallsyms]
+     0.26%  bmReplayExec03   [kernel.kallsyms]
+     0.26%  bmReplayStats    bm               
+     0.26%  solGossipCons03  bm               
+     0.26%  solGossipCons04  bm               
+     0.26%  solGossipCons05  bm               
+     0.23%  bmReplayExec04   [kernel.kallsyms]
+     0.23%  solGossip        bm               
+     0.23%  solGossipCons06  bm               
+     0.19%  bmRepair         [unknown]        
+     0.19%  bmReplayExec05   [kernel.kallsyms]
+     0.19%  bmReplayFeed     [kernel.kallsyms]
+     0.19%  solGossip        [unknown]        
+     0.19%  solGossipCons01  bm               
+     0Warning:
+1 map information files for pre-existing threads were
+not processed, if there are samples for addresses they
+will not be resolved, you may find out which are these
+threads by running with -v and redirecting the output
+to a file.
+The time limit to process proc map is too short?
+Increase it by --proc-map-timeout
+.19%  solGossipCons07  bm               
+     0.15%  bmReplayExec08   [kernel.kallsyms]
+     0.15%  solGossipRun00   bm               
+     0.11%  bmRepair         [kernel.kallsyms]
+     0.11%  bmReplayVerify0  [kernel.kallsyms]
+     0.11%  solBlockMShredD  [unknown]        
+     0.11%  solGossipCons00  [kernel.kallsyms]
+     0.11%  solGossipCons03  [kernel.kallsyms]
+     0.08%  solBlockMShredP  bm               
+     0.08%  solBlockMShredS  [unknown]        
+     0.08%  solGossipCons01  [kernel.kallsyms]
+     0.08%  solGossipCons02  [kernel.kallsyms]
+     0.08%  solGossipCons07  [kernel.kallsyms]
+     0.08%  solGossipRun01   bm               
+     0.04%  bmReplayExec09   [kernel.kallsyms]
+     0.04%  bmTipGossip      bm               
+     0.04%  bmVoteListener   [unknown]        
+     0.04%  solBlockMShredR  [unknown]        
+     0.04%  solGossipCons01  [unknown]        
+     0.04%  solGossipCons04  [kernel.kallsyms]
+     0.04%  solGossipCons04  [unknown]        
+     0.04%  solGossipCons05  [kernel.kallsyms]
+     0.04%  solGossipCons06  [kernel.kallsyms]
+     0.04%  solGossipCons06  [unknown]        
+     0.04%  solGossipListen  [kernel.kallsyms]
+     0.04%  solGossipRun02   bm               
+     0.04%  solGossipRun03   [kernel.kallsyms]
+     0.04%  solGossipRun03   bm               
+     0.04%  solGossipRun05   bm               
+     0.04%  solGossipRun06   bm               
+     0.04%  solGossipRun07   bm               
+
+
+#
+# (Tip: Show individual samples with: perf script)
+#
+Warning:
+1 map information files for pre-existing threads were
+not processed, if there are samples for addresses they
+will not be resolved, you may find out which are these
+threads by running with -v and redirecting the output
+to a file.
+The time limit to process proc map is too short?
+Increase it by --proc-map-timeout
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 2K of event 'cpu-clock'
+# Event count (approx.): 54163264602
+#
+# Overhead  Command          Shared Object      Symbol                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               
+# ........  ...............  .................  .....................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................
+#
+    14.17%  bmReplayVerify0  bm                 [.] _RNvNtNtCslCLYxPa5XlC_4sha26sha2563x8613digest_blocks
+     4.07%  bmReplayVerify0  bm                 [.] _RNvCsf7BDCKUGblo_20solana_sha256_hasher5hashv
+     2.19%  bmReplayVerify0  bm                 [.] _RNvXNvXsf_NtNtNtNtCsfRP5PEAeuk7_16curve25519_dalek7backend6vector4avx25fieldRNtB8_18FieldElement2625x4NtNtNtCsgxBkk5gSRhY_4core3ops5arith3Mul3mulB1c_NtB2_12___Impl_mul__9__impl_mul
+     1.58%  bmReplayVerify0  bm                 [.] _RNvMs8_NtNtNtNtCsfRP5PEAeuk7_16curve25519_dalek7backend6serial3u645fieldNtB5_14FieldElement515pow2k
+     1.17%  bmReplayFeed     bm                 [.] _RNvMs_NtCsekl0OJGfnD9_9bm_replay12frozen_banksNtB4_11FrozenBanks6retire
+     0.98%  bmReplayVerify0  bm                 [.] _RNvXNvMsb_NtNtNtNtCsfRP5PEAeuk7_16curve25519_dalek7backend6vector4avx25fieldNtB8_18FieldElement2625x419square_and_negate_DB1c_NtB2_28___Impl_square_and_negate_D__25__impl_square_and_negate_D
+     0.90%  bmReplayFeed     bm                 [.] _RNvNtNtCslCLYxPa5XlC_4sha26sha2563x8613digest_blocks
+     0.75%  solBlockMShredD  bm                 [.] _RNvNtNtCslCLYxPa5XlC_4sha26sha2563x8613digest_blocks
+     0.60%  bmReplayVerify0  [unknown]          [.] 0x00007f5334898456
+     0.57%  bmReplayVerify0  bm                 [.] _RNvNtCslCLYxPa5XlC_4sha26sha25611compress256
+
+
+#
+# (Tip: Show individual samples with: perf script)
+#
+    PID COMMAND

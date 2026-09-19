@@ -1,0 +1,11 @@
+Sun Sep 13 01:01:40 AM UTC 2026
+7e0679de99391b611533f61cf8c24039ea894aaf
+244942410482629e00012cda795109fd6b3d0b6908a0b81776cdbd273e84e571  /proc/2689309/exe
+244942410482629e00012cda795109fd6b3d0b6908a0b81776cdbd273e84e571  /home/bm/prototype/target/release/bm
+    PID     ELAPSED COMMAND
+2689309       59:41 ./target/release/bm --ingress jito --ledger-dir /home/bm/.blockmachine/ledger --snapshot-archives-dir /home/bm/.blockmachine/snapshots --gossip-host 0.0.0.0:8002 --jito-bind 0.0.0.0:8001 --repair-port 9001 --metrics-bind 0.0.0.0:9100 --rpc-bind 0.0.0.0:8100 --stream-bind 0.0.0.0:8101 --shred-ram-slots 2048 --shred-ram-bytes 2147483648 --read-cache-bytes 4294967296 --fresh-snapshot
+    PID COMMAND
+0 881364 bash
+0 1279810 bash
+bm-a1-7e0679d-fresh 2689292 bash
+bm-mon-fresh7e0679d-p2689309-0009 2689502 python3

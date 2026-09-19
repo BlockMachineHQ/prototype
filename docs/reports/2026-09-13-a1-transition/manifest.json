@@ -1,0 +1,45 @@
+{
+  "uncompressed_original_sha256": "52feed98c22c1bac8fd24f06b94bdc9b51f60ce2a067baa75ebe7f6298be7d1e",
+  "artifacts": {
+    "README.md": {
+      "bytes": 22532,
+      "sha256": "3d78e454dcbd54bad620bf69ed9da13d9aaef583181d60f2b9bb8b5c44fcd534"
+    },
+    "bridge-summary.json": {
+      "bytes": 99786,
+      "sha256": "41ba23ece578cf0e4a568fd532f4def1e02c7129d308f2160ad915bb0eff62a5"
+    },
+    "handoff.txt": {
+      "bytes": 820,
+      "sha256": "9fa4441f2c61c93b77d724a78a02d4a218242f7c4719d4765599c1f507ff1076"
+    },
+    "identity-perf.txt": {
+      "bytes": 10380,
+      "sha256": "9a7ff0714904a72b136dac47d7aac3a74773d73e82a0f4efade10b9c1c7aa358"
+    },
+    "intake.json": {
+      "bytes": 10874,
+      "sha256": "5ca38c2ad155ddfeeb704e5777c30d0ea7b6bbd875be541b227d891f2a1aca1f"
+    },
+    "quality-cadence.json": {
+      "bytes": 9229,
+      "sha256": "2c3be25fd9047e22ce7b9594fe2f1822b51ce69f73d1555bba6a19c98df89584"
+    },
+    "quality.json": {
+      "bytes": 9227,
+      "sha256": "3c9cc7ed138baa06225ef392c344437de3399ce772c3b73f2bc656b753710433"
+    },
+    "source-pinned.txt": {
+      "bytes": 16977,
+      "sha256": "1cdc26387c062b36e39bc513a6bbe915a66c9181d19f5946a50591dd6d1ff9f4"
+    },
+    "summary-cadence.json": {
+      "bytes": 588136,
+      "sha256": "9c293f7e03a90f35637b24fccf1c88d293979259d27fcd154501caab52a906b3"
+    },
+    "summary.json": {
+      "bytes": 592712,
+      "sha256": "2b8ce3bff16c428c42826de2d1fae5f01f24998d66cf35e7d1147f816500e758"
+    }
+  }
+}

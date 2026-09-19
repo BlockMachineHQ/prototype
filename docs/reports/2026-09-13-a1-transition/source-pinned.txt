@@ -1,0 +1,309 @@
+Pinned source 7e0679de99391b611533f61cf8c24039ea894aaf; numbered lines in that revision.
+
+lib/replay/src/commitment.rs:58-74
+58: /// Unknown future votes are bounded even while execution/root admission pauses.
+59: const CONFIRMED_RETENTION: usize = 8192;
+60: const MAX_VOTE_INTAKE: usize = 1 << 19;
+61: const VOTE_INTAKE_BYTES: u64 = 512;
+62: // Unknown-bank growth must stop before the shared hard cap. Frozen-bank
+63: // confirmations release retained state and have priority over optional gossip.
+64: const OPTIONAL_VOTE_INTAKE: usize = MAX_VOTE_INTAKE * 3 / 4;
+65: 
+66: /// How far behind bm's committed frontier a vote's slot may lie and still
+67: /// count. During catch-up the votes attesting slot S execute inside blocks bm
+68: /// replays only AFTER committing S — those votes must still tally and confirm
+69: /// S (Agave's pending notifications publish the same way). Far-stale votes
+70: /// (the long tail behind a fast frontier) are dropped-counted, mirroring the
+71: /// oracle's `RETENTION_SLOTS` discipline.
+72: const VOTE_RETENTION_SLOTS: Slot = 8192;
+73: 
+74: #[derive(Default, Clone, Copy)]
+
+lib/replay/src/commitment.rs:140-169
+140: }
+141: 
+142: impl CommitmentTracker {
+143:     pub fn new(committed_frontier: Slot, stake_catalog: EpochStakeCatalog) -> Self {
+144:         Self {
+145:             tallies: HashMap::new(),
+146:             confirmed: BTreeMap::new(),
+147:             duplicate_confirmed: BTreeMap::new(),
+148:             conflicting_duplicate_confirmed: None,
+149:             pending: BTreeSet::new(),
+150:             // Only the bootstrap/checkpoint bank is known frozen on startup;
+151:             // a snapshot does not establish banks for every earlier slot.
+152:             frozen: BTreeSet::from([committed_frontier]),
+153:             visible_tip: None,
+154:             committed_frontier,
+155:             applied_floor: committed_frontier,
+156:             roots: RootAggregation {
+157:                 // The bootstrap/checkpoint slot is a cluster supermajority
+158:                 // root by definition (a finalized snapshot root): seeding
+159:                 // the aggregation baseline keeps root application from
+160:                 // starving during a fresh leg's gossip warmup (the
+161:                 // 2026-09-04 A1 OOM: nothing sealed while catch-up
+162:                 // replayed ~100 slots/s and the unsealed RAM layer grew to
+163:                 // the whole box before any gossip roots arrived).
+164:                 supermajority_root: committed_frontier,
+165:                 ..RootAggregation::default()
+166:             },
+167:             stake_catalog,
+168:             stats: CommitmentStats::default(),
+169:             budget: None,
+
+lib/replay/src/commitment.rs:337-372
+337:     pub(crate) fn emit_retention_metrics(&self) {
+338:         for (map, len) in [
+339:             ("tallies", self.tallies.len()),
+340:             ("tracked_slots", self.tracked_slots.len()),
+341:             ("frozen_slots", self.frozen.len()),
+342:             ("pending", self.pending.len()),
+343:             ("confirmed", self.confirmed.len()),
+344:             ("duplicate_confirmed", self.duplicate_confirmed.len()),
+345:         ] {
+346:             ::metrics::gauge!(COMMITMENT_RETAINED_ENTRIES, "map" => map).set(len as f64);
+347:         }
+348:         let required: usize = self
+349:             .vote_intake
+350:             .iter()
+351:             .filter(|(slot, _)| self.frozen.contains(slot))
+352:             .map(|(_, votes)| votes.len())
+353:             .sum();
+354:         ::metrics::gauge!(COMMITMENT_INTAKE_ENTRIES, "required" => "true").set(required as f64);
+355:         ::metrics::gauge!(COMMITMENT_INTAKE_ENTRIES, "required" => "false")
+356:             .set((self.intake_len - required) as f64);
+357:         ::metrics::gauge!(COMMITMENT_RESERVED_BYTES, "kind" => "metadata").set(
+358:             self.metadata_charge
+359:                 .as_ref()
+360:                 .map_or(0, |charge| charge.bytes()) as f64,
+361:         );
+362:         ::metrics::gauge!(COMMITMENT_RESERVED_BYTES, "kind" => "tallies").set(
+363:             self.tally_charges
+364:                 .values()
+365:                 .map(|charge| charge.bytes())
+366:                 .sum::<u64>() as f64,
+367:         );
+368:         let intake_bytes = self
+369:             .budget
+370:             .as_ref()
+371:             .map_or(0, |_| self.intake_len as u64 * VOTE_INTAKE_BYTES);
+372:         ::metrics::gauge!(COMMITMENT_RESERVED_BYTES, "kind" => "intake").set(intake_bytes as f64);
+
+lib/replay/src/commitment.rs:397-410
+397:         // Deliberate boundary deviation from the pinned admission gate:
+398:         // agave rejects `last_vote_slot <= root` outright
+399:         // (`cluster_info_vote_listener.rs:740`); bm admits a vote at exactly
+400:         // the applied floor (`slot == applied_floor`) so root advancement —
+401:         // not intake — adjudicates the boundary slot's evidence.
+402:         if slot < self.applied_floor
+403:             || (slot <= self.committed_frontier.saturating_sub(VOTE_RETENTION_SLOTS)
+404:                 && !self.frozen.contains(&slot))
+405:             || (slot > self.committed_frontier.saturating_add(VOTE_RETENTION_SLOTS)
+406:                 && !self.frozen.contains(&slot))
+407:         {
+408:             self.stats.stale_votes += 1;
+409:             return (None, VoteOutcome::default());
+410:         }
+
+lib/replay/src/commitment.rs:568-610
+568: 
+569:     /// Record that bm FROZE a bank at `slot` — the canonical executed bank
+570:     /// or a speculative sibling version — and publish the slot's pending
+571:     /// crossing if one latched (agave `notify_or_defer`'s freeze-gated
+572:     /// publication, Phase 4 re-key: slot-keyed, no hash re-check — bm serves
+573:     /// whatever bank it froze at the slot). Exact-slot: crossings on other
+574:     /// still-unfrozen slots stay pending even below this one.
+575:     pub fn note_frozen(&mut self, slot: Slot) -> Vec<Slot> {
+576:         if slot < self.applied_floor {
+577:             return Vec::new();
+578:         }
+579:         assert!(
+580:             self.frozen.contains(&slot)
+581:                 || self.frozen.len() < crate::observer::MAX_OBSERVER_BANKS + 1,
+582:             "frozen commitment evidence exceeds bank admission capacity"
+583:         );
+584:         self.frozen.insert(slot);
+585:         if self.pending.remove(&slot) {
+586:             self.visible_tip = self.visible_tip.max(Some(slot));
+587:             vec![slot]
+588:         } else {
+589:             Vec::new()
+590:         }
+591:     }
+592: 
+593:     /// Record that bm committed `slot`, which proves that exact bank froze.
+594:     /// Normally [`Self::note_frozen`] already published it; preserve the exact
+595:     /// commit publication path for callers, but never infer skipped-slot banks
+596:     /// from the frontier. Advances vote retention, not the applied root.
+597:     pub fn note_committed(&mut self, slot: Slot) -> Vec<Slot> {
+598:         if slot <= self.committed_frontier {
+599:             return Vec::new();
+600:         }
+601:         self.committed_frontier = slot;
+602:         self.prune();
+603:         self.note_frozen(slot)
+604:     }
+605: 
+606:     /// Capture must come from the exact selected bank before workspace rollback.
+607:     /// The feed verifies that this bank actually descends from the proposed root.
+608:     pub fn observe_bank_roots(
+609:         &mut self,
+610:         bank: (Slot, Hash),
+
+lib/replay/src/commitment.rs:664-683
+664:     /// Retire adjudicated evidence and close its intake permanently. Keep the
+665:     /// root's own attestation until the next root so delayed conflicts at that
+666:     /// exact boundary can still be checked by the coordinator.
+667:     pub fn note_applied_root(&mut self, root: Slot) {
+668:         self.applied_floor = self.applied_floor.max(root);
+669:         self.tallies.retain(|slot, _| *slot >= self.applied_floor);
+670:         self.tally_charges
+671:             .retain(|slot, _| *slot >= self.applied_floor);
+672:         self.confirmed.retain(|slot, _| *slot >= self.applied_floor);
+673:         self.duplicate_confirmed
+674:             .retain(|slot, _| *slot >= self.applied_floor);
+675:         self.pending.retain(|slot| *slot >= self.applied_floor);
+676:         self.frozen.retain(|slot| *slot >= self.applied_floor);
+677:         self.tracked_slots
+678:             .retain(|slot| *slot >= self.applied_floor);
+679:         self.vote_intake
+680:             .retain(|slot, _| *slot >= self.applied_floor);
+681:         self.intake_len = self.vote_intake.values().map(HashMap::len).sum();
+682:         self.visible_tip = self.visible_tip.max(Some(root));
+683:     }
+
+lib/replay/src/feed.rs:1378-1395
+1378:     exec_pool: Option<&ThreadPool>,
+1379: ) -> Result<(), ReplayFeedError> {
+1380:     // This lock serializes fresh crossings, root evidence and authorization.
+1381:     let mut wall = crate::wall_metrics::Wall::new("root", crate::wall_metrics::ROOT);
+1382:     // Wait and shutdown use exactly this path, not a cached chain-only check.
+1383:     let mut tracker = commitment.lock().unwrap();
+1384:     if let Some(reason) = tracker.evidence_failure_reason() {
+1385:         tracker.emit_retention_metrics();
+1386:         tracing::error!(
+1387:             reason,
+1388:             retained_bytes = writer.driver().store.retained_bytes(),
+1389:             "required confirmation evidence failure reached root application"
+1390:         );
+1391:         return Err(ReplayFeedError::BankState(format!(
+1392:             "required frozen-bank confirmation evidence exceeded capacity ({reason})"
+1393:         )));
+1394:     }
+1395:     publish_confirmed_bank(bridge, &confirmed_chain.frozen, &tracker)?;
+
+lib/replay/src/feed.rs:1580-1605
+1580:         .as_ref()
+1581:         .map(|execution| execution.metadata.version_tag);
+1582:     root.state = Some(writer.root().clone());
+1583:     root.snapshot = Some(writer.root().bank_snapshot()?);
+1584:     root.execution = None;
+1585:     root.retired_tag = retired_tag.or(root.retired_tag);
+1586:     root.selection_charge = None;
+1587:     drop((banks, source, state));
+1588:     forks.refresh_rebased_execution(key, None);
+1589:     retire_rooted_execution(writer.driver(), forks, &mut confirmed_chain.frozen)?;
+1590:     wall.enter(4);
+1591:     writer.rebase_descendants_with_pool(&mut confirmed_chain.frozen, forks, exec_pool)?;
+1592:     wall.enter(5);
+1593:     confirmed_chain.retire_below(target);
+1594:     tracker.note_applied_root(target);
+1595:     match authorization {
+1596:         crate::observer_root::RootAuthorization::Supermajority => {
+1597:             counter!(ROOT_APPLIED_SUPERMAJORITY_TOTAL).increment(1);
+1598:         }
+1599:         crate::observer_root::RootAuthorization::Tower { .. } => {
+1600:             counter!(ROOT_APPLIED_TOWER_TOTAL).increment(1);
+1601:         }
+1602:     }
+1603:     gauge!(APPLIED_ROOT_LEAD_SLOTS).set(target.saturating_sub(supermajority) as f64);
+1604:     wall.outcome("applied");
+1605:     Ok(())
+
+lib/replay/src/feed.rs:2910-2930
+2910:         &self.exec_pool
+2911:     }
+2912: 
+2913:     /// Execute, freeze, and reconcile. The caller still promotes and roots the
+2914:     /// slot; returned votes are exactly the successful attestations reconciled.
+2915:     pub fn replay(
+2916:         &mut self,
+2917:         slot: Slot,
+2918:         parent_slot: Slot,
+2919:         entries: Vec<Entry>,
+2920:         driver: &ReplayDriver,
+2921:     ) -> Result<HarnessSlotOutcome, String> {
+2922:         self.commitment.lock().unwrap().note_committed(parent_slot);
+2923:         let outcome = replay_slot(
+2924:             slot,
+2925:             parent_slot,
+2926:             entries,
+2927:             driver,
+2928:             &self.pool,
+2929:             &self.exec_pool,
+2930:             self.exec_threads,
+
+bin/bm/src/vote_listener.rs:284-318
+284: /// Feed every verified exact hash to the commitment tracker. Its own root,
+285: /// frozen-bank and capacity rules govern admission; no replay-distance gate
+286: /// filters live-tip confirmation evidence during catch-up. Returns the
+287: /// verified votes that pass the pinned forwarding gate
+288: /// (`cluster_info_vote_listener.rs:764-770`: `is_gossip_vote && is_new &&
+289: /// stake > 0`) — kernel-counted, not hash-capped, and exactly-once per
+290: /// `(voter, slot, hash)` (the resolved-stake gate is implied: the tracker
+291: /// never tallies a zero-stake vote).
+292: fn apply_votes(
+293:     commitment: &Mutex<CommitmentTracker>,
+294:     bridge: &Bridge,
+295:     verified: &[(Pubkey, Slot, Hash, Option<Slot>)],
+296:     gate: &mut ForwardGate,
+297: ) -> GossipVoteBatch {
+298:     if verified.is_empty() {
+299:         return Vec::new();
+300:     }
+301:     let mut cluster_visible = Vec::new();
+302:     let mut forwarded = Vec::new();
+303:     {
+304:         let mut tracker = commitment.lock().unwrap();
+305:         for &(voter, slot, hash, _gossip_root) in verified {
+306:             let (visible, outcome) = tracker.observe_vote_with_outcome(voter, slot, hash);
+307:             if let Some(visible) = visible {
+308:                 cluster_visible.push(visible);
+309:             }
+310:             if outcome.counted && !outcome.hash_capped && gate.forwarded.insert((voter, slot, hash))
+311:             {
+312:                 forwarded.push((voter, slot, hash));
+313:             }
+314:         }
+315:     }
+316:     bm_replay::publish_cluster_confirmed(bridge, &cluster_visible, commitment);
+317:     forwarded
+318: }
+
+All pinned note_committed callers:
+7e0679de99391b611533f61cf8c24039ea894aaf:bin/bm/src/vote_listener.rs:969:            tracker.note_committed(150);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:597:    pub fn note_committed(&mut self, slot: Slot) -> Vec<Slot> {
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:834:                tracker.note_committed(current);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1145:        assert_eq!(tracker.note_committed(101), vec![101]);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1157:        tracker.note_committed(20_000);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1235:        assert!(tracker.note_committed(104).is_empty());
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1293:            assert!(tracker.note_committed(101).is_empty());
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1536:        assert_eq!(tracker.note_committed(102), vec![102]);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1565:        assert!(tracker.note_committed(101).is_empty());
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1566:        assert!(tracker.note_committed(105).is_empty());
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1594:        assert!(tracker.note_committed(105).is_empty());
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1649:        assert_eq!(tracker.note_committed(101), vec![101]);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1664:        assert_eq!(tracker.note_committed(103), vec![103]);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1671:        assert!(tracker.note_committed(104).is_empty());
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1678:        assert!(tracker.note_committed(103).is_empty());
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1684:        assert!(tracker.note_committed(104).is_empty());
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1698:        assert!(tracker.note_committed(20_000).is_empty());
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1703:        assert!(tracker.note_committed(20_001).is_empty());
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1721:        tracker.note_committed(102);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1731:        tracker.note_committed(101 + VOTE_RETENTION_SLOTS);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1750:        tracker.note_committed(101 + VOTE_RETENTION_SLOTS);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1842:        tracker.note_committed(200);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1872:        tracker.note_committed(200);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1890:        tracker.note_committed(100);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/commitment.rs:1897:        tracker.note_committed(150);
+7e0679de99391b611533f61cf8c24039ea894aaf:lib/replay/src/feed.rs:2922:        self.commitment.lock().unwrap().note_committed(parent_slot);
