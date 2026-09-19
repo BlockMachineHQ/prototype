@@ -318,7 +318,7 @@ mod tests {
                 .unwrap();
             let ledger = Blockstore::open(&self._dir.path().join("control-ledger")).unwrap();
             crate::ingress::Ingress::new(1_000_000)
-                .admit(&ledger, &export, originals, &self.leader.pubkey(), 17)
+                .admit(&ledger, &export, originals, &self.leader.pubkey(), 17, None)
                 .unwrap();
             let control = self.control.as_mut().unwrap();
             control
@@ -2034,6 +2034,7 @@ impl Feed {
                     parent,
                     candidate.leader,
                     candidate.shred_version,
+                    Some(pool),
                 ) {
                     Ok(Some(attempt)) => self.dispatch_attempt(attempt, parent, pool, result)?,
                     Ok(None) => FeedProgress::AwaitingData,

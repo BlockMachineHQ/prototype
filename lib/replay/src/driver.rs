@@ -805,10 +805,11 @@ impl Driver {
         shred_version: u16,
         pool: &rayon::ThreadPool,
     ) -> Result<Option<ExecutedSlot>, DriverError> {
-        let attempt = match self.admit_window(window, expected, parent, leader, shred_version)? {
-            Some(attempt) => attempt,
-            None => return Ok(None),
-        };
+        let attempt =
+            match self.admit_window(window, expected, parent, leader, shred_version, Some(pool))? {
+                Some(attempt) => attempt,
+                None => return Ok(None),
+            };
         let (votes, statuses) = self.notification_senders();
         let result = Self::execute_attempt(&self.ledger, pool, &votes, &statuses, attempt);
         self.complete_window(expected, result)
@@ -827,6 +828,7 @@ impl Driver {
         parent: FrozenBankIdentity,
         leader: SlotLeader,
         shred_version: u16,
+        verify_pool: Option<&ThreadPool>,
     ) -> Result<Option<WindowAttempt>, DriverError> {
         self.ready()?;
         if let Some(selected) = self.replacements.get(&expected.slot) {
@@ -897,8 +899,14 @@ impl Driver {
         }
         // Everything after this point may have native/policy side effects.
         self.terminal = true;
-        self.ingress
-            .admit(&self.ledger, &export, expected, &leader.id, shred_version)?;
+        self.ingress.admit(
+            &self.ledger,
+            &export,
+            expected,
+            &leader.id,
+            shred_version,
+            verify_pool,
+        )?;
         let payload_bytes = export
             .shreds
             .iter()
@@ -1882,18 +1890,19 @@ mod tests {
         let leader = f.leader();
         let first = f
             .driver
-            .admit_window(&f.window, one, root, leader, 17)
+            .admit_window(&f.window, one, root, leader, 17, None)
             .unwrap()
             .unwrap();
         let second = f
             .driver
-            .admit_window(&f.window, two, root, leader, 17)
+            .admit_window(&f.window, two, root, leader, 17, None)
             .unwrap()
             .unwrap();
         assert_eq!(f.driver.in_flight_slots(), 2);
         // A same-slot second attempt is refused while the first is in flight.
         assert!(matches!(
-            f.driver.admit_window(&f.window, one, root, leader, 17),
+            f.driver
+                .admit_window(&f.window, one, root, leader, 17, None),
             Err(DriverError::Identity)
         ));
         let ledger = f.driver.ledger_handle();

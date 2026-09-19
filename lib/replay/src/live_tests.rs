@@ -364,7 +364,14 @@ fn duplicate_evidence_drives_replacement_without_operator_requests() {
     let mut control = crate::execution::Replay::from_root(control, nz(8)).unwrap();
     let ledger = Blockstore::open(&f._dir.path().join("replacement-control")).unwrap();
     crate::ingress::Ingress::new(1_000_000)
-        .admit(&ledger, &export, export.identity, &f.leader.pubkey(), 17)
+        .admit(
+            &ledger,
+            &export,
+            export.identity,
+            &f.leader.pubkey(),
+            17,
+            None,
+        )
         .unwrap();
     let expected = control
         .replay_slot(
