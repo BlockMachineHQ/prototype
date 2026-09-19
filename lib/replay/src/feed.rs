@@ -1266,6 +1266,19 @@ struct InFlightAttempt {
     join: std::thread::JoinHandle<()>,
 }
 
+/// Root applications are batched until the executed frontier is at least
+/// this far above the applied root (or the feed goes idle): native squash
+/// work, ledger rooting and ingress refresh cost ~125 ms per application,
+/// which at one-root-per-slot dominates the catch-up critical path.
+const ROOT_BATCH_LAG: u64 = 8;
+
+/// One finished worker attempt awaiting the full coordinator settle.
+struct StashedSettle {
+    expected: CompletedSlotVersion,
+    wall_ms: u64,
+    result: Result<ReplayedSlot, ReplayError>,
+}
+
 pub struct Feed {
     driver: Driver,
     banks: BTreeMap<u64, FeedBank>,
@@ -1277,6 +1290,8 @@ pub struct Feed {
     retired_versions: BTreeSet<(u64, Hash)>,
     repair_limit: usize,
     publisher: Option<crate::bridge::BankPublisher>,
+    // Newest root proposal held while batching (lag below ROOT_BATCH_LAG).
+    pending_root: Option<RootAuthorization>,
     // Pipeline state: configured depth, admitted in-flight attempts by slot,
     // and the bounded worker completion queue.
     pipeline: NonZeroUsize,
@@ -1344,6 +1359,7 @@ impl Feed {
             retired_versions: BTreeSet::new(),
             repair_limit,
             publisher: None,
+            pending_root: None,
             pipeline,
             in_flight: BTreeMap::new(),
             completions,
@@ -1781,9 +1797,11 @@ impl Feed {
         self.in_flight.is_empty()
     }
 
-    /// Drain every finished worker completion and settle it through the
-    /// driver. Called at the start of each step; also safe during shutdown.
-    fn drain_completions(&mut self, result: &mut FeedStep) -> Result<(), FeedError> {
+    /// Drain every finished worker completion. Successfully frozen Banks are
+    /// pre-published (driver retained + feed map) so the next linear child
+    /// can be admitted BEFORE the full settle (notification fence, policy,
+    /// gossip) runs; the settle overlaps the next worker's execution.
+    fn receive_completions(&mut self, stash: &mut Vec<StashedSettle>) -> Result<(), FeedError> {
         while let Ok(done) = self.completions.try_recv() {
             let Some(flight) = self.in_flight.remove(&done.slot) else {
                 return Err(FeedError::Identity);
@@ -1799,12 +1817,55 @@ impl Feed {
             let expected = flight.expected;
             let parent = flight.parent;
             let wall_ms = flight.admitted_at.elapsed().as_millis() as u64;
-            if wall_ms > 300 {
-                tracing::info!(slot = done.slot, wall_ms, "slot pipeline wall time");
+            if let Ok(replayed) = &done.result
+                && let Some(identity) = FrozenBankIdentity::of(&replayed.bank)
+            {
+                self.driver.pre_register_bank(identity);
+                self.banks.insert(
+                    identity.slot,
+                    FeedBank {
+                        bank: identity,
+                        parent: Some(parent),
+                        block_id: expected.block_id,
+                        originals: Some(expected),
+                    },
+                );
+                self.retired_versions
+                    .remove(&(identity.slot, expected.version_tag));
             }
-            if let Some(executed) = self.driver.complete_window(expected, done.result)? {
-                let bank = self.record_executed(executed, parent, result);
-                result.progress = FeedProgress::Executed(bank);
+            stash.push(StashedSettle {
+                expected,
+                wall_ms,
+                result: done.result,
+            });
+        }
+        Ok(())
+    }
+
+    /// Full coordinator settle for pre-published completions: notification
+    /// fence, policy/commitment admission and publication bookkeeping.
+    fn settle_completions(
+        &mut self,
+        stash: Vec<StashedSettle>,
+        result: &mut FeedStep,
+    ) -> Result<(), FeedError> {
+        for settled in stash {
+            if settled.wall_ms > 300 {
+                tracing::info!(
+                    slot = settled.expected.slot,
+                    wall_ms = settled.wall_ms,
+                    "slot pipeline wall time"
+                );
+            }
+            if let Some(executed) = self
+                .driver
+                .complete_window(settled.expected, settled.result)?
+            {
+                let bank = self.banks.get(&executed.bank.slot).cloned();
+                result.executed.push(executed.bank.slot);
+                if let Some(bank) = bank {
+                    result.progress = FeedProgress::Executed(bank);
+                }
             }
         }
         Ok(())
@@ -1919,9 +1980,12 @@ impl Feed {
         if self.window.root() != self.root.slot {
             return Err(FeedError::Identity);
         }
-        // Settle finished asynchronous attempts first so this step's selection,
-        // publication and rooting observe every completed Bank.
-        self.drain_completions(result)?;
+        // Receive finished attempts and pre-publish their frozen Banks, then
+        // admit the next candidates BEFORE the full settle so a linear chain
+        // overlaps coordinator work with the next worker's execution.
+        let mut stash = Vec::new();
+        self.receive_completions(&mut stash)?;
+        let had_candidates = !candidates.is_empty();
         for (index, candidate) in candidates.into_iter().enumerate() {
             let originals = candidate.originals;
             let outcome = if let Some(old) = self.banks.get(&originals.slot) {
@@ -1973,6 +2037,8 @@ impl Feed {
                 result.progress = outcome;
             }
         }
+        // Full settle now that the next attempts are already executing.
+        self.settle_completions(stash, result)?;
         if let Some(selected) = self.driver.select()? {
             self.selected = Some(selected);
         }
@@ -1984,7 +2050,26 @@ impl Feed {
         self.publish_banks()?;
         let publish_ms = publish_started.elapsed().as_millis() as u64;
         let root_started = std::time::Instant::now();
+        // Batch root applications: holding the newest proposal until the
+        // executed frontier is ROOT_BATCH_LAG above the applied root (or the
+        // feed has nothing else to do) amortizes native squash, ledger
+        // rooting and ingress refresh across slots. The proposal binds exact
+        // frozen lifetimes and nothing between proposals can invalidate it.
         if let Some(proposal) = self.driver.propose_root()? {
+            self.pending_root = Some(proposal);
+        }
+        let frontier_lag = self
+            .banks
+            .keys()
+            .next_back()
+            .map(|slot| slot.saturating_sub(self.root.slot))
+            .unwrap_or(0);
+        let idle = !had_candidates
+            && result.executed.is_empty()
+            && result.admitted.is_empty()
+            && self.in_flight.is_empty();
+        if self.pending_root.is_some() && (frontier_lag >= ROOT_BATCH_LAG || idle) {
+            let proposal = self.pending_root.take().expect("checked");
             self.check_published_root(&proposal)?;
             let publication = self
                 .publisher

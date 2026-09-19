@@ -359,6 +359,15 @@ impl Driver {
         self.in_flight.len()
     }
 
+    /// Early publication of a worker-frozen Bank before its full settle, so
+    /// the next linear child can be admitted while the coordinator runs the
+    /// notification fence and policy admission. The full settle must follow
+    /// in the same step; any settle failure still latches the driver
+    /// terminal, so a pre-registered entry can never outlive its slot.
+    pub(crate) fn pre_register_bank(&mut self, identity: FrozenBankIdentity) {
+        self.retained.insert(identity.slot, identity);
+    }
+
     fn settle_in_flight(&mut self, slot: u64) {
         self.in_flight.remove(&slot);
         metrics::gauge!(crate::metrics::PIPELINE_IN_FLIGHT).set(self.in_flight.len() as f64);
@@ -973,6 +982,7 @@ impl Driver {
             capture?;
             self.replay.drop_admitted(expected.slot, bank_id)?;
             self.settle_in_flight(expected.slot);
+            self.retained.remove(&expected.slot);
             self.purge_retired_slot(expected.slot)?;
             self.terminal = false;
             metrics::counter!(crate::metrics::PIPELINE_DROPPED).increment(1);
