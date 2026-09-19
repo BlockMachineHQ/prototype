@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-19 (RA-1 preimage-lock batching experiment)
+
+- Batched anchor membership and capture publication locks while keeping storage
+  reads outside anchor guards and all-anchor preflight before publication.
+  Existing shared values, account representation and persistence remain intact.
+- Added later-anchor budget-failure/refund coverage and a manual fixed-workload
+  release timing fixture. Local focused checks and all gate targets passed;
+  final build/selftests were resumed after the shell tool timed out at build.
+- Captured unchanged A1 baseline and recorded source-audit blockers and the
+  bounded trial in the [baseline report](docs/reports/2026-09-19-a1-root-preimage-baseline.md).
+  Live post-change performance and RA-1 parity closure remain pending.
+
 ## 2026-09-19 (replay-alignment operation and session-context cleanup)
 
 - Established the Agave-defined replay operation and agent routing: native imports,

@@ -1020,17 +1020,30 @@ impl OverlayStore {
                 // hot/pending/cache state or any anchor. Failed plans refund on
                 // drop. Lock order: pending -> hot -> one anchor (or cache/base).
                 let mut seen = HashSet::new();
-                let mut captures = Vec::new();
+                let mut keys = Vec::new();
                 for (pubkey, _) in &writes {
-                    if !seen.insert(*pubkey) {
-                        continue;
+                    if seen.insert(*pubkey) {
+                        keys.push((*pubkey, None::<Arc<SavedPreimage>>));
                     }
-                    let mut saved: Option<Arc<SavedPreimage>> = None;
-                    for (index, anchor) in anchors.iter().enumerate() {
-                        if anchor.preimages.lock().unwrap().contains_key(pubkey) {
-                            continue;
-                        }
-                        let saved = match &saved {
+                }
+                let mut captures = Vec::with_capacity(anchors.len());
+                for anchor in &anchors {
+                    // One membership pass per anchor, not one lock per key.
+                    // Release the guard before storage reads/reservations; old
+                    // pinned readers must not wait on a base-store page fault.
+                    let missing: Vec<_> = {
+                        let preimages = anchor.preimages.lock().unwrap();
+                        keys.iter()
+                            .enumerate()
+                            .filter_map(|(index, (key, _))| {
+                                (!preimages.contains_key(key)).then_some(index)
+                            })
+                            .collect()
+                    };
+                    let mut entries = Vec::with_capacity(missing.len());
+                    for index in missing {
+                        let (pubkey, saved) = &mut keys[index];
+                        let value = match saved {
                             Some(saved) => saved.clone(),
                             None => {
                                 let value = self.inner.resolve_with_hot(&hot, pubkey, false)?.0;
@@ -1044,7 +1057,7 @@ impl OverlayStore {
                                     value,
                                     _charge: charge,
                                 });
-                                saved = Some(captured.clone());
+                                *saved = Some(captured.clone());
                                 captured
                             }
                         };
@@ -1052,22 +1065,22 @@ impl OverlayStore {
                             RetainedOwner::AnchorPreimage,
                             retained_account_bytes(None),
                         )?;
-                        captures.push((
-                            index,
+                        entries.push((
                             *pubkey,
                             PinnedEntry {
-                                saved,
+                                saved: value,
                                 _charge: charge,
                             },
                         ));
                     }
+                    captures.push(entries);
                 }
-                for (index, pubkey, entry) in captures {
-                    anchors[index]
-                        .preimages
-                        .lock()
-                        .unwrap()
-                        .insert(pubkey, entry);
+                // The hot write guard excludes other capture writers and pin
+                // registration. Only publish after EVERY anchor plan succeeds.
+                for (anchor, entries) in anchors.iter().zip(captures) {
+                    if !entries.is_empty() {
+                        anchor.preimages.lock().unwrap().extend(entries);
+                    }
                 }
             }
         }
@@ -1989,6 +2002,57 @@ mod tests {
         }
     }
 
+    /// Fixed hot-account workload for maintenance comparisons; excludes store
+    /// setup, pin creation, write-vector construction and flushing. Live profiles
+    /// remain necessary for page faults, readers and whole-root attribution.
+    #[test]
+    #[ignore = "manual root maintenance timing fixture"]
+    fn profile_stage_commit_with_live_anchors() {
+        const KEYS: usize = 4096;
+        for anchor_count in [1, 2, 8] {
+            let mut samples = Vec::new();
+            for iteration in 0..25 {
+                let dir = temp_store_dir();
+                let base = Arc::new(AccountsStore::open(&dir).unwrap());
+                let (overlay, rx) = overlay_without_worker(base.clone());
+                let keys: Vec<_> = (0..KEYS).map(|_| Pubkey::new_unique()).collect();
+                let old = test_account(1, &[7; 256]);
+                let new = test_account(2, &[8; 256]);
+                overlay
+                    .stage_commit(1, keys.iter().map(|key| (*key, old.clone())).collect())
+                    .unwrap();
+                let mut pins = Vec::new();
+                for index in 0..anchor_count {
+                    overlay.stage_commit(2 + index, Vec::new()).unwrap();
+                    pins.push(overlay.pin_current().unwrap());
+                }
+                let writes = keys.iter().map(|key| (*key, new.clone())).collect();
+                let start = std::time::Instant::now();
+                overlay.stage_commit(2 + anchor_count, writes).unwrap();
+                let elapsed = start.elapsed().as_nanos();
+                if iteration != 0 {
+                    samples.push(elapsed);
+                }
+                for pin in &pins {
+                    assert_account(pin.get(&keys[0]).unwrap(), Some((&old, 1)));
+                }
+                assert_account(
+                    overlay.get(&keys[0]).unwrap(),
+                    Some((&new, 2 + anchor_count)),
+                );
+                drop((pins, overlay, rx, base));
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+            samples.sort_unstable();
+            println!(
+                "stage_commit keys={KEYS} anchors={anchor_count} samples={} median_us={} p90_us={}",
+                samples.len(),
+                samples[samples.len() / 2] / 1000,
+                samples[samples.len() * 9 / 10] / 1000,
+            );
+        }
+    }
+
     #[test]
     fn pin_registration_cannot_observe_a_partial_stage_batch() {
         let dir = temp_store_dir();
@@ -2198,6 +2262,58 @@ mod tests {
         drop(overlay);
         drop(rx);
         drop(base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn later_anchor_budget_failure_does_not_publish_earlier_capture_plan() {
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        let old = test_account(10, b"old");
+        let new = test_account(20, b"new");
+        let (base, dir) = landed_base(&[(a, old.clone()), (b, old.clone())], None);
+        let (overlay, rx) = overlay_without_worker(base.clone());
+        let first = overlay.pin_current().unwrap();
+        overlay.stage_commit(101, Vec::new()).unwrap();
+        overlay.seal_slot(101).unwrap();
+        flush_request(&overlay.inner, rx.recv().unwrap()).unwrap();
+        let second = overlay.pin_current().unwrap();
+        assert!(!Arc::ptr_eq(&first.anchor, &second.anchor));
+        let before = overlay.retained_bytes();
+        // Pending writes + shared values + the first anchor's metadata fit;
+        // the second anchor cannot reserve even its first entry.
+        let limit = before
+            + 2 * retained_account_bytes(Some(&new))
+            + 2 * retained_account_bytes(Some(&old))
+            + 2 * retained_account_bytes(None);
+        overlay.inner.retained.limit.store(limit, Ordering::Release);
+        assert!(matches!(
+            overlay.stage_commit(102, vec![(a, new.clone()), (b, new.clone())]),
+            Err(OverlayError::RetentionExceeded { .. })
+        ));
+        assert_eq!(overlay.retained_bytes(), before);
+        assert!(overlay.is_empty());
+        assert_eq!(overlay.unsealed_slots(), 0);
+        assert!(second.is_current());
+        for pin in [&first, &second] {
+            assert!(pin.anchor.preimages.lock().unwrap().is_empty());
+            for key in [a, b] {
+                assert_account(pin.get(&key).unwrap(), Some((&old, 100)));
+            }
+        }
+        overlay
+            .inner
+            .retained
+            .limit
+            .store(limit + 2 * retained_account_bytes(None), Ordering::Release);
+        overlay
+            .stage_commit(102, vec![(a, new.clone()), (b, new.clone())])
+            .unwrap();
+        assert_account(overlay.get(&a).unwrap(), Some((&new, 102)));
+        for pin in [&first, &second] {
+            assert_account(pin.get(&a).unwrap(), Some((&old, 100)));
+        }
+        drop((first, second, overlay, rx, base));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

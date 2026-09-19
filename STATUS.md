@@ -22,7 +22,7 @@ Historical handoffs and their permissions are not current instructions.
 
 | ID | Target | State / next gate |
 |---|---|---|
-| RA-1 | Root maintenance | Next: current-source comparison and bounded slice proposal; implementation not started under this operation |
+| RA-1 | Root maintenance | Source audit found parity blockers; operator-selected A1 preimage-lock batching trial locally validated, live comparison pending |
 | RA-2 | Sanitation and preparation | Pending RA-1; native entry-segment processing and admission ordering |
 | RA-3 | Scheduler delivery and lifecycle | Pending RA-2; native submission, priority, reusable sessions, completion |
 | RA-4 | Verification orchestration | Pending RA-3; native tick/PoH/signature lifecycle and freeze barrier |
@@ -37,30 +37,34 @@ seek approval rather than widening scope.
 
 ### Current slice and next action
 
-- **Slice:** RA-1 audit/proposal. Compare current root transition ordering and
-  callers with the exact Cargo-pinned Agave production path. Reconcile the
-  existing preimage/publish/status/rebase attribution with current code, identify
-  parity defects, and propose one bounded native-sharing or maintenance slice.
-- **Identity at documentation setup:** BM
-  `9b6b828dc70d8485e23edee39455b71c080f6fb2`; Cargo-pinned Agave
-  `39fe69b77c82bd80b86a34ca5ad49ba2eaeedf72`. Recheck both every session;
-  neither is a floating branch instruction.
-- **Worktree:** pre-existing staged September 13 reports were present and remain
-  operator-owned. This documentation operation does not integrate them as newly
-  validated runtime evidence. Inspect actual status before edits/staging.
-- **Findings:** prior source inspection found per-entry sanitation, late PoH,
-  sequential PoH/signatures, and non-native scheduler/session topology. These
-  are audit leads; re-read callers/tests and classify behavioral defects before
-  changing code. No speedup is inferred from structural differences alone.
-- **Changes/validation:** documentation setup only; no runtime implementation,
-  dependency change, Rust gate, host inspection, or benchmark in this session.
-  `git diff --check` passed; a bounded local Markdown check validated introduced
-  links and existing inbound STATUS anchors. The archive's `git hash-object`
-  equals `git rev-parse HEAD:STATUS.md`; reports have no worktree modifications.
+- **Slice:** RA-1 bounded preimage-lock batching experiment. Operator selected
+  A1 before/after profiling, checkpoint stop, same-clean-store resume and
+  commit/push to the current task branch. Evaluate profiling costs, not slots/s;
+  direct ingress is absent and the existing run is repair-driven.
+- **Identity:** clean starting BM `2a97172c52a9a077134928b373b74231268092fe`;
+  Agave `39fe69b77c82bd80b86a34ca5ad49ba2eaeedf72`, unchanged pins/features.
+  Worktree changes are the bounded overlay implementation/tests and documentation.
+- **Findings:** root authority, status retention, notification ordering, program
+  cache lifecycle, historical finalized retention and failure contracts remain
+  parity blockers. Details and closure sequence are in the
+  [A1 baseline/audit report](docs/reports/2026-09-19-a1-root-preimage-baseline.md).
+  Preimage values are already shared; this experiment batches locking only.
+- **Changes/validation:** local focused tests and all gate targets passed;
+  `make gate` hit the tool timeout at the final build, then `make build
+  profile-selftest` completed. Controlled hot-state timing improved, but live
+  benefit is not yet established. Root authority remains unchanged for this
+  isolated experiment; the measured baseline is not fully Agave-aligned.
+- **Runtime:** A1 PID 4187727, default settings, clean checkout at the starting
+  SHA, exact executable verified; baseline profiling completed September 19
+  17:07–17:09Z, zero mismatch/flush error. Evidence path and executable digest
+  are in the report. No stop or deployment yet.
+- **Next action:** commit/push the locally validated experiment, verify A1 clean
+  checkpoint with unchanged-checkout `make stop`, pull/gate, resume and profile.
 - **Approval boundary:** root work may not redesign account views, ancestry
   indexes, lookup caches, or store layout. Those belong to RA-5 even when
   motivated by rebase cost. Existing host/store rules remain in force; this
   operation does not inherit publication or host permissions from older plans.
+  The current operator separately authorized this A1 profiling/deployment trial.
 - **Evidence to inspect first:** [root-cost iteration 2](docs/reports/2026-09-15-p1-root-cost-iteration2.md)
   and [lag attribution](docs/reports/2026-09-15-p1-lag-episode-final-profile.md).
 
