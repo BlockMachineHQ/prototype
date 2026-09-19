@@ -23,8 +23,8 @@ Historical handoffs and their permissions are not current instructions.
 | ID | Target | State / next gate |
 |---|---|---|
 | RA-1 | Root maintenance | Preimage batching deployed/profiled on A1; target cost lower, whole-root acceptance open; parity blockers remain |
-| RA-2 | Sanitation and preparation | Indexed sanitation/evidence deployed; completed entry ranges preserved locally and gated; owned batch preparation/admission/incremental input remain open |
-| RA-3 | Scheduler delivery and lifecycle | Source comparison and entry-input prerequisite locally validated; pending RA-2 preparation/submission integration, native priority, reusable sessions, completion |
+| RA-2 | Sanitation and preparation | Indexed sanitation/evidence and completed entry ranges deployed on A1; local/Linux gates and bounded resume passed; owned batch preparation/admission/incremental input remain open |
+| RA-3 | Scheduler delivery and lifecycle | Source comparison and entry-input prerequisite validated/deployed; pending RA-2 preparation/submission integration, native priority, reusable sessions, completion |
 | RA-4 | Verification orchestration | Pending RA-3; native tick/PoH/signature lifecycle and freeze barrier |
 | RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
 | RA-5 | Account-layer optimization | Last; blocked on RA-G and explicit operator design approval |
@@ -86,13 +86,12 @@ Record exact checks and unfinished work; do not append another running history.
 ### RA-2 current slice and next action
 
 - **Slice:** completed entry-batch preservation, the RA-2 prerequisite selected
-  while continuing the RA-3 plan. Implemented and locally gated, uncommitted;
-  indexed sanitation/evidence remains the deployed earlier slice. Neither phase
+  while continuing the RA-3 plan. Published/deployed with local/Linux gates and
+  bounded clean-store resume validation. Neither phase
   is closed. [Current evidence](docs/reports/2026-09-20-ra3-entry-batch-prerequisite.md).
-- **Identity:** implementation BM `5a9c533b6e04113e72be81e2d5e9575b627d7d1b`;
-  deployed BM `155bf788f0810e4d2c503e4e634780c80f55d5d1` adds a test-only late-flush
-  assertion correction. Agave `c39d0733c7dcb8bb4802f1dedef515177d6c54d7` pinned.
-  Current local base `1d2c829` plus decoder/feed changes. No package-version,
+- **Identity:** implementation/deployed BM `ce19d97ebc8a5e6dbe2b89d9ef0527808a4c6ef8`,
+  superseding A1 `155bf788f0810e4d2c503e4e634780c80f55d5d1`.
+  Agave `c39d0733c7dcb8bb4802f1dedef515177d6c54d7` pinned. No package-version,
   dependency-pin or declared-feature changes.
 - **Changes/findings:** decoder now preserves actual shred/entry/transaction ranges,
   finality and exact identity/generation in owned input through live replay.
@@ -103,37 +102,33 @@ Record exact checks and unfinished work; do not append another running history.
   range slice: 101 shred tests and 451 replay tests (3 existing manual ignores).
   Native production Blockstore comparisons cover ranges/contents, including
   head-sharing siblings in RAM/on disk; real-SVM batch-input regression passed.
-  Linux/live/performance/pressure checks for this slice are unrun. Earlier A1
-  indexed-sanitation Linux gate and bounded 513-match resume remain evidence for
-  the deployed revision, not the new worktree. Full-Bank independent replay parity
-  and sustained performance/memory/coverage acceptance remain open.
+  A1 complete Linux gate also passed. Same-clean-store resume produced 359 new
+  exact matches by September 19 21:01:50Z, zero mismatch/flush error; unreconciled
+  rose by one. Full-Bank independent replay parity and sustained performance,
+  memory/pressure and coverage acceptance remain open.
 - **Next action:** integrate owned native batch preparation using the preserved
   ranges, with exact failure evidence and reservations before expansion; then
   native admission/submission with RA-3. Partial-arrival identity/cancellation
   and RA-3/RA-4 sessions/cumulative barriers remain open.
-- **Runtime:** A1 clean checkpoint at 448494235, then same-store resume at `155bf78`;
-  PID 2468582, tmux `0:11` / `@13` (`ra2-run`), default flags. At September 19
-  19:41:33Z phase 9, lag 10,211, repair input active, direct-ingress tip zero.
-  Reopen took 878 seconds; unreconciled rose by one to 2,861. Exact accounting,
-  executable digest, paths and gate failures are in the
-  [deployment report](docs/reports/2026-09-19-a1-ra2-deployment.md).
+- **Runtime:** A1 clean checkpoint at 448509439, then same-store resume at `ce19d97`;
+  PID 2508257, tmux `0:0.1` / `@16` (`ra3-run`), default flags. At September 19
+  21:01:50Z phase 9, lag 13,202, repair input active, direct-ingress tip zero.
+  Reopen took 878 seconds; unreconciled was 2,918, computed pending 24. Exact
+  accounting, executable digest, paths and Linux gate evidence are in the
+  [deployment report](docs/reports/2026-09-20-a1-entry-batch-deployment.md).
   Leave the running checkout at its tested executable revision; later prose commits
   are not a reason to pull or restart.
-- **Latest inspection:** A1 reported September 19 20:05:09Z; clean at `155bf78`,
-  same PID, tmux pane `0:11.1`, matching running/checkout executable hashes.
-  Identity-only read inspection; metrics/store classification not refreshed.
-  No host mutation for the current range slice.
 - **Boundary:** RA-1 parity remains independently open; ancestry/account design
   remains RA-G/RA-5 gated. Operator explicitly authorized commit/push and A1
   deployment of the range slice: clean stop from the unchanged checkout, exact
   revision Linux gate, then same-clean-store resume with existing flags. Stop on
   failed checkpoint, dirty or unclassified state; no repair/replacement or signal
-  escalation is authorized. Deployment results are pending.
+  escalation is authorized. The approved deployment and bounded validation passed.
 
 ### RA-3 next integration slices
 
 - Preserve the RA-2 owned batch/evidence/budget contract before changing production
-  submission ordering. Current decoder prerequisite is locally validated above.
+  submission ordering. Current decoder prerequisite is deployed/validated above.
 - Share native delivery and both scheduler/handler priority paths; remove the
   width cap only with native-priority integration and bounded-memory progress
   evidence. The existing native handler interface is still Bank-bound; any shared
@@ -253,6 +248,7 @@ These are dated evidence, not a substitute for inspecting current host state.
 
 | Observation | Revision / result | Evidence |
 |---|---|---|
+| A1, September 19 21:01Z | `ce19d97`; Linux gate and clean-store resume passed, 359 new exact matches, zero mismatch/flush error, one additional unreconciled. Running repair-driven; sustained acceptance open. | [Entry-batch deployment](docs/reports/2026-09-20-a1-entry-batch-deployment.md) |
 | A1, September 19 17:56Z | `8b13cdb`; clean stop/reopen and bounded before/after profiling. Preimages lower; retirement rose, whole-root improvement unproven. Running repair-driven with zero mismatch/flush error and 3,020 new matches. | [Preimage experiment](docs/reports/2026-09-19-a1-root-preimage-results.md) |
 | P1, September 15 15:19Z profile | `4433296`; 1.93–2.00 slots/s, growing lag, zero mismatch; execute 366.9 ms/advanced slot, root rebase 23.3 ms/application; workload, depth and colder page-cache factors. Leg left running; report says no third restart without a new decision. | [Lag profile](docs/reports/2026-09-15-p1-lag-episode-final-profile.md) |
 | P1, September 15 earlier tip hold | `772ea5e`; caught up 11.7k lag and held tip 1h49m, then workload-sensitive lag; not 48-hour acceptance. | [Tip hold](docs/reports/2026-09-15-p1-tip-hold-772ea5e.md) |

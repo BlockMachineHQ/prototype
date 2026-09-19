@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-20 (A1 entry-batch deployment and clean-store resume)
+
+- Published/deployed `ce19d97` after clean checkpoint stop at 448509439 and a
+  passing full A1 Linux gate. Same-store/default-flag resume reopened in 878
+  seconds; by host time September 19 21:01:50Z, phase 9 had 359 new exact matches,
+  zero mismatch/flush error, and one additional unreconciled age-out.
+- Left running as PID 2508257, tmux `@16` / `ra3-run`. Input remains repair-driven
+  with direct-ingress tip zero. This is bounded deployment validation, not phase
+  closure or sustained performance/memory/coverage acceptance.
+- [Deployment evidence and runtime identity](docs/reports/2026-09-20-a1-entry-batch-deployment.md).
+
 ## 2026-09-20 (RA-3 prerequisite: completed entry-batch preservation)
 
 - Locally preserved completed shred/entry/transaction ranges, finality, and exact
