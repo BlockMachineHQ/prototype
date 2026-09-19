@@ -1,5 +1,27 @@
 # bm v0.1 project tracker
 
+**Depth-2 pipeline validated live on a fresh near-tip run; supply-bound verdict, live fix landed (2026-09-19):**
+a live bug in the pipeline was found and fixed: a duplicate-version or
+re-emitted completion hint for a still-executing slot fatally errored the
+session on the first worker completion (`Driver(Identity)`, D1 fresh run);
+`Feed::step` now defers in-flight-slot candidates until settlement
+(`d64711a`/`03ef2d5`, regression-covered, local + D1 gates green). The
+subsequent fresh depth-2 run (jito ingress, 12 GiB view, pinned peer) was
+healthy end to end: execution floor unchanged (511–614 ms/slot), zero
+dropped attempts, clean stop with published checkpoint — D1 holds a clean
+resumable store at root ≈ 448,427,65x. **Measured verdict: catch-up is
+supply-bound** — steady 0.47–0.48 slots/s across two 10-minute windows,
+in-flight never reached 2 (jito forwards only the live tip; repair fills
+the backlog frontier sequentially), and the gap grew against ~3.8/s cluster
+production. Depth ≥2 cannot change the rate until frontier supply reaches
+the ~1.5–1.9/s execution ceiling. The >3 slots/s gate is open on both legs:
+shred supply (repair/turbine gap fill) and the per-slot floor (native
+preparation/verification seam decision). The operator's parallel depth-1
+default run died on the known 4 GiB view-budget exhaustion (run-9 class);
+its artifacts and the pre-fix failed run's unclean ledger were removed
+within the authorized fresh-run task.
+[Full sequence and measurements](docs/reports/2026-09-19-d1-pipeline-depth2-fresh-run.md).
+
 **D1 pipeline-depth-2 resume run: structural pass, repair starvation, dirty store (2026-09-19):**
 `4cd2126` (concurrent slot pipeline, below) was deployed on `bm-eu-d1`: D1
 `make gate` green, then the clean run-17 store was resumed with the turbine

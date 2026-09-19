@@ -1,5 +1,28 @@
 # bm — changelog
 
+## 2026-09-19 (depth-2 fresh-run validation on D1; in-flight re-arrival fix)
+
+- `d64711a`/`03ef2d5` fix: duplicate-version or re-emitted completion hints
+  for an executing slot hit driver admission's in-flight identity gate and
+  fatally ended the live session (observed on the first worker completion of
+  a fresh D1 run at `7333c7c`). `Feed::step` now defers such candidates
+  until the attempt settles; regression drives exact and conflicting
+  re-arrivals through the in-flight window. Local and D1 gates green.
+- Fresh depth-2 D1 run at `03ef2d5` (jito, 12 GiB view, pinned snapshot
+  peer): healthy end to end — execution floor unchanged (511–614 ms/slot),
+  zero dropped attempts, duplicate confirmations ~2 s behind, clean stop
+  with published checkpoint; D1 store left clean at root ≈ 448,427,65x.
+- Measured verdict: catch-up is supply-bound — 0.47–0.48 slots/s over two
+  10-minute windows, pipeline in-flight never reached 2 (repair fills the
+  backlog frontier sequentially; jito supplies only the live tip), gap grew
+  against ~3.8/s production. Depth ≥2 cannot change the rate until supply
+  reaches the ~1.5–1.9/s execution ceiling.
+- Context: the operator's depth-1 default run died on the known 4 GiB
+  view-budget exhaustion (run-9 class); failed-run artifacts (incl. a 531 GB
+  unclean ledger) were removed within the authorized fresh-run task after
+  the fail-closed `FreshSnapshotRequired` refusal.
+  Evidence: `docs/reports/2026-09-19-d1-pipeline-depth2-fresh-run.md`.
+
 ## 2026-09-19 (D1 pipeline-depth-2 resume: structural pass, repair starvation, dirty store)
 
 - `4cd2126` deployed on `bm-eu-d1`: full D1 `make gate` green; clean run-17
