@@ -67,7 +67,7 @@ const REPAIR_RECV_TIMEOUT: Duration = Duration::from_millis(20);
 // MAX bound guards the single repair thread's recv+insert path.
 const PER_PEER_REQUESTS_PER_TICK: f64 = 0.6;
 const MIN_REQUESTS_PER_TICK: usize = 64;
-const MAX_REQUESTS_PER_TICK: usize = 2048;
+const MAX_REQUESTS_PER_TICK: usize = 4096;
 /// Send each missing DATA shred to this many distinct peers per attempt (first
 /// response wins). Slot completion is gated by its slowest "tail" shreds — the
 /// last few missing, served by peers that are slow or have pruned an hours-old
@@ -77,12 +77,12 @@ const MAX_REQUESTS_PER_TICK: usize = 2048;
 /// repair builds a lead/buffer ahead of replay instead of completing lock-step.
 /// Applied to data only; one discovery probe per slot is enough.
 const REQUEST_REDUNDANCY: NonZeroUsize = NonZeroUsize::new(3).unwrap();
-/// Default for the repair target-slot cap. Tight on purpose: with vote-driven
-/// fork choice steering repair onto the confirmed chain
-/// (`window.repair_targets` prioritizes confirmed-chain gaps; it no longer
-/// reorders by heaviest fork), a small per-tick budget
-/// is spent on the likely-canonical fork rather than chasing dead-fork remnants.
-const DEFAULT_MAX_REPAIR_TARGET_SLOTS: usize = 128;
+/// Default for the repair target-slot cap. Tight caps serialize gap-fill:
+/// with a multi-10k-slot backlog, completing hundreds of slots concurrently
+/// keeps the aggregate shred/s high so the replay frontier rarely starves
+/// (measured 2026-09-19: 128 targets → ~0.75 slots/s completion; raised to
+/// keep sustained replay at the execution ceiling instead).
+const DEFAULT_MAX_REPAIR_TARGET_SLOTS: usize = 512;
 /// Default number of unknown slots above root to proactively probe each tick so
 /// repair can bootstrap an empty window and drive forward catch-up. Discovery
 /// probes are sent BEFORE data-shred requests (see `send_repair_requests`) so a
@@ -97,7 +97,11 @@ const MAX_MISSING_PER_SLOT: usize = 128;
 /// peers = higher sustainable total request rate = faster catch-up. Mainnet has
 /// thousands of repair-capable peers; the pool plateaus at whatever is reachable.
 const VERIFIED_POOL_TARGET: usize = 4096;
-const REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
+/// Retry cadence for an unanswered missing shred. Mainnet repair RTT is
+/// sub-second and ~25% of requests go unanswered (expired) at catch-up load;
+/// a 250 ms cooldown retries the tail sooner without hammering one peer
+/// (per-peer pacing is already bounded by the send budget).
+const REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
 // Bound in_flight (and retry a lost request promptly): at high send rates a 20 s
 // expiry let in_flight balloon into the 10⁴–10⁵ range, and the per-tick `retain`
 // scan over it became thread overhead. Mainnet repair RTT is sub-second; 4 s

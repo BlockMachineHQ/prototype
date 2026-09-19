@@ -550,10 +550,13 @@ impl<I: LiveIngress> Live<I> {
         let mut scanned = 0usize;
         let mut ready = 0usize;
         let mut verified_waits = 0usize;
-        let mut wrapped = false;
+        // Resume position and full-circle detection: stop after one pass
+        // over the pending set (the per-tick budget bounds the rare case
+        // where the start key was removed mid-scan).
+        let mut pos = self.cursor;
+        let mut started_at: Option<(u64, Hash)> = None;
         while candidates.len() < self.limits.pipeline.get() {
-            let entry = self
-                .cursor
+            let key = pos
                 .and_then(|cursor| {
                     self.pending
                         .range((
@@ -561,17 +564,20 @@ impl<I: LiveIngress> Live<I> {
                             std::ops::Bound::Unbounded,
                         ))
                         .next()
+                        .map(|(&key, _)| key)
                 })
-                .or_else(|| self.pending.iter().next());
-            let Some((&key, &hint)) = entry else {
-                if wrapped {
-                    break;
-                }
-                wrapped = true;
-                self.cursor = None;
-                continue;
+                .or_else(|| self.pending.first_key_value().map(|(&key, _)| key));
+            let Some(key) = key else {
+                break;
             };
-            self.cursor = Some(key);
+            if Some(key) == started_at {
+                break;
+            }
+            if started_at.is_none() {
+                started_at = Some(key);
+            }
+            pos = Some(key);
+            let hint = self.pending[&key];
             scanned += 1;
             if scanned > self.limits.scan_hints_per_tick.get() {
                 break;
@@ -609,6 +615,7 @@ impl<I: LiveIngress> Live<I> {
                 None => break,
             }
         }
+        self.cursor = pos;
         let step_started = Instant::now();
         let candidate_slot = candidates.first().map(|c| c.originals.slot);
         let step = self.feed.step(candidates, pool)?;
