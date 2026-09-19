@@ -1292,6 +1292,10 @@ pub struct Feed {
     publisher: Option<crate::bridge::BankPublisher>,
     // Newest root proposal held while batching (lag below ROOT_BATCH_LAG).
     pending_root: Option<RootAuthorization>,
+    // New duplicate/confirmation evidence or settlements arrived since the
+    // last repair-selection install; the window's duplicate-repair targets
+    // must refresh even on otherwise-idle steps.
+    repair_dirty: bool,
     // Pipeline state: configured depth, admitted in-flight attempts by slot,
     // and the bounded worker completion queue.
     pipeline: NonZeroUsize,
@@ -1360,6 +1364,7 @@ impl Feed {
             repair_limit,
             publisher: None,
             pending_root: None,
+            repair_dirty: true,
             pipeline,
             in_flight: BTreeMap::new(),
             completions,
@@ -1732,6 +1737,7 @@ impl Feed {
             return Err(DriverError::Capacity.into());
         }
         result?;
+        self.repair_dirty = true;
         self.terminal = false;
         Ok(())
     }
@@ -1788,6 +1794,13 @@ impl Feed {
     /// still checked by admission.
     pub fn parent_executed(&self, parent_slot: u64) -> bool {
         self.banks.contains_key(&parent_slot)
+    }
+
+    /// True when a step has real work waiting: a finished worker completion
+    /// or a held root proposal to apply. The live runner skips otherwise-idle
+    /// steps whose full policy/repair pass would only burn coordinator CPU.
+    pub fn needs_step(&self) -> bool {
+        !self.completions.is_empty() || self.pending_root.is_some()
     }
 
     /// True when no admitted attempt is executing. The live runner gates
@@ -1964,8 +1977,13 @@ impl Feed {
         }
         self.terminal = true;
         self.step_inner(candidates, pool, &mut result)?;
-        if !self.refresh_pending {
+        let progressed = !result.executed.is_empty()
+            || !result.admitted.is_empty()
+            || result.applied_root.is_some()
+            || self.refresh_pending;
+        if progressed || self.repair_dirty {
             self.install_repair_selection()?;
+            self.repair_dirty = false;
         }
         self.terminal = false;
         Ok(result)

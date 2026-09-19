@@ -630,6 +630,12 @@ impl<I: LiveIngress> Live<I> {
             total_scanned += scanned;
             total_ready += ready;
             last_candidate_slot = candidates.first().map(|c| c.originals.slot).unwrap_or(0);
+            if candidates.is_empty() && !self.feed.needs_step() {
+                // Nothing admitted, settled or rooted this round: a full
+                // step would only re-run the policy/repair pass and burn
+                // the coordinator thread while workers execute.
+                break;
+            }
             let step_started = Instant::now();
             let step = self.feed.step(candidates, pool)?;
             // Admitted slots consumed their exact window exports; executed
