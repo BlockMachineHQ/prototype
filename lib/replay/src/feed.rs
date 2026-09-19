@@ -1297,9 +1297,11 @@ pub struct Feed {
     // must refresh even on otherwise-idle steps.
     repair_dirty: bool,
     // Pipeline state: configured depth, admitted in-flight attempts by slot,
-    // and the bounded worker completion queue.
+    // the bounded worker completion queue, and slots prepared ahead of their
+    // parent (ledger-admitted, awaiting attach).
     pipeline: NonZeroUsize,
     in_flight: BTreeMap<u64, InFlightAttempt>,
+    prepared: BTreeMap<u64, CompletedSlotVersion>,
     completions: crossbeam_channel::Receiver<AttemptDone>,
     done_sender: crossbeam_channel::Sender<AttemptDone>,
 }
@@ -1367,6 +1369,7 @@ impl Feed {
             repair_dirty: true,
             pipeline,
             in_flight: BTreeMap::new(),
+            prepared: BTreeMap::new(),
             completions,
             done_sender,
         })
@@ -1803,6 +1806,58 @@ impl Feed {
         !self.completions.is_empty() || self.pending_root.is_some()
     }
 
+    /// Originals of an already-prepared slot (ledger-admitted, awaiting its
+    /// frozen parent), so the live scan can schedule the attach without
+    /// re-exporting the window version.
+    pub fn prepared_originals(&self, slot: u64) -> Option<CompletedSlotVersion> {
+        self.prepared.get(&slot).copied()
+    }
+
+    /// Prepared-runway length for the live runner's prepare pacing.
+    pub fn prepared_len(&self) -> usize {
+        self.prepared.len()
+    }
+
+    /// Parent-independent preparation of one completion hint: window export,
+    /// shred verification and ledger insertion, registering the slot for a
+    /// later attach once its exact frozen parent publishes. Returns None
+    /// when the window cannot export the version yet.
+    pub fn prepare_candidate(
+        &mut self,
+        hint: bm_shred::SlotComplete,
+        leader: SlotLeader,
+        shred_version: u16,
+        max_bytes: usize,
+        pool: &Arc<rayon::ThreadPool>,
+    ) -> Result<Option<CompletedSlotVersion>, FeedError> {
+        self.ready()?;
+        let Some(originals) = self.completed_hint(hint, max_bytes)? else {
+            return Ok(None);
+        };
+        if self.banks.contains_key(&originals.slot)
+            || self.in_flight.contains_key(&originals.slot)
+            || self.prepared.contains_key(&originals.slot)
+        {
+            return Ok(Some(originals));
+        }
+        let prepared = self.driver.prepare_window(
+            &self.window,
+            originals,
+            leader,
+            shred_version,
+            Some(pool),
+        )?;
+        if let Some(prepared) = prepared
+            && self
+                .prepared
+                .insert(prepared.expected.slot, prepared.expected)
+                .is_none()
+        {
+            self.repair_dirty = true;
+        }
+        Ok(self.prepared.get(&originals.slot).copied())
+    }
+
     /// True when no admitted attempt is executing. The live runner gates
     /// explicit replacement retirement on this; root application needs no
     /// such gate (pruning drops in-flight off-lineage attempts harmlessly).
@@ -2022,6 +2077,27 @@ impl Feed {
                 // resolve it (already-executed or replacement) once the
                 // attempt settles.
                 FeedProgress::AwaitingData
+            } else if self.in_flight.contains_key(&originals.slot) {
+                // A duplicate-version or re-emitted completion hint for a slot
+                // whose attempt is executing right now: defer until settle.
+                FeedProgress::AwaitingData
+            } else if self.prepared.contains_key(&originals.slot)
+                && let Some(parent) = self
+                    .banks
+                    .get(&originals.parent_slot)
+                    .filter(|b| b.block_id == originals.parent_block_id)
+            {
+                // Prepared ahead of the parent: attach is validation, child
+                // construction and capture open only.
+                let parent = parent.bank;
+                match self.driver.attach_window(originals.slot, parent) {
+                    Ok(attempt) => self.dispatch_attempt(attempt, parent, pool, result)?,
+                    Err(
+                        DriverError::Capacity
+                        | DriverError::Window(WindowError::ExportBudget { .. }),
+                    ) if !self.driver.is_terminal() => FeedProgress::Capacity,
+                    Err(e) => return Err(e.into()),
+                }
             } else if let Some(parent) = self
                 .banks
                 .get(&originals.parent_slot)

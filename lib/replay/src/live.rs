@@ -452,11 +452,19 @@ impl<I: LiveIngress> Live<I> {
     /// still-waiting hints per tick so every queued hint is export-checked
     /// within bounded time (forged parents fail closed, stale exports
     /// retire). Returns (candidates, scanned, ready).
-    fn gather_candidates(&mut self) -> Result<(Vec<FeedCandidate>, usize, usize), FeedError> {
+    #[allow(clippy::too_many_arguments)]
+    fn gather_candidates(
+        &mut self,
+        pool: &Arc<rayon::ThreadPool>,
+    ) -> Result<(Vec<FeedCandidate>, usize, usize), FeedError> {
         let mut candidates: Vec<FeedCandidate> = Vec::new();
         let mut scanned = 0usize;
         let mut ready = 0usize;
         let mut verified_waits = 0usize;
+        // Prepare at most one waiting hint per tick, and only while the
+        // prepared runway is short: preparation (export, verification,
+        // ledger insertion) is parent-independent and overlaps execution.
+        let mut prepare_budget = usize::from(self.feed.prepared_len() < 6);
         // Resume position and full-circle detection: stop after one pass
         // over the pending set (the per-tick budget bounds the rare case
         // where the start key was removed mid-scan).
@@ -490,10 +498,45 @@ impl<I: LiveIngress> Live<I> {
                 break;
             }
             // Cheap gate first: only pay for a window export when the
-            // declared parent Bank already exists, or when this waiting
-            // hint falls inside the per-tick integrity-verification budget.
+            // declared parent Bank already exists, when this waiting hint
+            // falls inside the per-tick integrity-verification budget, or
+            // when it is this tick's preparation.
             let parent_ready = self.feed.parent_executed(hint.parent_slot);
-            if !parent_ready && verified_waits >= VERIFY_WAITS_PER_TICK {
+            if parent_ready {
+                ready += 1;
+                if let Some(originals) = self.feed.prepared_originals(hint.slot) {
+                    match self.ingress.leader(hint.slot).map_err(FeedError::Handoff)? {
+                        Some(leader) => {
+                            candidates.push(FeedCandidate {
+                                originals,
+                                leader,
+                                shred_version: self.inputs.shred_version,
+                            });
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+            } else if prepare_budget > 0 && verified_waits < VERIFY_WAITS_PER_TICK {
+                // Parent-independent preparation overlaps the parent's
+                // execution; its export doubles as the integrity check.
+                match self.ingress.leader(hint.slot).map_err(FeedError::Handoff)? {
+                    Some(leader) => {
+                        if let Some(_prepared) = self.feed.prepare_candidate(
+                            hint,
+                            leader,
+                            self.inputs.shred_version,
+                            self.limits.export_bytes.get(),
+                            pool,
+                        )? {
+                            prepare_budget -= 1;
+                        }
+                        verified_waits += 1;
+                        continue;
+                    }
+                    None => break,
+                }
+            } else if verified_waits >= VERIFY_WAITS_PER_TICK {
                 continue;
             }
             let Some(originals) = self
@@ -626,7 +669,7 @@ impl<I: LiveIngress> Live<I> {
         let mut total_ready = 0usize;
         let mut last_candidate_slot = 0u64;
         for round in 0..4 {
-            let (candidates, scanned, ready) = self.gather_candidates()?;
+            let (candidates, scanned, ready) = self.gather_candidates(pool)?;
             total_scanned += scanned;
             total_ready += ready;
             last_candidate_slot = candidates.first().map(|c| c.originals.slot).unwrap_or(0);

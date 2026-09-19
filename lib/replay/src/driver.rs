@@ -205,6 +205,16 @@ struct InFlight {
     expected: CompletedSlotVersion,
 }
 
+/// Ledger-admitted slot data waiting for its exact frozen parent. All
+/// parent-independent admission work (window export, shred verification,
+/// ledger insertion) is complete; `attach_window` performs only the parent
+/// validation, native child construction and capture open.
+pub struct PreparedSlot {
+    pub(crate) expected: CompletedSlotVersion,
+    leader: SlotLeader,
+    shred_version: u16,
+}
+
 /// An admitted attempt ready for native execution on any thread. `execute`
 /// and settlement together form the split that was previously one synchronous
 /// `replay_window` call; workers carry this handle and return the result to
@@ -239,6 +249,9 @@ pub struct Driver {
     retained: HashMap<u64, FrozenBankIdentity>,
     // Admitted attempts awaiting settlement, keyed by slot.
     in_flight: BTreeMap<u64, InFlight>,
+    // Prepared attempts: ledger data admitted ahead of the frozen parent so
+    // the parent-independent admission work overlaps the parent's execution.
+    prepared: BTreeMap<u64, PreparedSlot>,
     limits: DriverLimits,
     ledger_bytes: usize,
     ledger_payloads: HashMap<u64, usize>,
@@ -322,6 +335,7 @@ impl Driver {
             catalog,
             retained: HashMap::from([(identity.slot, identity)]),
             in_flight: BTreeMap::new(),
+            prepared: BTreeMap::new(),
             limits,
             ledger_bytes: 0,
             ledger_payloads: HashMap::new(),
@@ -815,12 +829,12 @@ impl Driver {
         self.complete_window(expected, result)
     }
 
-    /// Preflight and admit one exact slot: replacement revalidation, exact
-    /// frozen parent, capacity (including in-flight attempts), bounded window
-    /// export, ledger insertion and native child construction. Returns a
-    /// registered in-flight attempt whose capture is already open, or `None`
-    /// when the window cannot export the exact version yet. Preflight errors
-    /// keep the driver usable; errors after the first side effect are terminal.
+    /// Full synchronous admission (replacement flows and direct callers):
+    /// validate the exact frozen parent and replacement evidence first, then
+    /// run the parent-independent preparation and attach in one call.
+    /// Returns the registered in-flight attempt, or `None` when the window
+    /// cannot export the exact version yet. Errors after the first side
+    /// effect are terminal.
     pub fn admit_window(
         &mut self,
         window: &ShredWindow,
@@ -848,6 +862,8 @@ impl Driver {
                 expected.slot,
             )?;
         }
+        // Preflight the parent BEFORE any ledger side effect, preserving the
+        // historical contract that parent mismatches never mutate state.
         let parent_bank = self
             .replay
             .bank_exact(parent)
@@ -863,23 +879,80 @@ impl Driver {
             return Err(DriverError::Identity);
         }
         drop(parent_bank);
-        // Occupied positions: retained banks, in-flight attempts and pending
-        // replacement positions, with the expected slot's own pending
-        // replacement (consumed by this very admission) counted once.
+        let prepared =
+            self.prepare_validated(window, expected, leader, shred_version, verify_pool)?;
+        let Some(prepared) = prepared else {
+            return Ok(None);
+        };
+        let _ = prepared;
+        self.attach_window(expected.slot, parent).map(Some)
+    }
+
+    /// Parent-independent preparation: capacity, bounded window export,
+    /// shred verification and native ledger insertion. The slot's data sits
+    /// in the ledger ready for `attach_window` once its exact frozen parent
+    /// is published; until then it is neither a Bank nor executable.
+    /// Replacement slots are refused (replacement admission stays
+    /// synchronous because its evidence binds the exact parent).
+    pub fn prepare_window(
+        &mut self,
+        window: &ShredWindow,
+        expected: CompletedSlotVersion,
+        leader: SlotLeader,
+        shred_version: u16,
+        verify_pool: Option<&ThreadPool>,
+    ) -> Result<Option<PreparedSlot>, DriverError> {
+        self.ready()?;
+        if self.replacements.contains_key(&expected.slot) {
+            return Err(DriverError::Identity);
+        }
+        // Children may only be prepared once their parent's ledger data
+        // exists: inserting a child first would create the parent's
+        // placeholder meta and poison the parent's own admission. In the
+        // linear catch-up flow slot N+1's parent (N) is already
+        // ledger-admitted while N executes, so preparation still overlaps.
+        // Defer (None) until then; the synchronous admission path preflights
+        // an executed parent instead and is unaffected.
+        if self.ledger.meta(expected.parent_slot)?.is_none() {
+            return Ok(None);
+        }
+        self.prepare_validated(window, expected, leader, shred_version, verify_pool)
+    }
+
+    /// Shared preparation body. Callers must have validated replacement
+    /// evidence when the slot is a replacement target.
+    fn prepare_validated(
+        &mut self,
+        window: &ShredWindow,
+        expected: CompletedSlotVersion,
+        leader: SlotLeader,
+        shred_version: u16,
+        verify_pool: Option<&ThreadPool>,
+    ) -> Result<Option<PreparedSlot>, DriverError> {
+        if self.retained.contains_key(&expected.slot)
+            || self.in_flight.contains_key(&expected.slot)
+            || self.prepared.contains_key(&expected.slot)
+        {
+            return Err(DriverError::Identity);
+        }
+        // Occupied positions: retained banks, in-flight attempts, prepared
+        // slots and pending replacement positions, with the expected slot's
+        // own pending replacement (consumed by this very admission) counted
+        // once.
         let occupied = self.retained.len()
             + self.in_flight.len()
+            + self.prepared.len()
             + self
                 .replacements
                 .keys()
                 .filter(|slot| {
-                    !self.retained.contains_key(slot) && !self.in_flight.contains_key(slot)
+                    !self.retained.contains_key(slot)
+                        && !self.in_flight.contains_key(slot)
+                        && !self.prepared.contains_key(slot)
                 })
                 .count()
             - usize::from(self.replacements.contains_key(&expected.slot));
         if occupied >= self.limits.banks.get() {
-            return Err(DriverError::Capacity);
-        }
-        if self.in_flight.len() >= self.limits.pipeline.get() {
             return Err(DriverError::Capacity);
         }
         let remaining = self.limits.ledger_payload_bytes.get() - self.ledger_bytes;
@@ -914,6 +987,76 @@ impl Driver {
             .sum::<usize>();
         self.ledger_bytes += payload_bytes;
         self.ledger_payloads.insert(expected.slot, payload_bytes);
+        self.prepared.insert(
+            expected.slot,
+            PreparedSlot {
+                expected,
+                leader,
+                shred_version,
+            },
+        );
+        self.terminal = false;
+        Ok(Some(PreparedSlot {
+            expected,
+            leader,
+            shred_version,
+        }))
+    }
+
+    /// Attach a prepared slot to its exact frozen parent: validation, native
+    /// child construction, capture open and in-flight registration. On a
+    /// parent mismatch or pipeline pressure the preparation stays registered
+    /// for a later attach.
+    pub fn attach_window(
+        &mut self,
+        slot: u64,
+        parent: FrozenBankIdentity,
+    ) -> Result<WindowAttempt, DriverError> {
+        self.ready()?;
+        let (expected, leader, shred_version) = match self.prepared.get(&slot) {
+            Some(prepared) => (prepared.expected, prepared.leader, prepared.shred_version),
+            None => return Err(DriverError::Identity),
+        };
+        // Replacement targets re-validate their exact evidence here: a
+        // prepared slot can become a replacement target between preparation
+        // and attach, and the synchronous path funnels through here too.
+        if let Some(selected) = self.replacements.get(&expected.slot) {
+            if selected.originals != expected || selected.parent != parent {
+                return Err(DriverError::Identity);
+            }
+            if self.commitment.evidence_failed()
+                || self.commitment.conflicting_duplicate_confirmed().is_some()
+                || self.commitment.duplicate_hash(expected.slot) != Some(selected.hash)
+            {
+                return Err(PolicyError::Evidence.into());
+            }
+            self.policy.validate_replacement_parent(
+                &self.replay,
+                &self.commitment,
+                parent,
+                expected.slot,
+            )?;
+        }
+        let parent_bank = match self.replay.bank_exact(parent) {
+            Some(bank) => bank,
+            None => return Err(DriverError::Identity),
+        };
+        if self.retained.get(&parent.slot) != Some(&parent)
+            || parent.slot < self.replay.root()
+            || expected.parent_slot != parent.slot
+            || expected.slot <= parent.slot
+            || parent_bank.block_id() != Some(expected.parent_block_id)
+            || self.retained.contains_key(&expected.slot)
+            || self.in_flight.contains_key(&expected.slot)
+        {
+            return Err(DriverError::Identity);
+        }
+        drop(parent_bank);
+        if self.in_flight.len() >= self.limits.pipeline.get() {
+            return Err(DriverError::Capacity);
+        }
+        self.prepared.remove(&expected.slot);
+        self.terminal = true;
         self.notifications.begin(expected.slot)?;
         let admitted = match self.replay.admit_child(
             &self.ledger,
@@ -936,7 +1079,7 @@ impl Driver {
             .insert(expected.slot, InFlight { bank_id, expected });
         self.terminal = false;
         metrics::gauge!(crate::metrics::PIPELINE_IN_FLIGHT).set(self.in_flight.len() as f64);
-        Ok(Some(WindowAttempt { expected, admitted }))
+        Ok(WindowAttempt { expected, admitted })
     }
 
     /// Native execution of one admitted attempt. Runs the pinned processor
