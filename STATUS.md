@@ -22,7 +22,7 @@ Historical handoffs and their permissions are not current instructions.
 
 | ID | Target | State / next gate |
 |---|---|---|
-| RA-1 | Root maintenance | Source audit found parity blockers; operator-selected A1 preimage-lock batching trial locally validated, live comparison pending |
+| RA-1 | Root maintenance | Preimage batching deployed/profiled on A1; target cost lower, whole-root acceptance open; parity blockers remain |
 | RA-2 | Sanitation and preparation | Pending RA-1; native entry-segment processing and admission ordering |
 | RA-3 | Scheduler delivery and lifecycle | Pending RA-2; native submission, priority, reusable sessions, completion |
 | RA-4 | Verification orchestration | Pending RA-3; native tick/PoH/signature lifecycle and freeze barrier |
@@ -37,29 +37,39 @@ seek approval rather than widening scope.
 
 ### Current slice and next action
 
-- **Slice:** RA-1 bounded preimage-lock batching experiment. Operator selected
-  A1 before/after profiling, checkpoint stop, same-clean-store resume and
+- **Slice:** RA-1 bounded preimage-lock batching experiment completed and profiled.
+  Operator selected A1 before/after profiling, checkpoint stop, same-clean-store resume and
   commit/push to the current task branch. Evaluate profiling costs, not slots/s;
   direct ingress is absent and the existing run is repair-driven.
-- **Identity:** clean starting BM `2a97172c52a9a077134928b373b74231268092fe`;
+- **Identity:** implementation/live A1 `8b13cdbcc2f06c1f3637a9d250f567ddc364bc67`,
+  compared with starting BM `2a97172c52a9a077134928b373b74231268092fe`;
   Agave `39fe69b77c82bd80b86a34ca5ad49ba2eaeedf72`, unchanged pins/features.
-  Worktree changes are the bounded overlay implementation/tests and documentation.
+  Subsequent changes are result/handoff documentation only; do not pull the
+  running A1 checkout to update prose.
 - **Findings:** root authority, status retention, notification ordering, program
   cache lifecycle, historical finalized retention and failure contracts remain
   parity blockers. Details and closure sequence are in the
   [A1 baseline/audit report](docs/reports/2026-09-19-a1-root-preimage-baseline.md).
-  Preimage values are already shared; this experiment batches locking only.
+  Preimage values are already shared; this experiment batches maintenance using
+  that same representation.
 - **Changes/validation:** local focused tests and all gate targets passed;
   `make gate` hit the tool timeout at the final build, then `make build
-  profile-selftest` completed. Controlled hot-state timing improved, but live
-  benefit is not yet established. Root authority remains unchanged for this
-  isolated experiment; the measured baseline is not fully Agave-aligned.
-- **Runtime:** A1 PID 4187727, default settings, clean checkout at the starting
-  SHA, exact executable verified; baseline profiling completed September 19
-  17:07–17:09Z, zero mismatch/flush error. Evidence path and executable digest
-  are in the report. No stop or deployment yet.
-- **Next action:** commit/push the locally validated experiment, verify A1 clean
-  checkpoint with unchanged-checkout `make stop`, pull/gate, resume and profile.
+  profile-selftest` completed. A1 Linux `make gate` passed after correcting tmux
+  PATH via a login shell. Controlled hot-state timing and live preimage scope
+  improved; later whole-root wall cost increased with retirement work. No
+  sustained whole-root or matched-state no-shift acceptance. Root authority
+  remains unchanged for this isolated experiment; the measured baseline is not
+  fully Agave-aligned.
+- **Runtime:** old A1 leg checkpointed cleanly at 448472751; same-store resume
+  running in tmux `0:13` (`ra1-run`), PID 2406099, default flags. At September 19
+  17:56:52Z: phase 9, zero mismatch/flush error, 3,020 additional matches, repair
+  input active and direct-ingress tip zero. Checkpoint reopen took 867 seconds;
+  repair lag is now about 5.6k. Exact accounting, paths, digests, profiling and
+  confounds are in the [results report](docs/reports/2026-09-19-a1-root-preimage-results.md).
+- **Next action:** return to the first parity correction: native-differential
+  Tower-only root authority. Preserve this performance baseline; retirement-scan
+  attribution and buffered checkpoint decode are measured follow-ups, not
+  authorization for an account redesign or another unnecessary restart.
 - **Approval boundary:** root work may not redesign account views, ancestry
   indexes, lookup caches, or store layout. Those belong to RA-5 even when
   motivated by rebase cost. Existing host/store rules remain in force; this
@@ -175,17 +185,17 @@ evidence for their named runs, not completion of this combined acceptance gate.
 
 ## Last verified runtime observations
 
-These are dated evidence, not present host state. No host was inspected during
-the September 19 documentation operation.
+These are dated evidence, not a substitute for inspecting current host state.
 
 | Observation | Revision / result | Evidence |
 |---|---|---|
+| A1, September 19 17:56Z | `8b13cdb`; clean stop/reopen and bounded before/after profiling. Preimages lower; retirement rose, whole-root improvement unproven. Running repair-driven with zero mismatch/flush error and 3,020 new matches. | [Preimage experiment](docs/reports/2026-09-19-a1-root-preimage-results.md) |
 | P1, September 15 15:19Z profile | `4433296`; 1.93–2.00 slots/s, growing lag, zero mismatch; execute 366.9 ms/advanced slot, root rebase 23.3 ms/application; workload, depth and colder page-cache factors. Leg left running; report says no third restart without a new decision. | [Lag profile](docs/reports/2026-09-15-p1-lag-episode-final-profile.md) |
 | P1, September 15 earlier tip hold | `772ea5e`; caught up 11.7k lag and held tip 1h49m, then workload-sensitive lag; not 48-hour acceptance. | [Tip hold](docs/reports/2026-09-15-p1-tip-hold-772ea5e.md) |
 
-A1 and other host narratives in the archived tracker have not been revalidated
-here. Inspect revision, worktree, tmux, exact executable and store classification
-before host work under the current procedure. Historical profiling/publication
+A1's named current leg was inspected above; other archived host narratives have
+not been revalidated here. Inspect revision, worktree, tmux, exact executable and
+store classification before host work under the current procedure. Historical profiling/publication
 authorizations are not renewed by this operation.
 
 ## Dependencies

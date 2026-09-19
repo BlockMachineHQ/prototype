@@ -1,5 +1,19 @@
 # bm — changelog
 
+## 2026-09-19 (A1 preimage experiment deployment and profiling)
+
+- Deployed `8b13cdb` after verified clean checkpoint at 448472751; A1 Linux gate
+  passed and the same store resumed with unchanged run settings. Before/after
+  full profiles and two additional unprofiled windows captured; 3,020 new exact
+  matches at handoff, zero mismatch/flush error.
+- Live preimage cost fell from 5.679 ms/root to 4.064 ms/root, then 4.820 in the
+  later bracket; normalized by flushed writes, later cost is 19.3% lower.
+  Different cache/process state and retirement growth prevent a whole-root
+  speedup claim. No slots/s performance criterion used.
+- Reopen took 867 seconds; source and `/proc` observations identify unbuffered
+  checkpoint small-read syscall volume as a separate follow-up. A1 remains
+  running; [results and runtime handoff](docs/reports/2026-09-19-a1-root-preimage-results.md).
+
 ## 2026-09-19 (RA-1 preimage-lock batching experiment)
 
 - Batched anchor membership and capture publication locks while keeping storage
