@@ -1,18 +1,20 @@
 # Fast-start account store: mmap base + append delta (replacing the rocksdb unpack)
 
+> **Current work boundary:** account-layer optimization is RA-5 in
+> [Agave replay alignment](agave-replay-alignment.md), after the post-alignment
+> assessment and explicit design approval recorded in [STATUS](../../STATUS.md).
+> This historical storage design is not authorization to redesign account views,
+> lookup caches, ancestry indexes or layout during earlier replay/root work.
+
 > **Status:** landed rationale plus historical plan. Current store layout,
 > schema, ordering, and failure behavior are defined only by `lib/store/src/`
 > and its tests. Historical implementation steps and host measurements below
 > are not current instructions, sizing guidance, or authorization.
 >
-> **Tentative target extension (2026-08-31):**
-> [`agave-observer-bank-parity.md`](agave-observer-bank-parity.md) preserves this
-> single-version durable store but proposes RAM-only copy-on-write observer banks
-> above it. Processed forks would never enter the store. Exact Agave-confirmed
-> ancestry would enter the delta optimistically under a fatal-on-root-violation
-> contract, and only rooted state could publish a reusable checkpoint. The
-> historical non-goal of all fork machinery remains true for `bm-store` itself,
-> not for the proposed replay layer. The proposal is unapproved.
+> **Observer-bank history:** the earlier extension proposal and subsequent
+> decisions are recorded in [observer-bank rationale](agave-observer-bank-parity.md).
+> Current root/durability behavior comes from code; current acceptance and design
+> approvals live in [STATUS](../../STATUS.md), not this historical proposal.
 >
 > **2026-08-16 schema-v10 `v0.1` baseline:** the current store is the
 > immutable snapshot append-vec base plus the bounded slab/free-list delta and one

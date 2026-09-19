@@ -33,10 +33,10 @@ host with 31 GiB RAM unless a report says otherwise. Every report pins the exact
 build, ingress, epoch, and slot range. The 4.230 slots/s result is a 317-second
 live-slot window, not a demonstrated sustained 5 slots/s result. `mismatched=0`
 always means among oracle-reconciled slots; coverage is bounded and explicitly
-counted ([P0-1](STATUS.md#known-problems)). Snapshot contents remain
-trusted rather than cryptographically verified ([P0-5](STATUS.md#known-problems)),
-and block identity, duplicate handling and retention still require acceptance
-evidence ([P0-10](STATUS.md#known-problems)).
+counted ([P0-1](STATUS.md#known-problems)). Supported snapshot inputs now undergo
+identity/account-image verification; remaining restrictions and acceptance gaps
+belong to [P0-5](STATUS.md#known-problems). Block identity, duplicate handling and
+retention still require acceptance evidence ([P0-10](STATUS.md#known-problems)).
 
 ## From wire to state
 
@@ -51,9 +51,11 @@ mainnet snapshot + live shreds (F1 ingress)
 ```
 
 The `AccountsStore` is an immutable append-vec snapshot base plus a bounded
-slab/free-list delta. Replay uses one entry-granularity continuous-dataflow
-scheduler against exact retained parent state. Frozen banks and their account
-deltas remain in RAM until selected-root ancestry authorizes durability; a freeze
+slab/free-list delta. Replay uses pinned native transaction-scheduling logic
+against exact retained parent state; orchestration alignment is the
+[active operation](docs/design/agave-replay-alignment.md), not completed parity.
+Frozen banks and their account deltas remain in RAM until selected-root ancestry
+authorizes durability; a freeze
 alone is neither a processed-bank selection nor a durable commit. RPC and stream
 unary queries pin one immutable bank for the requested commitment, including its
 account state and context. Account subscriptions publish rooted net slot deltas,
@@ -98,7 +100,11 @@ and acceptance gaps are tracked in [`STATUS.md`](STATUS.md).
 ### Next milestones
 
 Current targets, blockers, known problems, and acceptance state live only in
-[`STATUS.md`](STATUS.md). Roadmap entries and unchecked gates are not instructions
+[`STATUS.md`](STATUS.md). The [Agave replay-alignment operation](docs/design/agave-replay-alignment.md)
+defines the native-sharing method and integration contracts. BM optimizes shreds,
+storage and fanout; divergent replay behavior is a defect. Account-layer
+optimization follows replay alignment, baseline measurement and explicit design
+approval. Roadmap entries and unchecked gates are not instructions
 to operate a remote host outside the standing rules in `CLAUDE.md`.
 
 ## Status and branches

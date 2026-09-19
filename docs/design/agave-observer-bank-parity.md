@@ -1,5 +1,12 @@
 # Agave processed and confirmed observer-bank parity
 
+> **2026-09-19 routing:** observer-bank history and historical operator decisions
+> below are not a competing active work queue. Follow
+> [Agave replay alignment](agave-replay-alignment.md) and [STATUS](../../STATUS.md)
+> for current slices and unresolved acceptance. Old runtime/host permissions and
+> stale phase states do not authorize action. Behavioral divergence from pinned
+> Agave is a defect, including behavior previously described here as a choice.
+
 > **Status: revision-2 design rationale with execution state; not runtime
 > authorization.** Revision 2 (2026-08-31) folds in a three-agent design audit
 > (bm-code audit, pinned-Agave audit, adversarial review) and records the

@@ -1,5 +1,12 @@
 # Replay execute-path overhaul: make replay never the bottleneck, then 1:1 agave
 
+> **Superseded execution plan.** The active method is
+> [Agave replay alignment](agave-replay-alignment.md); current order/approvals are
+> in [STATUS](../../STATUS.md). The historical speed-first ordering below is not
+> current policy: Agave parity defects must be corrected, and account-layer
+> optimization is last and design-approval gated. Historical commands and host
+> permissions below are not instructions for another session.
+
 > **Document class:** landed/history record. Current execution paths, selectors,
 > metrics, and failure semantics come from `lib/replay/src/` and tests. Historical
 > phases below are not current work or authorization.
@@ -24,8 +31,8 @@
 > obsolete — `loaded_accounts_data_size()` is public in the 4.1.1 SVM, 2026-07-13
 > audit §5); guarded epoch-boundary work is now integrated in `wip` but remains
 > live-exact-match-unvalidated (`epoch-boundary-replay.md`).
-> Supersedes the forward proposal in `agave-parity-throughput.md` (the measured
-> record + arithmetic); this doc is the ordered execution plan. W1+W2+W4 landed
+> Historically superseded the forward proposal in `agave-parity-throughput.md`
+> (the measured record + arithmetic); this was the ordered execution plan. W1+W2+W4 landed
 > earlier.
 
 ## North star
@@ -44,6 +51,8 @@ buys the biggest throughput win, so speed and fidelity are interleaved (speed
 drives the ordering; fidelity rides along where it is the same code).
 
 ## Ordering principle
+
+Historical and superseded by the parity-first operation linked above.
 
 **Speed first, fidelity interleaved, measured not guessed.** Every step is gated on
 a host A/B on `ssh snapshot` with `bm_bankhash_mismatched_total = 0`; nothing merges

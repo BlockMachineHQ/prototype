@@ -1,1895 +1,217 @@
 # bm v0.1 project tracker
 
-**P1 lag episode profiled and attributed (2026-09-15 15:19Z, `4433296`):** during the root-cost loop's post-iteration-2 soak the leg degraded to 1.93–2.00 slots/s vs tip 3.19–3.20 (gap 4.4k→5.1k, zero mismatch). Final attach-only profile attributes it, ranked: heavier cluster slot window (execute 226→367 ms/slot, signatures +38%), lag-amplifying depth costs (account delta-chain `get_with_location` CPU share 6.8→10.9%, rebase 18.3→23.3 ms, root path +30–50%), and ~2 GiB colder base-store page cache after two loop restarts (RssFile 7.2 vs 9.4 GiB warm, ~550–580 major faults/s). Iteration-1/2 changes excluded (deficit is in the untouched execute path; same binary held tip 1 h before the window; unprofiled bracket matches profiled rate). Leg left running; no third restart without a new operator decision. Iteration-3 targets confirmed: preimage/publish/status root work plus the lag-amplifying delta-chain depth in account reads.
-[Evidence](docs/reports/2026-09-15-p1-lag-episode-final-profile.md).
+## Current decision
 
-**Root-cost iteration 2 landed, submit/adopt attributed (2026-09-15, local + P1, `4433296` on `bm-replay-root-cost-experiment`):** sibling wall scopes now attribute inside root_write submit/adopt; no behavior change; full gates passed and the P1 leg is live on `4433296` (restarted through the operator loop, clean checkpoint resume; window was lagging gap ~1400 under a heavier slot window, zero mismatch). Ranked findings for iteration 3: anchor-preimage capture 6.76 ms (55% of root_commit: O(writes x anchors) loop with base reads and per-pair locks), publish loop 4.61 ms, adopt's status advance 5.27 ms (61% of root_adopt; processor rebuild only 1.03 — prior P3 proposals deprioritized), stakes adopt 2.13 ms. Materialize/sort and sysvar refresh confirmed cheap.
-[Evidence](docs/reports/2026-09-15-p1-root-cost-iteration2.md).
+**2026-09-19 — Agave replay alignment.** Pinned Agave is the replay
+specification. Divergent BM replay behavior is a defect, not an intentional
+policy or an exception to preserve. BM optimizes shred delivery, low-memory
+storage, and fanout. This is the required contract, not a claim of achieved
+parity or performance acceptance.
 
-**Root-cost iteration 1 landed (2026-09-15, local + P1, `53684e8` on branch `bm-replay-root-cost-experiment`):** operator authorized an iterative fix/measure/stop/analyze/resume loop on P1 against the profiled root-cost ranking. Rebase hot-path changes (Fx-style hasher + presizing on rebase-ephemeral collections, `Arc`-shared `StakeHistory` per delta, batch-hoisted shared-baseline work; charged bytes unchanged) plus a checkpoint-byte-stability regression passed full local and P1 Linux gates. P1 clean-stopped/resumed the default store; at-tip measurement: root.rebase 16.13→13.73 ms, feed.root 41.27→35.36 ms, adopt 8.15→6.27 ms per application, submit 10.66→9.23 (window-noise band), zero mismatch; leg is live on the experiment branch at tip. The analyzer now labels truncated JIT-map leaves as SBF execution (was mislabeled rebase/helpers). The proposed `VoteAccountInner::eq` pointer fast path was dropped: `Arc` eq already short-circuits; the remaining rebase cost is deep vote-account compares needing an interning design. Remaining ranked headroom: rebase ~13.7 > submit ~9.2 > adopt ~6.3 ms; next loop iteration is submit/adopt sub-stage attribution before further code changes.
-[Evidence](docs/reports/2026-09-15-p1-root-cost-iteration1.md).
+The operator selected the [replay-alignment operation](docs/design/agave-replay-alignment.md).
+Resolve root maintenance, sanitation, scheduler lifecycle, and verification
+before account-layer optimization. Measure the aligned system first; account
+optimization then requires a separate explicit design approval. Residual time
+must be attributed, not automatically labeled BM overhead.
 
-**First sustained catch-up and tip-hold (2026-09-15, P1 @772ea5e):** after
-the root flush-barrier decoupling, the live P1 leg caught up 11.7k lag and
-held tip (lag 31–43, never above ~63) for 1h49m continuous, with zero bank
-hash mismatches across ~99k computed and bounded unreconciled; a heavier
-slot window then drifted lag to ~615 before the leg resumed above-tip pace
-(3.70/s vs tip 3.07/s). Attribution is limited (pace crossed above-tip only
-after ~1.7h warm-up; margin is thin — remaining root costs rebase 18.2 /
-submit 9.5 / adopt 6.0 ms per application are the ranked headroom items).
-48-hour acceptance, oracle-coverage attribution and durable >tip headroom
-remain open. Operator decision: the leg soaks at tip; queued root-cost
-follow-ups must not interrupt it without a new decision.
-[Evidence](docs/reports/2026-09-15-p1-tip-hold-772ea5e.md).
+This file owns active state, ordering, blockers, and gates. The operation owns
+the method and phase exit criteria; [CLAUDE.md](CLAUDE.md) owns agent policy.
+Historical handoffs and their permissions are not current instructions.
 
-**Root flush-barrier decoupled (2026-09-15, local + P1):** root adoption
-now requires only a sealed root path; the durable `bank_slot` watermark is
-enforced at checkpoint/fatal-evidence barriers, with a backlog-bounded
-conditional barrier and post-adopt fail-closed flush check (`772ea5e`,
-full `make gate` passed). Live P1 window measured flush_barrier
-37–56 ms → ~0.9 µs per application, root wall share ~21% → 12.3%, zero
-mismatches; sustained catch-up remains open — remaining per-application
-cost ranks rebase (~18 ms) > submit (~9.5 ms) > adopt (~6 ms).
-[Evidence](docs/reports/2026-09-15-root-flush-barrier-decoupling.md).
-The first `772ea5e` P1 leg exited cleanly at 03:32:43Z without a logged
-stop request (cause unattributed); the replacement leg `bm772` is live.
+## Active replay-alignment operation
 
-**Replay profiling harness landed (2026-09-15, local):** the attach-only
-collector is now a first-class harness: `make profile` (on-host, beside
-`make run`) runs the bounded baseline→joint→memory recipe against the running
-bm, `make profile-export` decodes on-host, and the analyzer discovers session
-captures from their records. Self-tests are in `make gate`; flow and the
-operator-gated sudo-perf prerequisite are documented in
-`docs/development/hosts.md`. No host has been profiled; live P1/A1 use still
-requires a separate operator decision.
+| ID | Target | State / next gate |
+|---|---|---|
+| RA-1 | Root maintenance | Next: current-source comparison and bounded slice proposal; implementation not started under this operation |
+| RA-2 | Sanitation and preparation | Pending RA-1; native entry-segment processing and admission ordering |
+| RA-3 | Scheduler delivery and lifecycle | Pending RA-2; native submission, priority, reusable sessions, completion |
+| RA-4 | Verification orchestration | Pending RA-3; native tick/PoH/signature lifecycle and freeze barrier |
+| RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
+| RA-5 | Account-layer optimization | Last; blocked on RA-G and explicit operator design approval |
 
-**D1 soak degraded (2026-09-12, 19:47 UTC):** same clean f9bb453/PID408418
-survives, but processed gap12464/reported lag12492. Bounded degraded profile
-measured1.915/s versus earlier3.971/s; execution139→368ms and flush-barrier
-40→62ms per advanced slot. Identified JIT remains0.329% of sampled CPU. Anonymous
-RSS15.5–15.6GiB replaces file residency; available host memory~9GiB, BM-cgroup
-OOM kills0. Memory ownership and increased unresolved futex waits are unattributed.
-59558 computed=59458 matched+82 age-outs+18 pending; mismatch/prefetch/flush0.
-Recording/export complete; no profiler remains. Sustained catch-up and oracle
-coverage fail this observation; no imminent OOM established.
-[Degraded stacks, memory evidence and comparison](docs/reports/2026-09-12-d1-degraded-profile/README.md).
+All phases remain unchecked. Each uses the operation's common closure checklist;
+source audit, local gate, live validation, and performance acceptance are separate
+results. A discovered correctness defect takes precedence over performance
+ordering. If its correction needs account-layer redesign, record the blocker and
+seek approval rather than widening scope.
 
-**D1 native-cache profile (2026-09-12, 14:31 UTC):** attached CPU/scheduler
-profiling completed on clean f9bb453/PID408418. Unprofiled windows4.127/4.391/s;
-identified JIT0.486% of sampled CPU weight, verification threads33.735%.
-Root flush-barrier40–56ms/advanced slot remains exposed; pool parking/futex time
-does not identify dispatch readiness. Unresolved CPU leaves16.498%; matched
-sample/process ratios91.945%/94.310%. Last processed gap15 slots, reported lag51;
-12402 computed=12388 matched+4 age-outs+10 pending, mismatch/prefetch/flush0.
-No perf process remains. Oracle coverage/sustained acceptance remain open.
-[Flamegraphs, provenance and limits](docs/reports/2026-09-12-d1-native-cache-profile/README.md).
+### Current slice and next action
 
-**Native program-cache replacement (2026-09-12, local):** operator selected
-Agave's count-based eviction and removal of BM cache policy, rather than moving
-that policy into the fork. Processors now share the native cache; exact-parent
-continuation stays warm, while bank switches/rejected execution discard unrooted
-entries through native pruning. Upcoming-epoch selection remains bank-local.
-Removed cache byte tiers, ranking/discovery/receipt machinery and freeze-time
-retained-code sets. Program memory is outside BM's retained-account/bank byte
-budget; native count eviction is not an RSS ceiling. Full local gate passed
-(447 replay passed,2 ignored), including real-SBF sibling/rollback and native
-eviction/root tests. Agave remains39fe69b; live performance/RSS acceptance open.
-[Replacement, validation and tradeoff](docs/reports/2026-09-12-native-program-cache-replacement.md).
+- **Slice:** RA-1 audit/proposal. Compare current root transition ordering and
+  callers with the exact Cargo-pinned Agave production path. Reconcile the
+  existing preimage/publish/status/rebase attribution with current code, identify
+  parity defects, and propose one bounded native-sharing or maintenance slice.
+- **Identity at documentation setup:** BM
+  `9b6b828dc70d8485e23edee39455b71c080f6fb2`; Cargo-pinned Agave
+  `39fe69b77c82bd80b86a34ca5ad49ba2eaeedf72`. Recheck both every session;
+  neither is a floating branch instruction.
+- **Worktree:** pre-existing staged September 13 reports were present and remain
+  operator-owned. This documentation operation does not integrate them as newly
+  validated runtime evidence. Inspect actual status before edits/staging.
+- **Findings:** prior source inspection found per-entry sanitation, late PoH,
+  sequential PoH/signatures, and non-native scheduler/session topology. These
+  are audit leads; re-read callers/tests and classify behavioral defects before
+  changing code. No speedup is inferred from structural differences alone.
+- **Changes/validation:** documentation setup only; no runtime implementation,
+  dependency change, Rust gate, host inspection, or benchmark in this session.
+  `git diff --check` passed; a bounded local Markdown check validated introduced
+  links and existing inbound STATUS anchors. The archive's `git hash-object`
+  equals `git rev-parse HEAD:STATUS.md`; reports have no worktree modifications.
+- **Approval boundary:** root work may not redesign account views, ancestry
+  indexes, lookup caches, or store layout. Those belong to RA-5 even when
+  motivated by rebase cost. Existing host/store rules remain in force; this
+  operation does not inherit publication or host permissions from older plans.
+- **Evidence to inspect first:** [root-cost iteration 2](docs/reports/2026-09-15-p1-root-cost-iteration2.md)
+  and [lag attribution](docs/reports/2026-09-15-p1-lag-episode-final-profile.md).
 
-**Shared-read integration (2026-09-11, local):** merged committed base4e122fd
-into88c794a, including the previously deferred stake-rebase candidate and cold-run
-evidence. Extended the pressure regression to execute/rebase/execute on one
-persistent pool, with successful transfers and equal serial/parallel bank hashes.
-Focused checks and full local gate passed (470 replay passed,4 ignored).
-Dashboard rebase tooltips now identify overlapping worker time and retry counts.
-Agave remains39fe69b. Combined-revision live validation remains open. Last D1
-observation was88c794a at04:57UTC, tier1,2.012/s with increasing lag; no host was
-changed by this integration. [Evidence](docs/reports/2026-09-11-shared-read-worker-integration.md).
-
-**Catch-up integration (2026-09-11, local):** merged committed base0d11fd6 into
-the storage-independent line atda9345a: opt-in cache tiers, immediate post-root
-repair refresh, dashboard v23 and host evidence. Persistent workers and pinned
-Agave39fe69b remain integrated; full local gate passed (467 replay passed,
-3 ignored). Shared-read stake rebasing was deferred at that integration;
-catch-up requires positive gain against observed tip and shrinking lag.
-[Integration and checks](docs/reports/2026-09-11-storage-independent-catchup-integration.md).
-
-**D1 operator-selected monitoring (2026-09-11, 04:20 UTC):** clean `05e83e9`
-on `bm-storage-independent-replay`, PID15806 in tmux `0:1.1`, completed snapshot
-verification at446060409 and entered replay. First five-minute replay sample
-(04:14:44–04:19:44 UTC) measured1.547 processed slots/s, lag2900→3385, below
-3.333/s. Mismatch/prefetch/flush errors0; pending computed attestations0→2,
-aged-out unreconciled0. RSS20.709→22.409GiB; CPU2.748 logical CPUs. Process was
-still advancing at04:20:15. This explicit D1 observation does not change standing
-host policy or historical-store clearance. Early-run, different-host/revision
-evidence establishes no causal speedup; sustained acceptance remains open.
-[Run identity, bootstrap, sample and handoff](docs/reports/2026-09-11-d1-storage-independent-replay-monitor.md).
-
-**Storage-independent replay slice (2026-09-11, local):** operator requires BM's
-low-memory account store; AccountsDb/native Bank account ownership is excluded.
-Task branch `bm-storage-independent-replay` reuses the existing execution pool
-and imports shared native lazy/unblocked-first selection from published Agave
-`39fe69b77c82bd80b86a34ca5ad49ba2eaeedf72`. Full local gate passed (replay465
-passed,3 ignored); native logic55/pool28 passed serially. Same-pool real-SBF
-success/rejection/success preserves tested outputs and restoration. Native
-parallel cleaner-test race remains documented; snapshot test-server framing
-was fixed after gate failures. Throughput/RSS benefit and sustained acceptance
-remain unmeasured. [Implementation and validation](docs/reports/2026-09-11-storage-independent-replay-workers.md).
-
-**Shared-read rebase candidate (2026-09-11):** independent review and full local
-gate passed (469 replay passed,4 ignored). Optional preparation now declines
-poisoned/unavailable state without overtaking required serial errors. Shared
-historical guards permit immutable parallel stake transformations on the existing
-execution pool; scratch is reserved before allocation and publication remains
-ordered, with capacity fallback. P1 canary selected; live benefit pending.
-Fresh04:43–04:48UTC baseline: P1 3.024/s, A1 3.113/s, lag+45/+17, zero mismatch,
-unreconciled age-out, prefetch and flush errors. Cache settings remain fixed.
-[Rebase evidence](docs/reports/2026-09-11-shared-read-rebase.md).
-
-**Cold-run monitoring (2026-09-11, through 04:28 UTC):** both fresh bc2f8ef
-runs passed snapshot image verification and bank-hash self-check, then entered
-replay. Two roughly ten-minute samples measured P1 2.444→2.570 slots/s and
-A1 2.755→2.721 slots/s; both remain below observed tip pace and lag is growing.
-Latest lag P1 5,999/A1 5,395. Computed/matched/pending: P1 3472/3465/7,
-A1 4089/4079/10; mismatch, unreconciled age-out, prefetch and flush errors zero.
-Retained allocation stabilized around 7.1–7.4 GB inside the 8 GiB ceiling;
-memory PSI subsided. Both remain live in their cold-run tmux sessions, unchanged.
-Sustained catch-up acceptance remains open. This sample predates the published
-rebase candidate above. [Monitoring evidence](docs/reports/2026-09-11-cold-run-monitoring.md).
-
-**Fresh cold runs launched (2026-09-11, 03:40 UTC):** operator ended the
-large-gap runs and authorized clearing their current stores. Both bc2f8ef legs
-clean-stopped; checkpoint identity evidence and all logs/profiles retained.
-The two default ledgers (~539 GiB each) were removed; snapshot directories were
-already absent. Fresh `--fresh-snapshot` runs now use the same clean bc2f8ef
-checkouts, multiplier3 within8GiB; P1 retains opt-in byte ranking, A1 default.
-PIDs1490920/1817106, tmux `bm-p1-bc2f8ef-cold`/`bm-a1-bc2f8ef-cold`.
-At03:41:54UTC both were actively downloading/extracting the full snapshot;
-selected incremental slot446056509. Bootstrap verification/replay pending.
-This handoff predates the published shared-read rebase candidate above.
-[Fresh-run handoff](docs/reports/2026-09-11-fresh-cold-bootstrap-handoff.md).
-
-**Operator dashboard and pace interpretation (2026-09-11):** operator reports
-300 ms mainnet slots active and 200 ms scheduled for future gate activation.
-The historical >=3.333/s target is now approximately nominal pace, not sufficient
-catch-up headroom. Catch-up requires sustained positive advancement gain against
-the observed tip and shrinking lag, alongside existing fidelity/coverage gates.
-Future 5/s is a readiness reference, not a current activation claim. Dashboard
-v23 source separates those references and provides question-led replay, repair,
-storage and trust views. Local synthetic validation passed; Cloud publication and
-live datasource/label validation remain pending. Ready-work/starvation attribution,
-repair-to-unblock joins and automatic build/restart identity remain evidence gaps.
-See [operator guide](ops/grafana/README.md).
-
-**Post-root repair outage fixed and deployed (2026-09-11):** root pruning left repair
-selection on the previous root across candidate execution, suppressing requests
-and responses. Both maintenance sites now rebuild authoritative selection after
-pruning; old tickets still fail. Negative-control coordinator regression and
-full local gate passed (466 replay passed,3 ignored). Both hosts subsequently
-passed Linux gates on bc2f8ef. The 02:51–03:01 UTC sample measured P1 2.754/s,
-A1 2.903/s, lag+240/+143, mismatch/prefetch/flush errors0 and unreconciled+3/+2.
-These runs were later retired for the fresh bootstraps recorded above; sustained
-catch-up and causal performance attribution remain open.
-[Evidence](docs/reports/2026-09-11-catchup-continuation.md).
-
-**Cache allocation experiment authorized (2026-09-11):** operator selected
-reallocation within the existing8GiB retained ceiling: compiled payload tier2
-1.75GiB or tier3 2.625GiB, default896MiB unchanged. New strict opt-in
-`BM_PROGRAM_CACHE_MULTIPLIER=1|2|3` uses budget-specific quotas for admission,
-selection and telemetry; metadata/publication reserve unchanged. Full local
-gate passed (466 replay passed,3 ignored). Both hosts gated/resumed38fa528 with
-multiplier3. First five-minute samples measured P1 2.439/s, A1 2.609/s, increasing
-lag; subsequent repair-fix and fresh-run observations are recorded above.
-See [continuation](docs/reports/2026-09-11-catchup-continuation.md).
-
-**Catch-up scheduler candidate (2026-09-11):** paired01:14:35–01:19:35 UTC
-sample still below target: P1 b319bbd opt-in byte ranking2.149/s, A1 aa378be
-2.093/s, lag+305/+319. Mismatch/prefetch/flush errors0; unreconciled+1/+3.
-Native scheduler review reproduced ready dependency chains waiting behind the
-whole-slot independent backlog. Incremental ledger-ordered admission with
-unblocked-first dispatch passed full local gate (464 replay passed,3 ignored)
-and real-SVM output/cleanup regressions. Live throughput pending.
-[Continuation evidence](docs/reports/2026-09-11-catchup-continuation.md).
-
-**Three-host resource sample (2026-09-11, 01:12:20–01:13:20 UTC):** P1 was
-replaying on clean `b319bbd` after an intervening restart; A1 remained clean
-`aa378be`. Concurrent 60s observations measured P1 1.72/s, A1 2.35/s and external
-Agave4.2.1 5.68/s, occupying 3.39/3.37/11.15 logical CPUs respectively. bm lag
-increased; Agave's reported lag shrank. Different revisions, slot ranges and
-P1 cache warm-up prevent a controlled comparison. Sustained acceptance remains
-open. [Resource evidence](docs/reports/2026-09-11-p1-a1-agave-resource-sample.md).
-
-**Catch-up continuation (2026-09-11 UTC):** live inspection found both hosts on
-clean `aa378be`, default paths, P1 PID1071136/A1 PID1257538. Short independent
-samples measured P1 2.115/s (120s), A1 2.246/s (60s), increasing lag. Fresh CPU
-profiles confirm JIT/verifier work; root work consumes ~21% of feed wall.
-Bounded ranking-history effectiveness diagnostics passed full local `make gate`
-(462 replay passed,2 ignored). Deployment and >=3.333/s acceptance remain open.
-[Continuation evidence](docs/reports/2026-09-11-catchup-continuation.md).
-
-P1 clean-stopped aa378be, passed Linux gate and resumed on0dbc965. History is
-active (46,725 used, zero native reloads), but cold loads remain high. Next
-opt-in byte-aware ranking experiment passed local full gate and real-SVM
-differential (77→59 cold loads, identical hashes; modeled costs, ARM no JIT).
-No production-default change or live speedup is claimed. A1 remains aa378be.
-
-**lib honesty audit Tier3 (2026-09-11, local):** deferred audit decisions resolved;
-full `make gate` passed (replay461 passed,2 manual tests ignored). Conflicting
-slot-parent hints now remain ambiguous; exact private ancestry is preserved.
-Production legacy delta stash/mutable bridge reader removed, carve `--packets`
-fixed, rooted mismatch errors typed with original failure ordering, receiver
-coalescing aligned to pinned5ms, and dashboard v22 distinguishes skipped download
-from actual network progress. Required cross-crate harness seams and100ms local
-cache eviction cadence remain documented choices. Live performance/acceptance
-remain open. [Tier3 dispositions and validation](docs/reports/2026-09-11-lib-honesty-tier3.md);
-[original audit evidence](docs/reports/2026-09-11-lib-honesty-audit.md).
-
-**Catch-up night in progress (2026-09-10/11):** operator authorized sudo profiling,
-patch/commit/push and clean-stop/gate/resume iterations on P1/A1 using branch
-`0.1-replay-perf-catchup`. Fresh f48f415 baselines reached replay but measured only
-P1 2.015/s and A1 2.047/s versus ~3.13/s tip; >=3.333/s sustained remains open.
-Bounded CPU profiles confirm compilation work. Opt-in birth tracing passed the
-local gate; P1 clean-stopped and is gating79dcede before its selected clean reopen.
-A1's original f48f415 run remains live. Bounded exact-identity ranking history
-passed the local gate and an independent review after native-merge suppression
-was hardened; real-SVM differential loads121→77 with identical hashes/accounts.
-Live benefit is unmeasured. [Night evidence](docs/reports/2026-09-11-catchup-night.md).
-
-**Latest — iteration 4 live (2026-09-10, `51cf342`):** ranked desired-set selection now stops
-propagating lower-ranked compiled owners while preserving every ancestor/private
-lease and its charge. Same quotas and protocol fences. Real-SVM 96-bank fixture
-reduces cold loads 96→43 only after actual old-owner release, identical hashes
-and accounts; x86 actual JIT compilations also fall 96→43. Full local/P1/A1 gates
-passed (448 replay tests). Both hosts clean-stopped `0d49e39`, gated and resumed
-their selected existing stores; old default A1 terminal ledger stayed untouched.
-The fresh paired ten-minute sample (18:45:45–18:55:45 UTC) measured **P1 1.335/s,
-A1 2.169/s** processed-slot advancement, increasing lag, below **3.333/s**.
-A1 admitted 182 new payloads/181.47 MB with near-flat ownership under the same
-quota; P1 admitted zero. Cold-load notifications remained 69,931/71,660 alongside
-large ranked-out populations; these counters are not a per-program join.
-No causal live speedup or throughput acceptance is claimed.
-Mismatch/prefetch/flush errors stayed zero; unreconciled P1 held 52, A1 grew 3→7.
-At 18:56:43 UTC both processes were advancing on clean `51cf342` checkouts in
-`bm-p1-51cf342`/`bm-a1-51cf342`, default P1 and existing perf-4d22b6a-a1 paths.
-Next investigation: persistent lower-score cold reloads, native statistics
-continuity and effective selection under the byte cap. Target/oracle coverage
-and sustained gates remain open.
-[Evidence](docs/reports/2026-09-10-ranked-cache-replacement-iteration4.md).
-
-This file is the project manager's tracker for current state, targets, urgent
-blockers, known problems, and milestone gates. Agent policy and source routing
-live in `CLAUDE.md`; landed changes and validation events live in
-`CHANGELOG.md`; revision-specific evidence lives in `docs/reports/`. Runtime
-behavior is defined by Rust code and tests.
-
-**Iteration 3 historical handoff:** 2026-09-10, cache-admission iteration 3 (`0d49e39`) gated locally
-and on P1/A1, then resumed on both after successful exact-path clean stops. The
-18:07–18:12 UTC sample measured processed-slot advancement **P1 1.239/s, A1
-1.796/s**, below the **300 ms/slot (3.333/s)** target, with increasing lag.
-Payload admission refusals dominate measured freeze exclusions: P1 28,145 and
-A1 39,475 in five minutes, while payload ownership stays near its unchanged
-939,524,096-byte quota. New admissions were only 7/17. No speedup is claimed;
-next work is ranked payload replacement under lifetime ownership, not a cap
-increase. Both processes were live on clean checkouts at 18:12:45 UTC; P1 uses
-the default paths, A1 `/home/bm/.blockmachine/perf-4d22b6a-a1/`. P1's inherited
-unreconciled count grew 47→51 during this diagnostic; A1 stayed zero. Mismatch,
-prefetch-fault and flush-error counters stayed zero in measured windows.
-The old default A1 ledger remains terminal/closed after the prior root-drain
-timeout. No fresh fallback is selected. Explicit corrections withdraw the prior
-causal-speedup, execution-concurrency and no_work/root-evidence claims.
-[Iteration-3 evidence and handoff](docs/reports/2026-09-10-cache-admission-iteration3.md).
-Live throughput, correctness coverage and sustained acceptance remain open.
-Historical host observations below are not current host clearance.
-
-**Stop-input hardening (2026-09-10, local):** accidental SIGINT now requires timed
-confirmation; lifecycle signals request the existing graceful path and repeated
-handled signals never escalate. The launcher keeps its log pipeline alive across
-foreground-group SIGINT; scripted stop bypasses confirmation. Operator behavior:
-[stop inputs](docs/development/hosts.md#stop-inputs). Full local `make gate` and
-production-handler/Makefile subprocess fixtures passed on macOS. Linux `/proc`
-stop verification and live signal-to-checkpoint/reopen acceptance remain open;
-no host run was changed. This fixes input routing, not existing long-running
-bootstrap cancellation or root-drain completion limits, and does not make abrupt
-termination reusable.
-
-**Base verify-fold wedge (2026-09-10, fixed + live-validated):** the first live
-mainnet-scale exercise of the account-image verification gate wedged both hosts
-at `58ce2e2` in a multi-hour silent phase-5 fold (shard-major page thrash,
-SIGINT-uninterruptible; A1's wedged run was OOM-killed by the kernel).
-`5a22784` folds winners append-vec-major with identical results and bounded
-progress logs. P1 (rotated with operator approval) passed the full Linux gate,
-verified the image in ~9.5 min end-to-end (slot 445862023, 1,166,087,541
-winners, capitalization and data length matched) and entered replay with
-zero-mismatch accounting. A1 was relaunched by the operator on `43311d8`.
-`Base::scan_owned` still walks shard-major (epoch recompute risk, unexercised
-live). Evidence:
-[verify-fold wedge](docs/reports/2026-09-10-base-fold-verify-wedge.md).
-
-**Vote-admission audit fixes (2026-09-10, local):** supermajority publication now
-retains per-hash stakes, consumed voter allowances and the tally reservation until
-the applied root advances past the slot; terminal intake entries still release at
-publication. This closes false conflicting confirmations and missed crossings
-caused by rebuilding a tally after >2/3. Checkpoint deserialization reconstructs
-allowances from persisted voter sets, preserving the existing wire layout and
-oracle version. A persisted voter under more than two hashes is refused because
-original admission order cannot be recovered. Local regressions reproduce both
-audit defects and cover pressure, bootstrap budget binding, root release and
-oracle restart equivalence. Full `make gate` passed; live performance and historical
-incident attribution remain open. Evidence:
-[vote-admission audit fixes](docs/reports/2026-09-10-vote-admission-evidence-lifetime.md).
-
-### Runtime imports branch note (2026-09-09)
-
-**Builtin activation metadata (2026-09-10, fixed locally):** the shared
-`register_builtins` helper now preserves each enabled builtin's feature activation
-slot, matching pinned Agave `Bank::add_active_builtin_programs`; ungated builtins
-retain slot zero. Initialization and private-processor reconstruction use this
-helper. The epoch-transition registration already used the native activation-slot
-lookup. This closes the metadata gap noted in the
-[July audit, L-2](docs/reports/2026-07-15-replay-agave-parity-compat.md#l-2-low-future-rebase-hazard-documented--register_builtins-lacks-agaves-builtin_is_bpf-skip),
-which had lacked current tracker ownership. A focused cache regression covers
-inactive exclusion, nonzero deployment/effective slots at activation and later
-reconstruction, and ungated slot-zero metadata; full local `make gate` passed
-(440 replay tests). No transaction-output divergence
-was established; this closure is limited to activation metadata.
-
-The operator approved the paired full exports/imports plan:
-[Agave runtime imports](docs/design/agave-runtime-imports.md). bm branch
-`v0.1-agave-runtime-imports` starts at `eb3e388`; Agave branch
-`bm-4.2.1-runtime-exports` starts at `3e516432`. Published export revision is
-`f03c7c3521c2fea0ca44507739ad7b1bf0afd374`; bm imports timestamp/slot parameters,
-Tower reward points/redemption, rent adjustment, stake dispatch, native VAT and
-shared consensus/HSF. Six local consensus copies (2,480 lines) are deleted;
-native core and bm use the same runtime implementations without adding core's
-validator-service dependencies. Core-BPF checked inputs/synthesis and snapshot
-archive admission now also use shared native implementations. Shared sysvar
-inheritance/funding and ordered rent transitions are integrated; the latest full
-local gate stages passed 822 top-level tests (439 replay). The prior consensus slice's
-14 leaf tests moved upstream and nine grouped consumer tests replace their public
-coverage; that slice's native tests passed separately. All 75 Agave patch
-sources move coherently; no package versions change and the production runtime
-dependency enables no dev-context features. Source provenance checks inspect the
-selected dependency, not the old cached source.
-
-The reward import adopts native migration-credit marker termination, fixing a
-source-level difference in the removed copy; it is not an Alpenglow-support or
-historical-incident claim. Fresh/restored plans pass real feature/rent inputs;
-CCC payout and checkpoint ownership remain local and tested. Native VAT filtering
-adds an O(N) shallow map clone at the existing boundary; no speedup is claimed.
-The shared HSF lookup preserves epoch selection, missing-stake behavior and
-update order; bm retains pending-epoch deferral, pubkey normalization and its
-adapted Tower/progress projection. This is implementation sharing, not closure of
-gossip admission or duplicate/dead-bank recovery gaps.
-
-Core-BPF synthesis now uses native Bank's one-lamport rent floor, closing the
-zero-rent account funding difference. Snapshot consumption requires supported
-version contents, accepts native sparse entries, bounds logical AV/manifest/status
-payloads to 512 MiB each before allocation, and rejects duplicate storage slots
-without overwriting landed files. **Supported-input restrictions:** native-valid
-larger files and overlapping full/incremental storage slots are refused; bm has
-not implemented native whole-slot replacement or file-streaming ingestion. The
-entry limit is not a global memory bound or tar-extension bound.
-
-**Gossip admission contract (local):** the pinned producer contract now gates
-evidence end-to-end — two-distinct-hashes-per-voter-per-slot cap (third hash
-dropped pre-tally), per-hash one-shot 52%/2/3 crossings (latch-independent),
-root+50,000 future bound on gossip intake, is_new+positive-stake exactly-once
-shadow forwarding, and a typed fail-closed `RetainedInvariant` fatal on a second
-distinct hash crossing 0.52 for a slot (post-2/3 flips included; three tests
-that codified silent survival now assert the pinned fatal). Confirmed-slot
-re-observation cannot exhaust the terminal intake quota; the shadow channel is
-bounded with counted drops. The cap now also binds the oracle/bank-evidence
-paths, matching the pin. Local-gate-only evidence; independent runtime
-reproduction (STRAND, restart incidents), dead-bank repair transitions and
-performance gates remain open. Evidence:
-[first slice](docs/reports/2026-09-09-runtime-imports-first-slice.md),
-[reward/stake slice](docs/reports/2026-09-09-runtime-imports-rewards-stakes.md),
-[shared consensus](docs/reports/2026-09-09-runtime-imports-consensus.md),
-[Core-BPF/archive](docs/reports/2026-09-09-runtime-imports-core-bpf-snapshot.md),
-[account-lock/snapshot verification](docs/reports/2026-09-09-account-locks-snapshot-verification.md),
-[gossip admission](docs/reports/2026-09-09-gossip-admission-contract.md),
-[sysvar/rent/rewards](docs/reports/2026-09-09-sysvar-rent-reward-corrections.md),
-[fee/environment and rejection repair](docs/reports/2026-09-09-admission-migration-rejection-repair.md),
-[useful-idle cache retention](docs/reports/2026-09-09-useful-idle-cache-retention.md),
-[verified compiled rediscovery](docs/reports/2026-09-09-verified-compiled-rediscovery.md),
-[native transaction scheduling](docs/reports/2026-09-09-native-transaction-scheduling.md).
-
-**Correctness closures (local):** transaction admission now enforces the pinned
-account-lock limit/uniqueness (block-rejecting, pinned first-error order) after
-ALT resolution; snapshot bootstrap folds the pinned lattice hash over the final
-merged winner image, compares capitalization, and binds the selected
-(slot, hash) identity to extracted content on all three inputs (network full,
-incremental, local), bailing fail-closed before any store stamp. A tampered
-account byte, wrong capitalization, or wrong content under a content-addressed
-name now aborts bootstrap instead of surfacing later as replay mismatches.
-Independent runtime reproduction (STRAND, restart incidents), dead-bank repair
-transitions and performance gates remain open; that slice
-needed no Agave change (both APIs were already public at the pin).
-
-**Sysvar/rent/reward corrections (local):** recurring sysvar account fields now
-come from the current branch view, not snapshot templates. A sysvar-only store
-accounts for wrapping capitalization deltas before staging, without double-counting
-reward issuance or fee/migration effects. Every rent transition is staged/funded
-in native order, preserving intermediate peak funding even when final rent falls.
-EpochRewards close-out with block_revenue_sharing burns actual account excess to
-the current rent/one-lamport floor; intermediate updates and feature-off close-out
-retain excess. Missing historical commission maps use native fallback; malformed
-present accounts still fail. Production-path tests include retained siblings and
-clean reopen with unpaid stake rewards and no repeated commissions.
-
-These fixes do not establish complete epoch parity: logical sysvar data is still
-branch-cached and Alpenglow stays unsupported. Snapshot reuse verification,
-bootstrap cancellation/retry policy and the remaining plan gates are not altered
-by this slice. No live throughput or historical incident resolution is claimed.
-
-**Fee governor correction (2026-09-10, local):** the operator's A1 run exited at
-2026-09-09T16:33:01Z because snapshot admission required static fees while the
-manifest reported current=5000, target=10000, target signatures/slot=20000. BM now
-restores the native governor and derives each child from its exact parent's
-signature count with the pinned SDK implementation. Nonce execution uses the
-parent blockhash's registered fee; freeze registers the child governor fee in
-RecentBlockhashes. Ordinary FeeStructure pricing remains distinct. Retained forks,
-rollback and clean resume preserve governor state. The mandatory `fee_governor_v1`
-checkpoint section includes the current fee (skipped by native governor serde),
-signature count and last-blockhash fee; older checkpoints require a fresh snapshot.
-Local coverage includes the reported manifest tuple, changing fees on retained
-siblings/descendants, real nonce writes and dynamic-fee epoch-boundary restart
-equivalence. All local gate stages passed; no host was accessed for this fix and
-live bootstrap/replay acceptance remains open.
-
-**Migration and rejection repair (local):** migration now runs against the
-native epoch-selected environment before current-environment installation, while
-cache merging retains native inherited-current semantics. Independent native Bank
-and bm real-ELF fixtures establish the named ten-case loader-v2 migration matrix,
-not all migration/preparation histories or whole-bank parity.
-
-Never-frozen protocol rejection now retains validated hashless candidate metadata
-and reconciles accepted exact-slot duplicate confirmation with the existing repair
-intent/window generation. Successful matching freeze, not completion or a Merkle
-claim, satisfies repair. Mandatory tombstones are capped/charged and never silently
-evicted; root retirement releases them. Full-cap production rejection fails closed
-after rollback. Local-confirmed sibling precedence and shared-prefix retention
-remain. Native ancestor sampling/service, required dead-slot evidence headroom,
-and full Blockstore/purge recovery are not implemented; the forced-OverCost full
-repair lifecycle still lacks a dedicated fixture. These remaining recovery gates
-must not be inferred closed from direct-confirmation repair progress.
-
-**A1 remains protected.** The latest original worktree
-`prototype-v0.1-fanout/STATUS.md` records A1 resumed on `7525bef` at
-**2026-09-09 04:48Z**. We have not live-verified that state. Its uncommitted resume
-documentation is operator-owned and has not been copied into this branch. The
-04:31Z idle observations below are historical and do not authorize host work.
-This local branch session performs no host work, stop, pull, build, restart or
-store operation; leave the running A1 leg and original worktree untouched.
-
-**Compiled retention, first performance slice (local):** eligible exact-parent
-code propagates across up to eight idle slots, without refreshing access on
-propagation. Native retention scores rank optional admission; output indices
-remain private and pubkey-sorted. Latest-version close/unloaded/verification,
-environment, deployment and ancestry fences are unchanged. Payload/metadata
-quotas and global publication runway remain unchanged; temporary selection
-metadata is now charged.
-
-Fixed 48-bank workloads reduce alternating-use loads from 24 to 1 and rotating
-A/B/C loads from 48 to 3, with identical cold-control account state and bank
-hashes. The existing 40-bank quota fixture still reaches durable root 10 at its
-unchanged scaled cap. ARM64 no-op timing medians show no speedup, and no x86 JIT
-or sustained at-tip gain is claimed. Original before-source was not separately
-archived; the report states that benchmark provenance limit. Pinned payloads are
-not reclaimable merely by deselection, and longer one-off retention can worsen
-quota pressure. Measured live performance remains open.
-
-**Verified compiled rediscovery (local):** a native per-call loader hook computes
-an identity from authoritative resolved program/ProgramData bytes and loader
-metadata. Only native-issued verified weak receipts can recover code, with exact
-environment checks and normal cooperative insertion/visibility still applied.
-bm's bounded weak registry discovers only already-charged wrappers; active leases
-outlive the private processor, and freeze reuses their original payload charge.
-Registry and active tables each cap at 512 records; all discovery metadata fits
-inside 1/32 of the existing cache-metadata quota and the unchanged global runway.
-
-The sparse-use fixture with a gap beyond the eight-slot grace loads once versus
-five times with discovery disabled, despite five native private-index misses in
-both arms. Hashes/accounts agree; source-owner drop races, poisoned abandonment,
-quota/count saturation, native input barriers and root-runway regressions pass.
-No ARM/x86 JIT speedup or sustained throughput acceptance is inferred. This does
-not retain never-admitted payloads, revoke old bank pins, persist code across
-restart, or discover deployment-only entries without verified load provenance.
-Identity hashing and bounded registry locking add work; resource accounting is
-conservative rather than an exact allocator/RSS proof.
-
-**Native transaction scheduling (local):** the copied entry FIFO is replaced by
-Agave's transaction scheduler. Original-entry duplicate-message and resolved-key
-validation still precede dispatch; same-entry account conflicts are admitted
-unconditionally as in this exact pin, removing bm's obsolete feature-off rejection.
-A fresh scoped coordinator initializes native tokens once; per-address queues
-start with zero blocked capacity and are not shared between coordinators. Workers
-commit before returning the same task for descheduling; failures stop dispatch,
-join workers and drain/clear native state before candidate restoration.
-
-Ten-task real-SVM tests demonstrate A-dependent progress while an independent
-same-entry B completion is held, ordered votes under reverse completion, and
-matching serial/parallel accounts, statuses, fees and bank hashes. Program/stake
-cache effects before a later same-entry outer failure roll back, and the parent
-and sibling remain usable. Task/entry/within-entry failure coordinates are visible
-at INFO through explicit WARN fields. Transaction-specific DAG metrics and the
-repository dashboard avoid mixing historical entry-granularity series.
-
-No throughput gain is inferred: singleton SVM calls, additional coordinator
-spawn/join and metadata work are measured as work, not assumed free. Reservations
-are conservative metadata allowances, not RSS/thread-stack limits. Whole-slot ALT
-sanitation, bank-boundary shutdown and existing actual-cost error timing remain;
-OS spawn/channel failures are source-reviewed but not fault-injected. Independent
-same-input native execution and live at-tip/48-hour acceptance remain open.
-
-Current target: publish immutable tested export/import SHA pairs, replace local
-protocol copies with shared production Agave functions, then address correctness
-and measured throughput under unchanged caps. STRAND, deployment/restart
-reproduction, status/commitment growth, late-oracle coverage, pressure liveness,
-independent same-input parity, at-tip hold and 48-hour acceptance remain open.
+Replace this bounded handoff at session end using the
+[session contract](docs/design/agave-replay-alignment.md#multi-session-contract).
+Record exact checks and unfinished work; do not append another running history.
 
 ## Current state
 
-### Iteration 3 correction and admission diagnosis (2026-09-10)
-
-**Correction to the opening iteration-2 summary:** the claimed causal speedup,
-1.75x execution concurrency, and no_work/high-water root-evidence attribution are
-withdrawn. Unequal workload samples and nested elapsed counters do not prove
-those claims. The old sample values remain historical observations only.
-See the explicit correction in the iteration-1/2 report and
-[iteration-3 evidence](docs/reports/2026-09-10-cache-admission-iteration3.md).
-
-Landed candidate adds freeze-boundary admission counts/bytes and a real-SVM
-quota-pressure workload under unchanged caps, to distinguish never-admitted
-payloads from expiry and metadata/visibility exclusions before changing policy.
-No cache speedup is claimed. The selected P1 default and A1 perf-4d22b6a-a1 legs
-were clean-stopped on `0a3324f`, gated and resumed on `0d49e39`. Old default A1 ledger is
-terminal, closed and excluded; no fresh fallback is selected. 3.333 advancement/s
-and all sustained acceptance gates remain open.
-
-### 2026-09-09 04:31Z night wrap: core advances, speed gate still open
-
-Five gate-green commits are pushed: `6476b3f` retained-chain/rejection parity,
-`5d9d4c7` active inflation collectors, `debd533` finalized pins/SVM timing,
-`4869d4c` exact-parent compiled reuse, `7525bef` optional lifetime cache quotas.
-Latest local full gate passed; A1 gated the exact runtime candidate.
-
-**A1 `7525bef` live result:** fresh self-check and approximately 31 min replay,
-clean checkpoint `445516609` at 04:24:43Z; **3,833 computed = 3,829 matched + 4 pending**,
-zero mismatch/unreconciled/prefetch/flush failure. Thousands of roots advanced
-while cache quota refused optional reservations, so the 31-bank warmup wedge did
-not recur. Banks/registry 32/32; views 65-97; preimages 13-29 MB. Retained bytes 4.59-6.05 GB
-were not globally flat: commitment/status ownership grew. No indefinite-memory
-or 48-hour acceptance claim.
-
-**Binding speed gap:** matched 2.048/s versus tip 3.144 slots/s; lag 682 -> 2,590 in
-1,742 s. Program-cache work still 54.78% of summed SVM calls (JIT 27.82%, ELF 16.75%)
-with 263,294 payload quota refusals. Optional 1 GiB retention controls capacity but
-does not retain enough useful compiled state in this workload. Next work is
-source-correct useful-code retention/admission or recompilation avoidance under
-the same bounded envelope, measured against the recorded counters; do not raise
-the global cap or declare the earlier short handler speedup an at-tip pass.
-
-**Safe host handoff, verified 04:30-04:31Z:** P1 idle `6476b3f`, terminal extraction
-preserved (377 GiB free); D1 idle `4869d4c`, `core-5d9d4c7-d1` ledger terminal/dirty
-(392 GiB free); A1 idle `7525bef`, new clean closed ledger at
-`/home/bm/.blockmachine/core-7525bef-a1/ledger`, checkpoint SHA-256
-`d6f1263f38301dbabd606238096e5c4b1fa225df685f3878f2624c84997a258f`
-(140 GiB free). No checkpoint is selected for another reopen. No cleanup was
-executed; approved A1 evidence copies remain. Sahil original PID `198241` healthy,
-processed `445520367`/finalized `445520335`, 159 GiB free, unchanged non-strict reference.
-
-Core behavioral parity is NOT complete. Open: sustained speed/memory, independent
-same-input Agave execution proof, STRAND payer/rent and oracle-coverage attribution,
-greater-lag finalized serving floor, program deployment/restart incident-specific
-reproduction, bootstrap cancellation and remaining supervision gaps. The pinned
-source audit and negative/differential-style fixtures establish only their named
-scope. RPC source-visibility parity remains separate. Evidence and next actions:
-[core night report](docs/reports/2026-09-08-core-replayer-night.md).
-
-### 2026-09-09 cache benchmark failure, quota fix and A1 selection
-
-D1 `4869d4c` passed 710 tests but wedged before first root after 31 banks:
-optional compiled retention drove total 8.14 GB above high water, then the
-one-root-progress valve waited for a root that required another bank. The typed
-180 s fatal fired 02:24:48Z. **The `core-5d9d4c7-d1` ledger is now terminal/dirty;
-the unchanged old checkpoint hash does NOT authorize reuse.** Full store, logs,
-61-transition incomplete capture and 67.7 MB quarantine remain preserved.
-
-Same-bank handler comparison showed 1.87x speedup for warm banks 11-30, but ZERO
-new durable roots/oracle matches. This is not sustained throughput acceptance.
-The fix bounds all optional cache ownership to 1/8 of global retained limit:
-7/64 payload and 1/64 metadata (896/128 MiB at 8 GiB), atomically lifetime-charged
-separately from bank state. Unused inherited entries stop propagating; hot exact
-parent entries retain shared code/charge. Cold fallback and all global/wedge
-limits remain. A 40-bank real-ELF regression saturates quota, retains hot code,
-and reaches durable root 10. Source review and full local gate passed 372 replay
-tests; live validation pending.
-
-Operator explicitly selected A1 fresh validation WITHOUT CLEANUP, superseding
-the conservative 700 GiB starting allowance with measured 530-537 GiB prior-leg
-sizing against ~673 GiB available. Preserve all existing stores/evidence; use a
-new candidate-qualified root, 64 GiB evidence/shutdown reserve and bounded growth
-checks. Recheck actual disk/inodes/idle revision before launch; no fresh leg if
-measured headroom no longer fits. Use supported stop during replay on reserve
-breach; no forced bootstrap stop, restart loop, failed-store reuse or deletion.
-The failed lsof cleanup decision remains unexecuted, not silently waived.
-
-### 2026-09-09 00:40Z: clean diagnostic; compiled-cache bottleneck measured
-
-D1 `debd533` passed 709 tests, reopened the selected checkpoint, added 915 exact
-matches and clean-stopped at `445459033` (3,128 computed = 3,125 matched + 3 pending;
-zero mismatch/age-out/fault). Finalized RPC tracked supermajority, banks/views/depth
-held 32/65/31, preimages fluctuated 15-20 MB rather than approaching the prior 931 MB.
-This is a bounded live validation of finalized-pin release, not tip acceptance.
-
-Returned SVM-call timings attribute 54.58% to program cache, including 26.94% JIT,
-17.92% ELF loading and 5.03% verification (nested scopes, not additive CPU costs).
-Steady memory PSI was about 0.3%, no direct reclaim-counter increase; real major
-faults remained 289-334/s. Private-cache reconstruction is now the primary measured
-optimization target, rather than a hypothesis or assumed hardware limitation.
-
-The next candidate seeds fresh child-private cache indices from only the exact
-frozen parent's compiled entries. It preserves environment/deployment/ancestry
-checks, never shares mutable sibling indices, bounds optional retained payloads
-and metadata, and falls back to cold loading under pressure. Source review and
-full local gate passed (370 replay tests), including different valid ELF upgrades
-in same-slot siblings, close/delayed visibility, wrong environments and charge
-release. No pin/patch/checkpoint-format change; no live speedup claim yet.
-
-Operator selected ONE 15-30-minute benchmark reopen of the new clean D1 checkpoint
-`445459033`, state SHA-256
-`33edb6edf4a250371a91346ee16349abc5c7d310206de78c071249a3ebf8b069`, same
-`/home/bm/.blockmachine/core-5d9d4c7-d1/ledger`, on the next gate-green cache
-candidate with new logs/capture, default caps, no fresh snapshot, then supported
-clean stop. Any failure ends the leg; old selections are consumed, not reusable
-authorizations. A1 remains blocked; P1 and sahil are unchanged.
-
-### Core night: D1 live result and selected diagnostic reopen
-
-`5d9d4c7` passed the local/D1 full gates (707 tests), fresh snapshot self-check,
-and epoch-1031 startup with CCC active. D1 replayed about 31 minutes, then
-clean-stopped at `445458117`: **2,212 computed = 2,210 matched + 2 pending**,
-zero mismatches, age-outs, prefetch faults or flush failures. Frozen banks/views
-stayed 32/66, closing the old view-count ratchet in this leg. Tip hold FAILED:
-about 1.19 slots/s versus 3.15 tip cadence; lag grew 3,311 to 6,778. Retained
-bytes grew 3.86 to 5.90 GB, including preimages and future gossip. Not acceptance.
-
-Measured handler time consumed 83.36% of wall; root/inter-bank work is at most
-16.24%. Entry-conflict critical path explains 86.81% of execute wall. Cold
-private-program-cache cost is a hypothesis, not measured attribution yet.
-New pinned-SVM timing counters split existing load/JIT/cache/execute scopes;
-the direct svm-timings dependency adds only an edge to the already pinned crate.
-
-Source review found finalized serving excluded supermajority == previous applied
-root, stranding an old bridge pin while tower advanced. The follow-up fixes exact
-previous-root publication, including catch-up without another tower eviction,
-with rolling distinct-write/preimage-release tests. Greater finality lag requiring
-already-retired historical banks remains a serving-floor parity gap; old valid
-bytes are preserved instead of guessing current-root state.
-
-Operator selected ONE diagnostic reopen of the clean D1 checkpoint on the next
-gate-green finalized-pin/timing revision, explicitly waiving near-tip prerequisite
-for this diagnostic only. Path `/home/bm/.blockmachine/core-5d9d4c7-d1/ledger`,
-state SHA-256 `b0034e7d0aa9c55a16e0ef2b0edbe9e7d1fff714155580962888ac078482362a`.
-Recheck identity/clean state before opening; new logs/capture, no fresh snapshot,
-then at least 128 new matches/timing samples and supported clean stop. No
-failed-store reuse, new format, automatic restart or A1 launch is selected.
-P1 failed extraction, A1 protected state and sahil reference remain untouched.
-
-### 2026-09-08 core night follow-up (active CCC initialization blocker ported)
-
-`6476b3f` passed full local and P1/D1 Linux gates (705 top-level tests).
-P1's fresh canary extracted snapshot `445447490`, epoch 1031, then failed
-initialization on the unported inflation commission-collector guard. No replay
-or checkpoint/capture was reached. The failed 529-GiB extraction and logs remain
-closed and intact at `/home/bm/.blockmachine/core-6476b3f-p1`; P1 now has about
-376 GiB free. D1 did not launch the old candidate. A1 cleanup remains blocked.
-
-The follow-up ports pinned Agave CCC accounting rather than bypassing the guard:
-distribution-state destination, independently delayed rate, destination collision
-burns, post-VAT reload, invalid/overflow burns, incinerator writes and separate
-minted/consumed totals. Active stake-reward restoration never repays commissions.
-Source review and local tests cover current-versus-historical collector/rate and
-actual clean checkpoint/reopen with unpaid stake rewards. Alpenglow guards and
-all dependency/checkpoint identities remain unchanged. Runtime validation is pending.
-
-The operator explicitly selected D1 for the next gate-green fresh canary and,
-if healthy, verified clean-stop/checkpoint/reopen cycle, without claiming a P1
-pass. This avoids deleting failed stores; use a new revision-qualified root.
-The [core night report](docs/reports/2026-09-08-core-replayer-night.md) records
-the failed canary and collector source/validation evidence. STRAND, oracle
-coverage, sustained retention/throughput and independent parity remain open.
-
-### 2026-09-08 core-replayer night (local gate green; host validation pending)
-
-The operator approved executing the parallel core-behavioral-parity plan,
-gate-green commit/push, P1 fresh validation, D1 clean checkpoint/reopen, then
-A1 soak. The candidate based on `40356b1` fixes the reproduced retained-view
-chain: surviving descendants are rebased onto the applied root with exact
-account/stake/ancestry state and incremental registry replacement. The production
-128-root regression now releases old views with a fixed 32-bank inventory and
-31-deep account chain, including limited replacement headroom and historical
-reader pins. Complete ancestry no longer falsely returns Unknown after 512 hops.
-
-Pinned Agave block verification rejects outer processing/sanitation failures;
-the previous ALT transaction-filtering policy was not block-replay parity.
-The candidate removes that filtering, rejects invalid candidates before freeze,
-preserves processed instruction-failure/FeesOnly effects, and makes shared
-failures dominate candidate rejection and pressure. Bank-qualified rejection
-evidence is logged without contaminating another sibling's fatal capture.
-Full local `make gate` passed after invalid duplicate-bearing boundary fixtures
-were separated into explicit rejection probes. This is local/source-based proof,
-not independent Agave runtime acceptance or historical STRAND attribution.
-
-P1/D1 were idle with approximately 907/933 GiB free. A1 is idle with about
-673 GiB free; the approved default partial-extraction retirement remains BLOCKED:
-evidence was copied and hash-verified, but the separately approved privileged
-reference check could not run because `/usr/bin/lsof` is absent. No original
-data was deleted and no package was installed. Both terminal stores stay closed.
-Sahil's original pinned reference remains healthy and unchanged (epoch 1031,
-about 164 GiB free); its journal remains non-strict. Details and evidence:
-[core night report](docs/reports/2026-09-08-core-replayer-night.md).
-
-Remaining gates: live default-cap retention/throughput, long-deployment restart,
-STRAND/oracle coverage, independent reference outcomes, guarded commission
-support, and 48-hour acceptance. Descendant stake reconstruction remains
-depth-sensitive and must be measured on mainnet; post-root allocation failures
-still fail closed rather than retrying partial durable mutation.
-
-### 2026-09-08 tower-split session (audit fix item 1 executed; fix-forward live)
-
-The operator approved and the split-root architecture landed through five
-gate-green revisions (73cc49f, 11c0466, 065709d, b64e4bc, ab39725 — all pushed;
-699 local tests, host gates green): durability/retirement apply at the higher of
-the cluster supermajority root and the simulated tower's 31-lockout local root
-(agave `handle_votable_bank` parity), while the served finalized pin,
-cluster-finalized view and Confirmed republish stay supermajority-gated. Full
-session evidence:
-[tower-split report](docs/reports/2026-09-08-tower-split-roots-and-ratchet.md).
-
-**Live-proven on P1:** the unrooted span collapses to 32 banks at tip
-(bm_replay_unrooted_span_slots/frozen_bank_count held 32 through every leg);
-applications fire per eviction (+1 slot, path_len 1, tower-authorized,
-supermajority tracking 1 behind); Rooted/account updates follow the applied
-root; serving follows the supermajority root. The catch-up-lag capacity wall —
-last night's binding economics — is gone.
-
-**Ratchet attribution (the remaining tip-hold blocker), by instrumented
-stages:** per-owner budget gauges exonerated the preimage capture (0.38 GB at
-tip; audit item 2 is NOT the tip-regime holder — scratch_write dominates); the
-application-log trajectory showed a perfectly linear +35 MB per application;
-live-view/registry counters caught one leaked ObserverForks bank + view per
-application — root-caused to the replaced root record's cleared version tag
-skipping `mark_dead`, FIXED in `ab39725` (registry now holds flat at 32;
-default-cap life extended from ~2 to ~18 minutes). **Residual: exactly +1
-FrozenAccountView (~25-35 MB) per application outlives its registry entry** —
-writer-anchor holder chain is the suspect; next instrument is a holder-side
-probe. Secondary recorded residuals: 4.45 GB of untagged "other"-owner sites,
-and the known `pin_current_bank` RetentionExceeded propagation gap.
-
-**Hosts at wrap:** P1 idle on `ab39725` (908 GiB free; six towersplit evidence
-sets under /home/bm/fatal-evidence/20260908-towersplit-*; one evidence artifact
-lost to an ENOSPC'd copy — the P1 `73cc49f` canary quarantine; lesson recorded:
-evidence copy and store removal must be separate verified commands). A1 idle on
-`73cc49f` with its dirty canary store preserved in place (674 GiB free). D1
-idle on `73cc49f` (934 GiB free; ENOSPC'd bootstrap log preserved; last
-night's terminal store body removed after evidence verification). sahil's
-reference healthy throughout. Next: the single-view leak fix, then the standard
-lanes (P1 default-cap canary -> A1 soak -> D1 cycle).
-
-### 2026-09-08 audit close-out (verbatim Agave comparison + machine wrap)
-
-The requested 1:1 verbatim audit of bm (`377215f`, clean) against the pinned
-fork `3e51643` (= upstream v4.2.1 `c4b48df` + the shred::recover export) is
-complete: [audit report](docs/reports/2026-09-08-agave-verbatim-replay-audit.md).
-**The root stall is root-caused, not vote-processing-bound:** bm releases
-retained execution only at cluster-supermajority cadence (vote-account states
-in newly frozen banks), so during catch-up the applied root trails the frontier
-by the full lag (~2,400 slots) and the whole span must stay charged — while
-Agave roots at its local 31-lockout tower's cadence (self-paced, identical for
-non-voting observers) and merely keeps supermajority-root ancestors as a
-read-side floor. Multiplied by bm's per-(key,anchor) preimage capture and
-~8-10 MB/bank selection/state reservations (Agave: deduped written bytes only,
-metadata-only squash, async prune/flush), this is the whole capacity wall; the
-high-water valve then locks execution to the starved root cadence. The report
-also confirms verified-parity for gossip-vote handling, HSF weight sources,
-and thresholds, and records the fix direction — top item: split the
-retirement/pruning root (ShadowTower cadence) from the served
-Finalized/checkpoint root (supermajority cadence). **That item changes the S7
-cutover contract and awaits an explicit operator go.**
-
-Machine close-out verified read-only at 12:01-12:05Z (nothing running, nothing
-to stop, no store touched; lanes stand as last night: P1 gate/canary, A1 soak,
-D1 checkpoint cycle, sahil read-only reference): P1 idle at `ed8c76b` (clean;
-**corrects the night-wrap claim of `4827c6a`** — P1 never pulled the last
-night rev), 908 GiB free, four fatal-evidence sets intact; A1 idle at
-`4827c6a` (clean), 1.2 TiB free, the ancestry-panic terminal store
-`night-4827c6a-a1` (533 GiB) preserved in place; D1 idle at `4827c6a` (clean),
-403 GiB free, the cycle terminal store `night-4827c6a-d1` (531 GiB) preserved;
-sahil reference healthy (processed 445,333,413, epoch 1030; disk at 92% —
-watch on future rotations). Terminal stores remain closed; disposition needs a
-separate operator decision.
-
-
-### Night session 2026-09-08 wrap (retention capacity)
-
-Four gate-green fixes landed on `v0.1-observer-cutover` (each full local
-`make gate`, pushed): `a6d520b` (high-water deferral + `BM_MAX_RETAINED_BYTES`
-+ 180s wedge fatal + release regression), `5bc53e0`/`b203e4a` (root-progress
-admission), `ed8c76b` (one root-progress admission per applied-root advance),
-`4827c6a` (`BM_MAX_BRANCH_DEPTH`). Every host fatal was the designed typed
-fail-closed with quarantine/log evidence preserved under
-`/home/bm/fatal-evidence/20260908-*` on the producing host. Full evidence:
-[night report](docs/reports/2026-09-08-retention-capacity-night.md).
-
-**Validated live:** catch-up-to-tip (P1 ed8c76b canary reached the live tip
-on default caps); root cadence is capacity-bound, not vote-processing-bound
-(A1 28-GiB leg held root == frontier throughout); the persistence contract's
-first half — `make stop` clean checkpoints (3x D1, 1x A1) — and the reopen
-half — 32.6-s resume, live replay, 426 new exact matches zero-mismatch
-post-reopen on D1.
-
-**The 30-60-minute tip hold was NOT achieved.** Binding economics: a fresh
-bootstrap's catch-up span (~2,400 slots × ~10-15 MB) exceeds any budget that
-fits the 62.8-GiB A1 envelope, and throttling below cluster cadence
-permanently starves the supermajority root (vote evidence is transient).
-The viable path — early-stop checkpoint + reopen (small span; A1 proved it:
-root tracking at 14.8-18 GiB) — is blocked by the next blocker.
-
-**New top blocker (restart contract):** the resume-path program-deployment
-ancestry panic — `driver.rs:218` strict `ForkAncestry` returned `Unknown`
-for a program deployed AFTER the resume point when used 619 slots later
-(A1, 02:47:29Z; the fatal consumed the clean checkpoint store). Then, in
-order: the per-anchor preimage ratchet (`overlay.rs:848-900`, the largest
-reducible span-cost term); `pin_current_bank` RetentionExceeded should defer
-like the other arms; SIGINT/SIGTERM are masked during streaming bootstrap;
-`make run` hardcodes `--fresh-snapshot` in BM_FLAGS (reopen needs a full
-override; an interrupted fresh leg consumes a clean checkpoint in the same
-root — per-leg roots mandatory).
-
-**Hosts at wrap:** A1 idle on `4827c6a` (1.2 TiB free; the ancestry-panic
-terminal store preserved in place); D1 idle (cycle terminal store preserved);
-P1 idle on `4827c6a` (908 GiB free; tip-reach log + quarantine preserved);
-sahil untouched (read-only reference throughout). The fast snapshot peer
-`EozXzcbmbvspyRnC7ZUfJ3s977Mhb7JxbojzzR1vfW5R @ 185.189.45.78:8899`
-(probe 58 MB/s) is recorded in the report for future `--snapshot-peer` pins.
-
-### Latest handoff (2026-09-08 night — night-agent instructions)
-
-The operator selected a big-bang cutover branch — remove the 52% latch, land
-the remaining S7 coordinator wiring, fix forward on failures — explicitly
-waiving the divergence-window and S6-capture prerequisites for this branch
-only. `v0.1-observer-cutover @ 8357d8c` (base `5d03552`) is landed and
-pushed: the feed acquires `ObserverRootWriter` before replay, all execution
-is retained, roots apply through the writer at supermajority-root cadence
-with exact ancestry, and shutdown drains the served confirmed obligation.
-The latch, raw vote harvest, `ConfirmedGate`/`Committed`, listener/repair
-fork-choice plumbing, gate metrics and dashboard panels are deleted.
-[Cutover report](docs/reports/2026-09-08-s7-cutover-latch-removal.md).
-
-**P1 gated the exact tree (full 693-test gate) and ran the first live
-cutover canary.** Every new mechanism worked: authority acquired, retained
-execution with HSF-consistent selection, exact-hash >2/3 confirmations, and
-**152/152 bank hashes reconciled with 151 slots writer-rooted, zero
-mismatch**. It then halted typed-fail-closed on `retained account budget
-exceeded` (8 GiB cap) — the pre-cutover near-cap fatal at
-`lib/replay/src/feed.rs:2080`, which must become high-water deferral now that
-retained execution is the only engine and root application drains the
-budget. P1-class throughput (1.55 slots/s vs 2.9 tip) cannot close a large
-catch-up gap. [Canary report](docs/reports/2026-09-08-s7-cutover-p1-first-canary.md).
-The failed store and logs were removed after evidence extraction.
-
-**Host state (all verified 2026-09-08T22:15Z):** P1 idle on the branch,
-empty `~/.blockmachine` (914 GiB free). A1's `8ac2764` leg was ended by the
-operator; A1 is idle on the branch with `~/.blockmachine` removed (1.8 TiB
-free) — the sustained-soak host for this line. D1 was reactivated by the
-operator (checkout to this branch; `~/.blockmachine` reduced to empty after
-the superseded `headroom-5d03552-d1` root was removed; 944 GiB free) — this
-supersedes D1's historical-evidence-only status for this line. Sahil
-continues unchanged: healthy pinned reference, near tip, non-strict journal,
-not an S6 source.
-
-**Night session plan (in order):**
-
-1. **Fix + regressions (local)**: replace the near-cap fatal in
-   `run_speculative_step` with high-water deferral (stop selecting retained
-   work near the cap while roots/retirement drain; resume automatically);
-   keep a typed fatal only for a sustained true wedge (at cap, no pending
-   root evidence, no retirement progress). Settle charge release: shrunken-
-   budget repro in the production coordinator test asserting `retained_bytes`
-   falls after `apply_root` + retire; fix the release path if it ratchets.
-   Verify the payload-sized per-slot reservation (observer.rs:312) matches
-   the actual retained footprint. Full `make gate` before any host work.
-2. **P1 gate + fresh canary** with bank-capture and driver/observer debug
-   logging; pass = near-tip hold with a bounded retained-bytes sawtooth
-   (roots must drain it). Catch-up closure is not expected on 12 vCPU.
-3. **A1 fresh soak** with capture: the real throughput validation. Targets:
-   zero mismatch, applied root tracking, bounded retained bytes, no OOM or
-   prefetch fault. A healthy soak may remain running into handoff.
-4. **D1 writer-checkpoint cycle**: supported clean stop → writer checkpoint
-   → reopen the same store → at least 128 new exact matches → clean stop.
-5. **Records**: update STATUS/CHANGELOG and a dated report with results.
-
-Stop conditions: any typed fatal → preserve quarantine + logs, the store
-stays closed, fix forward (operator standing call); clean-only reuse;
-`make stop` only from the unchanged checkout; no signal escalation.
-STRAND remains blocker 1. Open operator decision recorded inline: the
-retained cap may be made env-tunable (`BM_MAX_RETAINED_BYTES`, default
-unchanged) for the diagnosis/ops surface.
-
-S6 independent capture, oracle coverage, STRAND payer/rent attribution, and
-S8 48-hour acceptance remain open; the cutover is an architecture change,
-not independent-reference parity.
-
-### Host handoff (2026-09-07 17:50Z — superseded by the night handoff above)
-
-P1's `dd409f6` fresh canary passed its 730-test gate, real snapshot/status
-initialization and self-check, then failed after 887 exact matches with required
-confirmation evidence at capacity. Its store is terminal/dirty and its valid
-1,767-transition bm capture prefix correctly has no `end`. Do not reopen it.
-[P1 evidence](docs/reports/2026-09-07-observer-root-p1-canary.md).
-
-The priority failure is reproduced: optional future votes could exhaust the
-524,288-entry quota before required frozen-bank evidence arrived. The next
-candidate reserves entry and atomic byte headroom without raising either hard
-cap or discarding accepted tallies; full local gate passed 735 tests. New
-discriminators distinguish entry/soft-byte/hard-byte failures. The saved P1
-samples do not uniquely identify its historical capacity branch.
-[Fix evidence](docs/reports/2026-09-07-confirmation-headroom.md).
-
-Fresh validation is selected on D1, preserving P1's failed store and A1's running
-`8ac2764` leg. For capacity, remove only D1's obsolete clean-closed
-`/home/bm/.blockmachine/canary-prelatch-83f1c93-d1/{ledger,snapshots}` after
-preserving the `f3240d7` checkpoint/manifest metadata and all logs/artifacts.
-Verify the recorded clean checkpoint at `444982387`, no live process and exact
-owned paths first. Use a new candidate-qualified fresh run root; neither that
-old checkpoint nor P1's failed state is selected for reuse.
-
-The observer-selected root writer, identity-qualified evidence, duplicate-52%
-dump/repair lifecycle and bounded frozen-capacity failure are now implemented
-and passed the full local gate (730 tests). The root-writer capability is
-deliberately not acquired by production main/feed; the latch is still enabled.
-The [preparation report](docs/reports/2026-09-07-observer-root-preparation.md)
-owns exact scope, review fixes, tests and the remaining S7 coordinator wiring.
-The initial P1 validation and follow-on capacity correction are recorded above;
-do not replace the running A1 checkout for this local landing.
-
-A1 remains on exact `8ac2764`, pid `3814712`, tmux `bm-a1-cadence-8ac2764`,
-using `/home/bm/.blockmachine/prelatch-b331899-a1/ledger`. Its named clean reopen
-passed the bounded catch-up/near-tip diagnostic, not sustained acceptance. At
-15:29:53Z: `74,700 = 74,594 matched + 98 age-outs + 8 pending`, zero mismatch,
-prefetch fault or flush error; lag had grown to 1,499. The
-[benchmark report](docs/reports/2026-09-07-ready-replay-a1-benchmark.md) owns
-the earlier measured windows and exact stop command. Leave this advancing run
-intact pending a specifically selected replacement; never pull/build while live.
-
-P1 is idle on `dd409f6` after its failed fresh canary. D1 is idle on `f3240d7` with the
-clean diagnostic checkpoint at `444982387`, not selected for another reopen.
-Sahil's minimal pinned reference remains running and passed native health checks
-without a new OOM. Authorized retirement of the unused first full archive
-reclaimed 119.94 GB; the actual selected full/incremental pair and journal remain
-preserved. [Reference evidence](docs/reports/2026-09-07-pinned-observer-night.md).
-
-**S7 has been executed under the 2026-09-08 override; S6/S8 remain open:**
-the authority switch is landed code on `v0.1-observer-cutover`, live-exercised
-once on P1 (authority, retained execution, confirmations and writer rooting
-all worked; see the canary report) but without runtime acceptance — the first
-leg halted on the retained-capacity policy defect now owned by the night
-session. Complete independent source-transition capture and common
-input/window provenance are unproved; oracle coverage and the historical
-payer/rent discrepancy remain open. The bounded saturated-state tests prove
-typed terminal behavior, not recovery through every indefinite stall. S8's
-48-hour post-cutover acceptance has not begun.
-
-### Unattended pre-latch session (2026-09-07)
-
-The following is the session's authorization and chronological decision record.
-Completed or superseded operation selections are not instructions to repeat them;
-the latest handoff above owns present state.
-
-The operator authorized executing the all-night prerequisite plan, including
-previously deferred branch-local RAM epoch/reward execution, snapshot protocol
-block identity and status-cache bootstrap/restart state, exact retained execution,
-identity/repair, selection, rooted-only durability, commitment-pinned serving,
-and independent lossless transition capture. Commit/push and parallel P1, D1,
-A1, and sahil use are approved. This supersedes the earlier epoch/bootstrap
-deferral, not the requirement for pinned-source behavior and actual evidence.
-
-Necessary destructive cleanup/replacement is authorized for this task after
-exact process/path checks and preservation of revisions, logs, failure artifacts,
-accounting and data-state classification. Dirty state must never be reopened or
-repaired into acceptance evidence. Stop bm from its unchanged checkout before
-replacing its executable; no blind signal escalation or OOM/restart loop. Source
-changes in unrelated worktrees and credential material remain excluded.
-
-The execution lanes are P1 for Linux gates and isolated pressure/restart tests,
-D1 for a fresh canary after handing off its existing capacity-bench run, sahil
-for a capture-instrumented reference based on the exact Cargo Agave pin, and A1
-for the integrated candidate and matched sustained diagnostic. Sahil's starting
-profile uses the pinned `minimal` disk index, small account caches, no voting,
-plugins, secondary indexes or history services; this is not an OOM-free claim.
-Its new owned run root is `/home/aniket/observer/pre-latch-20260907`; source,
-build, ledger, accounts, index, snapshots, Tower, logs and capture are isolated.
-The supplied credential-bearing RPC is authorized only as supplemental evidence;
-its URL must not be recorded in repository artifacts.
-
-The latch stays enabled until a separate S7 authority-switch decision. S6 must
-compare complete, independently produced bank transitions, not RPC polls or
-freeze inventories. The integrated local candidate passed the full `make gate`
-(688 top-level tests, formatting, all-target check/Clippy and release build).
-It implements the previously deferred state and production caller wiring;
-local proof is not runtime acceptance. Snapshot/checkpoint inputs are now
-mandatory, so deployment requires fresh extraction rather than an old checkpoint.
-The [local report](docs/reports/2026-09-07-prelatch-integration.md) owns changes,
-review regressions, validation and remaining limits.
-
-P1 and D1 are now idle and prepared for candidate gates/canary. Necessary old
-test/canary/bench data was removed after evidence preservation; D1 clean-stopped
-at `444968250`. Their exact paths and disposition are in the
-[preparation report](docs/reports/2026-09-07-prelatch-host-preparation.md).
-Sahil built and launched the exact pin plus a capture-only patch, but remains in
-snapshot acquisition. Its resolver journal explicitly does not satisfy strict
-S6 capture; source visibility and common-window barriers remain open. The
-[reference report](docs/reports/2026-09-07-pinned-observer-night.md) owns its
-identity, evidence and limits. A1's dated baseline below has not been rotated by
-this session. No S6, S7, or S8 pass is claimed.
-
-Candidate `83f1c93` passed the full 688-test Linux gate on both P1 and D1.
-D1's fresh mainnet extraction/status initialization and self-check passed at
-`444979922`, but its first-bank replay stalled. The supported stop clean-closed
-that seed-only checkpoint. Diagnosis reproduced the spool admission floor being
-held above the snapshot root by `fetch_max`; resetting the filter after the
-slider joins restores harvest/repair/retained reads, while the window's true
-root remains monotone. The fix passed the full local gate (691 tests).
-[D1 evidence](docs/reports/2026-09-07-prelatch-d1-canary.md).
-
-For the narrow fix diagnostic, the session explicitly selects D1's complete
-clean seed checkpoint in
-`/home/bm/.blockmachine/canary-prelatch-83f1c93-d1/ledger`, slot `444979922`,
-state SHA-256 `d99a1ec1df4cb778964301f1a7f19a66617a94cedaeb0568655c515d965a020c`,
-for one reopen on the next gate-green filter-only fix candidate. Its checkpoint
-formats/pins are unchanged; recheck the recorded clean state and exact identity
-before opening. This is not general cross-revision reuse or permission to reopen
-a future failed leg. A new fatal terminates that diagnostic. A1 rotation remains
-held until the startup fix demonstrates actual replay progress.
-
-Fix candidate `f3240d7` passed the unchanged 691-test P1/D1 gates. Its explicitly
-selected D1 seed reopen added 2,460 exact matches and demonstrated 701 retained
-executions/hash agreements before stop. Final accounting was
-`2,466 = 2,460 matched + 6 pending`, zero mismatch/age-out/prefetch/flush error.
-The 32-slot root drain clean-closed at `444982387`. The 32-GB diagnostic could
-not close its roughly 22k-slot lag and did not pass the 15-minute near-tip gate.
-[Resume evidence](docs/reports/2026-09-07-spool-floor-d1-resume.md).
-
-Under the operator's delegated all-host session authority, the next selected
-action is an A1 **fresh diagnostic** on exact `f3240d7`, after supported clean
-stop of its unchanged `cb2a9e5` leg and a successful host gate. This explicitly
-does not claim or inherit a D1 near-tip pass, S6 parity, or 48-hour acceptance.
-Use new `/home/bm/.blockmachine/prelatch-f3240d7-a1/{ledger,snapshots,logs,tmp}`
-paths and default F1/gossip inputs; preserve the old leg and evidence unless
-capacity requires separately recorded necessary cleanup. No old checkpoint
-reuse is selected. The startup-floor fix itself is now live-validated; sustained
-throughput, coverage and independent capture remain open.
-
-A1's `f3240d7` fresh diagnostic passed its full gate and self-check, then failed
-at canonical advancement after 900 replay records: a pending retained candidate
-had no metadata and was incorrectly asserted equal to validated canonical
-metadata. The process exited 1 without a checkpoint; its store is terminal and
-must not reopen. The quarantine artifact is preserved under
-`/home/bm/.blockmachine/prelatch-f3240d7-a1/terminal-evidence`.
-[A1 evidence](docs/reports/2026-09-07-prelatch-a1-diagnostic.md).
-The exact None-versus-Some failure was reproduced; canonical adoption now
-validates/hydrates pending metadata while still rejecting genuine parent/hash/
-metadata conflicts. The full local gate passed 693 tests.
-
-The next selected A1 leg is fresh on the next gate-green metadata-fix candidate.
-To provide capacity while preserving the failed `f3240d7` store, the task now
-selects removal of ONLY the obsolete clean-closed `cb2a9e5` run's `ledger` and
-`snapshots` children under `/home/bm/.blockmachine/soak-retained-cb2a9e5`, after
-preserving logs, checkpoint/manifest metadata and any failure artifacts. The
-historical default ledger and the failed candidate are excluded. Verify no live
-process, exact owned paths and no nested mounts/symlinks before deletion. Use
-a new candidate-qualified run root; do not reuse either old store.
-
-Sahil has now completed minimal-index construction and reached live replay/RPC
-without a new OOM; peak observed RSS was 54.32 GiB. It is catching up, not yet a
-strict matched reference. The completed selected full/incremental archives and
-their hashes are preserved; source-journal visibility limitations remain open.
-
-The fresh `b331899` A1 leg passed 693 tests/self-check and surpassed the earlier
-failure length without recurrence. At 09:16Z it had
-`4,757 = 4,751 matched + 6 pending`, 1,333 retained executions/hash agreements,
-zero observed mismatch/age-out/prefetch/flush error, and continuing roots. It
-remains a diagnostic: lag stayed around 600-770 slots instead of closing.
-Measured synchronous retained steps consumed 36.12% of one 594-second interval.
-[Evidence](docs/reports/2026-09-07-pending-metadata-a1-diagnostic.md).
-
-A narrow pre-latch scheduling adjustment passed the full 694-test local gate:
-opportunistic retained execution runs after four four-bank ready batches rather
-than each batch. Input polling still yields every four canonical banks; Wait,
-retention-pressure and shutdown root work remain independent. The next selected
-benchmark is a supported clean stop of A1's unchanged `b331899` run, recording
-its resulting exact clean checkpoint, then one reopen of that same
-`/home/bm/.blockmachine/prelatch-b331899-a1/ledger` on the gate-green scheduling
-candidate. No checkpoint/dependency format changes or failed-state reuse are
-authorized by this selection. The new report must record the closed slot/hash
-before opening and compare actual catch-up, not infer it from lower work counts.
-
-Cutover audit still finds implementation work beyond removing the latch:
-selected observer-branch account/root persistence and matching checkpoint state
-must be implemented/tested independently of canonical re-execution; duplicate
-52% evidence must drive actual version/progress retirement (not wait for >2/3);
-all-bank identity accounting and saturated-frozen retention require explicit
-proof. The existing real-vote drain test roots canonical bytes using retained
-vote evidence; it does not prove persistence of a winning speculative sibling.
-Independent strict capture remains a separate S6 blocker. Do not label S7 a
-mere flag deletion while these contracts remain open.
-
-Reference capacity decision under the session's cleanup authority: after
-rechecking its unused status, loader provenance, exact inode/link count and open
-references, remove only the two names of unused full snapshot `444855671`
-listed in the [reference report](docs/reports/2026-09-07-pinned-observer-night.md).
-Preserve its SHA manifest/logs and the actual selected full `444955709` and
-incremental `444996926`, all active stores and the source journal. If still live,
-the exact owned input-preserver process may be ended with one direct SIGTERM
-after identity verification, before unlinking; never signal the validator or
-its launcher for this cleanup. Record actual reclaimed space and stop on any
-path/process discrepancy. This retires only the unused first archive as a future
-input, not any active account state or matched-input evidence.
-
-### Historical host handoff (2026-09-06 22:00Z)
-
-**A1 is running `cb2a9e5`** in tmux `bm-a1-soak-cb2a9e5`, pid `1840105`,
-from the clean `/home/bm/prototype` checkout. The fresh run root is
-`/home/bm/.blockmachine/soak-retained-cb2a9e5`; its log is
-`logs/bm-20260906T211104Z.log`. It passed snapshot self-check and the diagnostic
-20-minute near-tip window. Latest exact accounting:
-`7,107 computed = 7,100 matched + 7 pending`, zero mismatch or age-out; old
-pending holes remain. Eighty speculative banks executed, with no observed fatal,
-prefetch fault, or flush error. This is not independent-reference or S6/S7/S8
-acceptance. Leave the healthy soak running; no automatic stop/restart/watchdog
-is installed. **Do not pull, gate, build, or replace A1's checkout while bm runs.**
-
-P1 is idle after its supported clean stop on the same candidate; its isolated
-checkpoint is closed and not selected for reuse. P1's tip-hold criterion did not
-pass and was explicitly waived only for the A1 diagnostic. The old A1
-`canary-30c8027` ledger/snapshots were removed under the separate cleanup decision;
-its logs, the historical default ledger, and P1 state remain preserved. The
-[A1 report](docs/reports/2026-09-06-retained-bank-a1-diagnostic-soak.md) owns exact
-identity, environment, commands, samples, and stop instructions; the
-[P1 report](docs/reports/2026-09-06-retained-bank-p1-canary.md) owns its limitation.
-
-### Branches
-
-| Branch | Role | State |
-|---|---|---|
-| `main` | Current Agave 4.2.1 baseline | Promoted from the accepted `v0.1-cleanup @ c2b3a38` base under an explicit early-promotion override. Runtime candidate `69fca45` clean-resumed the D1 checkpoint, added 238 exact matches, and clean-stopped through the corrected operator path. The local gate is green (300 tests), but the 48-hour and remaining correctness gates are not satisfied. |
-| `v0.1-agave-runtime-imports` | Active runtime-sharing and replay-correctness line | Branched from `v0.1-observer-cutover @ eb3e388` under the approved [paired imports/exports plan](docs/design/agave-runtime-imports.md). The [branch note](#runtime-imports-branch-note-2026-09-09) owns scope and validation evidence. As checked locally on 2026-09-10, tip `3fe7450` is 15 commits ahead of that predecessor and is contained in `v0.1-gpa`, but not in `main` or `v0.1-observer-cutover`. Merge/promotion target and timing remain pending an explicit operator decision; local gates and bounded live validation do not constitute promotion acceptance. |
-| `v0.1-observer-cutover` | Cutover predecessor of runtime imports | Branched from `v0.1-spec-replay @ 5d03552` under the operator's big-bang decision; `eb3e388` is the runtime-imports base. The 52% latch is removed; the observer root writer is the only production store authority (retained-only execution, writer-rooted durability, obligation-draining shutdown). Historical cutover gates passed locally and on P1 (693 tests); the first live canary validated the mechanics and exposed the retained-capacity policy defect. Later fixes and remaining gates are recorded in the current-state handoffs above. [Cutover report](docs/reports/2026-09-08-s7-cutover-latch-removal.md), [first canary](docs/reports/2026-09-08-s7-cutover-p1-first-canary.md). |
-| `v0.1-spec-replay` | Superseded active line (now `v0.1-observer-cutover`) | Extends the fanout implementation at `28e1532`. Phase 0 tooling and the Phase 1 block-identity core landed 2026-09-01 (`4900277`…`c97debd`); the blocker-4 feed-completion fix landed and was accepted on the P1 canary 2026-09-02 (`db3ae38`); cluster commitment parity (`df8a7c4`..`4b7e536`) validated; SIMD-0392 (`21f4570`) crossed live on P1; the oracle layout is version-bumped to v3 at `6b4e5dd`. **Session 6 (2026-09-03, [report](docs/reports/2026-09-03-phase2-slices-and-ancestry-wedge.md)):** the **A1 `1fcef18` Phase-1 soak completed its acceptance window** — 3h24m continuously at tip, 140,864 matched, zero mismatch/drop, clean stop + checkpoint (22:04Z→01:28Z). Five Phase-2/3-prep commits landed gate-green: `9f61f8a` (window multi-take + head-sharing versions: chained-root-verified head assembly, per-version routing, `take_slot_version`), `a8f878c` (exact `ForkAncestry` replacing `SingleForkGraph`), `9e9dc32` (observer-bank groundwork: `SpeculativeScratch` CoW view + live `ObserverForks` registry), `1c7db41` (per-slot block-cost admission from the pinned cost-model crate, evidence mode), `6b8384e` (Tower processing-selection leaves vendored). `a8f878c` shipped a regression: the exact-ancestry edges missed the spool seed and the heal path, so programs deployed inside a resume spool wedged `assign_program` forever — **both the P1 canary and the A1 soak (on `6b8384e`) wedged mid-slot and their SIGINT stops timed out; the wedged processes (P1 pid 1789977, A1 pid 727305) await operator clearing and the stores are dirty at their frontiers (next legs must `--fresh-snapshot`)**; the fix landed at `2ae1b4d` and was then live-validated after the operator cleared both processes and relaunched fresh: each host ran the exact repro shape (fresh snapshot → large spool seed → catch-up through the former wedge region) with ZERO `assign_program` errors, at tip (A1 lag 3 / P1 lag 0), ~7.6-7.8k matched each, zero mismatch/drop. Both hosts now soak `2ae1b4d`. Branch head `2ae1b4d`. **Session 7 (2026-09-03, [report](docs/reports/2026-09-03-phase2-speculative-execution.md))**: the **Phase 2 speculative-execution core landed** — canonical replay over a private CoW scratch promoted to the overlay only after oracle reconciliation (`16f1c2f`), speculative sibling execution over `ObserverForks` with exact snapshot/restore, dead-bank taxonomy, and frozen-hash evidence (`ce6960c`), actual-cost admission with the drop-vs-halt split plus enforced delta-union and branch-depth retention (`e2743f4`), the program-cache reroot at commit (`870a459`), and scratch net-delta deletes + observer/speculative metric catalogs (`b121f9e`). A1 soaks the full stack at tip (checkpoint-resume after its clean 8.5h `2ae1b4d` stop; 99k+ matched, zero mismatch/drop, zero ERROR lines); P1 canaried the scratch core fresh-snapshot (93.5k+ matched, zero mismatch) and rotates to the stack head once its catch-up completes (rotation-order deviation recorded: the speculation path only activates at tip). Close-out: **three incidents recorded** — (1) a NEW resume-leg oracle starvation regression (every checkpoint-resumed leg on tonight's code starves the oracle after a short restored-tally tail; fresh legs reconcile ~100%; no resume rotations until fixed), (2) blocker 3 reproduced deterministically at slot 443969459 on two hosts (both stores terminal, artifacts preserved), (3) A1 tmpfs exhaustion from leaked test stores + a stale 22 GB incident log (cleaned; sweep fix `ebf4c41`). Overnight: A1 soaks `ce6960c` fresh at tip; P1 canaries the line head `ebf4c41` fresh (launched past the fatal slot). Phase 3 groundwork also landed: the shadow HSF selector (`b8ac28c`, evidence-only) and per-era `CostTrackerLimits` (`540a7f1`). **2026-09-03/04 overnight outcome:** both legs halted at the SAME slot `444008486` (A1 after 3h03m at tip, P1 mid-catch-up) — the 3rd/4th deterministic blocker-3 reproductions; the fresh A1 leg also STARVED the oracle (~3h onset, pending 6,903), killing the resume-only theory; both stores terminal, both hosts down; twin artifacts + full findings in the [2026-09-04 report](docs/reports/2026-09-04-alt-view-hole-findings.md). Operator 2026-09-04: blocker-3/view-hole investigation DEFERRED; completing speculative replay is the active line; all hosts authorized (soaks and resumes, resumes evidence-degraded until the starvation fix). **Session 8 continuation ([report](docs/reports/2026-09-04-spec-replay-selection-stack.md)):** the Phase-3 shadow selection stack landed (`8845ff4` + two live-regression fixes `a0bc17a`/`a955412`) — sibling-fed shadow HSF, the ShadowTower votable filter, topology-aware eviction. A1 soaks the completed stack at tip with `shadow_processed_slot` leading the latch frontier (~31 slots) and zero mismatch; P1 down pending faster snapshot peers. |
-
-The operator selected `v0.1-cleanup @ c2b3a38`, rather than `v0.1`, as the
-Agave 4.2.1 migration base. On 2026-08-23 the operator explicitly overrode the
-remaining acceptance gates and selected the line for promotion. This is recorded
-as an override, not as a full gate pass.
-
-The pre-fanout branch refs and their linked worktrees were retired on 2026-08-23.
-History already merged into `main` remains reachable there. `v0.1-fanout` is the
-immediate predecessor of the active line. The stacked legacy
-`wip` and ops history is preserved at
-`archive/pre-v0.1-fanout-legacy @ ea2f565`; the final uncommitted frontier notes
-were committed and preserved separately at
-`archive/wip-frontier-terminal @ 87e9123`. Earlier unmerged references remain at
-`archive/wip-mod @ 7354f13` and `archive/wip-wire @ 52b23b8`.
-
-### Runtime candidate
-
-The current line resolves Agave 4.2.1 from recovery fork
-`3e516432e5d4029c16ee88c59a9bda02e997cb5a`, which is upstream
-`v4.2.1 @ c4b48df` plus the Bank-free `shred::recover` export bm requires.
-
-Commit `a98b8cf` ports Agave's historical 350/300/250/200 ms slot-parameter
-archive. `reduce_slot_time_to_350ms` activated at slot `440208000`, with its
-epoch-rounded bank-state effect beginning at `440640000`. The port applies that
-history to timestamps, inflation, rewards, and PoH parameters and archives the
-reduced execution limits. Cost admission remains a P0-3 gap, and shred intake
-still uses legacy superset receive caps. Commit `5d8af88` adds bounded ALT fatal
-evidence and lifecycle diagnostics.
-
-The 2026-08-31 read-only host sample compared live bm on P1 and A1 with Agave
-4.2.1 plus Yellowstone on an external matched 64-GB-class host. P1 bm ran from
-clean `22e48a4` with a fresh snapshot and 4-GiB read cache; A1 ran from
-`a8f18b4` with an existing Makefile override selecting an 8-GiB cache and
-omitting `--fresh-snapshot`. Over 60 seconds P1 continuously direct-reclaimed
-page cache (447 major faults/s, 13.5k scanned pages/s) while A1 usually avoided
-reclaim (203 major faults/s). Both advanced at cluster cadence in the bounded
-window with zero mismatch and prefetch faults; P1 lag moved `0 -> 2`, so the
-sample shows reduced memory headroom rather than a captured terminal tip-loss.
-See the [comparison report](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md).
-
-After that sample, the P1 `22e48a4` run halted fatally at `443139151`
-(`replay_fatal=true`, 2026-08-31T11:23:54Z) with the recurrent missing-ALT
-error ("Transaction loads an address lookup table account that doesn't exist").
-This is a fresh-snapshot reproduction of blocker 3 with the evidence sidecar
-landed; the 236 MB quarantine artifact, full run log, and store metadata are
-preserved on P1 at `/home/bm/fatal-evidence/20260831-alt-slot443139151/`. On
-2026-08-31 the operator decided to clear the terminal store after preservation
-and relaunch P1 as a clean soak (`22e48a4`, tmux `bm-soak`,
-`bm-20260831T150422Z.log`, `--fresh-snapshot` bootstrap in progress). The same
-day, the Phase 0 fixture-capture window (one-hour operator budget) passively
-captured raw F1 shred traffic on P1 and shreds+repair+gossip alongside the
-healthy A1 `a8f18b4` soak into `/home/bm/phase0-capture/20260831T1450Z/` on
-each host (manifests and bm metrics snapshots included; no repo code changed).
-This is the deadline-critical Phase 0 asset ahead of the 2026-09-05 Jito
-ShredStream shutdown.
-
-The 2026-08-22 through 2026-08-23 D1 run bootstrapped from a fresh snapshot,
-passed self-check, and ran exact replay for about 19 hours 46 minutes. A direct
-`SIGINT` published a clean checkpoint at slot `441110728`. Candidate `69fca45`
-reopened that same store without snapshot acquisition, added 238 exact matches,
-and clean-stopped through the corrected `make d1-stop` at slot `441110966`.
-Terminal accounting was `194643 computed = 194615 matched + 26 age-outs + 2
-pending`, with zero mismatch. The fresh leg's two initial-handoff prefetch faults
-and the shortened window were explicitly accepted for early promotion; other
-urgent blockers remain open. See the
-[override report](docs/reports/2026-08-23-d1-agave-421-clean-resume-override.md).
-
-The 2026-08-21 D1 diagnostic bootstrapped from gossip, passed the bank-hash
-self-check, replayed 2,884 slots with 2,884 exact matches and zero mismatches,
-and exercised live F1 ingress, repair, ALT lifecycle processing, and the current
-slot-time regime. It was stopped at 24.39 GiB RSS because of an erroneous 24 GiB
-ceiling; **there is no RSS ceiling**. The stop path interrupted the `bm | tee`
-pipeline, prevented checkpoint publication, and left the 528 GiB store dirty.
-That store is terminal and must not be reopened or reused. See the
-[terminal report](docs/reports/2026-08-21-d1-gossip-slot-port-rss-stop.md).
-
-The historical D1 extraction is clean and closed at slot `441110966`. It is not
-authorized for another reopen and is outside the active P1/A1 workflow. The
-separate dirty D1 store remains terminal. The earlier 2026-08-16 dirty store and
-2026-08-19 diagnostic paths were removed.
-
-The historical schema-v10 byte-identity claim — product tree identical to
-`fda733e` — held only for the original `v0.1` baseline when it was recorded.
-`main @ 1c1bb4a` and the active `v0.1-spec-replay` line have diverged from
-`fda733e` by the Agave 4.2.1 migration and subsequent work; byte-identity is
-no longer a live property of any current tree. The durable invariant is the
-schema-v10 checkpoint contract: one reusable checkpoint is published only
-after a clean shutdown; every crash, fatal exit, mismatch, interrupted final
-publication, dirty store, or old schema requires a fresh network snapshot.
-
-### Session-11 crash inventory — already fixed (excluded from next work)
-
-The `v0.1-spec-replay` branch crashed repeatedly while landing Phases
-3-5; these causes are FIXED and verified live (do not re-investigate):
-confirmed-chain lineage false-positives (`fc9c23f`, `825bb86`,
-`cf1ef89` — now evidence-only); the write-delta stash OOM (`1b0d797`,
-primary) and root-warmup starvation (`0b33be4`); same-pubkey vote
-batches tripping the HSF invariant (`d43231e`); the bridge reader's
-flush-sender join deadlock (`81fb09f`); the epoch-crossing vote-window
-wedge (attributed, self-heals — expected at every boundary). The five
-ALT crashes are `STRAND` (blocker 1). Hosts: A1 down (fatal, dirty
-store, artifact preserved); P1 down; branch head pushed.
-
-### 2026-09-06 A1 canary rotation
-
-Candidate `30c8027` is committed and pushed. The operator selected A1 directly
-instead of P1, approving an isolated fresh canary under
-`/home/bm/.blockmachine/canary-30c8027/{ledger,snapshots,logs}`, default F1
-ingress and gossip snapshot discovery, and a target of 30 minutes at tip before
-the supported clean stop. Existing stores/logs remain untouched by the new run;
-no retry of a fatal/interrupted store or signal escalation is authorized.
-
-Inspection corrected the old host-state note: A1 was running `5678e5f` from a
-clean detached checkout, at tip but oracle-starved (4,908 matches held constant;
-8,192 pending and increasing computed age-outs). The exact running executable
-matched the checkout. `make stop` clean-stopped that leg and published a
-checkpoint at `444682478` at 02:46:32Z. Its default ledger is preserved,
-evidence-degraded, and not selected for reuse. P1 was idle at clean `a0bc17a`;
-its default ledger holds an interrupted extraction whose last run exited 137,
-with no reusable checkpoint. P1 remains unchanged.
-
-A1's full gate passed on `30c8027`. The fresh candidate launched at 02:55:35Z
-in tmux `bm-canary-30c8027`, pid `3106072`, with log
-`/home/bm/.blockmachine/canary-30c8027/logs/bm-20260906T025535Z.log`.
-The snapshot self-check passed at seed slot `444686609`; by the 03:29Z sample
-it was at tip through repair, with exact computed/matched/pending accounting,
-no reconciled mismatch, age-out, prefetch fault, or flush error observed.
-Direct shred decode was initially zero, but resumed by 03:35Z and continued
-climbing at 03:36Z without an agent network/configuration change. The forwarding
-gap's cause was not attributed. The operator explicitly selected **Keep Running**;
-the leg remains active, with no automatic stop/restart installed. Canary
-acceptance and the original at-tip observation target remain open, not passed.
-See the [A1 handoff report](docs/reports/2026-09-06-a1-canary-30c8027-handoff.md)
-for exact commands, metrics samples, executable identity, and the initial
-Cargo-PATH gate retry. Do not pull/build/replace this checkout while bm runs.
-
-The 07:46Z read-only follow-up found the same clean checkout, executable, PID,
-and tmux run near tip: **52,660 computed = 52,604 matched + 44 age-outs + 12
-computed pending**, zero reconciled mismatch, flush error, or prefetch fault.
-Since the 05:58Z sample, computed advanced by 20,422 and matches by 20,399;
-17 additional age-outs and six additional pending hashes explain the difference.
-Direct decode continued. This is advancing but incomplete oracle coverage,
-not acceptance or STRAND attribution. Keep Running remains in effect; no host
-mutation or checkpoint reuse occurred. The
-[follow-up report](docs/reports/2026-09-06-a1-canary-30c8027-followup.md) owns
-the bounded samples and resource/evidence limitations.
-
-**Next agent:** read blockers 1-2 below, the
-[local hardening report](docs/reports/2026-09-06-strand-oracle-local-hardening.md),
-the session-10 entries in `CHANGELOG.md`, and
-[the view-hole findings](docs/reports/2026-09-04-alt-view-hole-findings.md).
-The original candidate added scratch lifecycle fencing, account-view fixes, and
-real-execution oracle/restart coverage; historical STRAND attribution remains open.
-The active host handoff at the top now owns current state; subsequent retained-bank
-deployment decisions below supersede the initial rotation. Continue observation
-under the clean-only host procedure; terminal stores remain closed unless their
-specific disposition was separately approved.
-The earlier Phases 4-5/S5 code-complete description applies only to partial
-single-chain groundwork, not the full observer-bank contract. The local landing
-checkpoint below and the urgent pair block S6, explicit S7 latch-removal
-approval, and S8 acceptance.
-
-### Local landing checkpoint (2026-09-06)
-
-The first implementation slice (`e65e56c`), based on `87e46b5` (runtime `30c8027`),
-was locally validated and is incorporated into the running `cb2a9e5` candidate.
-It closes reproduced shutdown
-authorization/flush-barrier failures, corrects the Tower pre-vote threshold
-input and its bank-local stake source, preserves same-epoch speculative
-stake-cache updates with sparse rollback, and fixes exact-freeze confirmation
-ordering/idempotence. Pre-capture stores now refuse replay initialization
-instead of failing after execution begins. Strict hash-qualified comparison is
-available for declared complete captures; actual production capture remains
-unwired. Validation, initial failures, code identity, and limits are in the
-[local checkpoint report](docs/reports/2026-09-06-spec-replay-landing-prerequisites.md).
-
-Remaining implementation gates, in addition to STRAND/oracle coverage:
-
-- Retained execution now exists within the current canonical anchor (next entry).
-  Executability across anchor advancement still needs an exact historical
-  stake-cache baseline or rebase; immutable account reads alone are insufficient.
-- Validated version peeks do not close intake/recovery/repair identity and
-  duplicate validity. Status-cache insertion ancestry and remaining switch-proof
-  input parity are also open.
-- Finish commitment-pinned account/context serving and actual bank-transition
-  streams. Slot watermarks are not commitment-state parity.
-- Remove the confirmed-distance root shortcut, synchronize fresh confirmation
-  evidence before root adjudication, apply actual ancestry rather than numeric
-  slot ranges, and bound retained branch/confirmation state during root stalls.
-- Wire lossless bm/pinned-observer transition capture and close the final
-  vendored-source/reference gates. Resolve the epoch-refusal dependency before
-  removing the canonical latch path; branch-local epoch artifacts remain deferred
-  pending the explicit scope/evidence decision.
-
-The latch, raw-descendant consensus path, runtime oracle source/threshold, and
-dependency/checkpoint identities are unchanged. No S6/S7/S8 pass is claimed.
-Independent capture and urgent account-view/coverage attribution remain open.
-
-### Retained-bank candidate and deployment decision (2026-09-06)
-
-Candidate `cb2a9e5`, based on `e65e56c`, passed local and host gates and is running
-the A1 diagnostic above, not runtime acceptance. It retains actual frozen deltas,
-branch state, and sparse cumulative stake-cache images; resolves parents by
-protocol block identity; executes primary/sibling descendants through bounded
-serial scheduling; and isolates speculative program caches. Sender-free account
-pins preserve old views across canonical writes/flushes. Execution is deliberately
-limited to the current canonical anchor, same epoch, and inactive rewards; old
-execution state retires on canonical advancement rather than inheriting newer
-stake-cache values. Capacity pressure defers optional speculation after restoration,
-while shared storage faults and invariants remain supervised failures. The
-[local report](docs/reports/2026-09-06-retained-bank-local-validation.md) records
-the exact patch identity, review fixes, tests, and remaining performance limits.
-
-The operator explicitly approved committing/pushing the next gate-green candidate,
-a P1 canary, then the supported clean stop of the old A1 leg and a fresh isolated
-A1 sustained soak. This is not latch-removal approval or permission to reuse,
-repair, delete, or replace dirty/terminal stores, nor to escalate a stop timeout.
-At the 18:30Z preflight P1 was idle at clean `a0bc17a`; its interrupted default
-extraction remains untouched. A1 still ran the exact `30c8027` executable near
-tip with `174,623 = 174,387 matched + 220 age-outs + 16 pending`, zero reconciled
-mismatch/flush error/prefetch fault, and direct ingress. No new candidate was
-running at that preflight.
-
-P1's first gate failed under tmpfs exhaustion, reproduced with the exact workspace
-binary and explicit `ENOSPC`/128-MiB allocation failures. The unchanged full gate
-then passed with disk-backed `TMPDIR` under its isolated canary root; assertions
-and concurrency were unchanged and failed fixtures were preserved. Its fresh
-`cb2a9e5` leg passed self-check, executed 77 speculative banks, and clean-stopped
-at `444875654` (19:53Z), with `5,476 = 5,468 matched + 8 pending`, zero mismatch,
-age-out, prefetch fault, or flush error. It did **not** reach the planned
-15-minute near-tip window: lag remained about 1,200 slots while preserved tmpfs
-data occupied about 15 GiB of host RAM. The clean checkpoint is closed and not
-selected for reuse. [P1 report](docs/reports/2026-09-06-retained-bank-p1-canary.md).
-
-After this result, the operator separately selected **Proceed A1 Diagnostic**:
-rotate through supported clean stop to a fresh isolated `cb2a9e5` diagnostic soak
-on the intended 64-GB host, explicitly without a P1 tip-hold pass. This deviation
-does not waive runtime/parity acceptance gates, authorize old-state cleanup/reuse,
-or permit signal escalation. A1 rotation is now authorized subject to clean
-executable identity, successful old-leg stop, and the candidate's full host gate.
-
-The old A1 `30c8027` stop then failed: its vote listener exited before root drain,
-the applied root stayed 35 slots behind the frontier for 840 seconds, and bm
-exited 1 at 20:28Z. No process survived, but that leg's store became terminal/dirty
-without a checkpoint. Final accounting was `194,200 = 193,940 matched + 246
-age-outs + 14 pending`, zero reconciled mismatch. The candidate's listener
-lifetime fix was not running on that old leg. Rotation halted without a pull,
-build, or launch; [rotation report](docs/reports/2026-09-06-retained-bank-a1-diagnostic-soak.md).
-
-The operator then explicitly confirmed **Cleanup And Fresh**: after no-process
-and path verification and preservation of logs/any fatal artifacts, remove only
-`/home/bm/.blockmachine/canary-30c8027/ledger` and its sibling `snapshots`
-directory. Preserve the rest of that run root, the historical default ledger,
-and all P1 state. Pull/gate exact `cb2a9e5`, then launch a separate fresh
-`/home/bm/.blockmachine/soak-retained-cb2a9e5` leg with disk-backed `TMPDIR`,
-default F1 ingress and gossip discovery. Identity mismatch, gate failure, or a
-new fatal stops the flow; no signal escalation or reuse of failed state.
-
-That cleanup completed at 21:06Z after evidence/path checks; only the two approved
-directories were removed. A1's disk-backed full gate passed 570 tests and the
-release build. The new fresh leg launched at 21:11:04Z, passed self-check at
-`444893887`, and met its A1 diagnostic observation target. Exact deployment and
-running handoff evidence is in the active host entry and A1 report above.
-
-## Targets to meet
-
-1. Replay current mainnet from a fresh snapshot on the Agave 4.2.1 line with
-   exact oracle matching and no reconciled mismatch, fatal, mandatory-channel
-   failure, prefetch fault, or store/flush failure.
-2. Clear or deterministically contain the observed blockers that can fail an
-   unattended acceptance run.
-3. Starting at the first exact oracle match, run for 48 uninterrupted hours
-   while preserving exact computed/matched/unreconciled/pending accounting.
-4. Cleanly stop after 48 hours, publish a reusable checkpoint, reopen the same
-   clean store, obtain at least 128 new exact matches within two hours, and
-   cleanly stop again.
-5. Decide promotion only after the runtime acceptance evidence is complete.
-
-The 2026-08-23 promotion is an explicit operator override of targets 1 through 4,
-not evidence that they passed. The checkpoint/reopen portion of target 4 passed
-with two clean stops and 238 new post-resume exact matches, but its preceding
-48-hour condition did not. Open blockers and the 48-hour target remain the true
-bar before `main` can be called fully gated.
+The latest recorded September 15 P1 work established catch-up/tip hold in one
+window, then workload/depth/page-cache sensitivity. Root flush-barrier
+decoupling and two root-cost iterations passed their recorded local/Linux gates.
+Those results do not establish sustained headroom or 48-hour acceptance.
+
+Native scheduler logic and a shared native program cache are integrated, but
+native-component reuse does not prove orchestration parity. Earlier custom
+cache-policy experiments are historical, not the next work queue. Independent
+same-input Agave parity, incident reproduction, oracle coverage, and pressure
+liveness remain open.
 
 ## Blockers (urgent)
 
-1. [ ] **`STRAND` — the account-view-loss / scratch-stranding family;
-    NEXT URGENT, ahead of all remaining parity steps.** Five live crashes,
-    three variants. The exact losing boundary and a common causal fix remain
-    unproven; scratch handoff is a leading investigation, not the only path.
-    - Variant A, table CREATE lost ("loads an address table account that
-      doesn't exist"): 444008486, 444225584, 444290923, 444383707.
-    - Variant B, wallet birth-write lost (payer absent downstream):
-      the 444428522 chain → 444429861.
-    - Variant C, table EXTEND lost → stale-short copy → "lookup uses an
-      invalid index": 444595964 (bm's reported copy had 20 addresses;
-      the original 27-address chain claim is not supported by newly recovered
-      RPC history: create/extend 20 at 444595924, extend six at 444595926,
-      then deactivate at 444595992; no historical account image is implied).
-      Successful extend signature:
-      `3cG7AtoHFMoiPNCEXbDd18naZY4Ef6WTdRS4PwT77dUyohxv1Sk4j9ky9mgB7RJZXtzC4kgrevhzj8DX3PAmN9fe`;
-      the preserved bm log explicitly records that exact extension as executed
-      with `InsufficientFundsForRent { account_index: 0 }`, not as a successful
-      extension write subsequently stranded. The immediate unresolved boundary
-      is the payer/rent view. The reported failing consumer's success is also
-      supported by the recovered finalized history. Artifact remains on A1 at
-      `ledger/extracted/fatal-evidence-slot-444595963.txt`; exact paths and bounded
-      source hashes are in the [evidence report](docs/reports/2026-09-07-strand-reference-evidence.md).
-    - Session 10 reported **1,629 writes without traced commits per leg**,
-      in bursts, and an on-time stage at 444428522 absent from the traced
-      promotion while 59 sibling keys committed. The birth-slot fence
-      (`85ca7de`) did not fire on that leg. These raw host logs were not
-      revalidated during the 2026-09-06 local work. Missing trace lines can
-      reflect bounded-ring eviction or intentional speculative discard;
-      absence without a tombstone also permits a later committed deletion
-      of a delta-only account. Do not infer pre-commit loss from either alone.
-    - Hardening is gate-green and in its initial A1 canary, not live-accepted.
-      Raw hash-input keys/values are checked against an immutable scratch
-      before freeze; late/missing/double promotion is fenced; zero-lamport scratch reads
-      and ALT fallback cannot resurrect accounts; speculative publication
-      deltas are isolated; a reproduced stale-cache refill race is fixed.
-      None is yet attributed to a preserved live incident.
-    - Next-agent plan: (1) recover the 444595964 extend tx (table
-      `y9h6AfR9x6nNVUKCsnDNt9qyU7ua5NZeDs6GqgLis3N` history → the extend
-      in 444595924-964 → bm log: executed-and-stranded vs
-      never-executed), using an approved historical evidence source;
-      (2) canary the candidate and measure cache/freeze overhead;
-      (3) continue through pending/seal/flush, later overwrites/deletes,
-      or the funding ancestry if the new scratch fence stays quiet;
-      (4) validate fresh and explicitly selected clean-resume legs on A1.
-2. [ ] **`RESUME-STARVE` — oracle starvation (the cover; NEXT URGENT,
-    investigate with STRAND).** Initially observed after resume, but also
-    reproduced on fresh legs in the September 4 evidence. A bad restored
-    tally is not established. The local real-vote/multi-generation fixture
-    preserves partial tallies, matches, account bytes, and hash continuity.
-    A separate actual-SVM test demonstrates a detection blind spot:
-    `SlotHashMismatch` rejects an otherwise funded/authorized vote, so its
-    attestation never reaches the success-only oracle. Missing payers are
-    a distinct tested failure. New execution and oracle-intake diagnostics
-    distinguish these paths without changing the evidence source or threshold.
-    Revalidate the session-10 fixed-`oldest_unreconciled` claim from timestamped
-    logs: current code ages computed hashes out after an 8,192-slot-number
-    retention span. `vote_scan_ms` measures successful-vote parsing, not
-    restoration/tally scanning. Both live attribution and reliable coverage
-    remain open; zero mismatch with starving matches is not acceptance.
-3. [x] **Fix operator stop and checkpoint publication.** `make d1-stop` now
-   identifies the exact run binary, signals bm directly, waits without forced
-   escalation, verifies exit zero, and checks the reusable checkpoint. The
-   2026-08-23 resumed D1 leg passed this supported path.
-4. [x] **Finish live validation of historical slot parameters.** The 2026-08-22
-   fresh run exact-matched through the active current-mainnet regime, and the
-   2026-08-23 same-store resume added 238 exact matches before a second clean
-   stop. The 48-hour acceptance duration remains explicitly waived, not passed.
-5. [ ] **Classify and fix the bm-side account-view hole behind the
-   missing/inactive-ALT fatal — MERGED INTO `STRAND` (blocker 1 above).**
-   The five reproductions are the scratch-stranding family; the anatomy,
-   captured facts, and the next-agent plan live in blocker 1. ALT
-   per-tx-failure containment landed 2026-09-05: the two ALT-resolution
-   errors no longer kill legs per-tx (agave check-stage semantics; the
-   bank-hash mismatch on cluster-executed drops stays the fatal
-   detector).
-6. [x] **Diagnose the zero-subtree-stake confirmation stall.** Root-caused,
-    fixed (`db3ae38`), and accepted on the P1 canary 2026-09-02
-    ([fix-acceptance report](docs/reports/2026-09-02-blocker4-fix-p1-canary-acceptance.md)):
-    single-shot completions evicted at the old 8,192-slot feed-map cap lost
-    fork-choice edges permanently; the frontier later dead-ended at the hole
-    while the window held every slot complete. The map now mirrors the
-    window span (1<<19) and the harvest pass re-links in-window holes from
-    window state. The canary reproduced the burst conditions live — two
-    transient post-tip lag excursions self-healed (14,350 heals, zero
-    drops, zero mismatch, no wedge) through 4h44m+ at tip.
-7. [ ] **Prove the 64-GB-class memory envelope under stalls and shorter slots.**
-   Bound protected Zone-H and future observer-bank memory during an indefinite
-   confirmation/root stall, preserve read-cache headroom, and prove recovery
-   without OOM, prefetch faults, block starvation, or sustained reclaim-driven
-   tip loss. This planning envelope is not a hard RSS ceiling.
-8. [ ] **Close block/FEC identity for the observed invalid-entry fatal.** Carry
-   canonical block/Merkle/FEC identity through receive, recovery, completion,
-   repair, fork choice, and take, and reject conflicts deterministically.
-9. [x] **Observe usable direct ingress for later runs.** F1 remains the
-    operator-selected post-shutdown source. The A1 `30c8027` canary initially
-    received no directly decoded shreds and reached tip through repair; direct
-    decode then rose from 199,452 to 331,813 between 03:35:19Z and 03:36:58Z.
-    The initial delivery gap and restoration cause are unclassified; no F1
-    administration, endpoint change, or firewall application was performed.
-    The operator selected Keep Running. The handoff report records both the
-    gap and recovery; these samples prove renewed direct flow, not sustained
-    ingress/canary acceptance or independent attribution of the sender.
+- **Replay parity:** RA-1–RA-4 must identify and correct behavioral divergence;
+  tests preserving old BM behavior are not specification authority.
+- **STRAND:** historical account-view/payer/rent incidents remain un-attributed
+  to a common proven fix. Local retained-view, scratch, and native-runtime
+  corrections are not incident-specific closure. In particular, the observed
+  table extension in the September 7 reference report failed in BM with
+  `InsufficientFundsForRent`; do not assert a successful write was lost from
+  missing traces alone. [Reference evidence](docs/reports/2026-09-07-strand-reference-evidence.md),
+  [core work](docs/reports/2026-09-08-core-replayer-night.md).
+- **RESUME-STARVE / ORACLE-STARVATION:** fresh and resumed coverage failures
+  remain open. Missing successful vote execution, restored state, and intake
+  behavior require attribution. Bounded age-outs and zero mismatches do not
+  prove complete coverage. [View-hole evidence](docs/reports/2026-09-04-alt-view-hole-findings.md).
+- **Identity/recovery:** observed invalid-entry failure attribution, independent
+  shred/FEC corpus parity, and full native duplicate/dead-bank repair behavior
+  remain open. Rejection-to-repair work is partial, not closure of native recovery.
+- **Memory/progress:** sustained retained-memory behavior under stalls, lag and
+  shorter slots, oracle/status growth, and store/page-cache headroom remain gates.
+- **RA-5:** account-layer design approval is outstanding. Audit and measurement
+  may identify its costs; optimization/redesign waits for RA-G and approval.
 
 ## Known problems
 
-### 2026-09-05 epoch-1029 crossing lag episode (attributed, self-healed)
+Historical IDs are retained for links and continuity. Status below reconciles
+later recorded fixes; archival wording does not reopen fixed code or close
+unvalidated incidents. Source and tests define actual runtime behavior.
 
-The A1 `85ca7de` leg's exact-match tip lagged the cluster by ~21k slots
-around the epoch boundary (444,528,000, 1028→1029): the boundary
-crossing slowed replay, the frontier fell >128 slots behind the tip, and
-the gossip vote window gate (`HARVEST_WINDOW`) dropped the ENTIRE live
-vote stream (~1,020 votes/s, all out-of-window) — latch confirmation
-degraded to the block-harvest only while the frontier closed at ~1.4
-slots/s net, re-entering the window in ~7 minutes; votes, the
-supermajority root, and the applied root then caught up (zero mismatch;
-`bm_bank_slot` mid-episode was the 20k-slot flush batch draining, not a
-freeze). Attribution: the epoch-boundary replay cost trips the +128
-window wedge — benign at lag <128, a confirmation-degradation trap above
-it (recovered both here and in the prior canary excursions). The
-acceptance soak WILL cross boundaries (~2.5-day cadence) and should
-expect this signature; the oracle kept reconciling on this FRESH leg
-(the starvation cover is the resume-path bug).
+| ID | Disposition / remaining gate |
+|---|---|
+| P0-1 | Oracle persistence and explicit age-outs exist; coverage remains bounded/non-contiguous and sustained attribution is open. |
+| P0-2 | Subtree replay latch/raw descendant harvest removal landed; independent replay/gossip/selection parity acceptance remains open. The native 52% duplicate-confirmation threshold is a different mechanism. |
+| P0-3 | Native transaction scheduling, lock validation, exact-bank status and rejection handling have local coverage; independent full admission/execution parity remains open under RA-2/RA-3. Estimated-cost diagnostics are not actual admission proof. |
+| P0-4 | Reuse is clean-only. Crash, fatal, OOM, interrupted publication, dirty or unclassified stores are closed pending a new decision; historical crash-recovery results do not authorize reuse. |
+| P0-5 | Supported snapshot identity/account-image verification landed September 9–10, including the mainnet-scale fold fix. Larger/overlapping native-valid archive restrictions, broader parity, and cancellation remain open; the older blanket “unverified snapshot” claim is superseded. |
+| P0-6 | Tower-era epoch/reward transitions have local and named live coverage, not complete generated/restored independent boundary parity. Alpenglow remains unsupported. |
+| P0-7 | Sibling completion/recovery and later head-sharing work landed; independent full duplicate/dead-bank recovery and identity acceptance remain open. |
+| P0-8 | Owned/protected shred-window cleanup fix recorded; no current reopening evidence. |
+| P0-9 | Major fatal/feed/flush paths are supervised; complete typed mandatory-worker termination and bootstrap cancellation/retry remain gaps. |
+| P0-10 | Per-FEC/version identity and sibling retention/recovery exist; historical slot-only descriptions are superseded. Invalid-entry incident attribution, native dead-bank recovery and full corpus parity remain open. |
+| ALT / STRAND | Native sanitation rejects the entry on address-loading failure; old per-transaction containment prose is superseded. Historical payer/account-view incidents remain open. |
+| ORACLE-STARVATION | See blocker above; negative/equivalence tests do not close live coverage attribution. |
+| SLOT-TIME | Pinned historical slot-parameter work has named live validation; future activation assumptions require actual feature inputs. |
+| STOP | Supported stop/checkpoint paths have named validation; September 10 input routing passed local checks. Full current Linux signal-to-checkpoint acceptance and long bootstrap/root-drain limits are not inferred closed. |
+| SIMD-0392 | Partitioned-reward adjustment fix has local and named epoch-1027 live validation; not blanket epoch parity. |
+| COMMISSION | CCC implementation and local active-reward reopen coverage exist; independent reward-boundary evidence remains open. |
+| DEPLOYMENT / RESTART | Native cache and retained-parent regressions do not establish historical program-deployment/restart incident reproduction or full independent lifecycle parity. |
+| SERVING-FLOOR | Greater-lag finalized serving when the required bank is older than retained history remains a source-visibility gap; preserve valid pinned state rather than guessing current-root contents. Serving acceptance is separate from replay parity. |
+| SHRED-CAPS | Historical root-derived caps and signed recovery fixtures exist; independent full intake/recovery corpus parity remains open. |
+| MEMORY | Stall, shorter-slot and sustained memory/headroom acceptance remain open. P1 is diagnostics; A1 is sustained acceptance. Machine sizing facts belong in machine summaries. |
+| INGRESS | F1 was selected and direct flow observed in named reports; future runs must verify their actual ingress. No present host/source health claim. |
+| D1-STATE | Historical D1 stores remain closed and outside standing access; see Dependencies. |
 
-These are all currently known correctness, durability, and operational gaps.
-Urgent target blockers are repeated above so their ordering remains visible.
+Supporting corrections: [account-lock/snapshot verification](docs/reports/2026-09-09-account-locks-snapshot-verification.md),
+[snapshot fold](docs/reports/2026-09-10-base-fold-verify-wedge.md),
+[native cache replacement](docs/reports/2026-09-12-native-program-cache-replacement.md),
+[shared execution workers](docs/reports/2026-09-11-storage-independent-replay-workers.md),
+[rejection repair](docs/reports/2026-09-09-admission-migration-rejection-repair.md).
 
-| ID | Status | Problem |
-|---|---|---|
-| P0-1 | Partial | Oracle reconciliation is persisted and age-outs are explicit, but coverage remains bounded and non-contiguous. The 2026-08-23 checkpoint ended with 26 age-outs and two pending hashes. |
-| P0-2 | Closed on `v0.1-observer-cutover` (unvalidated) | The S7 cutover deleted the subtree latch and the raw descendant vote harvest: unverified descendant votes no longer carry stake, and verified gossip feeds only exact-hash confirmation and switch evidence. Runtime validation pending. The feed-completion stall fix remains accepted (blocker 6). |
-| P0-3 | Partial | Exact-bank status insertion ancestry and invalid-bank rejection are implemented. Estimated costs remain diagnostic; actual admission and scheduling require full independent parity evidence. Current proof and remaining scope are in the core-night handoff above. |
-| P0-4 | Guarded | Only a successfully published clean-shutdown checkpoint is reusable. Crash, fatal, OOM, interrupted publication, or dirty state requires a fresh snapshot. The corrected stop wrapper passed live checkpoint publication. |
-| P0-5 | Open | Downloaded snapshot identity and account state are trusted rather than cryptographically verified. |
-| P0-6 | Partial | Supported Tower-era transitions are implemented or guarded, but a live generated/restored `1007 -> 1008` transition and clean reopen remain unproved. |
-| P0-7 | Partial | The poisoned-boundary strand is fixed on `v0.1-spec-replay` (`c97debd`): a conflicting version that completes over a stalled primary is promoted, so a short/poisoned `last_index` can no longer strand the slot. Head-sharing later-set versions stay retained-but-incomplete until Phase 2; the slice is not yet soaked. |
-| P0-8 | Fixed | Destructive shred cleanup is confined to an owned, protected window child. |
-| P0-9 | Partial | Major fatal/feed/flush paths are supervised, but not every mandatory receiver, prefilter, sigverify, decode, feed, tip, vote-listener, repair, and flush worker reports typed termination. |
-| P0-10 | Partial | Slot-only identity cannot represent conflicting block/FEC versions. Per-version identity (per-FEC-set merkle roots), bounded sibling retention, sibling FEC recovery, and repair exclusion off the latch onto duplicate-confirmed popularity landed on `v0.1-spec-replay` (`c97debd` + 2026-09-02/03 slices, unsoaked); repair-selection identity and HSF-coupled duplicate handling remain. The invalid-entry fatal is still unclassified. |
-| ALT | Open | Missing-table/invalid-index resolution is contained per transaction; the spurious account-view hole remains blocker 1. Local scratch/read-cache fixes and stronger evidence are not yet live-attributed or accepted. |
-| ORACLE-STARVATION | Open | Matched freezes while pending/age-outs accumulate, with a healthy latch and reduced successful-vote parsing. Fresh and resumed reproductions are recorded in the [view-hole report](docs/reports/2026-09-04-alt-view-hole-findings.md). Computed pending is retention-bounded, not unbounded. Blocker 2 owns current hypotheses, local equivalence/negative tests, and remaining coverage requirements. |
-| SLOT-TIME | Validated | Historical 350/300/250/200 ms behavior exact-matched current mainnet across a sustained fresh run and same-store restart. |
-| STOP | Fixed | The supported D1 stop wrapper signals bm directly and verified exit-zero checkpoint publication on the 2026-08-23 resumed leg. |
-| SIMD-0392 | Fixed | The partitioned-reward delegation adjustment is ported end to end (`21f4570`): calculation-time `delegation_may_need_adjustment` emission (incl. missing-vote adjustment-only items), distribution-time cap against current lamports with immediate deactivation, restore-path parity, and integrated boundary/restart coverage. Epoch 1027 (`443664000`) crossed in the fixture and live on P1 — checkpoint resume through the boundary with 1,151,634 reward items over 375 partitions, zero mismatch/drop through the full distribution; the run continues past the boundary. |
-| COMMISSION | Implemented, partial validation | Pinned CCC accounting ported in `5d9d4c7` after observed epoch 1031 startup refusal. Fresh startup/replay and local active-reward clean reopen passed; independent reward-boundary runtime evidence remains open. See core-night handoff. |
-| SHRED-CAPS | Implemented, partial validation | Historical root-derived admission caps are published at bootstrap/root maintenance; signed boundary/recovery fixtures exist. Full independent intake/recovery corpus parity remains open. |
-| MEMORY | Open | Target support is the 64-GB machine class — A1 and the sahil-class hosts running Agave (operator decision 2026-09-02). 32-GB P1 page-thrashes on long soaks and eventually lags ([sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)); P1 remains the test/diagnostic host. Stall and shorter-slot acceptance on the 64-GB class remain open (blocker 5). |
-| D1-STATE | Historical | A clean 531 GiB extraction is closed at slot `441110966`; the separate 2026-08-21 store is terminal/dirty. Both are outside active standing access. |
-| INGRESS | Flowing (F1 selected) | Direct decode resumed during the 2026-09-06 A1 canary after an initial repair-only interval. Blocker 9 and the A1 handoff report own the bounded evidence and remaining attribution/continuity limits. |
+## Targets to meet
 
-The authoritative baseline definitions for P0-1 through P0-10 remain in the
-[implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md).
+- [ ] Complete RA-1–RA-4 parity/resource/validation gates and RA-G measurement.
+- [ ] Attribute residual account-layer costs and obtain RA-5 design approval
+  before optimization; do not claim all residual time is caused by BM design.
+- [ ] Clear or deterministically contain urgent correctness blockers.
+- [ ] Establish sustained positive advancement gain against observed tip and
+  shrinking lag while catching up, then sustained tip hold with workload headroom.
+- [ ] Preserve exact computed/matched/unreconciled/pending accounting, zero
+  reconciled mismatch, and no fatal, mandatory-channel, prefetch or store/flush
+  failure in the acceptance window. Zero mismatch alone is insufficient.
 
 ## Target milestones
 
-### v0.1 baseline integrity
-
-- [x] Runtime product tree matches historical `fda733e` (original `v0.1`
-  baseline at the time; no longer a live property of any current tree — see
-  Runtime candidate).
-- [x] Schema-v10 targeted tests cover deterministic N -> N+1 -> restart -> N+2.
-
-### Agave 4.2.1 migration
-
-- [x] Branch from the accepted `v0.1-cleanup @ c2b3a38` base.
-- [x] Pin the minimal Agave 4.2.1 recovery fork.
-- [x] Port historical slot-time parameters and add boundary/restart coverage.
-- [x] Add ALT fatal evidence and lifecycle diagnostics.
-- [x] Bootstrap and obtain current-mainnet exact matches on D1.
-- [x] Complete a sustained current-mainnet evidence window without an artificial
-  resource stop; promotion used an explicit duration override before 48 hours.
-
 ### Runtime acceptance
 
-- [ ] Clear or deterministically contain the urgent correctness blockers.
-- [x] Prove the supported stop path publishes a reusable clean checkpoint.
-- [x] Start from a fresh snapshot and fresh paths; never reopen a terminal store.
-- [ ] Reach replay with exact accounting and zero reconciled mismatch, fatal,
-  mandatory-channel failure, prefetch fault, or store/flush failure.
-- [ ] Run for 48 uninterrupted hours from the first exact oracle match.
-- [x] Cleanly stop, reopen, obtain at least 128 new exact matches within two
-  hours, and cleanly stop again.
-- [x] Review the evidence and make a separate explicit override decision.
+- [ ] Fresh snapshot on the selected pinned runtime, verified image and replay.
+- [ ] Independent same-input/native behavioral parity and incident-specific
+  evidence for the named open scope; BM-vs-BM fixtures alone do not establish it.
+- [ ] 48 uninterrupted hours from the first exact oracle match, including
+  sustained speed/memory and coverage gates.
+- [ ] Clean stop after that window, reusable checkpoint, same-clean-store reopen,
+  at least 128 new exact matches within two hours, and another clean stop.
+- [ ] Explicit promotion decision after reviewing the complete evidence.
 
-P1 is the test and non-soak diagnostic host. A1 is the sustained-soak and
-acceptance host. Historical D1 passes above remain evidence for their named
-revisions; they do not make D1 an active runtime host.
+Historical bounded stop/reopen passes and the August 23 duration override remain
+evidence for their named runs, not completion of this combined acceptance gate.
 
-### Follow-on work
+## Last verified runtime observations
 
-- [x] Add `--snapshot-peer` and `--snapshot-peer-only` support.
-- [x] Validate pinned-peer discovery and transfer against A1 before it became
-  unavailable.
-- [x] Wire the bridge/plugin serving surface (2026-08-30 operator decision,
-  executing despite open core-replay blockers): slot-lifecycle streaming (at
-  wiring time: `ConfirmedGate` = bm's 52% gate, `processed == finalized` on
-  the single irreversible commit — superseded for `confirmed`/`finalized` by
-  the 2026-09-02 cluster commitments, next item), unary view queries, and
-  flush-lagged committed-account reads over `--rpc-bind`/`--stream-bind`
-  (opt-in, loopback defaults).
-- [x] Resolve `confirmed`/`finalized` to the cluster commitments (2026-09-02,
-  `df8a7c4`/`2d2e1c6`): RPC and stream unary queries read the exact-hash
-  >2/3 cluster-confirmed tip and the supermajority-root tip; slot streams map
-  both the transitional `ConfirmedGate` and the new cluster `Confirmed` events
-  to `SLOT_CONFIRMED`. `processed` still names bm's committed frontier until
-  observer-bank Tower selection (design Phase 3), and the 52% `ConfirmedGate`
-  remains a separate transitional phase
-  ([report](docs/reports/2026-09-02-cluster-commitments-landed.md)).
-- [x] Wire account subscriptions over the stream plugin (2026-08-31): the
-  driver stashes each committed slot's net changed write-set at freeze (the
-  same net delta the accounts-lt-hash fold computes; byte-unchanged accounts
-  excluded), the feed publishes it to a dedicated bounded accounts hub at
-  commit cadence, and `geyser.Geyser` account filters (pubkey/owner/memcmp/
-  datasize/lamports) are served from it. Documented deviations: net per-slot
-  updates (not per-transaction), no `txn_signature`, a bridge-assigned global
-  monotone `write_version`, `is_startup: false`, and sysvar/reward writes
-  included. Tx/block/entry subscriptions and deshred/replay-info streams
-  remain refused — bm has no retention source for them.
-- [ ] Review the tentative
-  [Agave observer-bank parity design](docs/design/agave-observer-bank-parity.md),
-  revised 2026-08-31 after a three-agent audit (bm-code, pinned-Agave, and
-  adversarial). It proposes removing bm's custom 52% replay gate, keeping
-  processed forks in RAM, reproducing Agave's HSF+Tower `processed` and
-  exact-hash >2/3 `confirmed` banks, a rooted-only durable delta with a RAM
-  confirmed chain (no optimistic durable commit), block-identity work
-  sequenced first on the current runtime, slot-keyed confirmed visibility
-  matching pinned Agave, and failing terminal on a later root violation. The
-  audit cleared the Agave citations, thresholds, and Phase 0 profile
-  viability; the recorded operator decisions and open review gates
-  (post-09-05 ingress, drop-vs-halt taxonomy, retention caps, subscription
-  cadence, vendored cut) live in the design document. On 2026-08-31 the
-  operator authorized Phase 0 execution. On 2026-09-02 the operator
-  accepted review gates 3-5 as designed (drop-vs-halt taxonomy per the
-  design; retention caps 8,192 banks / 512 branch depth / 8 GiB
-  delta-union with a 15-minute shutdown drain timeout, tunable on A1
-  evidence; subscriptions stay root-cadence) and authorized the
-  observer-bank runtime phases 2-6 with: P1 canary then A1 rotation per
-  accepted landing, one-shot (big-bang) removal of the 52% latch when
-  Phase 3 completes, and full P1/A1/sahil host authorization for this
-  work. The sahil pinned-observer reference was restarted fresh by the
-  operator 2026-09-02 (leg-5, `./run-agave.sh`, Agave's own
-  `--accounts-index-limit 25GB`; no cgroup caps — on a repeat OOM the
-  fallback is clearing page cache and restarting the script). Open gates:
-  Phase 0 acceptance (strict pinned-observer matched window), post-09-05
-  ingress source (blocker 7), and the vendored source cut (gate 6, from
-  per-module compile-level dependency analysis). Current bridge,
-  fork-choice, persistence, and acceptance behavior is unchanged until
-  the Phase 2-6 landings.
-- [x] Execute Phase 0 of the
-  [Agave observer-bank parity design](docs/design/agave-observer-bank-parity.md)
-  (2026-08-31 operator decision): validate the
-  deterministic zero-stake no-voting observer profile in pinned Agave
-  `3e51643` (fresh Tower file per leg, empirical propagation check), capture
-  sibling/duplicate/fork fixtures before the 2026-09-05 Jito ShredStream
-  shutdown or from a named post-deadline ingress source, and stand up the
-  two-tier differential oracle (algorithm-exact vendored-module tests plus
-  shared fixtures; node-tier transition-exact comparison). Progress
-  2026-08-31: raw captures on P1 and A1 (manifests and carve summaries
-  under `/home/bm/phase0-capture/20260831T1450Z/`; [session
-  report](docs/reports/2026-08-31-phase0-capture-and-harness.md)), the A1
-  corpus decoded, the algorithm tier (`lib/parity`) green, and the
-  observer profile's leader-schedule absence plus tower non-persistence
-  proven ([profile
-  report](docs/reports/2026-08-31-observer-profile-validation.md)).
-  Progress 2026-09-01 ([completion
-  report](docs/reports/2026-09-01-phase0-classification-and-node-tier.md)):
-  the A1 corpus is direction- and variant-aware classified
-  (`decoded-classified/`) — **zero data-shred identities with more than
-  one chained merkle root** (every digest conflict is same-block transport
-  re-serialization; the only genuine duplicate-slot evidence is the
-  cluster's own 447k DuplicateShred proofs over 36 slots), the true
-  inbound vote corpus is 2.38M records (the 12.6M reading was mostly A1's
-  own outbound echoes), and the capture exposed **F1 delivering A1's feed
-  to the gossip port** with `bm_decode_inserted_total=0` — that soak
-  replayed entirely off repair (the F1 destination was corrected the same
-  day; see the INGRESS row). Leg-3 was stopped by operator decision and
-  leg-4 (Yellowstone removed) **OOM-died at the same ~91% of
-  accounts-index generation — kernel `oom_kill 2` recorded, cgroup limits
-  ruled out — so a fresh-snapshot observer restart does not fit a 64-GB
-  host**; the strict pinned-observer matched window is blocked on an
-  operator host decision. A 33-minute matched window against the public
-  mainnet RPC validated the node-tier harness end to end: bm replayed
-  every reference-observed slot, 6,327 transitions with zero
-  discontinuities, gate lag median 7 slots (3-19). Execution is complete
-  (harness, fixtures, classification, node-tier validation against the public
-  reference); Phase 0 acceptance remains operator review gate 1, with the
-  strict pinned-observer matched window blocked by the sahil-class
-  fresh-snapshot OOM above.
-- [ ] Execute Phase 1 (block identity and multi-version survival) on the
-    current 52%-gate runtime (2026-08-31 sequencing decision). Core landed
-    2026-09-01 at `c97debd`: per-FEC-set merkle-root identity through
-    parse/window/completion, bounded sibling retention replacing the
-    first-wins drop (data and coding), stalled-primary promotion (P0-7
-    core), and the root-aware feed policy (sibling evidence instead of the
-    ambiguous-parent fatal; one-version-two-parents corruption still
-    halts). Blocker-4 feed-completion fix landed and canary-accepted at
-    `db3ae38` (2026-09-02). 2026-09-02/03 remainder landings: repair
-    exclusion moved off the 52% latch onto duplicate-confirmed popularity
-    evidence (live `stake_voted_subtree >= DUPLICATE_THRESHOLD`), sibling
-    versions gained their own per-set Reed-Solomon recovery (a holed
-    conflicting version completes from its own coding and can rescue a
-    stalled primary), `tower_vote_state` vendored verbatim, and
-    `cost_tracker` resolved as direct pinned-crate consumption.
-    Recorded remainder: HSF-coupled duplicate/dead-bank evidence and
-    repair-selection identity (with the Phase 3 vendored-HSF runtime
-    state). Session 6 (2026-09-03) closed the rest of the recorded
-    remainder: head-sharing later-set versions landed (`9f61f8a`), and
-    the A1 soak acceptance window completed on `1fcef18` (3h24m at tip,
-    140,864 matched, zero mismatch/drop, clean stop + checkpoint;
-    [report](docs/reports/2026-09-03-phase2-slices-and-ancestry-wedge.md)).
-    The Phase-2 line then opened: `a8f878c` (exact ancestry),
-    `9e9dc32` (observer groundwork), `1c7db41` (cost admission),
-    `6b8384e` (Tower leaves) — and the ancestry regression wedged both
-    host runs mid-slot (fix `2ae1b4d` live-validated on both hosts after
-    operator-cleared fresh relaunches — zero `assign_program` errors, at
-    tip, zero mismatch through the former wedge region). sahil leg-5
-    (minimal index): operator-restarted
-    via `./run-agave.sh`; the validator survived past the prior OOM band
-    (2h30m+, ~39 GB RSS at last check) — strict pinned-observer matched
-    window still pending a surviving, RPC-up bootstrap.
-- [x] **Complete speculative replay (shadow scope, operator 2026-09-04).**
-    Landed: canonical scratch execution, speculative sibling execution
-    with the dead-bank taxonomy, sibling-fed shadow HSF, the ShadowTower
-    votable filter (`shadow_processed_slot` leads the latch frontier on
-    live A1 evidence), topology-aware eviction, and the full metric
-    catalog (`b121f9e`..`a955412`, session-7/8 reports). Recorded next:
-    the design's Phases 4-5 over observer banks (RAM confirmed chain,
-    pending-root evidence, root application, shutdown drain) precede any
-    publication; the one-shot 52%-latch removal executes only on
-    explicit operator go with divergence evidence (design gate).
-    Deferred with rationale: status-cache insertion ancestry, branch-
-    local epoch artifacts, switch-proof assembly, threshold RESET parity.
-- [ ] **Land Agave `processed`/`confirmed` parity and the acceptance soak**
-    (operator plan 2026-09-04, session 9 — the recorded sequence for the
-    remaining observer-bank work): S1 switch-proof assembly + threshold
-    parity (landed `d529d7f`: vendored `UnfrozenGossipVerifiedVoteHashes`
-    + the re-homed `SwitchForkDecision` assembly; gossip votes feed the
-    shadow's latest-votes, never subtree weights; shallow 4/5-depth
-    threshold failures demoted to log-only; no ancestry descent) → S2
-    Phase 4 freeze-keyed confirmed visibility + the RAM confirmed chain +
-    pending-root evidence + violation fatal (landed `cc882fe`:
-    `note_frozen` publishes pending crossings when ANY bm bank freezes at
-    the slot, slot-keyed; the confirmed chain records served/attested/
-    canonical evidence with bidirectional lineage checks — a break is
-    fatal and extraction-poisoned before any store mutation) → S3+S4
-    Phase 5 root application + durability decoupling + the shutdown root
-    drain (landed `97f6254`: the overlay's unsealed per-slot buffer is
-    the unrooted RAM layer; `apply_cluster_roots` seals/flushes/publishes
-    `Rooted` + account updates at verified supermajority-root cadence with
-    per-entry confirmed-vs-canonical hash checks — a same-slot-different-
-    hash root or off-chain root is fatal with durability held; the
-    shutdown drain keeps the gossip listener alive until the applied root
-    reaches the frontier, 840 s default timeout, then no checkpoint;
-    checkpoints carry `applied_root_v1` and resumes refuse older stores)
-    → `processed` publication + fanout commitment-aware serving → a
-    divergence-evidence window on A1 **during which the blocker-3
-    account-view hole / oracle starvation is fixed (operator decision:
-    after Phases 4-5, before the soak)** → the one-shot 52%-latch removal
-    **only on explicit operator go with the divergence report in hand** →
-    the acceptance soak (48 h uninterrupted, zero mismatch/fatal,
-    processed/confirmed transition-exact vs the reference, clean stop →
-    checkpoint → reopen). Epoch boundaries crossed by the unrooted
-    confirmed chain keep the speculation refusal + loud evidence
-    (`bm_replay_confirmed_cross_epoch_total`); branch-local epoch
-    artifacts stay deferred unless the soak shows real divergence.
-    Ingress is F1 (operator-confirmed). Post-Phase-5 legs start
-    `--fresh-snapshot` (older stores refused under reuse-is-clean-only —
-    enforced by the missing-`applied_root_v1` refusal). S5 landed
-    (`e04f52b`/`81fb09f`): the Tower-votable bank publishes as
-    `processed` (fanout RPC/stream resolve Processed → the tower tip,
-    Finalized → the applied root; account reads route through the replay
-    overlay — sender-free reader), plus dashboard panels for the
-    commitment separation, the applied-root window, and tower switch
-    evidence. Three live-regression fixes from the A1 rotations:
-    sparse-confirmed lineage (canonical entries descend by construction —
-    confirmed slots are typically every 4-8 slots, so the chain is not
-    contiguous) + shadow reroots at applied-root cadence (`825bb86`);
-    the bridge reader's flush-sender deadlock that hung every fatal exit
-    in teardown (`81fb09f`, reproduced then fixed live). **A1 incident
-    (2026-09-04 ~19:38Z, awaiting operator): a rotation race left the
-    19:15Z leg's pipeline orphaned when its tmux session was killed
-    (make/cargo died; bash/bm/tee survived SIGHUP), and its fatal exit
-    deadlocked in the pre-fix join — pid 3508635 (binary replaced on
-    disk; `make stop` cannot match it) survives SIGINT and holds ports
-    8001/8002/9100; it awaits operator clearing before the next A1 leg.
-    The ledger store it wrote is terminal/dirty (fatal + concurrent
-    session-kill); the next leg starts `--fresh-snapshot` as usual.**
-    Resolved same evening: the operator cleared the orphan (host reboot
-    ~21:05Z), and the follow-on OOM (kernel kill at 62.7 GB RSS ~3,800
-    slots into fresh catch-up) root-caused to the S3 sealing gate
-    starving during gossip-root warmup — fixed at `0b33be4` (bootstrap
-    root seeding + the catch-up fast path; see CHANGELOG). Blocker-3
-    instrumentation landed (`96c27cc`..`b90afb3`): three reproductions
-    confirm the SAME shape — every failing payer is a freshly-created
-    wallet born by a SELF-CLOSING DRAIN TX (source empties to zero and
-    closes; the new wallet takes the full balance), bm replays the full
-    funding blocks (963/963, 1174/1174 txs; hashes matched), and the
-    birth-write then vanishes. The third repro's probe readout (live,
-    `444383670`): pure absence — hot=none, pending=none, no tombstone,
-    base=Absent — which pins the loss BEFORE stage_commit (a flush
-    removes hot entries only by carrying them durable in the same
-    request). The birth-tracing ring (`b90afb3`, live on A1) keeps the
-    256 most recent account births traced through SVM loads, scratch
-    staging, stage_commit, and durable flush — the next reproduction
-    captures the exact line where the trail stops. Two OOM root causes
-    also fixed on the way (`0b33be4` root-warmup starvation;
-    `1b0d797` the write-delta stash leak — the primary).
-- [ ] Close remaining non-urgent P0 problems required for a usable MVP.
+These are dated evidence, not present host state. No host was inspected during
+the September 19 documentation operation.
+
+| Observation | Revision / result | Evidence |
+|---|---|---|
+| P1, September 15 15:19Z profile | `4433296`; 1.93–2.00 slots/s, growing lag, zero mismatch; execute 366.9 ms/advanced slot, root rebase 23.3 ms/application; workload, depth and colder page-cache factors. Leg left running; report says no third restart without a new decision. | [Lag profile](docs/reports/2026-09-15-p1-lag-episode-final-profile.md) |
+| P1, September 15 earlier tip hold | `772ea5e`; caught up 11.7k lag and held tip 1h49m, then workload-sensitive lag; not 48-hour acceptance. | [Tip hold](docs/reports/2026-09-15-p1-tip-hold-772ea5e.md) |
+
+A1 and other host narratives in the archived tracker have not been revalidated
+here. Inspect revision, worktree, tmux, exact executable and store classification
+before host work under the current procedure. Historical profiling/publication
+authorizations are not renewed by this operation.
 
 ## Dependencies
 
-- P1 is the 32-GB-class test/diagnostic host and A1 is the 64-GB-class sustained
-  soak host. Machine facts live in
-  [`docs/machines/bm-eu-p1.md`](docs/machines/bm-eu-p1.md) and
-  [`docs/machines/bm-eu-a1.md`](docs/machines/bm-eu-a1.md); standing procedure
-  and exclusions live in [`CLAUDE.md`](CLAUDE.md#remote-development-machines)
-  and [`docs/development/hosts.md`](docs/development/hosts.md).
-- Repository-owned P1/A1 firewall configuration is
-  [`ops/hosts/nftables.conf`](ops/hosts/nftables.conf). Applying it is outside
-  standing host access.
-- Snapshot inputs and F1 shred/telemetry are external dependencies. A1 is a bm
-  runtime host, not the current pinned snapshot provider.
-- D1 and its `snapshot` alias are historical evidence context only. Its closed
-  stores remain governed by the D1 state entry above.
-- Jito announced ShredStream shutdown for 2026-09-05. Future validation must name
-  an ingress source that is available at run time.
+- [Host procedure](docs/development/hosts.md), [P1 facts](docs/machines/bm-eu-p1.md),
+  [A1 facts](docs/machines/bm-eu-a1.md), and [standing policy](CLAUDE.md#remote-development-machines)
+  own host operations. Repository firewall surface: [nftables](ops/hosts/nftables.conf).
+- D1/`snapshot` are historical only. The closed extraction at `441110966`,
+  terminal August 21 store, and historical `core-5d9d4c7-d1` stores remain outside
+  standing access. Preserve their incident evidence; archive records are not
+  reopen/cleanup permission.
+- Snapshot inputs and F1 are external dependencies. Name and verify actual inputs
+  for each runtime experiment; historical Jito or snapshot-host instructions are
+  not current endpoints.
 
-## Evidence
+## Evidence and historical navigation
 
-- [P1/A1 bm and Agave memory-pressure sample](docs/reports/2026-08-31-p1-a1-agave-memory-pressure-sample.md)
-- [D1 Agave 4.2.1 clean-resume override](docs/reports/2026-08-23-d1-agave-421-clean-resume-override.md)
-- [Agave 4.2.1 migration design](docs/design/agave-4.2.1-migration.md)
-- [D1 gossip slot-port terminal report](docs/reports/2026-08-21-d1-gossip-slot-port-rss-stop.md)
-- [D1 slot-time guard halt](docs/reports/2026-08-19-d1-slot-time-guard-halt.md)
-- [D1 A1-peer disk-projection stop](docs/reports/2026-08-19-d1-a1-peer-diagnostic-stopped.md)
-- [v0.1 recurrent missing-ALT fatal](docs/reports/2026-08-16-v01-d1-missing-alt-fatal.md)
-- [Temporary v0.1 D1 replay analysis](docs/reports/2026-08-16-v01-d1-temporary-replay-analysis.md)
-- [Schema-v10 mixed-machine terminal report](docs/reports/2026-08-12-p1-d1-schema-v10-terminal.md)
-- [Live Tower-era epoch-boundary match](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md)
-- [Authoritative implementation-gap audit](docs/reports/2026-07-13-full-implementation-audit.md)
+- [Operation and phase contracts](docs/design/agave-replay-alignment.md)
+- [Change/validation history](CHANGELOG.md)
+- [Verbatim pre-operation tracker](docs/archive/2026-09-19-status-before-replay-alignment.txt)
+- [Browsable tracker at the setup revision](https://github.com/BlockMachineHQ/prototype/blob/9b6b828dc70d8485e23edee39455b71c080f6fb2/STATUS.md)
+- [Original gap definitions](docs/reports/2026-07-13-full-implementation-audit.md)
+
+The archive preserves old branch heads, incident coordinates, decisions and
+handoffs verbatim. Its relative paths are those of the original root-level file.
+It is evidence/navigation only; active ordering and approval gates are above.
+
+### Branches
+
+Historical branch descriptions referenced by older changelog entries are in the
+[setup-revision branch table](https://github.com/BlockMachineHQ/prototype/blob/9b6b828dc70d8485e23edee39455b71c080f6fb2/STATUS.md#branches)
+and the verbatim archive above. Discover current branch/worktree identity with git;
+do not select work or infer promotion from the historical table.

@@ -1,10 +1,15 @@
 # Replay seal throughput: the T-line (measure, then port what agave ships)
 
+> **Superseded execution plan.** The active operation is
+> [Agave replay alignment](agave-replay-alignment.md), with state and next action
+> in [STATUS](../../STATUS.md). The T-line selectors, metrics, host actions and
+> phase instructions below describe their historical revisions, not current work.
+
 > **Document class:** historical measurement and implementation rationale.
 > Current replay/seal behavior and metrics come from `lib/replay/src/`; current
 > state comes from `STATUS.md`; remote-machine rules come from `CLAUDE.md`.
 >
-> **Current status:** the safe-core cleanup is promoted through `wip-core` into
+> **Status at the historical revision:** the safe-core cleanup is promoted through `wip-core` into
 > `wip`. It retires and deletes cross-slot prep, the BSP
 > executor, tx-DAG measurement, schedule-level measurement, and all associated
 > selectors/metrics. The entry-granularity dataflow executor is the only replay

@@ -1,5 +1,12 @@
 # Agave Runtime Exports and bm Imports
 
+> **2026-09-19 routing:** this document preserves the earlier approved import plan
+> and its revision-scoped decisions. Active replay work follows
+> [Agave replay alignment](agave-replay-alignment.md); progress, order and approval
+> gates live in [STATUS](../../STATUS.md). Reuse the native-sharing principles,
+> not historical branch/publication or host permissions. An older unfinished
+> phase is not an instruction to bypass the current account-layer design gate.
+
 ## Decision and Scope
 
 The operator approved this full paired-branch plan on 2026-09-09. Its objective

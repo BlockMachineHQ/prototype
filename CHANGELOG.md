@@ -1,5 +1,28 @@
 # bm — changelog
 
+## 2026-09-19 (replay-alignment operation and session-context cleanup)
+
+- Established the Agave-defined replay operation and agent routing: native imports,
+  shared production extractions, then source-aligned behavior-preserving adapters.
+  Divergent replay behavior is a defect, not an accepted BM policy.
+- Current order is root maintenance, sanitation/preparation, scheduler lifecycle,
+  verification, then a required post-alignment performance assessment. Account-layer
+  optimization is last and explicitly design-approval gated; root/rebase work cannot
+  bypass that boundary. Remaining cost needs attribution, not automatic assignment
+  to BM design.
+- Replaced the accumulated tracker with current obligations and a bounded session
+  handoff. Preserved the previous tracker verbatim in the archive; historical
+  reports remain untouched. Reconciled superseded snapshot-verification and ALT
+  sanitation claims; marked older replay plans as historical and corrected README
+  routing/scheduler wording. No runtime/dependency/host change or speedup claim.
+- Documentation validation: `git diff --check`, bounded local link/STATUS-anchor
+  validation, and byte-for-byte archived-tracker comparison passed. Existing
+  staged report work was preserved; no Rust tests or host checks were run for
+  this documentation-only change.
+- [Operation](docs/design/agave-replay-alignment.md),
+  [current state](STATUS.md),
+  [archived tracker](docs/archive/2026-09-19-status-before-replay-alignment.txt).
+
 ## 2026-09-15 (root-cost iteration 2: submit/adopt sub-stage attribution, P1 live)
 
 - Sibling wall scopes `root_submit`/`root_commit`/`root_adopt` attribute

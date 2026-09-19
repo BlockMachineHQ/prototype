@@ -1,5 +1,10 @@
 # Replay throughput: the agave-faithful path to 5 slots/s
 
+> **Superseded work ordering.** The W-line below is historical. Follow
+> [Agave replay alignment](agave-replay-alignment.md) and [STATUS](../../STATUS.md)
+> for current work. Earlier read-cache gains do not authorize account-layer
+> changes before the new post-alignment measurement and design-approval gate.
+
 Current wall-accounting and SVM aggregation semantics/validation live in
 [Replay metrics](replay-metrics.md).
 

@@ -29,9 +29,16 @@ When sources disagree, use this order:
 Do not resolve a discrepancy by blending sources. Report it and follow the
 higher-authority source.
 
+This order identifies actual runtime behavior; it does not bless behavioral
+defects. Pinned Agave is the required replay specification. A BM test that
+codifies divergence must be corrected against native behavior.
+
 ## Session protocol
 
 1. Read `STATUS.md` before planning work.
+   For the active replay operation, also read
+   `docs/design/agave-replay-alignment.md` and resume the bounded slice recorded
+   in STATUS. Recheck actual worktree/revisions and preserve other sessions' work.
 2. Inspect the relevant code, callers, and tests before relying on prose.
 3. Make the smallest change that advances the explicitly requested MVP outcome.
 4. Run the narrowest relevant local validation first. Do not invent host or soak
@@ -92,6 +99,15 @@ identified by `Cargo.toml` and `Cargo.lock` before changing such code. Feed real
 protocol values and fail loud rather than inventing defaults. Dependency pins
 and patches must not change as a side effect of another task.
 
+Replay is Agave-defined; BM improvements belong in the surrounding shreds,
+low-memory storage and fanout. Prefer native imports, then narrow shared Agave
+production extractions, then source-aligned behavior-preserving adapters. Do not
+grandfather divergent admission, scheduling, visibility, failure or completion
+semantics as BM policy. Record parity blockers, not accepted replay exceptions.
+Account-layer optimization/redesign requires the post-alignment assessment and
+explicit design approval recorded in STATUS; root/rebase work is not a bypass.
+A correctness fix needing such a redesign must surface the approval blocker.
+
 ## Source map
 
 | Question | Primary source |
@@ -105,6 +121,7 @@ and patches must not change as a side effect of another task.
 | Supermajority root, confirmed latch, thresholds | `lib/replay/src/commitment.rs`, `lib/shred/src/vote_tally.rs`, `lib/replay/src/feed.rs` |
 | Fork choice (vendored HSF) and shadow tower | `lib/replay/src/shadow.rs` |
 | Replay scheduling and execution | `lib/replay/src/feed.rs`, `driver.rs`, `scheduler.rs` |
+| Active replay-alignment method and session handoff | `docs/design/agave-replay-alignment.md`; current slice/order/approvals in `STATUS.md` |
 | Bank hash and vote oracle | `lib/replay/src/bankhash.rs`, `oracle.rs` |
 | Persistence/restart contract | `lib/store/src/store.rs`, `bin/bm/src/main.rs` |
 | Snapshot discovery/extract | `lib/snapshot/src/`, `bin/bm/src/main.rs` |

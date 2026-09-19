@@ -1,5 +1,10 @@
 # Bounded slab delta — the storage soak fix
 
+> **Current work boundary:** [Agave replay alignment](agave-replay-alignment.md)
+> defers account-layer optimization until RA-5, after baseline assessment and
+> explicit design approval in [STATUS](../../STATUS.md). Historical allocator
+> plans and benchmark results below do not bypass that gate through root/rebase work.
+
 > **Document class:** landed rationale plus historical plan. Current allocator,
 > schema, metrics, and failure behavior come from `lib/store/src/` and its tests.
 > Acceptance criteria below do not authorize a host run.

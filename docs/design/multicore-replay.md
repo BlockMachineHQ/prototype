@@ -1,5 +1,11 @@
 # Multicore replay
 
+> **Superseded execution plan.** Preserve this document as historical rationale;
+> its entry-level scheduler is not the current source contract. Active work follows
+> [Agave replay alignment](agave-replay-alignment.md) and [STATUS](../../STATUS.md).
+> Pinned native behavior is required; account-layer optimization is last and
+> requires explicit design approval.
+
 > **Document class:** landed rationale and historical benchmark. Current scheduler
 > behavior comes from `lib/replay/src/scheduler.rs`, `feed.rs`, and tests. The
 > historical plan and performance figures are not current state or authorization.
