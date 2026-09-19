@@ -362,8 +362,10 @@ impl Replay {
 
         self.interrupted = true;
         let mut progress = ConfirmationProgress::new(parent.last_blockhash());
+        let create_started = std::time::Instant::now();
         let child = Bank::new_from_parent(parent, leader, slot);
         let bank = self.forks.write().unwrap().insert_from_ledger(child);
+        let create_ms = create_started.elapsed().as_millis() as u64;
         let used_scheduler = bank.has_installed_scheduler();
         let mut timings = ExecuteTimings::default();
         // The default ProcessOptions disables verification. Never expose that
@@ -395,7 +397,17 @@ impl Replay {
         );
         let native_ms = native_started.elapsed().as_millis() as u64;
         if native_ms > 500 {
-            tracing::info!(slot, native_ms, "slow process_single_slot");
+            let details = format!(
+                "txs={} entries={} shreds={}",
+                progress.num_txs, progress.num_entries, progress.num_shreds
+            );
+            tracing::info!(
+                slot,
+                native_ms,
+                create_ms,
+                details,
+                "slow process_single_slot"
+            );
         }
         // Native early errors can precede scheduler completion as well as
         // PoH/signature jobs. Drain BOTH before removing a candidate, even when
