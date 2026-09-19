@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-19 (RA-2 A1 deployment and clean-store resume)
+
+- Published RA-2 as `5a9c533`; deployed `155bf78` after its test-only late-flush
+  correction and a passing full Linux gate. Old A1 leg stopped cleanly and
+  checkpointed at 448494235; same-store/default-flag resume took 878 seconds to
+  reopen, then reached phase 9 with 513 new exact matches by 19:41:33Z.
+- Zero mismatch, flush error or prefetch fault in the bounded check; unreconciled
+  increased by one. Repair-driven input continues; direct-ingress tip is zero.
+  Process remains running in tmux `ra2-run`. This is deployment validation, not
+  RA-2 closure or sustained acceptance. [Report](docs/reports/2026-09-19-a1-ra2-deployment.md).
+
 ## 2026-09-19 (RA-2 deployment gate: late-flush failure test)
 
 - A1's first RA-2 gate exposed a scheduling-dependent assertion in the existing

@@ -23,7 +23,7 @@ Historical handoffs and their permissions are not current instructions.
 | ID | Target | State / next gate |
 |---|---|---|
 | RA-1 | Root maintenance | Preimage batching deployed/profiled on A1; target cost lower, whole-root acceptance open; parity blockers remain |
-| RA-2 | Sanitation and preparation | Operator-selected parallel slice: shared indexed sanitation/evidence integrated locally; gate passed; entry ranges/admission/incremental input remain open |
+| RA-2 | Sanitation and preparation | Indexed sanitation/evidence deployed on A1; local/Linux gates and bounded resume passed; entry ranges/admission/incremental input remain open |
 | RA-3 | Scheduler delivery and lifecycle | Pending RA-2; native submission, priority, reusable sessions, completion |
 | RA-4 | Verification orchestration | Pending RA-3; native tick/PoH/signature lifecycle and freeze barrier |
 | RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
@@ -41,11 +41,10 @@ seek approval rather than widening scope.
   Operator selected A1 before/after profiling, checkpoint stop, same-clean-store resume and
   commit/push to the current task branch. Evaluate profiling costs, not slots/s;
   direct ingress is absent and the existing run is repair-driven.
-- **Identity:** implementation/live A1 `8b13cdbcc2f06c1f3637a9d250f567ddc364bc67`,
+- **Identity:** implementation/A1 trial `8b13cdbcc2f06c1f3637a9d250f567ddc364bc67`,
   compared with starting BM `2a97172c52a9a077134928b373b74231268092fe`;
   Agave `39fe69b77c82bd80b86a34ca5ad49ba2eaeedf72`, unchanged pins/features.
-  Subsequent changes are result/handoff documentation only; do not pull the
-  running A1 checkout to update prose.
+  Current A1 deployment supersedes this trial identity; see RA-2 below.
 - **Findings:** root authority, status retention, notification ordering, program
   cache lifecycle, historical finalized retention and failure contracts remain
   parity blockers. Details and closure sequence are in the
@@ -60,12 +59,14 @@ seek approval rather than widening scope.
   sustained whole-root or matched-state no-shift acceptance. Root authority
   remains unchanged for this isolated experiment; the measured baseline is not
   fully Agave-aligned.
-- **Runtime:** old A1 leg checkpointed cleanly at 448472751; same-store resume
-  running in tmux `0:13` (`ra1-run`), PID 2406099, default flags. At September 19
+- **Runtime evidence:** old A1 leg checkpointed cleanly at 448472751; same-store resume
+  ran in tmux `ra1-run`, PID 2406099, default flags. At September 19
   17:56:52Z: phase 9, zero mismatch/flush error, 3,020 additional matches, repair
   input active and direct-ingress tip zero. Checkpoint reopen took 867 seconds;
-  repair lag is now about 5.6k. Exact accounting, paths, digests, profiling and
+  repair lag was about 5.6k. Exact accounting, paths, digests, profiling and
   confounds are in the [results report](docs/reports/2026-09-19-a1-root-preimage-results.md).
+  That leg has since checkpointed cleanly for RA-2 deployment; current runtime
+  identity is in the RA-2 handoff below.
 - **Next action:** return to the first parity correction: native-differential
   Tower-only root authority. Preserve this performance baseline; retirement-scan
   attribution and buffered checkpoint decode are measured follow-ups, not
@@ -85,24 +86,33 @@ Record exact checks and unfinished work; do not append another running history.
 ### RA-2 current slice and next action
 
 - **Slice:** shared indexed sanitation/evidence and native constructor reuse;
-  locally validated first slice, not RA-2 closure. Operator explicitly selected
-  RA-2 implementation alongside RA-1 and authorized the paired Agave publication.
-- **Identity:** BM base `a4fc71a45fcb25fd6f42652cc9aecba40bafecb8`, local changes
-  uncommitted; Agave `c39d0733c7dcb8bb4802f1dedef515177d6c54d7` published and pinned.
+  deployed first slice with bounded live validation, not RA-2 closure. Operator
+  selected RA-2 alongside RA-1 and authorized the paired Agave publication.
+- **Identity:** implementation BM `5a9c533b6e04113e72be81e2d5e9575b627d7d1b`;
+  deployed BM `155bf788f0810e4d2c503e4e634780c80f55d5d1` adds a test-only late-flush
+  assertion correction. Agave `c39d0733c7dcb8bb4802f1dedef515177d6c54d7` pinned.
   No package-version or declared-feature changes.
 - **Changes/findings:** native-selected errors now retain exact transaction
   coordinates, including failures before BM's callback. Native construction
   replaces local glue. Whole-slot boundary loss and front-loaded admission remain
   blockers; [audit, implementation and closure sequence](docs/reports/2026-09-19-ra2-indexed-sanitation.md).
 - **Validation:** 28 native entry tests, production entry check, focused BM
-  regressions and complete local `make gate` passed. Linux, independent full-Bank
-  differential replay, live correctness and performance/memory acceptance unrun.
+  regressions and complete local gate passed. A1 Linux `make gate` passed after
+  correcting the test's late-worker-error observation. Same-store resume produced
+  513 additional exact matches by September 19 19:41:33Z, zero mismatch/flush error.
+  Independent full-Bank differential replay and sustained performance/memory/coverage
+  acceptance remain open; this is bounded deployment validation only.
 - **Next action:** preserve identity-bound completed entry-batch ranges from the
   shred decoder, then integrate native batch preparation with explicit ownership,
   evidence and budget contracts. RA-3/RA-4 session/barrier dependencies remain open.
-- **Runtime:** A1 inspected read-only September 19 18:15:54Z: clean checkout at
-  `8b13cdb`, PID 2406099 still running, exact executable digest verified. No
-  deployment or stop. This patch has no live validation. Report owns details.
+- **Runtime:** A1 clean checkpoint at 448494235, then same-store resume at `155bf78`;
+  PID 2468582, tmux `0:11` / `@13` (`ra2-run`), default flags. At September 19
+  19:41:33Z phase 9, lag 10,211, repair input active, direct-ingress tip zero.
+  Reopen took 878 seconds; unreconciled rose by one to 2,861. Exact accounting,
+  executable digest, paths and gate failures are in the
+  [deployment report](docs/reports/2026-09-19-a1-ra2-deployment.md).
+  Leave the running checkout at its tested executable revision; later prose commits
+  are not a reason to pull or restart.
 - **Boundary:** RA-1 parity remains independently open; ancestry/account design
   remains RA-G/RA-5 gated. Operator now authorizes BM commit/push and A1 deployment
   of this slice: unchanged-checkout clean stop, exact-revision Linux gate, then
