@@ -1119,6 +1119,46 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_rearrival_during_flight_defers_instead_of_failing() {
+        let mut f = Fixture::new(40);
+        f.feed.driver.set_pipeline(nz(2));
+        f.feed.pipeline = nz(2);
+        f.refresh();
+        let root = f.feed.root().unwrap();
+        let one = f.candidate(root, 1, false);
+        // Duplicate-version candidate for the same slot while it executes.
+        let mut other_version = one.clone();
+        other_version.originals.version_tag = Hash::new_unique();
+        let step = f.feed.step(vec![one.clone()], &f.pool).unwrap();
+        assert_eq!(step.admitted, vec![1]);
+        // Re-arrival of both the exact and a conflicting version during the
+        // in-flight window must defer, never error the session.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut settled = Vec::new();
+        while !settled.contains(&1) && std::time::Instant::now() < deadline {
+            let step = f
+                .feed
+                .step(vec![one.clone(), other_version.clone()], &f.pool)
+                .unwrap();
+            assert_eq!(step.admitted, Vec::<u64>::new());
+            settled.extend(step.executed);
+            if !settled.contains(&1) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert!(settled.contains(&1));
+        // After settlement the exact re-arrival is already executed; the
+        // conflicting version demands explicit replacement.
+        let step = f.feed.step(vec![one], &f.pool).unwrap();
+        assert_eq!(step.progress, FeedProgress::AlreadyExecuted(f.feed.banks[&1].bank));
+        let step = f.feed.step(vec![other_version], &f.pool).unwrap();
+        assert!(matches!(
+            step.progress,
+            FeedProgress::ReplacementRequired { .. }
+        ));
+    }
+
+    #[test]
     fn pipeline_worker_failure_latches_the_feed_terminally() {
         let mut f = Fixture::new(40);
         f.feed.driver.set_pipeline(nz(2));
@@ -1156,6 +1196,7 @@ pub struct FeedBank {
     pub originals: Option<CompletedSlotVersion>,
 }
 
+#[derive(Clone)]
 pub struct FeedCandidate {
     pub originals: CompletedSlotVersion,
     /// Already authenticated schedule identity, never derived from a shred signer.
@@ -1873,6 +1914,13 @@ impl Feed {
                         requested: originals,
                     }
                 }
+            } else if self.in_flight.contains_key(&originals.slot) {
+                // A duplicate-version or re-emitted completion hint for a slot
+                // whose attempt is executing right now. It is neither an
+                // identity failure nor executable work: keep it queued and
+                // resolve it (already-executed or replacement) once the
+                // attempt settles.
+                FeedProgress::AwaitingData
             } else if let Some(parent) = self
                 .banks
                 .get(&originals.parent_slot)
