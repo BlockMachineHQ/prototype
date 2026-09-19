@@ -1,5 +1,52 @@
 # bm — changelog
 
+## 2026-09-19 (concurrent replay slot pipeline; locally gated)
+
+- Landed on `bm-native-driver-cutover`: bounded asynchronous replay pipeline
+  in `lib/replay`, **default depth 1 keeps the historical fully-serial slot
+  path** (inline execution, unchanged semantics).
+  - `lib/replay/src/execution.rs`: replay split into `admit_child`,
+     `AdmittedSlot::execute` (pinned native `process_single_slot` plus both
+     execution/verification joins, runnable on any thread) and settlement
+     (`finish_admitted`/`fail_admitted`/`drop_admitted`/`poison`). A panic
+     during child construction/insertion latches the coordinator without
+     touching the poisoned fork lock. `replay_slot`/`replay_child` remain
+     synchronous wrappers.
+  - `lib/replay/src/notifications.rs`: vote/status captures keyed by slot;
+    multiple attempts interleave on the shared native senders; unknown/late
+    messages remain fail-closed exactly as before.
+  - `lib/replay/src/driver.rs`: `replay_window` split into
+    `admit_window`/`execute_attempt`/`complete_window` with in-flight
+    tracking, pipeline capacity, ledger-prune protection for in-flight
+    slots, a quiescence guard for replacement retirement, and
+    drop-without-publication for attempts whose Bank a concurrent root
+    application pruned off the rooted lineage. The driver ledger is
+    `Arc<Blockstore>` (session scratch shared with workers).
+  - `lib/replay/src/feed.rs`/`live.rs`: `Feed::step` takes a candidate
+    batch, admits up to the pipeline bound, executes inline at depth 1 and
+    on bounded `bmSlotReplay{slot}` workers at depth >1, and settles
+    completions at the start of every step. `Live` gathers up to
+    `--replay-pipeline` candidates per tick and gates explicit
+    replacements on `pipeline_quiescent`; `checkpoint_ready`/
+    `into_checkpoint_root` require an empty pipeline; worker panics convert
+    to terminal `Interrupted` and `Feed::abort` joins workers.
+  - `bin/bm`: `--replay-pipeline`/`REPLAY_PIPELINE` flag (default 1); new
+    metrics `bm_replay_pipeline_in_flight_slots`,
+    `bm_replay_pipeline_dropped_total`.
+- New regressions: driver split-API sibling overlap with reverse-order
+  settlement; feed pipeline-2 (concurrent sibling admission, root
+  application under flight, worker failure latch, drained checkpoint); live
+  pipeline-2 admission/drain through clean shutdown; collector interleaving.
+- Full local `make gate` green (fmt, provenance, check, strict clippy,
+  tests, release build). The known-flaky genesis loopback test failed once
+  under first full-gate load and passed focused and on gate retry (same
+  behavior with the changes stashed).
+- Boundary carried from the approved plan: attempts require frozen parents,
+  so a linear catch-up chain still serializes on the measured
+  `process_single_slot` latency floor; depth >1 overlaps sibling forks and
+  preparation/settlement only. Sustained-rate effect is unmeasured on live
+  hosts; D1 depth-2 validation is the next step.
+
 ## 2026-09-18/19 (first live Linux/turbine run of the native cutover, D1)
 
 - Landed on `bm-native-driver-cutover` through `eab2ef0`, live-validated on

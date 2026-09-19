@@ -26,21 +26,24 @@ use bm_shred::{
     EpochStakeCatalog,
     window::{CompletedSlotVersion, RepairSelection, ShredWindow, WindowError},
 };
+use rayon::ThreadPool;
 use solana_hash::Hash;
 use solana_leader_schedule::SlotLeader;
 use solana_ledger::blockstore::{Blockstore, BlockstoreError, blockstore_purge::PurgeType};
-use solana_ledger::blockstore_processor::TransactionStatusMessage;
+use solana_ledger::blockstore_processor::{TransactionStatusMessage, TransactionStatusSender};
 use solana_pubkey::Pubkey;
 use solana_runtime::{
     bank::{Bank, FrozenExternalAccountPin},
-    vote_sender_types::ReplayVoteMessage,
+    vote_sender_types::{ReplayVoteMessage, ReplayVoteSender},
 };
 use solana_vote::vote_parser::ParsedVote;
 use thiserror::Error;
 
 use crate::{
     commitment::CommitmentTracker,
-    execution::{FrozenBankIdentity, Replay, ReplayError, ReplayNotifications},
+    execution::{
+        AdmittedSlot, FrozenBankIdentity, Replay, ReplayError, ReplayNotifications, ReplayedSlot,
+    },
     ingress::{Ingress, IngressError},
     policy::{
         InvalidationAuthorization, Policy, PolicyError, RootAuthorization, epoch_stake_context,
@@ -79,6 +82,9 @@ pub struct DriverLimits {
     /// Distinct authenticated epoch contexts. Retired only below all retained
     /// native Bank epoch caches and the commitment applied-floor epoch.
     pub epoch_contexts: NonZeroUsize,
+    /// Maximum concurrently executing admitted replay attempts (pipeline
+    /// depth). One preserves the historical fully-serial slot path.
+    pub pipeline: NonZeroUsize,
 }
 
 #[derive(Debug, Error)]
@@ -192,8 +198,35 @@ impl BankProjection {
     }
 }
 
+/// One admitted, executing replay attempt. Correlated by exact slot: the
+/// driver refuses a second attempt on any occupied slot, retained or in-flight.
+struct InFlight {
+    bank_id: u64,
+    expected: CompletedSlotVersion,
+}
+
+/// An admitted attempt ready for native execution on any thread. `execute`
+/// and settlement together form the split that was previously one synchronous
+/// `replay_window` call; workers carry this handle and return the result to
+/// the coordinating feed thread.
+pub struct WindowAttempt {
+    /// Exact admitted originals for completion correlation.
+    pub expected: CompletedSlotVersion,
+    admitted: AdmittedSlot,
+}
+
+impl WindowAttempt {
+    pub fn slot(&self) -> u64 {
+        self.admitted.slot()
+    }
+
+    pub fn bank_id(&self) -> u64 {
+        self.admitted.bank_id()
+    }
+}
+
 pub struct Driver {
-    ledger: Blockstore,
+    ledger: Arc<Blockstore>,
     replay: Replay,
     // Declaration order matters: native pool/senders drop before collectors.
     notifications: Notifications,
@@ -204,6 +237,8 @@ pub struct Driver {
     gossip: crate::gossip::Gossip,
     catalog: EpochStakeCatalog,
     retained: HashMap<u64, FrozenBankIdentity>,
+    // Admitted attempts awaiting settlement, keyed by slot.
+    in_flight: BTreeMap<u64, InFlight>,
     limits: DriverLimits,
     ledger_bytes: usize,
     ledger_payloads: HashMap<u64, usize>,
@@ -275,7 +310,7 @@ impl Driver {
         };
         let policy = Policy::new(&replay, limits.banks, node_identity)?;
         Ok(Self {
-            ledger,
+            ledger: Arc::new(ledger),
             replay,
             notifications,
             uses_scheduler: matches!(execution, Execution::Unified { .. }),
@@ -286,6 +321,7 @@ impl Driver {
             duplicate_repairs: BTreeMap::new(),
             catalog,
             retained: HashMap::from([(identity.slot, identity)]),
+            in_flight: BTreeMap::new(),
             limits,
             ledger_bytes: 0,
             ledger_payloads: HashMap::new(),
@@ -299,9 +335,43 @@ impl Driver {
         self.terminal
     }
 
+    /// Shared scratch ledger handle for replay workers. Blockstore is a
+    /// session-local execution database; all access stays within this driver.
+    pub(crate) fn ledger_handle(&self) -> Arc<Blockstore> {
+        Arc::clone(&self.ledger)
+    }
+
+    /// Cloned native event senders for a worker's provisional notifications.
+    pub(crate) fn notification_senders(&self) -> (ReplayVoteSender, TransactionStatusSender) {
+        (
+            self.notifications.votes().clone(),
+            self.notifications.statuses().clone(),
+        )
+    }
+
+    /// Configured maximum number of concurrently executing attempts.
+    pub fn pipeline_depth(&self) -> usize {
+        self.limits.pipeline.get()
+    }
+
+    /// Number of attempts currently admitted and awaiting settlement.
+    pub fn in_flight_slots(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    fn settle_in_flight(&mut self, slot: u64) {
+        self.in_flight.remove(&slot);
+        metrics::gauge!(crate::metrics::PIPELINE_IN_FLIGHT).set(self.in_flight.len() as f64);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_vote_transaction_cap(&mut self, cap: NonZeroUsize) {
         self.limits.vote_transactions = cap;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pipeline(&mut self, pipeline: NonZeroUsize) {
+        self.limits.pipeline = pipeline;
     }
 
     fn ready(&self) -> Result<(), DriverError> {
@@ -448,6 +518,12 @@ impl Driver {
         proposal: &ReplacementAuthorization,
     ) -> Result<(), DriverError> {
         self.ready()?;
+        // Retirement mutates fork ancestry and purges ledger slots; an
+        // in-flight attempt could be executing a descendant of a retired leaf.
+        // Callers gate on quiescence; reaching this non-terminal is a bug.
+        if !self.in_flight.is_empty() {
+            return Err(DriverError::StaleReplacement);
+        }
         if self.propose_replacement(
             proposal.invalidation.stale,
             proposal.invalidation.replacement_hash,
@@ -708,6 +784,9 @@ impl Driver {
     /// mandatory caller inputs from the authenticated schedule/network context.
     /// Missing exports defer. Wrong parent/version and capacity refuse before
     /// ledger mutation. Retries after admission are never automatic.
+    ///
+    /// Synchronous admit + execute + settle. The split surface used by the
+    /// pipelined feed is `admit_window`, `execute_attempt`, `complete_window`.
     pub fn replay_window(
         &mut self,
         window: &ShredWindow,
@@ -717,6 +796,29 @@ impl Driver {
         shred_version: u16,
         pool: &rayon::ThreadPool,
     ) -> Result<Option<ExecutedSlot>, DriverError> {
+        let attempt = match self.admit_window(window, expected, parent, leader, shred_version)? {
+            Some(attempt) => attempt,
+            None => return Ok(None),
+        };
+        let (votes, statuses) = self.notification_senders();
+        let result = Self::execute_attempt(&self.ledger, pool, &votes, &statuses, attempt);
+        self.complete_window(expected, result)
+    }
+
+    /// Preflight and admit one exact slot: replacement revalidation, exact
+    /// frozen parent, capacity (including in-flight attempts), bounded window
+    /// export, ledger insertion and native child construction. Returns a
+    /// registered in-flight attempt whose capture is already open, or `None`
+    /// when the window cannot export the exact version yet. Preflight errors
+    /// keep the driver usable; errors after the first side effect are terminal.
+    pub fn admit_window(
+        &mut self,
+        window: &ShredWindow,
+        expected: CompletedSlotVersion,
+        parent: FrozenBankIdentity,
+        leader: SlotLeader,
+        shred_version: u16,
+    ) -> Result<Option<WindowAttempt>, DriverError> {
         self.ready()?;
         if let Some(selected) = self.replacements.get(&expected.slot) {
             if selected.originals != expected || selected.parent != parent {
@@ -745,14 +847,28 @@ impl Driver {
             || expected.slot <= parent.slot
             || parent_bank.block_id() != Some(expected.parent_block_id)
             || self.retained.contains_key(&expected.slot)
+            || self.in_flight.contains_key(&expected.slot)
         {
             return Err(DriverError::Identity);
         }
         drop(parent_bank);
-        if self.retained.len() + self.replacements.len()
-            - usize::from(self.replacements.contains_key(&expected.slot))
-            >= self.limits.banks.get()
-        {
+        // Occupied positions: retained banks, in-flight attempts and pending
+        // replacement positions, with the expected slot's own pending
+        // replacement (consumed by this very admission) counted once.
+        let occupied = self.retained.len()
+            + self.in_flight.len()
+            + self
+                .replacements
+                .keys()
+                .filter(|slot| {
+                    !self.retained.contains_key(slot) && !self.in_flight.contains_key(slot)
+                })
+                .count()
+            - usize::from(self.replacements.contains_key(&expected.slot));
+        if occupied >= self.limits.banks.get() {
+            return Err(DriverError::Capacity);
+        }
+        if self.in_flight.len() >= self.limits.pipeline.get() {
             return Err(DriverError::Capacity);
         }
         let remaining = self.limits.ledger_payload_bytes.get() - self.ledger_bytes;
@@ -772,13 +888,8 @@ impl Driver {
         }
         // Everything after this point may have native/policy side effects.
         self.terminal = true;
-        self.ingress.admit(
-            &mut self.ledger,
-            &export,
-            expected,
-            &leader.id,
-            shred_version,
-        )?;
+        self.ingress
+            .admit(&self.ledger, &export, expected, &leader.id, shred_version)?;
         let payload_bytes = export
             .shreds
             .iter()
@@ -787,33 +898,115 @@ impl Driver {
         self.ledger_bytes += payload_bytes;
         self.ledger_payloads.insert(expected.slot, payload_bytes);
         self.notifications.begin(expected.slot)?;
-        let result = self.replay.replay_child(
+        let admitted = match self.replay.admit_child(
             &self.ledger,
             expected.slot,
-            parent,
+            Some(parent),
             leader,
             shred_version,
-            pool,
             Some(0),
+        ) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                // End the opened capture so a later close cannot strand it;
+                // the driver is already terminal from the side effects above.
+                let _ = self.notifications.fence(expected.slot);
+                return Err(error.into());
+            }
+        };
+        let bank_id = admitted.bank_id();
+        self.in_flight
+            .insert(expected.slot, InFlight { bank_id, expected });
+        self.terminal = false;
+        metrics::gauge!(crate::metrics::PIPELINE_IN_FLIGHT).set(self.in_flight.len() as f64);
+        Ok(Some(WindowAttempt { expected, admitted }))
+    }
+
+    /// Native execution of one admitted attempt. Runs the pinned processor
+    /// with both execution and verification joins and no shared driver state,
+    /// so any thread (including a replay worker) may run it. The coordinated
+    /// result must be settled through `complete_window` on the driver thread.
+    pub fn execute_attempt(
+        ledger: &Blockstore,
+        pool: &ThreadPool,
+        votes: &ReplayVoteSender,
+        statuses: &TransactionStatusSender,
+        attempt: WindowAttempt,
+    ) -> Result<ReplayedSlot, ReplayError> {
+        attempt.admitted.execute(
+            ledger,
+            pool,
             ReplayNotifications {
-                votes: Some(self.notifications.votes()),
-                transactions: Some(self.notifications.statuses()),
+                votes: Some(votes),
+                transactions: Some(statuses),
                 ..Default::default()
             },
-        );
+        )
+    }
+
+    /// Settle one admitted attempt on the coordinator thread: fence its
+    /// notification capture, verify identities, then run policy/commitment
+    /// admission exactly as the synchronous path did.
+    ///
+    /// Returns `Ok(None)` when a root application pruned the attempt's Bank
+    /// off the rooted lineage while it executed; the attempt is dropped and
+    /// its ledger data purged without publication. Any other failure is
+    /// terminal for the driver, matching the historical fail-closed contract.
+    pub fn complete_window(
+        &mut self,
+        expected: CompletedSlotVersion,
+        result: Result<ReplayedSlot, ReplayError>,
+    ) -> Result<Option<ExecutedSlot>, DriverError> {
+        self.ready()?;
+        let bank_id = match self.in_flight.get(&expected.slot) {
+            Some(in_flight) if in_flight.expected == expected => in_flight.bank_id,
+            _ => return Err(DriverError::Identity),
+        };
+        self.terminal = true;
+        // A root application may have pruned this attempt's Bank from the
+        // fork tree while it executed. Native pruning only drops the map
+        // entry; the worker's Bank reference kept the account view alive.
+        // Such an attempt is dropped: fence the capture to clear it, settle
+        // the registration and purge the now-unreferenced ledger data.
+        if self.replay.bank(expected.slot).is_none() {
+            let capture = self.notifications.fence(expected.slot);
+            capture?;
+            self.replay.drop_admitted(expected.slot, bank_id)?;
+            self.settle_in_flight(expected.slot);
+            self.purge_retired_slot(expected.slot)?;
+            self.terminal = false;
+            metrics::counter!(crate::metrics::PIPELINE_DROPPED).increment(1);
+            return Ok(None);
+        }
         // Native execution and verification have both completed. A collector
         // fence drains every queued message even though pool senders stay live.
         // On unwind no fence/publication occurs; collectors keep draining until
         // native pool destruction, before their own teardown in field order.
-        let capture = self.notifications.fence();
-        let result = result?;
+        let capture = self.notifications.fence(expected.slot);
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                if matches!(error, ReplayError::Interrupted) {
+                    self.replay.poison();
+                }
+                self.replay.fail_admitted(expected.slot, bank_id)?;
+                self.settle_in_flight(expected.slot);
+                return Err(error.into());
+            }
+        };
         let (votes, statuses) = capture?;
         let identity = FrozenBankIdentity::of(&result.bank).ok_or(DriverError::Identity)?;
+        // Settlement below keeps the frozen Bank in the fork tree exactly as
+        // the synchronous path did: these post-execution refusals latch the
+        // driver terminal without unwinding native state.
+        let settle = |replay: &mut Replay| replay.finish_admitted(expected.slot, bank_id);
         if self
             .replacements
             .get(&expected.slot)
             .is_some_and(|selected| identity.hash != selected.hash)
         {
+            let _ = settle(&mut self.replay);
+            self.settle_in_flight(expected.slot);
             return Err(PolicyError::ReplacementEvidence.into());
         }
         if result.used_scheduler != self.uses_scheduler
@@ -824,10 +1017,14 @@ impl Driver {
                 .feature_set
                 .is_active(&agave_feature_set::alpenglow::id())
         {
+            let _ = settle(&mut self.replay);
+            self.settle_in_flight(expected.slot);
             return Err(DriverError::Identity);
         }
         let votes = votes.finish(identity)?;
         statuses.finish(identity)?;
+        let _ = settle(&mut self.replay);
+        self.settle_in_flight(expected.slot);
         // Execution is complete; subsequent consensus admission/selection is a
         // separate boundary and cannot turn vote/reset work into executed slots.
         metrics::counter!(crate::metrics::EXECUTED_SLOTS).increment(1);
@@ -1014,12 +1211,13 @@ impl Driver {
     fn prune_ledger(&mut self) -> Result<(), DriverError> {
         // BankForks::get_non_rooted can keep ancestors below the root
         // down to highest_supermajority_root. Use actual native retention, not
-        // slot < root, so those Banks' ledger data survives too.
+        // slot < root, so those Banks' ledger data survives too. In-flight
+        // attempts' data is excluded until their completion settles it.
         let mut retired: Vec<_> = self
             .ledger_payloads
             .keys()
             .copied()
-            .filter(|slot| !self.retained.contains_key(slot))
+            .filter(|slot| !self.retained.contains_key(slot) && !self.in_flight.contains_key(slot))
             .collect();
         retired.sort_unstable_by_key(|slot| std::cmp::Reverse(*slot));
         for slot in retired {
@@ -1034,21 +1232,29 @@ impl Driver {
 /// consuming so blocking native sends cannot strand execution/verification joins.
 #[derive(Default)]
 struct StatusDrain {
+    slot: u64,
     frozen: Option<FrozenBankIdentity>,
     failed: bool,
 }
 
 impl StatusDrain {
+    fn new(slot: u64) -> Self {
+        Self {
+            slot,
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     fn consume(receiver: crossbeam_channel::Receiver<TransactionStatusMessage>, slot: u64) -> Self {
-        let mut drain = Self::default();
+        let mut drain = Self::new(slot);
         for message in receiver {
-            drain.push(message, slot);
+            drain.push(message);
         }
         drain
     }
 
-    fn push(&mut self, message: TransactionStatusMessage, slot: u64) {
+    fn push(&mut self, message: TransactionStatusMessage) {
         let drain = self;
         if drain.failed {
             return;
@@ -1056,13 +1262,13 @@ impl StatusDrain {
         match message {
             TransactionStatusMessage::Freeze(bank) => {
                 let identity = FrozenBankIdentity::of(&bank);
-                if bank.slot() != slot || identity.is_none() || drain.frozen.is_some() {
+                if bank.slot() != drain.slot || identity.is_none() || drain.frozen.is_some() {
                     drain.failed = true;
                 }
                 drain.frozen = identity;
             }
             TransactionStatusMessage::Batch((batch, work)) => {
-                if batch.slot != slot
+                if batch.slot != drain.slot
                     || work.is_some()
                     || batch.transactions.len() != batch.commit_results.len()
                     || batch.transactions.len() != batch.transaction_indexes.len()
@@ -1257,6 +1463,7 @@ mod tests {
                     vote_channel: nz(1),
                     vote_transactions: nz(cap),
                     epoch_contexts: nz(16),
+                    pipeline: nz(1),
                 },
                 Pubkey::new_unique(),
                 execution,
@@ -1653,6 +1860,54 @@ mod tests {
         assert!(f.driver.is_terminal());
         assert!(!f.driver.retained.contains_key(&1));
         assert!(f.driver.policy.hsf().contains_block(&(1, old.bank.hash)));
+    }
+
+    #[test]
+    fn split_attempts_overlap_on_sibling_forks_and_settle_in_reverse_order() {
+        let mut f = Fixture::new(8);
+        f.driver.limits.pipeline = nz(2);
+        let root = f.driver.root().unwrap();
+        let (one, _) = f.export(root, 1, false, false);
+        let (two, _) = f.export(root, 2, false, false);
+        let leader = f.leader();
+        let first = f
+            .driver
+            .admit_window(&f.window, one, root, leader, 17)
+            .unwrap()
+            .unwrap();
+        let second = f
+            .driver
+            .admit_window(&f.window, two, root, leader, 17)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.driver.in_flight_slots(), 2);
+        // A same-slot second attempt is refused while the first is in flight.
+        assert!(matches!(
+            f.driver.admit_window(&f.window, one, root, leader, 17),
+            Err(DriverError::Identity)
+        ));
+        let ledger = f.driver.ledger_handle();
+        let ledger2 = ledger.clone();
+        let (votes, statuses) = f.driver.notification_senders();
+        let (votes2, statuses2) = (votes.clone(), statuses.clone());
+        let pool = &f.pool;
+        let (done_first, done_second) = std::thread::scope(|scope| {
+            let a = scope
+                .spawn(move || Driver::execute_attempt(&ledger, pool, &votes, &statuses, first));
+            let b = scope.spawn(move || {
+                Driver::execute_attempt(&ledger2, pool, &votes2, &statuses2, second)
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        // Settle in reverse order: completions must not depend on admission
+        // order, and both publish as distinct retained siblings.
+        let two_done = f.driver.complete_window(two, done_second).unwrap().unwrap();
+        let one_done = f.driver.complete_window(one, done_first).unwrap().unwrap();
+        assert_ne!(one_done.bank.bank_id, two_done.bank.bank_id);
+        assert_eq!(f.driver.in_flight_slots(), 0);
+        assert!(f.driver.exact_bank(one_done.bank).is_ok());
+        assert!(f.driver.exact_bank(two_done.bank).is_ok());
+        f.driver.select().unwrap();
     }
 
     #[test]
@@ -2310,6 +2565,7 @@ mod tests {
                 vote_channel: nz(1),
                 vote_transactions: nz(64),
                 epoch_contexts: nz(16),
+                pipeline: nz(1),
             },
             Pubkey::new_unique(),
         )

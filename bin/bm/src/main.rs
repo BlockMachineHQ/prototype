@@ -166,10 +166,12 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
     } else {
         args.replay_exec_threads
     });
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(handlers.get())
-        .thread_name(|i| format!("bmReplayVerify{i}"))
-        .build()?;
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(handlers.get())
+            .thread_name(|i| format!("bmReplayVerify{i}"))
+            .build()?,
+    );
     // Blockstore is a session-local execution scratch database, never a resume
     // authority. Each run gets a new empty directory; prior stores are not opened
     // or repaired. Native Bank/status/account state is the restart contract.
@@ -188,6 +190,7 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
             vote_channel: nz(1024),
             vote_transactions: nz(262_144),
             epoch_contexts: nz(8),
+            pipeline: nz(args.replay_pipeline.max(1)),
         },
         args.identity.pubkey(),
         // Diagnostic escape hatch for execution-engine comparison on hosts;
@@ -229,6 +232,7 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
             pending_versions: nz(131_072),
             events_per_tick: nz(EVENTS_PER_TICK),
             export_bytes: nz(SLOT_BYTES),
+            pipeline: nz(args.replay_pipeline.max(1)),
             idle: Duration::from_millis(10),
             drain_timeout: Duration::from_secs(600),
         },

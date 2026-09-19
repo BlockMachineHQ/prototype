@@ -16,7 +16,7 @@ fn nz(value: usize) -> NonZeroUsize {
 
 struct Fixture {
     live: Live<RootIngress>,
-    pool: rayon::ThreadPool,
+    pool: Arc<rayon::ThreadPool>,
     completed: crossbeam_channel::Sender<SlotComplete>,
     gossip: crossbeam_channel::Sender<GossipVoteBatch>,
     bridge: Arc<bm_bridge::Bridge>,
@@ -41,6 +41,15 @@ impl Fixture {
     }
 
     fn with_publication(banks: usize, execution: crate::driver::Execution, publish: bool) -> Self {
+        Self::with_pipeline(banks, execution, publish, 1)
+    }
+
+    fn with_pipeline(
+        banks: usize,
+        execution: crate::driver::Execution,
+        publish: bool,
+        pipeline: usize,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let leader = Keypair::new();
         let mut genesis = solana_runtime::genesis_utils::create_genesis_config_with_leader(
@@ -89,6 +98,7 @@ impl Fixture {
                 vote_channel: nz(1),
                 vote_transactions: nz(8192),
                 epoch_contexts: nz(16),
+                pipeline: nz(pipeline),
             },
             solana_pubkey::Pubkey::new_unique(),
             execution,
@@ -124,6 +134,7 @@ impl Fixture {
                 pending_versions: nz(128),
                 events_per_tick: nz(64),
                 export_bytes: nz(1_000_000),
+                pipeline: nz(pipeline),
                 idle: Duration::from_millis(1),
                 drain_timeout: Duration::from_secs(5),
             },
@@ -132,10 +143,12 @@ impl Fixture {
         .unwrap();
         Self {
             live,
-            pool: rayon::ThreadPoolBuilder::new()
-                .num_threads(2)
-                .build()
-                .unwrap(),
+            pool: Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .unwrap(),
+            ),
             completed,
             gossip,
             bridge,
@@ -348,15 +361,9 @@ fn duplicate_evidence_drives_replacement_without_operator_requests() {
     control.set_block_id(Some(root_block));
     assert_eq!(control.hash(), root.hash);
     let mut control = crate::execution::Replay::from_root(control, nz(8)).unwrap();
-    let mut ledger = Blockstore::open(&f._dir.path().join("replacement-control")).unwrap();
+    let ledger = Blockstore::open(&f._dir.path().join("replacement-control")).unwrap();
     crate::ingress::Ingress::new(1_000_000)
-        .admit(
-            &mut ledger,
-            &export,
-            export.identity,
-            &f.leader.pubkey(),
-            17,
-        )
+        .admit(&ledger, &export, export.identity, &f.leader.pubkey(), 17)
         .unwrap();
     let expected = control
         .replay_slot(
@@ -770,4 +777,62 @@ fn live_input_receivers_survive_until_authorized_worker_join() {
             .unwrap_err()
             .is_disconnected()
     );
+}
+
+#[test]
+fn live_pipeline_two_admits_siblings_drains_and_checkpoints_cleanly() {
+    let mut f = Fixture::with_pipeline(40, crate::driver::Execution::Rayon, true, 2);
+    let root = f.live.feed.root().unwrap();
+    let block = f.live.feed.bank(root).unwrap().block_id;
+    // Two sibling completions of the root; the fixture's running PoH state is
+    // rewound between them so both derive from the root bank.
+    let saved = (f.hash, f.ticks);
+    let (one, _) = f.shreds(1, 0, block, None);
+    f.hash = saved.0;
+    f.ticks = saved.1;
+    let (two, _) = f.shreds(2, 0, block, None);
+    f.completed.send(one).unwrap();
+    f.completed.send(two).unwrap();
+    // Drive ticks until both sibling hints were admitted onto the pipeline
+    // and their worker attempts settled.
+    let settled = 'settled: {
+        for _ in 0..2000 {
+            f.live.tick(&f.pool).unwrap();
+            if f.live.pending.is_empty() && f.live.feed.pipeline_quiescent() {
+                break 'settled true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    };
+    assert!(settled, "both sibling attempts must admit and settle");
+    assert!(!f.live.pending.contains_key(&(1, one.merkle_root)));
+    f.live.inputs.stop.store(true, Ordering::Release);
+    // The drain completes only after the pipeline emptied (checkpoint_ready
+    // includes the in-flight gate).
+    let mut drained = false;
+    for _ in 0..2000 {
+        if f.live.tick(&f.pool).unwrap() {
+            drained = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        drained,
+        "pipeline drain must complete within the drain timeout"
+    );
+    let root = f.live.feed.root().unwrap();
+    let mut workers = Workers {
+        joined: false,
+        fail_check: false,
+        fail_join: false,
+    };
+    let checkpoint = f.live.run_joined(&f.pool, &mut workers).unwrap();
+    assert_eq!(checkpoint.root(), root);
+    assert!(workers.joined);
+    // Persistence of a never-advanced root is covered by the repeated-roots
+    // fixtures; here the drain/handoff through the pipelined runner is the
+    // behavior under test.
+    drop(checkpoint);
 }

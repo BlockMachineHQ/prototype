@@ -7,6 +7,7 @@ edition.workspace = true
 bm-acc-seam = { workspace = true }
 bm-shred = { workspace = true }
 bm-bridge = { workspace = true }
+agave-votor-messages = { workspace = true }
 
 # Production consensus helpers, not a validator/service instance.
 # Deliberately accepts solana-core's build-time dependency graph.

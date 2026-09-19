@@ -315,6 +315,17 @@ pub struct CliArgs {
     )]
     pub replay_exec_threads: usize,
 
+    /// Maximum slots replaying concurrently (admitted in-flight attempts).
+    /// 1 keeps the historical fully-serial slot path; values above one
+    /// dispatch additional ready slots to bounded replay workers.
+    #[arg(
+        long,
+        env = "REPLAY_PIPELINE",
+        help_heading = "TVU",
+        default_value_t = 1
+    )]
+    pub replay_pipeline: usize,
+
     /// Account-view budget, including retained fork writes and restore
     /// scratch. Must be positive. This is not a whole-process RSS limit.
     #[arg(

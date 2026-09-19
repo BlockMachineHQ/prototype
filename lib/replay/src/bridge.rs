@@ -376,6 +376,7 @@ mod tests {
                 vote_channel: cap,
                 vote_transactions: cap,
                 epoch_contexts: cap,
+                pipeline: std::num::NonZeroUsize::new(1).unwrap(),
             },
             Pubkey::new_unique(),
         )

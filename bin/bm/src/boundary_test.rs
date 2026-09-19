@@ -272,6 +272,7 @@ fn joined_shutdown(
             vote_channel: nz(8),
             vote_transactions: nz(4096),
             epoch_contexts: nz(8),
+            pipeline: nz(1),
         },
         solana_pubkey::Pubkey::new_unique(),
         Execution::Unified { handlers: nz(1) },
@@ -305,16 +306,19 @@ fn joined_shutdown(
             pending_versions: nz(16),
             events_per_tick: nz(16),
             export_bytes: nz(SLOT_BYTES),
+            pipeline: nz(1),
             idle: Duration::from_millis(1),
             drain_timeout: Duration::from_secs(1),
         },
         [],
     )
     .unwrap();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap(),
+    );
     let mut workers = Workers {
         joined: 0,
         fail_join,

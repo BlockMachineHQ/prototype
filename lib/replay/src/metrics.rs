@@ -1,10 +1,11 @@
 //! Small BM-owned native boundary observations; no Bank retention or policy state.
-//! Seven families / ten series. Registration describes but never seeds samples.
 
 pub(crate) const EXECUTED_SLOTS: &str = "bm_replay_executed_slots_total";
 pub(crate) const APPLIED_ROOT_SLOT: &str = "bm_replay_applied_root_slot";
 const PUBLISHED_SLOT: &str = "bm_replay_published_slot";
 pub(crate) const CHECKPOINT_SUCCESS: &str = "bm_replay_checkpoint_success";
+pub(crate) const PIPELINE_DROPPED: &str = "bm_replay_pipeline_dropped_total";
+pub(crate) const PIPELINE_IN_FLIGHT: &str = "bm_replay_pipeline_in_flight_slots";
 pub(crate) const PARKED_EVICTED: &str = "bm_votelistener_parked_evicted_total";
 pub(crate) const RETAINED_KEYS: &str = "bm_votelistener_retained_keys";
 pub(crate) const PENDING_GOSSIP_KEYS: &str = "bm_votelistener_pending_gossip_keys";
@@ -25,6 +26,14 @@ pub fn describe() {
     metrics::describe_gauge!(
         CHECKPOINT_SUCCESS,
         "Last consuming native checkpoint persistence result: 1 only after backend clean commit succeeds, 0 on returned preflight/backend error; absent before a result, panics and process termination may leave no sample"
+    );
+    metrics::describe_counter!(
+        PIPELINE_DROPPED,
+        "Admitted replay attempts dropped without publication because a root application pruned their Bank off the rooted lineage while they executed"
+    );
+    metrics::describe_gauge!(
+        PIPELINE_IN_FLIGHT,
+        "Admitted replay attempts currently executing or awaiting coordinator settlement"
     );
     metrics::describe_counter!(
         PARKED_EVICTED,

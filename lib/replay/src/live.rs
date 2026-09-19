@@ -209,6 +209,8 @@ pub struct LiveLimits {
     pub pending_versions: NonZeroUsize,
     pub events_per_tick: NonZeroUsize,
     pub export_bytes: NonZeroUsize,
+    /// Candidates admitted per tick; feeds the driver's pipeline bound.
+    pub pipeline: NonZeroUsize,
     pub idle: Duration,
     pub drain_timeout: Duration,
 }
@@ -435,7 +437,7 @@ impl<I: LiveIngress> Live<I> {
     /// remain queued. Round-robin traversal prevents an orphan from starving
     /// executable siblings. Native duplicate evidence authorizes replacement;
     /// conflicting arrivals alone remain queued without retirement authority.
-    fn tick(&mut self, pool: &rayon::ThreadPool) -> Result<bool, FeedError> {
+    fn tick(&mut self, pool: &Arc<rayon::ThreadPool>) -> Result<bool, FeedError> {
         self.busy = false;
         if self.inputs.fatal.load(Ordering::Acquire) {
             return Err(FeedError::Handoff(
@@ -486,6 +488,11 @@ impl<I: LiveIngress> Live<I> {
             }
         }
         for _ in 0..self.limits.events_per_tick.get() {
+            // Retirement mutates fork ancestry and ledger slots; process
+            // explicit requests only while the replay pipeline is quiescent.
+            if !self.feed.pipeline_quiescent() {
+                break;
+            }
             match self.inputs.replacements.try_recv() {
                 Ok(request) => {
                     let proposal = self.feed.propose_replacement(
@@ -523,47 +530,61 @@ impl<I: LiveIngress> Live<I> {
                 self.inputs.tip.load(Ordering::Relaxed),
                 root.slot,
             ));
-        let key = self
-            .cursor
-            .and_then(|cursor| {
-                self.pending
-                    .range((
-                        std::ops::Bound::Excluded(cursor),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .next()
-                    .map(|(&key, _)| key)
-            })
-            .or_else(|| self.pending.first_key_value().map(|(&key, _)| key));
-        let mut candidate = None;
-        if let Some(key) = key {
+        // Round-robin over pending completions, gathering up to the pipeline
+        // depth of executable candidates. Missing exports retire the stale
+        // hint; missing leader authority pauses the scan for this tick.
+        let mut candidates: Vec<FeedCandidate> = Vec::new();
+        for _ in 0..self.limits.pipeline.get() {
+            let Some(key) = self
+                .cursor
+                .and_then(|cursor| {
+                    self.pending
+                        .range((
+                            std::ops::Bound::Excluded(cursor),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .next()
+                        .map(|(&key, _)| key)
+                })
+                .or_else(|| self.pending.first_key_value().map(|(&key, _)| key))
+            else {
+                break;
+            };
             self.cursor = Some(key);
             let hint = self.pending[&key];
-            if let Some(originals) = self
+            let Some(originals) = self
                 .feed
                 .completed_hint(hint, self.limits.export_bytes.get())?
-            {
-                if let Some(leader) = self.ingress.leader(hint.slot).map_err(FeedError::Handoff)? {
-                    candidate = Some(FeedCandidate {
-                        originals,
-                        leader,
-                        shred_version: self.inputs.shred_version,
-                    });
-                }
-            } else {
+            else {
                 self.pending.remove(&key);
+                continue;
+            };
+            match self.ingress.leader(hint.slot).map_err(FeedError::Handoff)? {
+                Some(leader) => candidates.push(FeedCandidate {
+                    originals,
+                    leader,
+                    shred_version: self.inputs.shred_version,
+                }),
+                None => break,
             }
         }
         let step_started = Instant::now();
-        let candidate_slot = candidate.as_ref().map(|c| c.originals.slot);
-        let step = self.feed.step(candidate, pool)?;
-        if matches!(
-            step.progress,
-            FeedProgress::Executed(_) | FeedProgress::AlreadyExecuted(_)
-        ) {
-            if let Some(key) = key {
-                self.pending.remove(&key);
-            }
+        let candidate_slot = candidates.first().map(|c| c.originals.slot);
+        let step = self.feed.step(candidates, pool)?;
+        // Admitted slots consumed their exact window exports; executed slots
+        // (inline or drained workers) are publishable Banks now. Both leave
+        // the pending queue; failures and replacement requests stay queued.
+        if !step.executed.is_empty() || !step.admitted.is_empty() {
+            let executed = step
+                .executed
+                .iter()
+                .collect::<std::collections::HashSet<_>>();
+            let admitted = step
+                .admitted
+                .iter()
+                .collect::<std::collections::HashSet<_>>();
+            self.pending
+                .retain(|(slot, _), _| !executed.contains(slot) && !admitted.contains(slot));
             self.busy = true;
             if step_started.elapsed() > Duration::from_millis(500) {
                 tracing::info!(
@@ -572,6 +593,10 @@ impl<I: LiveIngress> Live<I> {
                     "slow native slot execution"
                 );
             }
+        }
+        if let FeedProgress::AlreadyExecuted(id) = &step.progress {
+            self.pending.retain(|(slot, _), _| *slot != id.slot);
+            self.busy = true;
         } else if !self.busy {
             trace_replay_wait(&[
                 ("pending", self.pending.len() as u64),
@@ -614,7 +639,7 @@ impl<I: LiveIngress> Live<I> {
     /// workers. It runs before each tick and again before handing out a root.
     pub fn run(
         mut self,
-        pool: &rayon::ThreadPool,
+        pool: &Arc<rayon::ThreadPool>,
         mut check_workers: impl FnMut() -> Result<(), String>,
     ) -> Result<FeedCheckpoint, FeedError> {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -661,7 +686,7 @@ impl<I: LiveIngress> Live<I> {
     /// panics still stop/join the producer group, and never authorize checkpoint.
     pub fn run_joined(
         self,
-        pool: &rayon::ThreadPool,
+        pool: &Arc<rayon::ThreadPool>,
         workers: &mut impl LiveWorkers,
     ) -> Result<JoinedCheckpoint, FeedError> {
         let fatal = self.inputs.fatal.clone();

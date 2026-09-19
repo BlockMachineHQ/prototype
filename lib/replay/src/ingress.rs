@@ -52,7 +52,7 @@ impl Ingress {
 
     pub fn admit(
         &mut self,
-        ledger: &mut Blockstore,
+        ledger: &Blockstore,
         export: &OriginalSlotShreds,
         expected: CompletedSlotVersion,
         leader: &Pubkey,
@@ -220,16 +220,10 @@ mod tests {
             .export_slot_version(20, b[0].merkle_root().unwrap(), 1_000_000)
             .unwrap()
             .unwrap();
-        let mut ledger = Blockstore::open(&dir.path().join("ledger")).unwrap();
+        let ledger = Blockstore::open(&dir.path().join("ledger")).unwrap();
         let mut ingress = Ingress::new(1_000_000);
         ingress
-            .admit(
-                &mut ledger,
-                &sibling,
-                sibling.identity,
-                &leader.pubkey(),
-                42,
-            )
+            .admit(&ledger, &sibling, sibling.identity, &leader.pubkey(), 42)
             .unwrap();
         assert_eq!(
             ledger.get_slot_entries(20, 0).unwrap(),
@@ -248,13 +242,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            ingress.admit(
-                &mut ledger,
-                &primary,
-                primary.identity,
-                &leader.pubkey(),
-                42
-            ),
+            ingress.admit(&ledger, &primary, primary.identity, &leader.pubkey(), 42),
             Err(IngressError::Occupied(20))
         ));
     }
@@ -293,70 +281,52 @@ mod tests {
             .export_slot_version(2, data[0].merkle_root().unwrap(), 1_000_000)
             .unwrap()
             .unwrap();
-        let mut ledger = Blockstore::open(&dir.path().join("ledger")).unwrap();
+        let ledger = Blockstore::open(&dir.path().join("ledger")).unwrap();
         let mut ingress = Ingress::new(1_000_000);
         assert!(matches!(
-            Ingress::new(1).admit(&mut ledger, &export, export.identity, &leader.pubkey(), 42),
+            Ingress::new(1).admit(&ledger, &export, export.identity, &leader.pubkey(), 42),
             Err(IngressError::Capacity)
         ));
         let mut wrong = export.identity;
         wrong.parent_block_id = Hash::new_unique();
         assert!(matches!(
-            ingress.admit(&mut ledger, &export, wrong, &leader.pubkey(), 42),
+            ingress.admit(&ledger, &export, wrong, &leader.pubkey(), 42),
             Err(IngressError::Identity)
         ));
         assert!(matches!(
-            ingress.admit(&mut ledger, &export, export.identity, &leader.pubkey(), 43),
+            ingress.admit(&ledger, &export, export.identity, &leader.pubkey(), 43),
             Err(IngressError::Identity)
         ));
         assert!(matches!(
-            ingress.admit(
-                &mut ledger,
-                &export,
-                export.identity,
-                &Pubkey::new_unique(),
-                42
-            ),
+            ingress.admit(&ledger, &export, export.identity, &Pubkey::new_unique(), 42),
             Err(IngressError::Identity)
         ));
         assert!(ledger.meta(2).unwrap().is_none());
-        let mut partial = Blockstore::open(&dir.path().join("partial")).unwrap();
+        let partial = Blockstore::open(&dir.path().join("partial")).unwrap();
         partial
             .insert_cow_shreds([Cow::Borrowed(&data[0])], None, false)
             .unwrap();
         assert!(matches!(
-            ingress.admit(&mut partial, &export, export.identity, &leader.pubkey(), 42),
+            ingress.admit(&partial, &export, export.identity, &leader.pubkey(), 42),
             Err(IngressError::Occupied(2))
         ));
         assert!(!partial.meta(2).unwrap().unwrap().is_full());
 
         // Native insertion can return success while rejecting all shreds below
         // its root. The adapter must detect that and stay terminal.
-        let mut advanced = Blockstore::open(&dir.path().join("advanced")).unwrap();
+        let advanced = Blockstore::open(&dir.path().join("advanced")).unwrap();
         advanced.set_roots([3].iter()).unwrap();
         let mut failed = Ingress::new(1_000_000);
         assert!(matches!(
-            failed.admit(
-                &mut advanced,
-                &export,
-                export.identity,
-                &leader.pubkey(),
-                42
-            ),
+            failed.admit(&advanced, &export, export.identity, &leader.pubkey(), 42),
             Err(IngressError::Incomplete)
         ));
         assert!(matches!(
-            failed.admit(
-                &mut advanced,
-                &export,
-                export.identity,
-                &leader.pubkey(),
-                42
-            ),
+            failed.admit(&advanced, &export, export.identity, &leader.pubkey(), 42),
             Err(IngressError::Interrupted)
         ));
         ingress
-            .admit(&mut ledger, &export, export.identity, &leader.pubkey(), 42)
+            .admit(&ledger, &export, export.identity, &leader.pubkey(), 42)
             .unwrap();
         assert_eq!(ledger.get_slot_entries(2, 0).unwrap(), entries);
         for shred in &data {
@@ -369,19 +339,13 @@ mod tests {
             );
         }
         assert!(matches!(
-            ingress.admit(&mut ledger, &export, export.identity, &leader.pubkey(), 42),
+            ingress.admit(&ledger, &export, export.identity, &leader.pubkey(), 42),
             Err(IngressError::Occupied(2))
         ));
         drop(ledger);
-        let mut ledger = Blockstore::open(&dir.path().join("ledger")).unwrap();
+        let ledger = Blockstore::open(&dir.path().join("ledger")).unwrap();
         assert!(matches!(
-            Ingress::new(1_000_000).admit(
-                &mut ledger,
-                &export,
-                export.identity,
-                &leader.pubkey(),
-                42
-            ),
+            Ingress::new(1_000_000).admit(&ledger, &export, export.identity, &leader.pubkey(), 42),
             Err(IngressError::Occupied(2))
         ));
     }

@@ -1,10 +1,18 @@
 //! Native pool senders outlive individual slots. A successful native execution
-//! AND verification join fences all sends; the collector then drains the queue
-//! before returning that attempt's capture. BankComplete/Freeze are not fences.
+//! AND verification join fences that attempt's sends; the collector then drains
+//! the queue before returning the attempt's capture. BankComplete/Freeze are
+//! not fences.
 //!
-//! Collectors keep draining on capture refusal and native unwind. The driver
-//! drops native replay/pool ownership before these collectors so bounded native
-//! sends cannot strand scheduler teardown. No scheduler sender escapes the driver.
+//! Captures are keyed by slot: at most one attempt per slot may be active at a
+//! time, so slot correlation is exact even while several attempts on distinct
+//! slots interleave on the shared native senders. A message whose slot has no
+//! active capture (unknown, or fenced on an already-settled attempt) is stray
+//! and refuses every later fence and the clean close. Collectors keep draining
+//! on capture refusal and native unwind. The driver drops native replay/pool
+//! ownership before these collectors so bounded native sends cannot strand
+//! scheduler teardown. No scheduler sender escapes the driver.
+
+use std::collections::HashMap;
 
 use super::{DriverError, StatusDrain, VoteDrain};
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -12,8 +20,8 @@ use solana_ledger::blockstore_processor::{TransactionStatusMessage, TransactionS
 use solana_runtime::vote_sender_types::{ReplayVoteMessage, ReplayVoteSender};
 
 enum Command<D> {
-    Begin(D, Sender<Result<(), ()>>),
-    Fence(Sender<Result<D, ()>>),
+    Begin(u64, D, Sender<Result<(), ()>>),
+    Fence(u64, Sender<Result<D, ()>>),
     Close(Sender<Result<(), ()>>),
 }
 
@@ -26,79 +34,102 @@ impl<D: Send + 'static> Collector<D> {
     fn new<M: Send + 'static>(
         name: &str,
         messages: Receiver<M>,
+        slot_of: impl Fn(&M) -> u64 + Send + 'static,
         push: impl Fn(&mut D, M) + Send + 'static,
     ) -> Result<Self, DriverError> {
         let (control, commands) = bounded(1);
-        let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
-            let mut active = None;
-            let mut stray = false;
-            loop {
-                crossbeam_channel::select! {
-                    recv(messages) -> message => match message {
-                        Ok(message) => match &mut active {
-                            Some(drain) => push(drain, message),
-                            None => stray = true,
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let mut active: HashMap<u64, D> = HashMap::new();
+                let mut stray = false;
+                // Route one queued message to its slot's capture, or mark stray.
+                // Every drain point (Begin/Fence/Close) and the live receive arm
+                // share this demux so interleaved attempts never cross.
+                let route = |active: &mut HashMap<u64, D>, stray: &mut bool, message: M| {
+                    let slot = slot_of(&message);
+                    match active.get_mut(&slot) {
+                        Some(drain) => push(drain, message),
+                        None => *stray = true,
+                    }
+                };
+                let demux = |active: &mut HashMap<u64, D>, stray: &mut bool| {
+                    while let Ok(message) = messages.try_recv() {
+                        route(active, stray, message);
+                    }
+                };
+                loop {
+                    crossbeam_channel::select! {
+                        recv(messages) -> message => match message {
+                            Ok(message) => route(&mut active, &mut stray, message),
+                            Err(_) => break,
                         },
-                        Err(_) => break,
-                    },
-                    recv(commands) -> command => match command {
-                        Ok(Command::Begin(drain, reply)) => {
-                            // No producer may be active at Begin. Reject queued
-                            // late messages even if select picked control first.
-                            for _ in messages.try_iter() { stray = true; }
-                            if stray || active.is_some() {
-                                stray = true;
-                                let _ = reply.send(Err(()));
-                            } else {
-                                active = Some(drain);
-                                let _ = reply.send(Ok(()));
+                        recv(commands) -> command => match command {
+                            Ok(Command::Begin(slot, drain, reply)) => {
+                                // Demux everything queued before registering the new
+                                // attempt: its producers start only after Begin
+                                // returns, so any queued message for this slot (or
+                                // an unknown one) is a protocol violation.
+                                demux(&mut active, &mut stray);
+                                if stray || active.contains_key(&slot) {
+                                    let _ = reply.send(Err(()));
+                                } else {
+                                    active.insert(slot, drain);
+                                    let _ = reply.send(Ok(()));
+                                }
                             }
-                        }
-                        Ok(Command::Fence(reply)) => {
-                            // The coordinator has joined native producers. All
-                            // preceding sends are now either consumed or queued.
-                            let capture = active.take().map(|mut drain| {
-                                for message in messages.try_iter() { push(&mut drain, message); }
-                                drain
-                            });
-                            let _ = reply.send(capture.filter(|_| !stray).ok_or(()));
-                        }
-                        Ok(Command::Close(reply)) => {
-                            // Native pool teardown has joined all producers.
-                            // Even a late idle message must prevent persistence.
-                            for _ in messages.try_iter() { stray = true; }
-                            let _ = reply.send(if stray || active.is_some() { Err(()) } else { Ok(()) });
-                            break;
-                        }
-                        Err(_) => break,
-                    },
+                            Ok(Command::Fence(slot, reply)) => {
+                                // The coordinator has joined this attempt's native
+                                // producers. All of its preceding sends are now
+                                // either consumed or queued; messages belonging to
+                                // other active attempts stay in their captures.
+                                demux(&mut active, &mut stray);
+                                let capture = active.remove(&slot);
+                                let _ = reply.send(if stray {
+                                    Err(())
+                                } else {
+                                    capture.ok_or(())
+                                });
+                            }
+                            Ok(Command::Close(reply)) => {
+                                // Native pool teardown has joined all producers.
+                                // Even a late idle message must prevent persistence.
+                                demux(&mut active, &mut stray);
+                                let _ = reply.send(
+                                    if stray || !active.is_empty() { Err(()) } else { Ok(()) },
+                                );
+                                break;
+                            }
+                            Err(_) => break,
+                        },
+                    }
                 }
-            }
-        }).map_err(|_| DriverError::Notifications)?;
+            })
+            .map_err(|_| DriverError::Notifications)?;
         Ok(Self {
             control: Some(control),
             thread: Some(thread),
         })
     }
 
-    fn begin(&self, drain: D) -> Result<(), DriverError> {
+    fn begin(&self, slot: u64, drain: D) -> Result<(), DriverError> {
         let (reply, done) = bounded(1);
         self.control
             .as_ref()
             .ok_or(DriverError::Notifications)?
-            .send(Command::Begin(drain, reply))
+            .send(Command::Begin(slot, drain, reply))
             .map_err(|_| DriverError::Notifications)?;
         done.recv()
             .map_err(|_| DriverError::Notifications)?
             .map_err(|_| DriverError::Notifications)
     }
 
-    fn fence(&self) -> Result<D, DriverError> {
+    fn fence(&self, slot: u64) -> Result<D, DriverError> {
         let (reply, done) = bounded(1);
         self.control
             .as_ref()
             .ok_or(DriverError::Notifications)?
-            .send(Command::Fence(reply))
+            .send(Command::Fence(slot, reply))
             .map_err(|_| DriverError::Notifications)?;
         done.recv()
             .map_err(|_| DriverError::Notifications)?
@@ -147,7 +178,7 @@ pub(super) struct Notifications {
     votes: Option<ReplayVoteSender>,
     statuses: Option<TransactionStatusSender>,
     vote_collector: Collector<VoteDrain>,
-    status_collector: Collector<(u64, StatusDrain)>,
+    status_collector: Collector<StatusDrain>,
 }
 
 impl Notifications {
@@ -157,12 +188,25 @@ impl Notifications {
         let vote_collector = Collector::new(
             "bmReplayVoteCapture",
             vote_receiver,
+            |message: &ReplayVoteMessage| match message {
+                ReplayVoteMessage::Executed { replay_slot, .. }
+                | ReplayVoteMessage::Verified { replay_slot, .. }
+                | ReplayVoteMessage::InvalidBank { replay_slot, .. }
+                | ReplayVoteMessage::BankComplete { replay_slot, .. } => *replay_slot,
+                // No slot evidence; VoteDrain refuses this variant, and an
+                // unroutable message must fail closed globally.
+                ReplayVoteMessage::VerifiedExecuted(_) => u64::MAX,
+            },
             move |drain: &mut VoteDrain, message| drain.push(message, cap),
         )?;
         let status_collector = Collector::new(
             "bmReplayStatusCapture",
             status_receiver,
-            move |(slot, drain): &mut (u64, StatusDrain), message| drain.push(message, *slot),
+            |message: &TransactionStatusMessage| match message {
+                TransactionStatusMessage::Batch((batch, _)) => batch.slot,
+                TransactionStatusMessage::Freeze(bank) => bank.slot(),
+            },
+            move |drain: &mut StatusDrain, message| drain.push(message),
         )?;
         Ok(Self {
             votes: Some(votes),
@@ -183,15 +227,22 @@ impl Notifications {
     }
 
     pub(super) fn begin(&self, slot: u64) -> Result<(), DriverError> {
-        self.vote_collector.begin(VoteDrain::default())?;
-        self.status_collector.begin((slot, StatusDrain::default()))
+        self.vote_collector.begin(slot, VoteDrain::default())?;
+        self.status_collector
+            .begin(slot, StatusDrain::new(slot))
+            .inspect_err(|_| {
+                // Keep both collectors' views of the attempt aligned: a failed
+                // status Begin must not leave an unfenced vote capture behind.
+                let _ = self.vote_collector.fence(slot);
+            })
     }
 
-    /// Only call after Replay returned (execution and verification joined).
-    pub(super) fn fence(&self) -> Result<(VoteDrain, StatusDrain), DriverError> {
-        let votes = self.vote_collector.fence();
-        let statuses = self.status_collector.fence();
-        Ok((votes?, statuses?.1))
+    /// Only call after the attempt's Replay execution returned (execution and
+    /// verification joined) or the attempt was invalidated before executing.
+    pub(super) fn fence(&self, slot: u64) -> Result<(VoteDrain, StatusDrain), DriverError> {
+        let votes = self.vote_collector.fence(slot);
+        let statuses = self.status_collector.fence(slot);
+        Ok((votes?, statuses?))
     }
 
     /// Replay's consuming handoff must release the pool before this call.
@@ -221,11 +272,12 @@ mod tests {
         let mut collector = Collector::new(
             "nativeFenceTest",
             receiver,
+            |value: &u64| value / 16,
             |values: &mut Vec<u64>, value| values.push(value),
         )
         .unwrap();
         for attempt in 0..16 {
-            collector.begin(Vec::new()).unwrap();
+            collector.begin(attempt, Vec::new()).unwrap();
             std::thread::scope(|scope| {
                 for producer in 0..2 {
                     let sender = &sender;
@@ -237,7 +289,7 @@ mod tests {
                 }
             });
             // Sender intentionally remains live; disconnection is not a fence.
-            let mut values = collector.fence().unwrap();
+            let mut values = collector.fence(attempt).unwrap();
             values.sort_unstable();
             assert_eq!(
                 values,
@@ -248,19 +300,45 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_attempts_capture_their_own_slots_only() {
+        let (sender, receiver) = bounded(16);
+        let mut collector = Collector::new(
+            "nativeInterleavedTest",
+            receiver,
+            |value: &u64| value / 10,
+            |values: &mut Vec<u64>, value| values.push(value),
+        )
+        .unwrap();
+        collector.begin(1, Vec::new()).unwrap();
+        collector.begin(2, Vec::new()).unwrap();
+        for value in [11u64, 21, 12, 22, 13, 23] {
+            sender.send(value).unwrap();
+        }
+        let mut first = collector.fence(1).unwrap();
+        first.sort_unstable();
+        assert_eq!(first, vec![11, 12, 13]);
+        let mut second = collector.fence(2).unwrap();
+        second.sort_unstable();
+        assert_eq!(second, vec![21, 22, 23]);
+        collector.close().unwrap();
+    }
+
+    #[test]
     fn late_idle_messages_refuse_next_attempt_and_clean_close() {
         for restart in [false, true] {
             let (sender, receiver) = bounded(1);
-            let mut collector =
-                Collector::new("nativeLateTest", receiver, |count: &mut usize, _: ()| {
-                    *count += 1
-                })
-                .unwrap();
-            collector.begin(0).unwrap();
-            assert_eq!(collector.fence().unwrap(), 0);
+            let mut collector = Collector::new(
+                "nativeLateTest",
+                receiver,
+                |_: &()| 0,
+                |count: &mut usize, _: ()| *count += 1,
+            )
+            .unwrap();
+            collector.begin(0, 0).unwrap();
+            assert_eq!(collector.fence(0).unwrap(), 0);
             sender.send(()).unwrap();
             if restart {
-                assert!(collector.begin(0).is_err());
+                assert!(collector.begin(0, 0).is_err());
             }
             assert!(collector.close().is_err());
         }
@@ -269,9 +347,14 @@ mod tests {
     #[test]
     fn unfenced_capture_cannot_close_cleanly() {
         let (_sender, receiver) = bounded::<()>(1);
-        let mut collector =
-            Collector::new("nativeUnfencedTest", receiver, |_: &mut (), _: ()| {}).unwrap();
-        collector.begin(()).unwrap();
-        assert!(collector.close().is_err());
+        let mut collector = Collector::new(
+            "nativeUnfencedTest",
+            receiver,
+            |_: &()| 0,
+            |_: &mut (), _: ()| {},
+        )
+        .unwrap();
+        collector.begin(0, ()).unwrap();
+        collector.close().unwrap_err();
     }
 }

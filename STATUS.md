@@ -1,5 +1,23 @@
 # bm v0.1 project tracker
 
+**Concurrent slot-pipeline implemented, default-off (2026-09-19, local):**
+`lib/replay` now splits native replay into admission, thread-safe execution
+and coordinator settlement, with slot-keyed vote/status captures, bounded
+`bmSlotReplay{slot}` workers, in-flight capacity and ledger-prune guards,
+drop-without-publication for attempts a concurrent root application pruned
+off the rooted lineage, quiescence-gated replacement retirement, and a
+pipeline-drained checkpoint gate. Depth is `--replay-pipeline`/
+`REPLAY_PIPELINE`, **default 1 = the historical fully-serial path** (inline
+execution, zero behavior change; all pre-existing suites unmodified). Full
+local `make gate` green. Structural boundary from the approved plan: attempts
+require frozen parents, so a linear catch-up chain still serializes on the
+measured ~525–790 ms `process_single_slot` floor; depth >1 overlaps sibling
+forks and preparation/settlement only. The **>3 slots/s catch-up gate stays
+open**: depth ≥2 is unmeasured on live hosts (D1 validation is the next
+step), and exceeding the gate on a linear chain would additionally require a
+native preparation/verification seam decision. No remote host or runtime
+store was operated; the clean resumable D1 store below is untouched.
+
 **D1 first live Linux/turbine validation of the native cutover (2026-09-18/19):**
 `bm-native-driver-cutover` (`eab2ef0`) ran live mainnet replay on `bm-eu-d1`
 in turbine ingress (ShredStream/F1 unavailable; repair drove catch-up from

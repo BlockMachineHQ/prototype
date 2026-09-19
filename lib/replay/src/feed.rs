@@ -1,9 +1,17 @@
 //! Synchronous, exclusively owned native feed coordination.
 //!
-//! Call `step` with an exact completed window identity (or None to drive policy
-//! while waiting). Authenticate the SlotLeader, including vote address, and
-//! network shred version outside this module. The driver verifies originals.
-//! No polling, guessed leaders or corruption retry is used.
+//! Call `step` with the exact completed window identities ready for admission
+//! (or none to drive policy while waiting). Authenticate the SlotLeader,
+//! including vote address, and network shred version outside this module. The
+//! driver verifies originals. No polling, guessed leaders or corruption retry
+//! is used.
+//!
+//! With a pipeline depth above one, `step` admits multiple ready candidates,
+//! executes one inline on the feed thread and dispatches the rest to bounded
+//! replay workers; their completions are drained and settled on this thread at
+//! the start of every later step. Selection, publication, rooting and
+//! replacement stay serialized here. The live runner also gates explicit
+//! replacement work on `pipeline_quiescent`.
 //!
 //! Window/ingress owners must not prune or replace the window independently.
 //! After each applied root, `refresh_root` must acknowledge root-bank admission
@@ -15,6 +23,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
     sync::Arc,
 };
 
@@ -34,7 +43,7 @@ use crate::{
         BankProjection, Driver, DriverError, DriverLimits, ReplacementAuthorization,
         RootApplication,
     },
-    execution::FrozenBankIdentity,
+    execution::{FrozenBankIdentity, ReplayError, ReplayedSlot},
     policy::RootAuthorization,
 };
 
@@ -70,7 +79,7 @@ mod tests {
     }
     struct Fixture {
         feed: Feed,
-        pool: rayon::ThreadPool,
+        pool: Arc<rayon::ThreadPool>,
         leader: Keypair,
         vote: Keypair,
         mint: Keypair,
@@ -159,16 +168,19 @@ mod tests {
                     vote_channel: nz(1),
                     vote_transactions: nz(8192),
                     epoch_contexts: nz(16),
+                    pipeline: nz(1),
                 },
                 Pubkey::new_unique(),
             )
             .unwrap();
             Self {
                 feed,
-                pool: rayon::ThreadPoolBuilder::new()
-                    .num_threads(2)
-                    .build()
-                    .unwrap(),
+                pool: Arc::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(2)
+                        .build()
+                        .unwrap(),
+                ),
                 leader,
                 vote: genesis.voting_keypair,
                 mint: genesis.mint_keypair,
@@ -304,9 +316,9 @@ mod tests {
                 .export_slot_version(originals.slot, originals.version_tag, 1_000_000)
                 .unwrap()
                 .unwrap();
-            let mut ledger = Blockstore::open(&self._dir.path().join("control-ledger")).unwrap();
+            let ledger = Blockstore::open(&self._dir.path().join("control-ledger")).unwrap();
             crate::ingress::Ingress::new(1_000_000)
-                .admit(&mut ledger, &export, originals, &self.leader.pubkey(), 17)
+                .admit(&ledger, &export, originals, &self.leader.pubkey(), 17)
                 .unwrap();
             let control = self.control.as_mut().unwrap();
             control
@@ -329,7 +341,7 @@ mod tests {
         let mut f = Fixture::new(40);
         let mut parent = f.feed.root().unwrap();
         assert_eq!(
-            f.feed.step(None, &f.pool).unwrap().progress,
+            f.feed.step(Vec::new(), &f.pool).unwrap().progress,
             FeedProgress::AwaitingRootRefresh(parent)
         );
         f.refresh();
@@ -337,7 +349,7 @@ mod tests {
         for slot in 1..=100 {
             let candidate = f.candidate(parent, slot, false);
             let originals = candidate.originals;
-            let step = f.feed.step(Some(candidate), &f.pool).unwrap();
+            let step = f.feed.step(vec![candidate], &f.pool).unwrap();
             let FeedProgress::Executed(bank) = step.progress else {
                 panic!("{:?}", step.progress)
             };
@@ -353,7 +365,7 @@ mod tests {
                 assert_eq!(f.feed.window.root(), proposal.root.slot);
                 assert_eq!(f.feed.root().unwrap(), proposal.root);
                 assert_eq!(
-                    f.feed.step(None, &f.pool).unwrap().progress,
+                    f.feed.step(Vec::new(), &f.pool).unwrap().progress,
                     FeedProgress::AwaitingRootRefresh(proposal.root)
                 );
                 f.refresh();
@@ -378,7 +390,7 @@ mod tests {
         let actual = candidate.originals;
         candidate.originals.parent_block_id = Hash::new_unique();
         assert!(matches!(
-            f.feed.step(Some(candidate), &f.pool).unwrap().progress,
+            f.feed.step(vec![candidate], &f.pool).unwrap().progress,
             FeedProgress::MissingParent { .. }
         ));
         let input = |originals| FeedCandidate {
@@ -392,20 +404,20 @@ mod tests {
         let mut missing = actual;
         missing.version_tag = Hash::new_unique();
         assert_eq!(
-            f.feed.step(Some(input(missing)), &f.pool).unwrap().progress,
+            f.feed.step(vec![input(missing)], &f.pool).unwrap().progress,
             FeedProgress::AwaitingData
         );
-        let step = f.feed.step(Some(input(actual)), &f.pool).unwrap();
+        let step = f.feed.step(vec![input(actual)], &f.pool).unwrap();
         let FeedProgress::Executed(one) = step.progress else {
             panic!()
         };
         assert_eq!(
-            f.feed.step(Some(input(actual)), &f.pool).unwrap().progress,
+            f.feed.step(vec![input(actual)], &f.pool).unwrap().progress,
             FeedProgress::AlreadyExecuted(one.bank)
         );
         let candidate = f.candidate(one.bank, 2, false);
         assert_eq!(
-            f.feed.step(Some(candidate), &f.pool).unwrap().progress,
+            f.feed.step(vec![candidate], &f.pool).unwrap().progress,
             FeedProgress::Capacity
         );
         assert!(!f.feed.is_terminal());
@@ -448,7 +460,7 @@ mod tests {
         let recipient = Pubkey::new_unique();
         let stale = f.candidate_mode(root, 1, false, false, Some((recipient, 2_000_000)));
         let stale_originals = stale.originals;
-        let FeedProgress::Executed(stale) = f.feed.step(Some(stale), &f.pool).unwrap().progress
+        let FeedProgress::Executed(stale) = f.feed.step(vec![stale], &f.pool).unwrap().progress
         else {
             panic!()
         };
@@ -485,7 +497,7 @@ mod tests {
             .propose_replacement(stale.bank, target, replacement.originals)
             .unwrap();
         assert_eq!(queued.invalidation.retired, vec![stale.bank]);
-        f.feed.step(None, &f.pool).unwrap();
+        f.feed.step(Vec::new(), &f.pool).unwrap();
         assert_eq!(
             f.feed
                 .propose_duplicate_replacement(stale.bank, replacement.originals)
@@ -503,20 +515,20 @@ mod tests {
         );
         (f.last_hash, f.tick_height) = stale_poh;
         let child = f.candidate_mode(stale.bank, 2, false, false, None);
-        let FeedProgress::Executed(child) = f.feed.step(Some(child), &f.pool).unwrap().progress
+        let FeedProgress::Executed(child) = f.feed.step(vec![child], &f.pool).unwrap().progress
         else {
             panic!()
         };
         let child_originals = child.originals.unwrap();
         let grandchild = f.candidate_mode(child.bank, 4, false, false, None);
         let FeedProgress::Executed(grandchild) =
-            f.feed.step(Some(grandchild), &f.pool).unwrap().progress
+            f.feed.step(vec![grandchild], &f.pool).unwrap().progress
         else {
             panic!()
         };
         (f.last_hash, f.tick_height) = stale_poh;
         let sibling = f.candidate_mode(stale.bank, 3, false, false, None);
-        let FeedProgress::Executed(sibling) = f.feed.step(Some(sibling), &f.pool).unwrap().progress
+        let FeedProgress::Executed(sibling) = f.feed.step(vec![sibling], &f.pool).unwrap().progress
         else {
             panic!()
         };
@@ -568,7 +580,7 @@ mod tests {
                 .unwrap(),
             bm_shred::window::InsertResult::Ignored
         ));
-        let FeedProgress::Executed(new) = f.feed.step(Some(replacement), &f.pool).unwrap().progress
+        let FeedProgress::Executed(new) = f.feed.step(vec![replacement], &f.pool).unwrap().progress
         else {
             panic!()
         };
@@ -597,7 +609,7 @@ mod tests {
         assert!(f.feed.retire_replacement(&plan).is_err());
         (f.last_hash, f.tick_height) = replacement_poh;
         let next = f.candidate_mode(new.bank, 2, false, false, None);
-        let FeedProgress::Executed(next) = f.feed.step(Some(next), &f.pool).unwrap().progress
+        let FeedProgress::Executed(next) = f.feed.step(vec![next], &f.pool).unwrap().progress
         else {
             panic!()
         };
@@ -614,12 +626,12 @@ mod tests {
         let root = f.feed.root().unwrap();
         let original_poh = (f.last_hash, f.tick_height);
         let input = f.candidate_mode(root, 1, false, false, None);
-        let FeedProgress::Executed(one) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        let FeedProgress::Executed(one) = f.feed.step(vec![input], &f.pool).unwrap().progress
         else {
             panic!()
         };
         let input = f.candidate_mode(one.bank, 2, false, false, None);
-        let FeedProgress::Executed(two) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        let FeedProgress::Executed(two) = f.feed.step(vec![input], &f.pool).unwrap().progress
         else {
             panic!()
         };
@@ -665,7 +677,7 @@ mod tests {
         assert!(!f.feed.driver.is_terminal());
         (f.last_hash, f.tick_height) = original_poh;
         let input = f.candidate_mode(root, 3, false, false, None);
-        let FeedProgress::Executed(sibling) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        let FeedProgress::Executed(sibling) = f.feed.step(vec![input], &f.pool).unwrap().progress
         else {
             panic!()
         };
@@ -690,12 +702,12 @@ mod tests {
         let root = f.feed.root().unwrap();
         let poh = (f.last_hash, f.tick_height);
         let input = f.candidate_mode(root, 1, false, false, None);
-        let FeedProgress::Executed(one) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        let FeedProgress::Executed(one) = f.feed.step(vec![input], &f.pool).unwrap().progress
         else {
             panic!()
         };
         let input = f.candidate_mode(one.bank, 2, false, false, None);
-        let FeedProgress::Executed(two) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        let FeedProgress::Executed(two) = f.feed.step(vec![input], &f.pool).unwrap().progress
         else {
             panic!()
         };
@@ -764,7 +776,7 @@ mod tests {
         let mut parent = f.feed.root().unwrap();
         for slot in 1..=100 {
             let candidate = f.candidate(parent, slot, false);
-            let step = f.feed.step(Some(candidate), &f.pool).unwrap();
+            let step = f.feed.step(vec![candidate], &f.pool).unwrap();
             let FeedProgress::Executed(bank) = step.progress else {
                 panic!()
             };
@@ -846,17 +858,17 @@ mod tests {
         let events = bridge.hub.subscribe(128);
         let root = f.feed.root().unwrap();
         let input = f.candidate_mode(root, 1, false, false, None);
-        let FeedProgress::Executed(one) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        let FeedProgress::Executed(one) = f.feed.step(vec![input], &f.pool).unwrap().progress
         else {
             panic!()
         };
         let input = f.candidate_mode(one.bank, 3, false, false, None);
-        let FeedProgress::Executed(three) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        let FeedProgress::Executed(three) = f.feed.step(vec![input], &f.pool).unwrap().progress
         else {
             panic!()
         };
         f.gossip(3, three.bank.hash);
-        f.feed.step(None, &f.pool).unwrap();
+        f.feed.step(Vec::new(), &f.pool).unwrap();
         let confirmed = || {
             let mut slots = Vec::new();
             while let Ok(bm_bridge::BridgeEvent::Slot(event)) =
@@ -870,7 +882,7 @@ mod tests {
         };
         assert_eq!(confirmed(), vec![1, 3]);
         f.gossip(1, one.bank.hash);
-        f.feed.step(None, &f.pool).unwrap();
+        f.feed.step(Vec::new(), &f.pool).unwrap();
         assert!(confirmed().is_empty());
     }
 
@@ -884,7 +896,7 @@ mod tests {
         let root = f.feed.root().unwrap();
         let poh = (f.last_hash, f.tick_height);
         let input = f.candidate_mode(root, 1, false, false, None);
-        let FeedProgress::Executed(one) = f.feed.step(Some(input), &f.pool).unwrap().progress
+        let FeedProgress::Executed(one) = f.feed.step(vec![input], &f.pool).unwrap().progress
         else {
             panic!()
         };
@@ -898,11 +910,11 @@ mod tests {
         );
         let target = f.predict_root_child(&replacement);
         f.gossip(1, target);
-        f.feed.step(None, &f.pool).unwrap();
+        f.feed.step(Vec::new(), &f.pool).unwrap();
         let served = bridge.pin_bank(Confirmed).unwrap();
         assert_eq!(served.bank.identity().bank_hash, one.bank.hash.to_bytes());
         assert_eq!(served.attested.unwrap().bank_hash, target.to_bytes());
-        f.feed.step(None, &f.pool).unwrap();
+        f.feed.step(Vec::new(), &f.pool).unwrap();
         assert!(Arc::ptr_eq(
             &served.bank,
             &bridge.pin_bank(Confirmed).unwrap().bank
@@ -931,7 +943,7 @@ mod tests {
         let mut parent = f.feed.root().unwrap();
         for slot in 1..=40 {
             let candidate = f.candidate(parent, slot, false);
-            let step = f.feed.step(Some(candidate), &f.pool).unwrap();
+            let step = f.feed.step(vec![candidate], &f.pool).unwrap();
             let FeedProgress::Executed(bank) = step.progress else {
                 panic!()
             };
@@ -960,10 +972,10 @@ mod tests {
             f.refresh();
             let root = f.feed.root().unwrap();
             let candidate = f.candidate(root, 1, true);
-            assert!(f.feed.step(Some(candidate), &f.pool).is_err());
+            assert!(f.feed.step(vec![candidate], &f.pool).is_err());
             assert!(f.feed.is_terminal());
             assert!(matches!(
-                f.feed.step(None, &f.pool),
+                f.feed.step(Vec::new(), &f.pool),
                 Err(FeedError::Terminal)
             ));
             assert!(f.feed.into_checkpoint_root(root).is_err());
@@ -1015,6 +1027,123 @@ mod tests {
             assert!(f.feed.into_checkpoint_root(root).is_err());
         }
     }
+
+    /// Drive one step (or an empty step) and settle refresh acknowledgements.
+    fn drain_pipeline_step(f: &mut Fixture, executed: &mut Vec<u64>) {
+        let step = f.feed.step(Vec::new(), &f.pool).unwrap();
+        executed.extend(step.executed);
+        if step.applied_root.is_some()
+            || matches!(step.progress, FeedProgress::AwaitingRootRefresh(_))
+        {
+            f.refresh();
+        }
+    }
+
+    #[test]
+    fn pipeline_two_admits_sibling_forks_concurrently_and_roots_under_flight() {
+        let mut f = Fixture::new(40);
+        f.feed.driver.set_pipeline(nz(2));
+        f.feed.pipeline = nz(2);
+        let parent = f.feed.root().unwrap();
+        assert_eq!(
+            f.feed.step(Vec::new(), &f.pool).unwrap().progress,
+            FeedProgress::AwaitingRootRefresh(parent)
+        );
+        f.refresh();
+        // Two sibling children of the root admit together onto workers. The
+        // fixture's running PoH state is rewound so both chains derive from
+        // the root bank, exactly like real sibling forks. The second sibling
+        // takes slot 5 so the chain under sibling one keeps contiguous,
+        // lineage-correct vote ranges.
+        let saved = (f.last_hash, f.tick_height);
+        let one = f.candidate(parent, 1, false);
+        // Continuation state for sibling one's descendants.
+        let one_chain = (f.last_hash, f.tick_height);
+        f.last_hash = saved.0;
+        f.tick_height = saved.1;
+        let fork = f.candidate(parent, 60, false);
+        let step = f.feed.step(vec![one, fork], &f.pool).unwrap();
+        assert_eq!(step.admitted, vec![1, 60]);
+        assert_eq!(step.progress, FeedProgress::Admitted { slot: 1 });
+        assert!(!f.feed.pipeline_quiescent());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut executed = Vec::new();
+        while executed.len() < 2 && std::time::Instant::now() < deadline {
+            drain_pipeline_step(&mut f, &mut executed);
+            if executed.len() < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert_eq!(executed, vec![1, 60]);
+        assert!(f.feed.pipeline_quiescent());
+        // Chain under sibling one with in-slot votes so roots advance while a
+        // descendant attempt can still be executing on a worker.
+        f.last_hash = one_chain.0;
+        f.tick_height = one_chain.1;
+        let mut root_advanced = false;
+        for slot in 2..=40 {
+            let tip = f.feed.banks[&(slot - 1)].bank;
+            let candidate = f.candidate(tip, slot, false);
+            let step = f.feed.step(vec![candidate], &f.pool).unwrap();
+            assert_eq!(step.admitted, vec![slot]);
+            let mut settled = Vec::new();
+            while !settled.contains(&slot) && std::time::Instant::now() < deadline {
+                drain_pipeline_step(&mut f, &mut settled);
+                if !settled.contains(&slot) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            assert!(settled.contains(&slot));
+            root_advanced |= f.feed.root().unwrap().slot >= 1;
+        }
+        let mut parked = Vec::new();
+        while !root_advanced && std::time::Instant::now() < deadline {
+            drain_pipeline_step(&mut f, &mut parked);
+            root_advanced = f.feed.root().unwrap().slot >= 1;
+            if !root_advanced {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert!(
+            root_advanced,
+            "votes in chained slots must advance the root"
+        );
+        // The drained pipeline leaves the checkpoint boundary available.
+        for _ in 0..10 {
+            let step = f.feed.step(Vec::new(), &f.pool).unwrap();
+            if matches!(step.progress, FeedProgress::AwaitingRootRefresh(_)) {
+                f.refresh();
+            }
+        }
+        assert!(f.feed.checkpoint_ready().unwrap());
+    }
+
+    #[test]
+    fn pipeline_worker_failure_latches_the_feed_terminally() {
+        let mut f = Fixture::new(40);
+        f.feed.driver.set_pipeline(nz(2));
+        f.feed.pipeline = nz(2);
+        f.refresh();
+        let root = f.feed.root().unwrap();
+        let bad = f.candidate(root, 1, true);
+        let step = f.feed.step(vec![bad], &f.pool).unwrap();
+        assert_eq!(step.admitted, vec![1]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut failed = false;
+        while std::time::Instant::now() < deadline {
+            match f.feed.step(Vec::new(), &f.pool) {
+                Err(FeedError::Driver(DriverError::Replay(_))) => {
+                    failed = true;
+                    break;
+                }
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(2)),
+                other => panic!("unexpected pipeline outcome: {other:?}"),
+            }
+        }
+        assert!(failed);
+        assert!(f.feed.is_terminal());
+        assert!(f.feed.pipeline_quiescent());
+    }
 }
 
 /// Metadata only: no native mutation authority and no inferred slot-only parent.
@@ -1034,8 +1163,9 @@ pub struct FeedCandidate {
     pub shred_version: u16,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum FeedProgress {
+    #[default]
     AwaitingData,
     MissingParent {
         slot: u64,
@@ -1049,13 +1179,23 @@ pub enum FeedProgress {
         retained: FrozenBankIdentity,
         requested: CompletedSlotVersion,
     },
+    /// The exact slot was admitted onto a replay worker (pipeline depth > 1);
+    /// its executed/failed result settles on a later step.
+    Admitted {
+        slot: u64,
+    },
     Executed(FeedBank),
     AwaitingRootRefresh(FrozenBankIdentity),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FeedStep {
     pub progress: FeedProgress,
+    /// Slots whose attempts completed and were admitted by policy during this
+    /// step (inline execution and drained worker completions alike).
+    pub executed: Vec<u64>,
+    /// Slots admitted onto replay workers during this step.
+    pub admitted: Vec<u64>,
     pub selected: Option<FrozenBankIdentity>,
     pub applied_root: Option<RootAuthorization>,
 }
@@ -1064,6 +1204,19 @@ pub struct FeedStep {
 /// application marker; prior executed-oracle checkpoints are incompatible.
 pub struct FeedCheckpoint {
     pub bank: Arc<Bank>,
+}
+
+/// Worker result for one dispatched attempt. Panics are converted to
+/// `ReplayError::Interrupted` by the worker; settlement stays on the feed.
+struct AttemptDone {
+    slot: u64,
+    result: Result<ReplayedSlot, ReplayError>,
+}
+
+struct InFlightAttempt {
+    expected: CompletedSlotVersion,
+    parent: FrozenBankIdentity,
+    join: std::thread::JoinHandle<()>,
 }
 
 pub struct Feed {
@@ -1077,6 +1230,12 @@ pub struct Feed {
     retired_versions: BTreeSet<(u64, Hash)>,
     repair_limit: usize,
     publisher: Option<crate::bridge::BankPublisher>,
+    // Pipeline state: configured depth, admitted in-flight attempts by slot,
+    // and the bounded worker completion queue.
+    pipeline: NonZeroUsize,
+    in_flight: BTreeMap<u64, InFlightAttempt>,
+    completions: crossbeam_channel::Receiver<AttemptDone>,
+    done_sender: crossbeam_channel::Sender<AttemptDone>,
 }
 
 impl Feed {
@@ -1115,6 +1274,8 @@ impl Feed {
             return Err(FeedError::Identity);
         }
         let repair_limit = driver_limits.banks.get();
+        let pipeline = driver_limits.pipeline;
+        let (done_sender, completions) = crossbeam_channel::bounded(pipeline.get());
         let driver =
             Driver::new_with_execution(root, ledger, driver_limits, node_identity, execution)?;
         Ok(Self {
@@ -1136,6 +1297,10 @@ impl Feed {
             retired_versions: BTreeSet::new(),
             repair_limit,
             publisher: None,
+            pipeline,
+            in_flight: BTreeMap::new(),
+            completions,
+            done_sender,
         })
     }
 
@@ -1282,6 +1447,7 @@ impl Feed {
     pub fn checkpoint_ready(&self) -> Result<bool, FeedError> {
         self.ready()?;
         Ok(!self.refresh_pending
+            && self.in_flight.is_empty()
             && self
                 .publisher
                 .as_ref()
@@ -1376,6 +1542,11 @@ impl Feed {
         if self.refresh_pending {
             return Ok(None);
         }
+        // Retirement needs a quiescent pipeline; re-evaluate after the
+        // in-flight attempts settle.
+        if !self.in_flight.is_empty() {
+            return Ok(None);
+        }
         let Some(target) = self.window.duplicate_repair(stale.slot) else {
             return Ok(None);
         };
@@ -1394,6 +1565,13 @@ impl Feed {
         proposal: &ReplacementAuthorization,
     ) -> Result<(), FeedError> {
         self.ready()?;
+        // The driver refuses retirement with executing attempts; the runner
+        // gates on quiescence and re-queues the request.
+        if !self.in_flight.is_empty() {
+            return Err(FeedError::Handoff(
+                "replacement retirement requires a quiescent replay pipeline".into(),
+            ));
+        }
         if self.propose_replacement(
             proposal.invalidation.stale,
             proposal.invalidation.replacement_hash,
@@ -1463,6 +1641,18 @@ impl Feed {
     /// Terminal external ingress/publication failure; this never authorizes reuse.
     pub fn abort(&mut self) {
         self.terminal = true;
+        // Join executing workers so native pool/bank teardown cannot race a
+        // dropped feed; their results are discarded with the terminal session.
+        // The completion channel bounds the pipeline, so draining it first
+        // guarantees every worker's final send cannot block.
+        while let Ok(done) = self.completions.try_recv() {
+            if let Some(flight) = self.in_flight.remove(&done.slot) {
+                let _ = flight.join.join();
+            }
+        }
+        for (_, flight) in std::mem::take(&mut self.in_flight) {
+            let _ = flight.join.join();
+        }
     }
 
     /// Preserve signed transactions through native authorization and root-bank
@@ -1529,23 +1719,130 @@ impl Feed {
         Ok(())
     }
 
+    /// True when no admitted attempt is executing. The live runner gates
+    /// explicit replacement retirement on this; root application needs no
+    /// such gate (pruning drops in-flight off-lineage attempts harmlessly).
+    pub fn pipeline_quiescent(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    /// Drain every finished worker completion and settle it through the
+    /// driver. Called at the start of each step; also safe during shutdown.
+    fn drain_completions(&mut self, result: &mut FeedStep) -> Result<(), FeedError> {
+        while let Ok(done) = self.completions.try_recv() {
+            let Some(flight) = self.in_flight.remove(&done.slot) else {
+                return Err(FeedError::Identity);
+            };
+            if flight.join.join().is_err() && done.result.is_ok() {
+                // The worker delivered success but panicked afterwards; its
+                // native producers are joined by execution, so only a broken
+                // worker wrapper can get here. Fail closed.
+                return Err(FeedError::Handoff(
+                    "replay worker panicked after delivering its result".into(),
+                ));
+            }
+            let expected = flight.expected;
+            let parent = flight.parent;
+            if let Some(executed) = self.driver.complete_window(expected, done.result)? {
+                let bank = self.record_executed(executed, parent, result);
+                result.progress = FeedProgress::Executed(bank);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_executed(
+        &mut self,
+        executed: crate::driver::ExecutedSlot,
+        parent: FrozenBankIdentity,
+        result: &mut FeedStep,
+    ) -> FeedBank {
+        let bank = FeedBank {
+            bank: executed.bank,
+            parent: Some(parent),
+            block_id: executed.originals.block_id,
+            originals: Some(executed.originals),
+        };
+        self.retired_versions
+            .remove(&(bank.bank.slot, executed.originals.version_tag));
+        result.executed.push(bank.bank.slot);
+        self.banks.insert(bank.bank.slot, bank);
+        bank
+    }
+
+    /// Dispatch one admitted attempt: inline on this thread while the pipeline
+    /// is serial (depth one, preserving the historical synchronous behavior),
+    /// otherwise onto a bounded replay worker.
+    fn dispatch_attempt(
+        &mut self,
+        attempt: crate::driver::WindowAttempt,
+        parent: FrozenBankIdentity,
+        pool: &Arc<rayon::ThreadPool>,
+        result: &mut FeedStep,
+    ) -> Result<FeedProgress, FeedError> {
+        let slot = attempt.slot();
+        let expected = attempt.expected;
+        if self.pipeline.get() == 1 {
+            let ledger = self.driver.ledger_handle();
+            let (votes, statuses) = self.driver.notification_senders();
+            let executed =
+                crate::driver::Driver::execute_attempt(&ledger, pool, &votes, &statuses, attempt);
+            return match self.driver.complete_window(expected, executed)? {
+                Some(executed) => {
+                    let bank = self.record_executed(executed, parent, result);
+                    Ok(FeedProgress::Executed(bank))
+                }
+                // Root application pruned this attempt's Bank while it was
+                // admitted; nothing to publish or wait for.
+                None => Ok(FeedProgress::AwaitingData),
+            };
+        }
+        let ledger = self.driver.ledger_handle();
+        let (votes, statuses) = self.driver.notification_senders();
+        let done = self.done_sender.clone();
+        let pool = Arc::clone(pool);
+        let join = std::thread::Builder::new()
+            .name(format!("bmSlotReplay{slot}"))
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::driver::Driver::execute_attempt(
+                        &ledger, &pool, &votes, &statuses, attempt,
+                    )
+                }))
+                .unwrap_or_else(|_| Err(ReplayError::Interrupted));
+                let _ = done.send(AttemptDone { slot, result });
+            })
+            .map_err(|_| FeedError::Handoff("replay worker spawn failed".into()))?;
+        self.in_flight.insert(
+            slot,
+            InFlightAttempt {
+                expected,
+                parent,
+                join,
+            },
+        );
+        result.admitted.push(slot);
+        Ok(FeedProgress::Admitted { slot })
+    }
+
     pub fn step(
         &mut self,
-        candidate: Option<FeedCandidate>,
-        pool: &rayon::ThreadPool,
+        candidates: Vec<FeedCandidate>,
+        pool: &Arc<rayon::ThreadPool>,
     ) -> Result<FeedStep, FeedError> {
         self.ready()?;
         let mut result = FeedStep {
             progress: FeedProgress::AwaitingData,
             selected: self.selected,
             applied_root: None,
+            ..Default::default()
         };
         if self.refresh_pending {
             result.progress = FeedProgress::AwaitingRootRefresh(self.root);
             return Ok(result);
         }
         self.terminal = true;
-        self.step_inner(candidate, pool, &mut result)?;
+        self.step_inner(candidates, pool, &mut result)?;
         if !self.refresh_pending {
             self.install_repair_selection()?;
         }
@@ -1555,16 +1852,19 @@ impl Feed {
 
     fn step_inner(
         &mut self,
-        candidate: Option<FeedCandidate>,
-        pool: &rayon::ThreadPool,
+        candidates: Vec<FeedCandidate>,
+        pool: &Arc<rayon::ThreadPool>,
         result: &mut FeedStep,
     ) -> Result<(), FeedError> {
         if self.window.root() != self.root.slot {
             return Err(FeedError::Identity);
         }
-        if let Some(candidate) = candidate {
+        // Settle finished asynchronous attempts first so this step's selection,
+        // publication and rooting observe every completed Bank.
+        self.drain_completions(result)?;
+        for (index, candidate) in candidates.into_iter().enumerate() {
             let originals = candidate.originals;
-            result.progress = if let Some(old) = self.banks.get(&originals.slot) {
+            let outcome = if let Some(old) = self.banks.get(&originals.slot) {
                 if old.originals == Some(originals) {
                     FeedProgress::AlreadyExecuted(old.bank)
                 } else {
@@ -1579,26 +1879,14 @@ impl Feed {
                 .filter(|b| b.block_id == originals.parent_block_id)
             {
                 let parent = parent.bank;
-                match self.driver.replay_window(
+                match self.driver.admit_window(
                     &self.window,
                     originals,
                     parent,
                     candidate.leader,
                     candidate.shred_version,
-                    pool,
                 ) {
-                    Ok(Some(executed)) => {
-                        let bank = FeedBank {
-                            bank: executed.bank,
-                            parent: Some(parent),
-                            block_id: originals.block_id,
-                            originals: Some(originals),
-                        };
-                        self.banks.insert(bank.bank.slot, bank);
-                        self.retired_versions
-                            .remove(&(bank.bank.slot, originals.version_tag));
-                        FeedProgress::Executed(bank)
-                    }
+                    Ok(Some(attempt)) => self.dispatch_attempt(attempt, parent, pool, result)?,
                     Ok(None) => FeedProgress::AwaitingData,
                     Err(
                         DriverError::Capacity
@@ -1612,6 +1900,11 @@ impl Feed {
                     block_id: originals.parent_block_id,
                 }
             };
+            // The first candidate's outcome drives the reported progress,
+            // exactly as the historical single-candidate step did.
+            if index == 0 {
+                result.progress = outcome;
+            }
         }
         if let Some(selected) = self.driver.select()? {
             self.selected = Some(selected);
@@ -1702,6 +1995,11 @@ impl Feed {
         }
         if self.refresh_pending {
             return Err(FeedError::RootRefreshPending);
+        }
+        if !self.in_flight.is_empty() {
+            return Err(FeedError::Handoff(
+                "replay pipeline attempts have not drained".into(),
+            ));
         }
         if expected != self.root {
             return Err(FeedError::Identity);
