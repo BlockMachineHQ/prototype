@@ -1,5 +1,35 @@
 # bm — changelog
 
+## 2026-09-18/19 (first live Linux/turbine run of the native cutover, D1)
+
+- Landed on `bm-native-driver-cutover` through `eab2ef0`, live-validated on
+  `bm-eu-d1` in turbine ingress with repair-driven catch-up:
+  - `c4bb9a5` ops: opened TVU UDP 8000-10000 in the shared nftables source
+    (applied on D1 only).
+  - `c88f4f7` fix: bounded WOULDBLOCK retry in `acquire_exclusive_lock`
+    (posix_spawn/fork children extend dropped flocks until exec; ~30%
+    parallel-store-test flake on Linux, 0/30 after) and RLIMIT_NOFILE
+    soft→hard raise at bm startup.
+  - `05330ce` fix: wildcard `--gossip-host` now advertises the
+    entrypoint-discovered public IP (turbine TVU setup previously exited
+    fatal after base admission).
+  - `666cf3e` perf: seam `Mutex`→`RwLock` for read-only account paths.
+  - `ed2b3d6` perf: O(1) account-view byte accounting (per-State cached
+    totals, exact deltas at every write-lock mutation) — handler store()
+    previously scanned all views' maps (~47 tasks/s ceiling).
+  - `b44b5eb` perf: bounded LRU of decoded disk account reads in the seam
+    (evicted on every durable write; bytes count toward `used()`).
+  - `94b2672`/`ec6ce52`/`a24eff7`/`eab2ef0` diag: live wait/slot/phase
+    timing instrumentation and the `BM_EXECUTION=rayon` comparison hatch.
+- Observed live: ~1.2–1.3 sustained slots/s (from 0.02/s at first light);
+  `process_single_slot` ~525–790 ms at ~1.5k tx/slot is the serial floor
+  (rayon comparison 1.12/s); >3 slots/s needs overlapping slot pipelines.
+  4 GiB view budget exhausted during fast catch-up — D1 now launches with
+  12 GiB and 32/256 MiB index/base Linux prefetch. Clean checkpoints
+  verified on every healthy `make stop`; a clean resumable store remains
+  on D1. Full local and D1 `make gate` green at the tip.
+  Evidence: `docs/reports/2026-09-18-d1-turbine-native-cutover-live.md`.
+
 ## 2026-09-18 (D1 restored as active test/diagnostic host)
 
 - Operator decision: `bm-eu-d1` is again an active operator-managed host with

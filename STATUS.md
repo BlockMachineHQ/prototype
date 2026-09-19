@@ -1,5 +1,30 @@
 # bm v0.1 project tracker
 
+**D1 first live Linux/turbine validation of the native cutover (2026-09-18/19):**
+`bm-native-driver-cutover` (`eab2ef0`) ran live mainnet replay on `bm-eu-d1`
+in turbine ingress (ShredStream/F1 unavailable; repair drove catch-up from
+3,000 verified peers). Four live bugs were fixed on the branch: spawn-window
+flock false conflicts (bounded WOULDBLOCK retry + startup RLIMIT_NOFILE
+raise), fatal missing public-IP advertisement for wildcard `--gossip-host`,
+O(all-views) account-view byte accounting serializing scheduler handlers
+(~47 tasks/s), and per-load mmap re-decode (bounded decoded-read LRU in the
+seam). Replay sustained **~1.2–1.3 slots/s** from ~15k slots behind
+(~60x faster than the initial 0.02/s crawl); duplicate confirmations track
+execution, roots/publish/refresh are clean, and `make stop` verified clean
+checkpoints on every healthy run (the earlier drain-timeout was a crawl
+symptom). The **>3 slots/s catch-up gate remains open**: `process_single_slot`
+holds a ~525–790 ms latency floor at ~1.5k tx/slot (scheduler dependency
+round trips; `BM_EXECUTION=rayon` measured 1.12/s, so the engine choice is
+not the regression), and the serial one-slot-at-a-time feed converts that
+1:1 into replay rate. Overlapping slot pipelines across pooled scheduler
+sessions is the identified structural path. D1 launch profile: 12 GiB view
+budget (4 GiB exhausted during fast catch-up), 32/256 MiB index/base Linux
+prefetch, pinned snapshot peer, TVU UDP 8000-10000 opened in nftables
+(applied on D1 only). A clean resumable store remains at
+`~/.blockmachine/ledger` (root ≈ 448235,4xx). Local and D1 `make gate` both
+green at the tip.
+[Full evidence, floors and deviations](docs/reports/2026-09-18-d1-turbine-native-cutover-live.md).
+
 **D1 restored as an active test/diagnostic host (2026-09-18, operator
 decision):** `bm-eu-d1` now has the same standing access as P1 (read-only
 inspection by default; checkout/gate/run/stop in `/home/bm/prototype` for tests
