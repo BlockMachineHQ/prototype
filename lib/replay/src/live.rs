@@ -445,6 +445,85 @@ impl<I: LiveIngress> Live<I> {
     /// remain queued. Round-robin traversal prevents an orphan from starving
     /// executable siblings. Native duplicate evidence authorizes replacement;
     /// conflicting arrivals alone remain queued without retirement authority.
+    /// Ascending bounded scan for parent-ready candidates. Repair fills the
+    /// backlog scattered, so the executable hints cluster at the lowest
+    /// pending slots while future tip hints pile above them. Scan in slot
+    /// order from the resume cursor, and verify a bounded number of
+    /// still-waiting hints per tick so every queued hint is export-checked
+    /// within bounded time (forged parents fail closed, stale exports
+    /// retire). Returns (candidates, scanned, ready).
+    fn gather_candidates(&mut self) -> Result<(Vec<FeedCandidate>, usize, usize), FeedError> {
+        let mut candidates: Vec<FeedCandidate> = Vec::new();
+        let mut scanned = 0usize;
+        let mut ready = 0usize;
+        let mut verified_waits = 0usize;
+        // Resume position and full-circle detection: stop after one pass
+        // over the pending set (the per-tick budget bounds the rare case
+        // where the start key was removed mid-scan).
+        let mut pos = self.cursor;
+        let mut started_at: Option<(u64, Hash)> = None;
+        while candidates.len() < self.limits.pipeline.get() {
+            let key = pos
+                .and_then(|cursor| {
+                    self.pending
+                        .range((
+                            std::ops::Bound::Excluded(cursor),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .next()
+                        .map(|(&key, _)| key)
+                })
+                .or_else(|| self.pending.first_key_value().map(|(&key, _)| key));
+            let Some(key) = key else {
+                break;
+            };
+            if Some(key) == started_at {
+                break;
+            }
+            if started_at.is_none() {
+                started_at = Some(key);
+            }
+            pos = Some(key);
+            let hint = self.pending[&key];
+            scanned += 1;
+            if scanned > self.limits.scan_hints_per_tick.get() {
+                break;
+            }
+            // Cheap gate first: only pay for a window export when the
+            // declared parent Bank already exists, or when this waiting
+            // hint falls inside the per-tick integrity-verification budget.
+            let parent_ready = self.feed.parent_executed(hint.parent_slot);
+            if !parent_ready && verified_waits >= VERIFY_WAITS_PER_TICK {
+                continue;
+            }
+            let Some(originals) = self
+                .feed
+                .completed_hint(hint, self.limits.export_bytes.get())?
+            else {
+                self.pending.remove(&key);
+                continue;
+            };
+            if !parent_ready {
+                if originals.parent_slot != hint.parent_slot {
+                    return Err(FeedError::Identity);
+                }
+                verified_waits += 1;
+                continue;
+            }
+            ready += 1;
+            match self.ingress.leader(hint.slot).map_err(FeedError::Handoff)? {
+                Some(leader) => candidates.push(FeedCandidate {
+                    originals,
+                    leader,
+                    shred_version: self.inputs.shred_version,
+                }),
+                None => break,
+            }
+        }
+        self.cursor = pos;
+        Ok((candidates, scanned, ready))
+    }
+
     fn tick(&mut self, pool: &Arc<rayon::ThreadPool>) -> Result<bool, FeedError> {
         self.busy = false;
         if self.inputs.fatal.load(Ordering::Acquire) {
@@ -538,152 +617,102 @@ impl<I: LiveIngress> Live<I> {
                 self.inputs.tip.load(Ordering::Relaxed),
                 root.slot,
             ));
-        // Ascending bounded scan for parent-ready candidates. Repair fills
-        // the backlog scattered, so the executable hints cluster at the
-        // lowest pending slots while future tip hints pile above them; a
-        // one-hint-per-tick round-robin made the frontier wait a full
-        // rotation. Scan in slot order from the resume cursor, and verify a
-        // bounded number of still-waiting hints per tick so every queued
-        // hint is export-checked within bounded time (forged parents fail
-        // closed, stale exports retire) exactly as the rotation did.
-        let mut candidates: Vec<FeedCandidate> = Vec::new();
-        let mut scanned = 0usize;
-        let mut ready = 0usize;
-        let mut verified_waits = 0usize;
-        // Resume position and full-circle detection: stop after one pass
-        // over the pending set (the per-tick budget bounds the rare case
-        // where the start key was removed mid-scan).
-        let mut pos = self.cursor;
-        let mut started_at: Option<(u64, Hash)> = None;
-        while candidates.len() < self.limits.pipeline.get() {
-            let key = pos
-                .and_then(|cursor| {
-                    self.pending
-                        .range((
-                            std::ops::Bound::Excluded(cursor),
-                            std::ops::Bound::Unbounded,
-                        ))
-                        .next()
-                        .map(|(&key, _)| key)
-                })
-                .or_else(|| self.pending.first_key_value().map(|(&key, _)| key));
-            let Some(key) = key else {
-                break;
-            };
-            if Some(key) == started_at {
-                break;
-            }
-            if started_at.is_none() {
-                started_at = Some(key);
-            }
-            pos = Some(key);
-            let hint = self.pending[&key];
-            scanned += 1;
-            if scanned > self.limits.scan_hints_per_tick.get() {
-                break;
-            }
-            // Cheap gate first: only pay for a window export when the
-            // declared parent Bank already exists, or when this waiting
-            // hint falls inside the per-tick integrity-verification budget
-            // (every queued hint is export-checked within bounded time, so
-            // forged parents fail closed and stale exports retire).
-            let parent_ready = self.feed.parent_executed(hint.parent_slot);
-            if !parent_ready && verified_waits >= VERIFY_WAITS_PER_TICK {
-                continue;
-            }
-            let Some(originals) = self
-                .feed
-                .completed_hint(hint, self.limits.export_bytes.get())?
-            else {
-                self.pending.remove(&key);
-                continue;
-            };
-            if !parent_ready {
-                if originals.parent_slot != hint.parent_slot {
-                    return Err(FeedError::Identity);
+        // Bounded gather/step rounds per tick. The scan re-runs after every
+        // progressing step: a step that receives a worker completion
+        // pre-publishes its frozen Bank, and the immediate re-gather admits
+        // the next linear child in the same tick instead of paying a full
+        // coordinator settle plus tick between consecutive slots.
+        let mut total_scanned = 0usize;
+        let mut total_ready = 0usize;
+        let mut last_candidate_slot = 0u64;
+        for round in 0..4 {
+            let (candidates, scanned, ready) = self.gather_candidates()?;
+            total_scanned += scanned;
+            total_ready += ready;
+            last_candidate_slot = candidates.first().map(|c| c.originals.slot).unwrap_or(0);
+            let step_started = Instant::now();
+            let step = self.feed.step(candidates, pool)?;
+            // Admitted slots consumed their exact window exports; executed
+            // slots (inline or drained workers) are publishable Banks now.
+            // Both leave the pending queue; failures and replacement
+            // requests stay queued.
+            if !step.executed.is_empty() || !step.admitted.is_empty() {
+                let executed = step
+                    .executed
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>();
+                let admitted = step
+                    .admitted
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>();
+                self.pending
+                    .retain(|(slot, _), _| !executed.contains(slot) && !admitted.contains(slot));
+                self.busy = true;
+                if step_started.elapsed() > Duration::from_millis(500) {
+                    tracing::info!(
+                        slot = last_candidate_slot,
+                        elapsed_ms = step_started.elapsed().as_millis() as u64,
+                        round,
+                        "slow native slot execution"
+                    );
                 }
-                verified_waits += 1;
-                continue;
             }
-            ready += 1;
-            match self.ingress.leader(hint.slot).map_err(FeedError::Handoff)? {
-                Some(leader) => candidates.push(FeedCandidate {
-                    originals,
-                    leader,
-                    shred_version: self.inputs.shred_version,
-                }),
-                None => break,
+            let progressed = self.busy || matches!(step.progress, FeedProgress::AlreadyExecuted(_));
+            if let FeedProgress::AlreadyExecuted(id) = &step.progress {
+                self.pending.retain(|(slot, _), _| *slot != id.slot);
+                self.busy = true;
+            }
+            let refresh_started = Instant::now();
+            let mut refreshed = false;
+            if step.applied_root.is_some()
+                || matches!(step.progress, FeedProgress::AwaitingRootRefresh(_))
+            {
+                self.refresh()?;
+                refreshed = true;
+                let refresh_ms = refresh_started.elapsed().as_millis() as u64;
+                if refresh_ms > 500 {
+                    tracing::info!(refresh_ms, "slow native root refresh");
+                }
+            }
+            if let FeedProgress::ReplacementRequired {
+                retained,
+                requested,
+            } = step.progress
+                && let Some(proposal) = self
+                    .feed
+                    .propose_duplicate_replacement(retained, requested)?
+            {
+                self.feed.retire_replacement(&proposal)?;
+                self.refresh()?;
+                // Keep the exact completion queued for the next bounded
+                // execution iteration. A frozen replacement must match the
+                // native target hash.
+                self.busy = true;
+                break;
+            }
+            // A root application or refresh re-arms admission on the next
+            // tick; stop rounding when nothing progressed this round.
+            if refreshed || !progressed {
+                break;
             }
         }
-        self.cursor = pos;
-        let step_started = Instant::now();
-        let candidate_slot = candidates.first().map(|c| c.originals.slot);
-        let step = self.feed.step(candidates, pool)?;
-        // Admitted slots consumed their exact window exports; executed slots
-        // (inline or drained workers) are publishable Banks now. Both leave
-        // the pending queue; failures and replacement requests stay queued.
-        if !step.executed.is_empty() || !step.admitted.is_empty() {
-            let executed = step
-                .executed
-                .iter()
-                .collect::<std::collections::HashSet<_>>();
-            let admitted = step
-                .admitted
-                .iter()
-                .collect::<std::collections::HashSet<_>>();
-            self.pending
-                .retain(|(slot, _), _| !executed.contains(slot) && !admitted.contains(slot));
-            self.busy = true;
-            if step_started.elapsed() > Duration::from_millis(500) {
-                tracing::info!(
-                    slot = candidate_slot.unwrap_or_default(),
-                    elapsed_ms = step_started.elapsed().as_millis() as u64,
-                    "slow native slot execution"
-                );
-            }
-        }
-        if let FeedProgress::AlreadyExecuted(id) = &step.progress {
-            self.pending.retain(|(slot, _), _| *slot != id.slot);
-            self.busy = true;
-        } else if !self.busy {
+        if !self.busy {
             trace_replay_wait(&[
                 ("pending", self.pending.len() as u64),
                 ("cursor", self.cursor.map(|cursor| cursor.0).unwrap_or(0)),
                 ("root", root.slot),
                 ("tip", self.inputs.tip.load(Ordering::Relaxed)),
-                ("candidate", candidate_slot.unwrap_or(0)),
-                ("scanned", scanned as u64),
-                ("ready", ready as u64),
-                ("step_ms", step_started.elapsed().as_millis() as u64),
+                ("candidate", last_candidate_slot),
+                ("scanned", total_scanned as u64),
+                ("ready", total_ready as u64),
+                ("step_ms", 0),
             ]);
         }
         metrics::gauge!(crate::metrics::PENDING_HINTS).set(self.pending.len() as f64);
-        metrics::gauge!(crate::metrics::SCAN_HINTS).set(scanned as f64);
-        metrics::gauge!(crate::metrics::READY_HINTS).set(ready as f64);
-        let refresh_started = Instant::now();
-        if step.applied_root.is_some()
-            || matches!(step.progress, FeedProgress::AwaitingRootRefresh(_))
-        {
-            self.refresh()?;
-        }
-        let refresh_ms = refresh_started.elapsed().as_millis() as u64;
-        if refresh_ms > 500 {
-            tracing::info!(refresh_ms, "slow native root refresh");
-        }
-        if let FeedProgress::ReplacementRequired {
-            retained,
-            requested,
-        } = step.progress
-            && let Some(proposal) = self
-                .feed
-                .propose_duplicate_replacement(retained, requested)?
-        {
-            self.feed.retire_replacement(&proposal)?;
-            self.refresh()?;
-            // Keep the exact completion queued for the next bounded execution
-            // iteration. A frozen replacement must match the native target hash.
-            self.busy = true;
-        }
+        metrics::gauge!(crate::metrics::SCAN_HINTS).set(total_scanned as f64);
+        metrics::gauge!(crate::metrics::READY_HINTS).set(total_ready as f64);
         Ok(false)
     }
 
