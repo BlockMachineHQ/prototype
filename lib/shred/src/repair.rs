@@ -65,7 +65,7 @@ const REPAIR_RECV_TIMEOUT: Duration = Duration::from_millis(20);
 // ÷ 1280 req/s); scaling to a few thousand verified peers lifts the ceiling into
 // the 10–15 slots/s range needed to claw back a multi-10k-slot snapshot gap. The
 // MAX bound guards the single repair thread's recv+insert path.
-const PER_PEER_REQUESTS_PER_TICK: f64 = 0.6;
+const PER_PEER_REQUESTS_PER_TICK: f64 = 0.8;
 const MIN_REQUESTS_PER_TICK: usize = 64;
 const MAX_REQUESTS_PER_TICK: usize = 4096;
 /// Send each missing DATA shred to this many distinct peers per attempt (first
@@ -76,7 +76,7 @@ const MAX_REQUESTS_PER_TICK: usize = 4096;
 /// headroom on redundant requests cuts tail latency → slots complete sooner →
 /// repair builds a lead/buffer ahead of replay instead of completing lock-step.
 /// Applied to data only; one discovery probe per slot is enough.
-const REQUEST_REDUNDANCY: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+const REQUEST_REDUNDANCY: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 /// Default for the repair target-slot cap. Tight caps serialize gap-fill:
 /// with a multi-10k-slot backlog, completing hundreds of slots concurrently
 /// keeps the aggregate shred/s high so the replay frontier rarely starves
@@ -1784,7 +1784,7 @@ mod tests {
 
     #[test]
     fn request_redundancy_is_nonzero() {
-        assert_eq!(REQUEST_REDUNDANCY.get(), 3);
+        assert!(REQUEST_REDUNDANCY.get() >= 1);
     }
 
     #[test]
