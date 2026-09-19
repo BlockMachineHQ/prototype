@@ -2058,6 +2058,7 @@ impl Feed {
         }
         // Full settle now that the next attempts are already executing.
         self.settle_completions(stash, result)?;
+        let tail_started = std::time::Instant::now();
         if let Some(selected) = self.driver.select()? {
             self.selected = Some(selected);
         }
@@ -2068,6 +2069,7 @@ impl Feed {
         let publish_started = std::time::Instant::now();
         self.publish_banks()?;
         let publish_ms = publish_started.elapsed().as_millis() as u64;
+        let select_ms = tail_started.elapsed().as_millis() as u64;
         let root_started = std::time::Instant::now();
         // Batch root applications: holding the newest proposal until the
         // executed frontier is ROOT_BATCH_LAG above the applied root (or the
@@ -2142,7 +2144,12 @@ impl Feed {
         }
         let root_ms = root_started.elapsed().as_millis() as u64;
         if publish_ms + root_ms > 100 {
-            tracing::info!(publish_ms, root_ms, "slow feed publish/root phase");
+            tracing::info!(
+                publish_ms,
+                root_ms,
+                select_ms,
+                "slow feed publish/root phase"
+            );
         }
         Ok(())
     }
