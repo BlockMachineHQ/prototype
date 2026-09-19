@@ -1074,6 +1074,8 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
+        // Workers settle in completion order; both siblings must publish.
+        executed.sort_unstable();
         assert_eq!(executed, vec![1, 60]);
         assert!(f.feed.pipeline_quiescent());
         // Chain under sibling one with in-slot votes so roots advance while a
