@@ -1150,7 +1150,10 @@ mod tests {
         // After settlement the exact re-arrival is already executed; the
         // conflicting version demands explicit replacement.
         let step = f.feed.step(vec![one], &f.pool).unwrap();
-        assert_eq!(step.progress, FeedProgress::AlreadyExecuted(f.feed.banks[&1].bank));
+        assert_eq!(
+            step.progress,
+            FeedProgress::AlreadyExecuted(f.feed.banks[&1].bank)
+        );
         let step = f.feed.step(vec![other_version], &f.pool).unwrap();
         assert!(matches!(
             step.progress,
