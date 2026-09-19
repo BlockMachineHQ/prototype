@@ -25,7 +25,7 @@ Historical handoffs and their permissions are not current instructions.
 | RA-1 | Root maintenance | Preimage batching deployed/profiled on A1; target cost lower, whole-root acceptance open; parity blockers remain |
 | RA-2 | Sanitation and preparation | Indexed sanitation/evidence and completed entry ranges deployed on A1; local/Linux gates and bounded resume passed; owned batch preparation/admission/incremental input remain open |
 | RA-3 | Scheduler delivery and lifecycle | Source comparison and entry-input prerequisite validated/deployed; pending RA-2 preparation/submission integration, native priority, reusable sessions, completion |
-| RA-4 | Verification orchestration | Pending RA-3; native tick/PoH/signature lifecycle and freeze barrier |
+| RA-4 | Verification orchestration | Shared native tick/async interface published; BM tick delegation locally validated; orchestration pending RA-2/RA-3 |
 | RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
 | RA-5 | Account-layer optimization | Last; blocked on RA-G and explicit operator design approval |
 
@@ -140,6 +140,41 @@ Record exact checks and unfinished work; do not append another running history.
   checkpoint quiescence in these slices. RA-4 cumulative verification and partial
   input remain follow-ons; historical STRAND/oracle/program incidents need their
   own evidence. RA-1 parity and RA-G/RA-5 approval boundaries remain independent.
+
+### RA-4 current slice and next action
+
+- **Slice:** RA-4A native verification interface and BM tick delegation completed
+  locally. Async orchestration, cumulative production progress and phase closure
+  remain open. [Source comparison and validation](docs/reports/2026-09-20-ra4-verification-primitives.md).
+- **Identity:** BM base `42fa800c7cd82bbc59573f1df2aedb78d112c2be` plus local
+  uncommitted integration; published/pinned Agave
+  `de2305da6e56195a65a9c2491d07552c413088a2`. Pin/lock/provenance updated together;
+  no package-version or declared-feature changes. Native publication and BM
+  pin/integration were explicitly approved by the operator.
+- **Changes/findings:** native production and BM share tick validation; native
+  async submission/collection is now public. BM still uses whole-slot scoped
+  verification with late PoH and serial signatures. Queue capacity does not bound
+  pending payload bytes; panic/result accounting must be resolved before async
+  production integration.
+- **Validation:** native processor tests 61 passed/one existing ignore, public
+  interface fixture and production-library check passed. BM focused checks and all
+  local gate targets passed (452 replay tests, three existing manual ignores;
+  seven provenance tests). Provenance mismatch was fixed; timed-out gate continued
+  with `make test build profile-selftest`. Linux/live/performance gates unrun.
+- **Next action:** complete RA-2 owned batch preparation with reservations and
+  RA-3 submission/session completion, then RA-4B early per-batch PoH, independent
+  signatures and cumulative barriers using the published interface. Cover worker
+  supervision, verification-memory pressure, stop/restoration and cross-bank
+  isolation within that integration; historical incident closure remains separate.
+- **Runtime:** no host inspected or changed in this slice. Last verified A1
+  identity remains the RA-2 deployment above; local pin changes do not authorize
+  pulling or replacing its running checkout.
+- **Deployment decision:** operator approved BM commit/push and A1 deployment of
+  this slice: unchanged-checkout `make stop`, verified clean checkpoint, exact
+  revision Linux gate, then same-store/default-flag resume and at least 128 new
+  exact matches. September 19 22:33:17Z inspection found clean checkout `ce19d97`,
+  matching running executable/PID 2508257, phase 9 and zero mismatch/flush error.
+  Stop on failed checkpoint or dirty/incompatible state; no repair or escalation.
 
 ## Current state
 

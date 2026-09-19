@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-20 (RA-4A shared verification interface and local tick integration)
+
+- Published Agave `de2305da6e56195a65a9c2491d07552c413088a2`: native Bank delegates
+  to shared tick validation; existing async verification submission/collection is
+  public. Native processor suite passed 61 tests with one existing ignore; public
+  interface fixture and production-library check passed.
+- Local BM integration removes duplicated tick checks and updates the exact
+  pin/lock/source provenance. Cumulative-segment and existing tick regressions
+  pass. All local gate targets passed across `make gate` and its timeout
+  continuation: 452 replay tests (three manual ignores), seven provenance tests,
+  release build and profiling selftests. Initial stale provenance was corrected.
+- BM changes remain uncommitted. Asynchronous ordering, cumulative production
+  lifecycle and Linux/live/performance gates remain open; no deployment occurred.
+  [Evidence and remaining contracts](docs/reports/2026-09-20-ra4-verification-primitives.md).
+
 ## 2026-09-20 (A1 entry-batch deployment and clean-store resume)
 
 - Published/deployed `ce19d97` after clean checkpoint stop at 448509439 and a

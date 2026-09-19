@@ -3841,16 +3841,10 @@ fn verify_block(
     Ok(())
 }
 
-/// Port of agave `verify_ticks` (ledger/src/blockstore_processor.rs:1090) on the
-/// **cumulative PoH tick-height** model — NOT "exactly `ticks_per_slot` per slot".
-/// PoH is continuous across cluster-SKIPPED slots: a block whose parent is several
-/// slots back (the skipped slots produced no block) carries the skipped slots'
-/// ticks too, so its `tick_count` is `(slot - parent_slot) * ticks_per_slot`, not
-/// `ticks_per_slot`. agave checks `bank.tick_height() + entries.tick_count()`
-/// against `bank.max_tick_height()`, where a frozen bank's tick height is
-/// `(slot + 1) * ticks_per_slot`. bm replays only COMPLETE slots, so `slot_full`
-/// is implicitly true. (agave's alpenglow-migration early return is not reachable
-/// on mainnet-beta and is intentionally omitted — see wip-replay-execute-path.md.)
+/// Full-slot Tower adapter to pinned Agave's shared production tick validation.
+/// A frozen parent's cumulative height includes skipped slots. Incremental bank
+/// heights/finality and migration support remain separate integration work;
+/// this caller still receives only complete Tower slots.
 fn verify_ticks(
     slot: Slot,
     parent_slot: Slot,
@@ -3858,41 +3852,38 @@ fn verify_ticks(
     ticks_per_slot: u64,
     hashes_per_tick: Option<u64>,
 ) -> Result<(), ReplayFeedError> {
-    let tick_count = entries.tick_count();
-    // Parent (frozen) tick height + this block's ticks, vs this slot's max —
-    // exactly agave's `next_bank_tick_height` vs `max_bank_tick_height`.
-    let slot_start_tick_height = parent_slot.saturating_add(1).saturating_mul(ticks_per_slot);
-    let max_tick_height = slot.saturating_add(1).saturating_mul(ticks_per_slot);
-    let next_tick_height = slot_start_tick_height.saturating_add(tick_count);
+    use solana_ledger::{
+        block_error::BlockError,
+        blockstore_processor::{TickVerificationContext, verify_ticks_with_context},
+    };
 
-    if next_tick_height > max_tick_height {
-        return Err(ReplayFeedError::BlockVerify {
+    verify_ticks_with_context(
+        TickVerificationContext {
             slot,
-            reason: "too many ticks",
-        });
-    }
-    // slot_full is always true for a taken (complete) slot → too few ticks is fatal.
-    if next_tick_height < max_tick_height {
-        return Err(ReplayFeedError::BlockVerify {
-            slot,
-            reason: "too few ticks",
-        });
-    }
-    // next == max: the last entry must be a tick (TrailingEntry).
-    if entries.last().map(|e| !e.is_tick()).unwrap_or(false) {
-        return Err(ReplayFeedError::BlockVerify {
-            slot,
-            reason: "slot did not end with a tick",
-        });
-    }
-    let mut tick_hash_count = 0u64;
-    if !entries.verify_tick_hash_count(&mut tick_hash_count, hashes_per_tick.unwrap_or(0)) {
-        return Err(ReplayFeedError::BlockVerify {
-            slot,
-            reason: "invalid tick hash count",
-        });
-    }
-    Ok(())
+            tick_height: parent_slot.saturating_add(1).saturating_mul(ticks_per_slot),
+            max_tick_height: slot.saturating_add(1).saturating_mul(ticks_per_slot),
+            hashes_per_tick,
+            alpenglow_ticks: false,
+        },
+        entries,
+        true,
+        &mut 0,
+    )
+    .map_err(|error| ReplayFeedError::BlockVerify {
+        slot,
+        // Preserve the feed's existing evidence labels; selection/order of the
+        // underlying error and hash-count mutation now belong to native code.
+        reason: match error {
+            BlockError::TooManyTicks => "too many ticks",
+            BlockError::TooFewTicks => "too few ticks",
+            BlockError::TrailingEntry => "slot did not end with a tick",
+            BlockError::InvalidTickHashCount => "invalid tick hash count",
+            BlockError::InvalidLastTick => "invalid last tick",
+            BlockError::Incomplete => "incomplete block",
+            BlockError::InvalidEntryHash => "PoH entry-hash chain",
+            BlockError::DuplicateBlock => "duplicate block",
+        },
+    })
 }
 
 /// How a completion of an already-seen slot classifies against the first
@@ -11380,6 +11371,63 @@ mod tests {
             out.push(e);
         }
         (out, prev)
+    }
+
+    #[test]
+    fn shared_native_tick_segments_preserve_cumulative_hash_count_and_finality() {
+        use solana_ledger::{
+            block_error::BlockError,
+            blockstore_processor::{TickVerificationContext, verify_ticks_with_context},
+        };
+
+        let tx = solana_system_transaction::transfer(
+            &solana_keypair::Keypair::new(),
+            &Pubkey::new_unique(),
+            1,
+            Hash::default(),
+        );
+        let first = Entry::new(&Hash::default(), 1, vec![tx.clone()]);
+        let first_tick = Entry::new(&first.hash, 3, vec![]);
+        let second = Entry::new(&first_tick.hash, 2, vec![tx]);
+        let last_tick = Entry::new(&second.hash, 2, vec![]);
+        let entries = vec![first, first_tick, second, last_tick];
+        let context = TickVerificationContext {
+            slot: 2,
+            tick_height: 4,
+            max_tick_height: 6,
+            hashes_per_tick: Some(4),
+            alpenglow_ticks: false,
+        };
+        assert!(verify_ticks(2, 1, &entries, 2, Some(4)).is_ok());
+        // Both DATA_COMPLETE boundaries split a tick's hash accumulation. Only
+        // the terminal range is slot-full, even when all ranges arrived at once.
+        let mut hashes = 0;
+        let mut height = context.tick_height;
+        for (range, full, expected_hashes) in [(0..1, false, 1), (1..3, false, 2), (3..4, true, 0)]
+        {
+            let batch = &entries[range];
+            verify_ticks_with_context(
+                TickVerificationContext {
+                    tick_height: height,
+                    ..context
+                },
+                batch,
+                full,
+                &mut hashes,
+            )
+            .unwrap();
+            height += batch.tick_count();
+            assert_eq!(hashes, expected_hashes);
+        }
+        assert_eq!(height, context.max_tick_height);
+        assert_eq!(
+            verify_ticks_with_context(context, &entries, false, &mut 0),
+            Err(BlockError::InvalidLastTick)
+        );
+        assert_eq!(
+            verify_ticks_with_context(context, &entries[..1], true, &mut 0),
+            Err(BlockError::TooFewTicks)
+        );
     }
 
     #[test]

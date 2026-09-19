@@ -160,6 +160,29 @@ fn native_replay_uses_shared_indexed_sanitation() {
 }
 
 #[test]
+fn native_and_bm_share_tick_validation_and_native_async_progress() {
+    let root = source_root();
+    let processor = fs::read_to_string(root.join("ledger/src/blockstore_processor.rs")).unwrap();
+    let native = compact(body(&processor, "verify_ticks", 0));
+    assert!(native.contains("verify_ticks_with_context(TickVerificationContext{"));
+    for input in [
+        "tick_height:bank.tick_height()",
+        "max_tick_height:bank.max_tick_height()",
+        "hashes_per_tick:bank.hashes_per_tick()",
+        "alpenglow_ticks:migration_status.should_have_alpenglow_ticks(bank.slot())",
+    ] {
+        assert!(native.contains(input), "missing native bank input: {input}");
+    }
+    let feed = include_str!("../../replay/src/feed.rs");
+    assert!(body(feed, "verify_ticks", 0).contains("verify_ticks_with_context("));
+    assert!(!body(feed, "verify_ticks", 0).contains("verify_tick_hash_count("));
+    let confirm = body(&processor, "confirm_slot_entries", 0);
+    assert!(confirm.contains("progress.async_verification().spawn("));
+    assert!(processor.contains("pub fn collect_available_results("));
+    assert!(processor.contains("pub fn wait_for_all_results("));
+}
+
+#[test]
 fn core_bpf_exports_share_bank_checks_and_rent_adapters() {
     let root = source_root();
     let exports = fs::read_to_string(root.join("runtime/src/lib.rs")).unwrap();
