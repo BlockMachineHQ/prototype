@@ -1,5 +1,22 @@
 # bm — changelog
 
+## 2026-09-19 (D1 pipeline-depth-2 resume: structural pass, repair starvation, dirty store)
+
+- `4cd2126` deployed on `bm-eu-d1`: full D1 `make gate` green; clean run-17
+  store resumed with the turbine profile plus `--replay-pipeline 2`.
+- Pipeline validated structurally (workers engaged, zero dropped attempts,
+  roots/refresh/publication clean, per-slot execution floor unchanged) but
+  throughput was unmeasurable: at the ~115k-slot resumed gap, repair
+  completes frontier slots at ~0.02–0.06 slots/s (two 10-minute windows:
+  29 and 11 executed; pending hints concentrate at the live tip). The
+  1.2–1.3/s baseline came from a ~15k gap; bm-shred/repair is untouched by
+  this revision.
+- `make stop` failed with the documented crawl symptom
+  (`native confirmed-root drain timed out`, exit 1); no checkpoint
+  published; the D1 store now carries a dirty marker and is excluded from
+  reuse pending an operator decision.
+  Evidence: `docs/reports/2026-09-19-d1-pipeline-resume-starvation.md`.
+
 ## 2026-09-19 (concurrent replay slot pipeline; locally gated)
 
 - Landed on `bm-native-driver-cutover`: bounded asynchronous replay pipeline
@@ -45,7 +62,9 @@
   so a linear catch-up chain still serializes on the measured
   `process_single_slot` latency floor; depth >1 overlaps sibling forks and
   preparation/settlement only. Sustained-rate effect is unmeasured on live
-  hosts; D1 depth-2 validation is the next step.
+  hosts; D1 depth-2 validation is the next step (see the D1 resume entry
+  above: structure validated, throughput measurement requires a small-gap
+  or fresh near-tip run).
 
 ## 2026-09-18/19 (first live Linux/turbine run of the native cutover, D1)
 

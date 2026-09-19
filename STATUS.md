@@ -1,5 +1,23 @@
 # bm v0.1 project tracker
 
+**D1 pipeline-depth-2 resume run: structural pass, repair starvation, dirty store (2026-09-19):**
+`4cd2126` (concurrent slot pipeline, below) was deployed on `bm-eu-d1`: D1
+`make gate` green, then the clean run-17 store was resumed with the turbine
+profile plus `--replay-pipeline 2`. The pipeline ran correctly (workers
+engaged, zero dropped attempts, roots/refresh/publication clean, per-slot
+execution floor unchanged), but **throughput could not be measured**: the
+resumed root was ~115k slots behind the tip and repair completes frontier
+slots at only ~0.02–0.06 slots/s (pending hints sit at the live tip; the
+backlog fills via scattered repair). The 1.2–1.3/s baseline came from a ~15k
+gap. `make stop` then failed with the documented crawl symptom
+(`native confirmed-root drain timed out`, exit 1) and **no checkpoint was
+published: the D1 store now carries a dirty marker and is excluded from
+reuse**; replacing it (e.g. fresh near-tip bootstrap, which is also the only
+practical depth-2 measurement configuration) needs an operator decision.
+At large gaps repair supply, not replay, is the binding constraint; the
+>3 slots/s gate remains open.
+[Full evidence and options](docs/reports/2026-09-19-d1-pipeline-resume-starvation.md).
+
 **Concurrent slot-pipeline implemented, default-off (2026-09-19, local):**
 `lib/replay` now splits native replay into admission, thread-safe execution
 and coordinator settlement, with slot-keyed vote/status captures, bounded
@@ -13,10 +31,11 @@ local `make gate` green. Structural boundary from the approved plan: attempts
 require frozen parents, so a linear catch-up chain still serializes on the
 measured ~525–790 ms `process_single_slot` floor; depth >1 overlaps sibling
 forks and preparation/settlement only. The **>3 slots/s catch-up gate stays
-open**: depth ≥2 is unmeasured on live hosts (D1 validation is the next
-step), and exceeding the gate on a linear chain would additionally require a
-native preparation/verification seam decision. No remote host or runtime
-store was operated; the clean resumable D1 store below is untouched.
+open**: depth ≥2 throughput is unmeasured on live hosts (the D1 resume run
+above validated the structure but was repair-starved), and exceeding the
+gate on a linear chain would additionally require a native
+preparation/verification seam decision. No runtime store beyond the D1
+resume above was operated.
 
 **D1 first live Linux/turbine validation of the native cutover (2026-09-18/19):**
 `bm-native-driver-cutover` (`eab2ef0`) ran live mainnet replay on `bm-eu-d1`
