@@ -2183,7 +2183,7 @@ const SPECULATIVE_SELECTION_STEPS: usize = 32;
 
 struct SpeculativeWork {
     metadata: bm_shred::CompletedSlotVersion,
-    entries: Vec<Entry>,
+    entries: bm_shred::CompletedSlotEntries,
     /// Only the peek that produced these entries (retrieval, validation and
     /// deserialization). Excludes discovery peeks and selection/admission work.
     take_slot_ns: u64,
@@ -2242,7 +2242,9 @@ fn select_speculative_work(
         } else {
             *peeks += 1;
             let take_start = Instant::now();
-            let taken = window.peek_slot_version(slot, tag);
+            let taken = window
+                .peek_slot_entry_batches(slot, tag)
+                .map(|decoded| decoded.map(|entries| (entries.identity(), entries)));
             let take_slot_ns = elapsed_ns(take_start);
             match taken {
                 Ok(Some((metadata, entries))) => {
@@ -2327,7 +2329,9 @@ fn select_speculative_work(
             }
             *peeks += 1;
             let take_start = Instant::now();
-            let taken = window.peek_slot_version(slot, tag);
+            let taken = window
+                .peek_slot_entry_batches(slot, tag)
+                .map(|decoded| decoded.map(|entries| (entries.identity(), entries)));
             let take_slot_ns = elapsed_ns(take_start);
             match taken {
                 Ok(Some((observed, entries))) => {
@@ -2945,19 +2949,68 @@ impl ReplayHarness {
     }
 }
 
+/// Live inputs retain the decoder's exact batch/identity ownership throughout
+/// replay. The synthetic harness has no shred boundaries and supplies one batch.
+pub(crate) enum ReplayEntryInput {
+    Completed(bm_shred::CompletedSlotEntries),
+    Harness(Vec<Entry>),
+}
+
+impl From<bm_shred::CompletedSlotEntries> for ReplayEntryInput {
+    fn from(entries: bm_shred::CompletedSlotEntries) -> Self {
+        Self::Completed(entries)
+    }
+}
+
+impl From<Vec<Entry>> for ReplayEntryInput {
+    fn from(entries: Vec<Entry>) -> Self {
+        Self::Harness(entries)
+    }
+}
+
+impl ReplayEntryInput {
+    fn entries(&self) -> &[Entry] {
+        match self {
+            Self::Completed(input) => input.entries(),
+            Self::Harness(entries) => entries,
+        }
+    }
+
+    fn entry_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let (ranges, harness) = match self {
+            Self::Completed(input) => (input.ranges(), None),
+            Self::Harness(entries) => (&[][..], Some(0..entries.len())),
+        };
+        ranges
+            .iter()
+            .map(|range| range.entries.clone())
+            .chain(harness)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn replay_slot(
     slot: Slot,
     parent_slot: Slot,
-    entries: Vec<Entry>,
+    input: impl Into<ReplayEntryInput>,
     driver: &ReplayDriver,
     pool: &ThreadPool,
     exec_pool: &ThreadPool,
     exec_threads: usize,
     take_slot_ns: u64,
 ) -> Result<SlotOutcome, ReplayFeedError> {
+    let input = input.into();
+    if let ReplayEntryInput::Completed(decoded) = &input {
+        let identity = decoded.identity();
+        if identity.slot != slot || identity.parent_slot != parent_slot {
+            return Err(ReplayFeedError::RetainedInvariant(
+                "entry batch identity does not match replay slot",
+            ));
+        }
+    }
+    let entries = input.entries();
     let mut wall = crate::wall_metrics::Wall::new("slot", crate::wall_metrics::SLOT);
-    let block_hash = final_entry_hash(slot, &entries)?;
+    let block_hash = final_entry_hash(slot, entries)?;
     let mut profile = SlotProfile {
         take_slot_ns,
         ..SlotProfile::default()
@@ -2989,7 +3042,15 @@ pub(crate) fn replay_slot(
     let mut transaction_locks: Vec<TransactionLocks> = Vec::new();
     let mut unverified = Vec::new();
     wall.enter(1);
-    for (entry_index, entry) in entries.iter().enumerate() {
+    // Preserve raw batch coordinates while retaining the existing one-entry
+    // sanitation call. Native batch preparation/admission is the next slice;
+    // changing its error/submission order is not part of boundary preservation.
+    for (entry_index, entry) in input.entry_ranges().flat_map(|range| {
+        entries[range.clone()]
+            .iter()
+            .enumerate()
+            .map(move |(index, entry)| (range.start + index, entry))
+    }) {
         if entry.transactions.is_empty() {
             continue;
         }
@@ -3083,7 +3144,7 @@ pub(crate) fn replay_slot(
     );
     wall.enter(3);
     let execution_result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
-        let entries_ref: &[Entry] = &entries;
+        let entries_ref: &[Entry] = entries;
         let verify_handle = scope.spawn(move || {
             verify_block(
                 slot,
@@ -6416,24 +6477,45 @@ mod tests {
         entries: &[Entry],
         parent_block_id: Hash,
     ) -> bm_shred::CompletedSlotVersion {
+        insert_retained_batches(window, slot, parent, &[entries], parent_block_id)
+    }
+
+    fn insert_retained_batches(
+        window: &ShredWindow,
+        slot: Slot,
+        parent: Slot,
+        batches: &[&[Entry]],
+        mut parent_block_id: Hash,
+    ) -> bm_shred::CompletedSlotVersion {
         use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
-        let (data, _) = Shredder::new(slot, parent, 0, 0)
-            .unwrap()
-            .entries_to_merkle_shreds_for_tests(
+        let shredder = Shredder::new(slot, parent, 0, 0).unwrap();
+        let mut tag = None;
+        let mut next_data = 0;
+        let mut next_code = 0;
+        for (index, entries) in batches.iter().enumerate() {
+            let (data, coding) = shredder.entries_to_merkle_shreds_for_tests(
                 &Keypair::new_from_array([91; 32]),
                 entries,
-                true,
+                index + 1 == batches.len(),
                 parent_block_id,
-                0,
-                0,
+                next_data,
+                next_code,
                 &ReedSolomonCache::default(),
                 &mut ProcessShredsStats::default(),
             );
-        let tag = data[0].merkle_root().unwrap();
-        for shred in data {
-            window.insert_payload(shred.payload()).unwrap();
+            tag.get_or_insert(data[0].merkle_root().unwrap());
+            parent_block_id = data.last().unwrap().merkle_root().unwrap();
+            next_data = data.last().unwrap().index() + 1;
+            next_code = coding.last().unwrap().index() + 1;
+            for shred in data {
+                window.insert_payload(shred.payload()).unwrap();
+            }
         }
-        window.peek_slot_version(slot, tag).unwrap().unwrap().0
+        window
+            .peek_slot_version(slot, tag.unwrap())
+            .unwrap()
+            .unwrap()
+            .0
     }
 
     #[test]
@@ -7803,7 +7885,22 @@ mod tests {
         let tick = Entry::new(&second.hash, 2, vec![]);
         let entries = vec![first, second, tick];
         let mut banks = Vec::new();
-        let metadata = retained_metadata(3, 2, anchor.metadata.block_id);
+        let window = ShredWindow::open(
+            dir.join("batch-input"),
+            bm_shred::WindowConfig {
+                ram_slots: 8,
+                ram_bytes: 0,
+            },
+            2,
+        )
+        .unwrap();
+        let metadata = insert_retained_batches(
+            &window,
+            3,
+            2,
+            &[&entries[..1], &entries[1..2], &entries[2..]],
+            anchor.metadata.block_id,
+        );
         let mut status_sections = Vec::new();
         for width in [1, 2] {
             let (send, recv) = bounded(1);
@@ -7831,7 +7928,22 @@ mod tests {
                 });
             }
             let result = driver.with_retained_parent(&anchor, metadata, || {
-                replay_slot(3, 2, entries.clone(), &driver, &pool, &pool, width, 0)
+                let input = if width == 1 {
+                    ReplayEntryInput::Harness(entries.clone())
+                } else {
+                    let decoded = window
+                        .peek_slot_entry_batches(3, metadata.version_tag)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(decoded.ranges().len(), 3);
+                    assert_eq!(decoded.ranges()[0].transactions, 0..3);
+                    assert_eq!(decoded.ranges()[1].transactions, 3..18);
+                    assert_eq!(decoded.ranges()[2].transactions, 18..18);
+                    ReplayEntryInput::Completed(decoded)
+                };
+                // The width-one control uses flat harness input; the parallel
+                // path retains actual shred batches through production replay.
+                super::replay_slot(3, 2, input, &driver, &pool, &pool, width, 0)
             });
             TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
             let result = result.unwrap().unwrap();

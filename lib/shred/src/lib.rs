@@ -21,7 +21,8 @@ pub use prefilter::ShredFilterState;
 pub use sigverify::SharedSlotPubkeys;
 pub use socket::TvuIngress;
 pub use window::{
-    CompletedSlotVersion, ShredWindow, SiblingStats, SlotComplete, WindowConfig, WindowError,
+    CompletedEntryRange, CompletedSlotEntries, CompletedSlotVersion, ShredWindow, SiblingStats,
+    SlotComplete, WindowConfig, WindowError,
 };
 
 /// Re-export so binaries can construct `SlotPubkeys` without depending on

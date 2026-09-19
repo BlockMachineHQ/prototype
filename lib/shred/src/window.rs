@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -98,6 +99,51 @@ pub struct CompletedSlotVersion {
     pub parent_block_id: Hash,
     /// Merkle root of the terminal LAST data shred.
     pub block_id: Hash,
+}
+
+/// One actual DATA_COMPLETE range, with half-open coordinates in its owned slot
+/// snapshot. Tick entries count toward `entries`, but not `transactions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedEntryRange {
+    pub shreds: Range<u32>,
+    pub entries: Range<usize>,
+    pub transactions: Range<usize>,
+    pub last_in_slot: bool,
+}
+
+/// Validated, owned complete-slot input. Ranges and identity are derived together
+/// from the same bytes, including a head-sharing sibling's own completion flags.
+/// Private fields prevent callers from pairing ranges with another payload.
+/// This is not partial-slot input and `generation` is not a protocol block ID.
+#[derive(Debug)]
+pub struct CompletedSlotEntries {
+    identity: CompletedSlotVersion,
+    generation: u64,
+    entries: Vec<Entry>,
+    ranges: Vec<CompletedEntryRange>,
+}
+
+impl CompletedSlotEntries {
+    pub fn identity(&self) -> CompletedSlotVersion {
+        self.identity
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn ranges(&self) -> &[CompletedEntryRange] {
+        &self.ranges
+    }
+
+    /// Compatibility for consumers which do not process entry batches.
+    pub fn into_entries(self) -> Vec<Entry> {
+        self.entries
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1156,12 +1202,34 @@ impl ShredWindow {
         slot: Slot,
         version_tag: Hash,
     ) -> Result<Option<(CompletedSlotVersion, Vec<Entry>)>> {
+        Ok(self
+            .peek_slot_entry_batches(slot, version_tag)?
+            .map(|decoded| (decoded.identity(), decoded.into_entries())))
+    }
+
+    /// Preserve the completed entry ranges of an exact, complete slot version.
+    /// The generation is captured under the same lock as the payload snapshot;
+    /// an owned snapshot never rebinds to later window contents. Queued consumers
+    /// can compare it with `repair_version` before using a window selection hint.
+    pub fn peek_slot_entry_batches(
+        &self,
+        slot: Slot,
+        version_tag: Hash,
+    ) -> Result<Option<CompletedSlotEntries>> {
         let invalid = |reason| WindowError::InvalidSlotVersion {
             slot,
             version_tag,
             reason,
         };
-        let (payloads, expected_parent, expected_last, first_index, primary, unfiltered_recovered) = {
+        let (
+            payloads,
+            expected_parent,
+            expected_last,
+            first_index,
+            primary,
+            unfiltered_recovered,
+            generation,
+        ) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(meta) = inner.slots.get(&slot) else {
                 return Ok(None);
@@ -1173,6 +1241,13 @@ impl ShredWindow {
             if (primary && sibling.is_some()) || matches.next().is_some() {
                 return Err(WindowError::AmbiguousSlotVersion { slot, version_tag });
             }
+            let generation = if primary {
+                meta.generation
+            } else if let Some(sibling) = sibling {
+                sibling.generation
+            } else {
+                return Ok(None);
+            };
             let (expected_parent, expected_last, first_index, mut payloads) = if primary {
                 if meta.taken {
                     return Ok(None);
@@ -1224,6 +1299,7 @@ impl ShredWindow {
                 first_index,
                 primary,
                 unfiltered_recovered,
+                generation,
             )
         };
 
@@ -1348,26 +1424,42 @@ impl ShredWindow {
             .merkle_root()
             .map_err(|error| WindowError::Shred(error.to_string()))?;
         let mut entries = Vec::new();
+        let mut ranges = Vec::new();
+        let mut transaction_offset = 0;
         // Data-completion boundaries belong to these bytes. In particular,
         // primary-tail boundaries must not split a head-sharing sibling's tail.
         for range in shreds.split_inclusive(Shred::data_complete) {
             let bytes = Shredder::deshred(range.iter().map(Shred::payload))
                 .map_err(|error| WindowError::Shred(error.to_string()))?;
-            entries.extend(
-                <WincodeVec<Entry, MaxDataShredsLen>>::deserialize(&bytes)
-                    .map_err(|error| WindowError::EntryDecode(error.to_string()))?,
-            );
+            let batch = <WincodeVec<Entry, MaxDataShredsLen>>::deserialize(&bytes)
+                .map_err(|error| WindowError::EntryDecode(error.to_string()))?;
+            let entry_start = entries.len();
+            let transaction_start = transaction_offset;
+            transaction_offset += batch
+                .iter()
+                .map(|entry| entry.transactions.len())
+                .sum::<usize>();
+            entries.extend(batch);
+            let last = range.last().expect("nonempty completed shred range");
+            ranges.push(CompletedEntryRange {
+                shreds: range[0].index()..last.index() + 1,
+                entries: entry_start..entries.len(),
+                transactions: transaction_start..transaction_offset,
+                last_in_slot: last.last_in_slot(),
+            });
         }
-        Ok(Some((
-            CompletedSlotVersion {
+        Ok(Some(CompletedSlotEntries {
+            identity: CompletedSlotVersion {
                 slot,
                 version_tag,
                 parent_slot,
                 parent_block_id,
                 block_id,
             },
+            generation,
             entries,
-        )))
+            ranges,
+        }))
     }
 
     /// Take ONE version of a slot by its version identity (`SlotComplete`
@@ -4416,6 +4508,101 @@ mod tests {
         data
     }
 
+    /// Compare against native blockstore's production completed-range/component
+    /// reader, rather than deriving expected ranges with BM's split loop.
+    fn assert_native_entry_batches(dir: &Path, data: &[Shred], decoded: &CompletedSlotEntries) {
+        use solana_entry::block_component::BlockComponent;
+        use solana_ledger::blockstore::Blockstore;
+
+        let native = Blockstore::open(dir).unwrap();
+        native.insert_shreds(data.to_vec(), None, false).unwrap();
+        let (components, ranges, full) = native
+            .get_slot_components_with_shred_info(decoded.identity().slot, 0, false)
+            .unwrap();
+        assert!(full);
+        assert_eq!(components.len(), decoded.ranges().len());
+        assert_eq!(ranges.len(), decoded.ranges().len());
+        let mut entry_offset = 0;
+        let mut transaction_offset = 0;
+        for (index, ((component, shreds), range)) in components
+            .into_iter()
+            .zip(ranges)
+            .zip(decoded.ranges())
+            .enumerate()
+        {
+            let BlockComponent::EntryBatch(entries) = component else {
+                panic!("Tower fixture must contain only entry batches");
+            };
+            let next_entry = entry_offset + entries.len();
+            let next_transaction = transaction_offset
+                + entries
+                    .iter()
+                    .map(|entry| entry.transactions.len())
+                    .sum::<usize>();
+            assert_eq!(range.shreds, shreds);
+            assert_eq!(range.entries, entry_offset..next_entry);
+            assert_eq!(range.transactions, transaction_offset..next_transaction);
+            assert_eq!(range.last_in_slot, index + 1 == decoded.ranges().len());
+            assert_eq!(&decoded.entries()[range.entries.clone()], entries);
+            entry_offset = next_entry;
+            transaction_offset = next_transaction;
+        }
+        assert_eq!(entry_offset, decoded.entries().len());
+    }
+
+    #[test]
+    fn completed_entry_batches_keep_native_offsets_and_owned_generation() {
+        use solana_entry::entry::create_ticks;
+
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        let keypair = Keypair::new();
+        let anchor = Hash::new_unique();
+        let head = create_ticks(3, 1, Hash::new_unique());
+        // Decoder fixtures need serializable transactions, not executable ones.
+        let tx_entry = Entry {
+            num_hashes: 1,
+            hash: Hash::new_unique(),
+            transactions: vec![Default::default(); 2],
+        };
+        let batches = vec![
+            head,
+            vec![
+                tx_entry.clone(),
+                create_ticks(1, 1, tx_entry.hash).remove(0),
+            ],
+            vec![tx_entry],
+        ];
+        let data = build_chained_batches(&keypair, 20, 19, &batches, anchor);
+        let tag = data[0].merkle_root().unwrap();
+        for shred in &data {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let decoded = window.peek_slot_entry_batches(20, tag).unwrap().unwrap();
+        assert_eq!(decoded.ranges().len(), 3);
+        assert_eq!(decoded.ranges()[0].transactions, 0..0);
+        assert_eq!(decoded.ranges()[1].transactions, 0..2);
+        assert_eq!(decoded.ranges()[2].transactions, 2..4);
+        let version = window.repair_version(20, tag).unwrap();
+        assert_eq!(decoded.generation(), version.generation);
+        assert_native_entry_batches(&dir.join("native"), &data, &decoded);
+
+        // Simulate eviction/reinsertion of identical authenticated bytes. The
+        // old owned input stays readable, but must not acquire the new generation.
+        window.inner.lock().unwrap().slots.remove(&20).unwrap();
+        for shred in &data {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let replacement = window.peek_slot_entry_batches(20, tag).unwrap().unwrap();
+        assert_eq!(replacement.identity(), decoded.identity());
+        assert_ne!(replacement.generation(), decoded.generation());
+        assert_ne!(window.repair_version(20, tag), Some(version));
+        assert_eq!(replacement.ranges(), decoded.ranges());
+        assert_eq!(decoded.entries(), batches.concat());
+        assert_eq!(replacement.entries(), decoded.entries());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn peek_slot_version_follows_genuine_parent_child_grandchild_block_ids() {
         use solana_entry::entry::create_ticks;
@@ -4608,6 +4795,14 @@ mod tests {
             let disk_bytes = window.disk_bytes();
             let resident_bytes = window.resident_bytes();
             let stats = window.sibling_stats();
+            for (name, data, tag) in [("native-a", &a, a_tag), ("native-b", &b, b_tag)] {
+                let decoded = window.peek_slot_entry_batches(20, tag).unwrap().unwrap();
+                assert_native_entry_batches(&dir.join(name), data, &decoded);
+                assert_eq!(
+                    decoded.generation(),
+                    window.repair_version(20, tag).unwrap().generation,
+                );
+            }
             for _ in 0..2 {
                 for (data, batches, tag) in [
                     (&a, a_batches.as_slice(), a_tag),

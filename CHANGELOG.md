@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-20 (RA-3 prerequisite: completed entry-batch preservation)
+
+- Locally preserved completed shred/entry/transaction ranges, finality, and exact
+  identity/generation in owned decoder input carried through live replay. Existing
+  flat decoder/harness interfaces remain available; batch sanitation/submission
+  integration is the next slice.
+- Native production Blockstore differential fixtures cover boundaries and contents,
+  including RAM/disk head-sharing siblings. Real-SVM flat/batched integration
+  preserves accounts, statuses, capitalization, hash, and dependency priority.
+- Full local `make gate` passed: 101 shred tests, 451 replay tests with 3 existing
+  manual ignores, workspace checks/build, and profiling selftests. Changes remain
+  uncommitted; Linux/live/performance gates are open. A1 identity inspection found
+  the earlier RA-2 binary still running; no host mutation occurred.
+- [Evidence and source comparison](docs/reports/2026-09-20-ra3-entry-batch-prerequisite.md).
+
 ## 2026-09-19 (RA-2 A1 deployment and clean-store resume)
 
 - Published RA-2 as `5a9c533`; deployed `155bf78` after its test-only late-flush
