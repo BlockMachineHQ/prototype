@@ -4751,6 +4751,15 @@ mod tests {
                     "{timings}"
                 );
                 assert!(writer.driver().store.drain_for_fatal_evidence().is_err());
+                // A raw overlay drain observes the worker error but does not
+                // poison the root writer. Exercise its production entry check
+                // before asserting terminal persistence state. The injected
+                // failure happens before commit_slot can mark the store dirty.
+                assert!(
+                    writer
+                        .apply_root(&root, &source, std::slice::from_ref(&middle), &evidence)
+                        .is_err()
+                );
             }
             assert!(
                 timings.contains("scope=\"root_write\",stage=\"flush_barrier\"}"),

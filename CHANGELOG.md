@@ -1,5 +1,13 @@
 # bm — changelog
 
+## 2026-09-19 (RA-2 deployment gate: late-flush failure test)
+
+- A1's first RA-2 gate exposed a scheduling-dependent assertion in the existing
+  root-failure test: an overlay drain reports a late injected error without
+  invoking the writer's terminal-poison path. Exercise the production writer
+  entry check before asserting the dirty marker. Runtime code is unchanged.
+- Focused local release regression passed. Full A1 gate is required before resume.
+
 ## 2026-09-19 (RA-2 indexed sanitation: native publication and local validation)
 
 - Published the shared indexed native sanitation seam as Agave `c39d0733` after
