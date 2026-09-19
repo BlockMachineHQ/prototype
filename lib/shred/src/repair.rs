@@ -83,14 +83,15 @@ const REQUEST_REDUNDANCY: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 /// (measured 2026-09-19: 128 targets → ~0.75 slots/s completion; raised to
 /// keep sustained replay at the execution ceiling instead).
 const DEFAULT_MAX_REPAIR_TARGET_SLOTS: usize = 512;
-/// Default number of unknown slots above root to proactively probe each tick so
-/// repair can bootstrap an empty window and drive forward catch-up. Discovery
-/// probes are sent BEFORE data-shred requests (see `send_repair_requests`) so a
-/// deep backlog of known-incomplete slots is always available to fill the send
-/// budget — a greedy lowest-first loop would otherwise spend the whole budget on
-/// the bottom few slots and never discover what lies ahead. See
-/// `ShredWindow::repair_targets`.
-const DEFAULT_FRONTIER_PROBE_SLOTS: usize = 32;
+/// Default number of unknown slots above the confirmed tip to proactively
+/// probe each tick. Discovery is what gates catch-up: repair fills every
+/// discovered slot quickly (measured 2026-09-19: window incomplete≈2 while
+/// replay idled), so a 32-slot probe keeps the window lock-step with replay
+/// (~1.3 slots/s). A deep probe lets the window discover and fill a real
+/// runway of the backlog, so completed slots queue ahead of replay instead
+/// of arriving at replay pace. Cheap HighestWindowIndex meta probes; fork
+/// waste above the confirmed tip is the accepted cost.
+const DEFAULT_FRONTIER_PROBE_SLOTS: usize = 512;
 const MAX_MISSING_PER_SLOT: usize = 128;
 /// Keep exploring unverified peers until the verified pool reaches this size, so
 /// load spreads thinly (each peer throttles us if hit too hard). More verified
