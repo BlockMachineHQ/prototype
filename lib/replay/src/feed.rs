@@ -1262,6 +1262,7 @@ struct AttemptDone {
 struct InFlightAttempt {
     expected: CompletedSlotVersion,
     parent: FrozenBankIdentity,
+    admitted_at: std::time::Instant,
     join: std::thread::JoinHandle<()>,
 }
 
@@ -1797,6 +1798,10 @@ impl Feed {
             }
             let expected = flight.expected;
             let parent = flight.parent;
+            let wall_ms = flight.admitted_at.elapsed().as_millis() as u64;
+            if wall_ms > 300 {
+                tracing::info!(slot = done.slot, wall_ms, "slot pipeline wall time");
+            }
             if let Some(executed) = self.driver.complete_window(expected, done.result)? {
                 let bank = self.record_executed(executed, parent, result);
                 result.progress = FeedProgress::Executed(bank);
@@ -1872,6 +1877,7 @@ impl Feed {
             InFlightAttempt {
                 expected,
                 parent,
+                admitted_at: std::time::Instant::now(),
                 join,
             },
         );
@@ -2031,7 +2037,7 @@ impl Feed {
             }
         }
         let root_ms = root_started.elapsed().as_millis() as u64;
-        if publish_ms + root_ms > 500 {
+        if publish_ms + root_ms > 100 {
             tracing::info!(publish_ms, root_ms, "slow feed publish/root phase");
         }
         Ok(())
