@@ -1,5 +1,25 @@
 # bm v0.1 project tracker
 
+**D1 throughput campaign: sustained 1.2–1.3 slots/s, execution floor re-confirmed as the binding constraint (2026-09-19/20):**
+nine gated iterations under the operator's 2–3 slots/s directive lifted
+catch-up from 0.47 to **1.17–1.29 sustained slots/s (2.6×)** and removed
+every coordinator-side and supply-side bottleneck: frontier-first bounded
+hint scan, same-tick re-gather, settle/admission overlap with pre-parent
+slot preparation, batched roots, idle-step skipping, parallel admission
+signatures, and repair tuning (512 concurrent targets, redundancy 2,
+per-peer 0.8, 512-slot deep frontier probing — the window now holds
+2,000+ completed slots as runway). In-flight duty reached 65%, zero
+dropped attempts, clean checkpoints on every stop; D1 holds a clean
+resumable store. **The 2–3 target is not reachable with these levers**:
+worker `process_single_slot` is p50 554 ms (unchanged by all coordinator
+work), of which ~30% is random ~86 KB index reads on handler paths
+(acc-seam storage stalls), capping linear replay at ~1.5–1.8/s.
+Remaining levers are two separate workstreams: (1) acc-seam
+index/read-pattern work to cut execution-storage stalls, and (2) the
+native preparation/verification seam (pinned-fork change) to overlap
+per-slot work further. Repair supply is no longer a constraint.
+[Full iteration table and measurements](docs/reports/2026-09-19-d1-throughput-campaign.md).
+
 **Depth-2 pipeline validated live on a fresh near-tip run; supply-bound verdict, live fix landed (2026-09-19):**
 a live bug in the pipeline was found and fixed: a duplicate-version or
 re-emitted completion hint for a still-executing slot fatally errored the

@@ -1,5 +1,36 @@
 # bm — changelog
 
+## 2026-09-19/20 (D1 throughput campaign: 0.47 → 1.2–1.3 slots/s sustained)
+
+- Nine gated iterations toward the operator's 2–3 slots/s target, each
+  validated live on D1 (runs `bm-d1-pipe-5..15`):
+  - `13df65f` perf: frontier-first bounded hint scan in the live runner
+    (round-robin made the frontier wait a full pending rotation) —
+    0.47 → 1.02 slots/s.
+  - `fd68e0a`/`f21531a`/`20569b0` perf: repair gap-fill concurrency
+    (512 target slots, 250 ms cooldown, redundancy 3→2, per-peer 0.8
+    req/tick, 512-slot deep frontier probing) — supply now sustains a
+    2,000+ slot completed runway; 1.0 → 1.29 slots/s.
+  - `5ea41de` perf: coordinator settle overlaps next-slot execution
+    (pre-published frozen identities) and roots batch at 8-slot lag.
+  - `286cbc3` perf: same-tick re-gather after progressing steps.
+  - `9174be9` perf: skip idle steps and gate repair-selection reinstalls
+    (main thread had saturated at ~94% CPU re-running the policy pass).
+  - `fedf7da` perf: parallel leader-signature verification at ledger
+    admission (16-shred chunks on the verification pool).
+  - `6c6d01a` perf: parent-independent slot preparation ahead of the
+    frozen parent (gated on parent ledger data so child-first insertion
+    cannot create parent placeholder metadata); attach-only critical
+    path. In-flight duty 50% → 65%.
+- Net sustained rate 1.17–1.29 slots/s (2.6×); clean checkpoints on every
+  stop; D1 left with a clean resumable store.
+- Boundary re-confirmed with fresh evidence: `process_single_slot` p50
+  554 ms (~30% random ~86 KB index-read stalls in the acc-seam) caps
+  linear replay at ~1.5–1.8/s on this host; the 2–3 target needs the
+  acc-seam read-path workstream and/or the native preparation/verification
+  seam (pinned-fork decision).
+  Evidence: `docs/reports/2026-09-19-d1-throughput-campaign.md`.
+
 ## 2026-09-19 (depth-2 fresh-run validation on D1; in-flight re-arrival fix)
 
 - `d64711a`/`03ef2d5` fix: duplicate-version or re-emitted completion hints
