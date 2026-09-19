@@ -190,7 +190,12 @@ fn run(args: cli::CliArgs, stop: Arc<AtomicBool>, fatal: Arc<AtomicBool>) -> Res
             epoch_contexts: nz(8),
         },
         args.identity.pubkey(),
-        Execution::Unified { handlers },
+        // Diagnostic escape hatch for execution-engine comparison on hosts;
+        // the installed unified scheduler remains the production default.
+        match std::env::var("BM_EXECUTION").as_deref() {
+            Ok("rayon") => Execution::Rayon,
+            _ => Execution::Unified { handlers },
+        },
     )?;
     let bridge = bm_bridge::Bridge::new();
     feed.attach_bridge(bridge.clone(), backend.clone())?;
