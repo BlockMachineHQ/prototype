@@ -28,8 +28,15 @@ pub(crate) fn retained_bytes(transactions: usize, requests: usize) -> u64 {
     // including minimum/geometric growth, independently of native task storage.
     let per_task =
         size_of::<TaskInner>() + 2 * size_of::<usize>() + 512 + 4 * size_of::<ReplayTransaction>();
-    let per_request =
-        16 + 4 * 16 + 56 + 2 * size_of::<usize>() + 4 * (size_of::<(Pubkey, UsageQueue)>() + 1);
+    // Native entry-admission lock maps, validation/lock-result vectors and
+    // duplicate-message sets coexist with scheduler-owned queues.
+    let admission_per_request = 512;
+    let per_request = 16
+        + 4 * 16
+        + 56
+        + 2 * size_of::<usize>()
+        + 4 * (size_of::<(Pubkey, UsageQueue)>() + 1)
+        + admission_per_request;
     (baseline as u64)
         .saturating_add((transactions as u64).saturating_mul(per_task as u64))
         .saturating_add((requests as u64).saturating_mul(per_request as u64))

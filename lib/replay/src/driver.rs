@@ -12,6 +12,7 @@ use agave_reserved_account_keys::ReservedAccountKeys;
 use bm_shred::{CompletedSlotVersion, EpochStakeCatalog, EpochStakeContext};
 use rayon::prelude::*;
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount, accounts_equal};
+#[cfg(test)]
 use solana_accounts_db::account_locks::validate_account_locks;
 use solana_builtins::BUILTINS;
 use solana_clock::{Clock, Epoch, MAX_PROCESSING_AGE, Slot, UnixTimestamp};
@@ -5097,11 +5098,11 @@ impl ReplayDriver {
     /// pinned first-error-per-index ordering. Duplicate hashes invalidate the
     /// batch even when SIMD-83 permits account conflicts.
     ///
-    /// Call for EVERY entry before dispatching any entry to execution. Return
-    /// this as a bank admission error, not a per-transaction check result: Agave
-    /// rejects the entry without executing its first copy or charging fees
-    /// (blockstore_processor.rs:4380-4414). This set never crosses entry/bank
-    /// boundaries and does not read or mutate the transaction status cache.
+    /// Test-only single-entry validation oracle. Production delivery uses native
+    /// lock/drain/retry ordering: earlier batches may already be submitted when
+    /// a later entry fails. This set never crosses entry/bank boundaries and
+    /// does not read or mutate the transaction status cache.
+    #[cfg(test)]
     pub(crate) fn check_entry_batch(
         &self,
         txs: &[impl TransactionMeta + SVMMessage],
@@ -10708,7 +10709,7 @@ mod tests {
     }
 
     #[test]
-    fn same_entry_duplicate_rejects_before_execution_with_one_or_many_handlers() {
+    fn same_entry_duplicate_rejects_own_effects_after_valid_prefix_with_one_or_many_handlers() {
         use solana_entry::entry::Entry;
         use solana_keypair::Keypair;
         use solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder};
@@ -10889,8 +10890,8 @@ mod tests {
                         &[&payer],
                         transaction_hash,
                     );
-                    // This disjoint earlier entry must not race the invalid one
-                    // into execution on a multi-handler dataflow schedule.
+                    // Native lock failure drains the valid prefix before retry.
+                    // The invalid entry's own transactions must never execute.
                     let leading = Transaction::new_signed_with_payer(
                         &[solana_system_interface::instruction::transfer(
                             &other_payer.pubkey(),
@@ -10927,18 +10928,38 @@ mod tests {
                             "handlers={handlers}, relaxed={relaxed}, nonce={use_nonce}"
                         );
                         for (key, before) in watched.iter().zip(&before) {
+                            if *key == other_payer.pubkey() || *key == other_recipient {
+                                let expected = before.as_ref().unwrap().lamports();
+                                let expected = if *key == other_payer.pubkey() {
+                                    expected - 77 - LAMPORTS_PER_SIGNATURE
+                                } else {
+                                    expected + 77
+                                };
+                                assert_eq!(
+                                    driver
+                                        .active_view(key, meta.slot)
+                                        .unwrap()
+                                        .unwrap()
+                                        .account
+                                        .lamports(),
+                                    expected,
+                                    "native valid prefix commits before restoration"
+                                );
+                                continue;
+                            }
                             assert_eq!(
                                 driver
                                     .active_view(key, meta.slot)
                                     .unwrap()
                                     .map(|entry| entry.account),
                                 *before,
-                                "no transaction write or nonce advance may occur before rejection"
+                                "rejected entry must not write or advance its nonce"
                             );
                         }
                         let bankhash = lock_recover(&driver.branch.bankhash);
-                        assert_eq!(bankhash.signature_count, 0);
-                        assert_eq!(bankhash.fee_collector.deposit_and_burn(), (0, 0));
+                        assert_eq!(bankhash.signature_count, 1);
+                        let (deposit, burn) = bankhash.fee_collector.deposit_and_burn();
+                        assert_eq!(deposit + burn, LAMPORTS_PER_SIGNATURE);
                         drop(bankhash);
                         Ok(result?.computed_hash)
                     });

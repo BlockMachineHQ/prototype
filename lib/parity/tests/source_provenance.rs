@@ -168,6 +168,28 @@ fn native_replay_uses_shared_indexed_sanitation() {
 }
 
 #[test]
+fn native_and_bm_share_batch_delivery() {
+    let root = source_root();
+    let processor = fs::read_to_string(root.join("ledger/src/blockstore_processor.rs")).unwrap();
+    assert!(body(&processor, "process_entries", 0).contains("process_entries_with_processor("));
+    assert!(
+        body(&processor, "process_entries_with_processor", 0)
+            .contains("queue_batches_with_lock_retry(")
+    );
+    assert!(
+        body(&processor, "schedule_batches_for_execution", 0)
+            .contains("schedule_batches_with_callbacks(")
+    );
+    let delivery = include_str!("../../replay/src/delivery.rs");
+    assert!(body(delivery, "deliver_batches", 0).contains("queue_batches_with_lock_retry("));
+    assert!(body(delivery, "process_batches", 0).contains("schedule_batches_with_callbacks("));
+    assert!(body(delivery, "try_lock_accounts", 0).contains("try_lock_transaction_batch("));
+    let feed = include_str!("../../replay/src/feed.rs");
+    assert!(body(feed, "execute_slot_dataflow", 0).contains("crate::delivery::deliver_batches("));
+    assert!(!body(feed, "replay_slot", 0).contains("check_entry_batch("));
+}
+
+#[test]
 fn native_and_bm_share_tick_validation_and_native_async_progress() {
     let root = source_root();
     let processor = fs::read_to_string(root.join("ledger/src/blockstore_processor.rs")).unwrap();

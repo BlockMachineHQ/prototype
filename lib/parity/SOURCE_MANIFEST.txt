@@ -1,5 +1,5 @@
 # Original source origin: BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
-# Resolved revision: de2305da6e56195a65a9c2491d07552c413088a2
+# Resolved revision: 58e65ed9f3eec5653d62207b918cb00c2da26b7f
 # Original Tower source blob: e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
 # Current Tower source differs from origin only by removal of an unused import.
 # Original repair reference blob: 63f8ebcd75194b75c5a564e6c6d11786642ff27c core/src/repair/cluster_slot_state_verifier.rs
@@ -60,7 +60,11 @@ a8e336e9dffd47b93d66ec8ce9ecd7bf822836dc unified-scheduler-logic/src/lib.rs
 558bbee054f69dd53fa4bdde7a39ad18242fc332 accounts-db/src/account_locks.rs
 # Shared indexed entry sanitation, production caller and native SDK constructor.
 ad6e8e01473e1547d0aa0de1993493605561607a entry/src/entry.rs
-c61405e547dfd801fd585b154848cd5a2d4f765c ledger/src/blockstore_processor.rs
+3e38a43c5479c5b7b87ee588cb3e4dc7e90fd8fa ledger/src/blockstore_processor.rs
 3288fd25f80641c18103415561409fc212442e0d runtime-transaction/src/runtime_transaction/sdk_transactions.rs
 # Shared tick validation and async progress external consumer contract.
 3f8b2c6dfd57230caa60a8425265647309ff13cb ledger/tests/replay_verification_exports.rs
+# Shared admission/delivery production loop and external ordering contract.
+426af47010b5fc9c1e59fc2eb51ca663cf1b379e ledger/tests/replay_delivery_exports.rs
+# Source of the narrow BM account-lock adapter (Bank tracked above).
+dc44d58964d416cca4a8162d03d1c2af632f7695 accounts-db/src/accounts.rs

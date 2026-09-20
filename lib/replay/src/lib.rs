@@ -8,6 +8,7 @@ pub(crate) type ReplayTransaction =
 pub mod bankhash;
 pub mod commitment;
 pub mod confirmed;
+mod delivery;
 pub mod driver;
 pub mod fee_governor;
 pub mod feed;

@@ -1,5 +1,23 @@
 # bm — changelog
 
+## 2026-09-20 (RA-2/RA-3 shared native batch delivery, local validation)
+
+- Published Agave `58e65ed9f3eec5653d62207b918cb00c2da26b7f` with operator
+  approval: native production shares entry delivery, lock/drain/retry and
+  unlock-before-submission. Four public-interface tests and 62 processor tests
+  passed (one existing ignore); production-library check passed.
+- Local BM integration replaces whole-slot entry admission with shared native
+  batch delivery inside the worker scope. Valid prefix effects survive until
+  restoration on later admission failure; rejected-entry/nonce isolation and
+  reservation ownership are tested. Corrected an old zero-prefix-effect test
+  against native behavior. Pin/lock/provenance updated; versions/features unchanged.
+- Final complete `make gate` passed: 460 replay tests, 101 shred tests, eight
+  provenance tests, workspace checks/release build and profiling selftests.
+  Earlier timeout, fixture and lint failures were corrected/revalidated.
+- BM changes remain uncommitted. Per-batch sanitation boundaries, native priority,
+  sessions, cost completion, cumulative verification and Linux/live/performance
+  gates remain open. [Evidence](docs/reports/2026-09-20-ra23-native-batch-delivery.md).
+
 ## 2026-09-20 (P1 caught-up transition)
 
 - Read-only inspection confirmed P1 `add493d` entered the caught-up band at
