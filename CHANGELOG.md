@@ -1,5 +1,13 @@
 # bm — changelog
 
+## 2026-09-20 (P1 caught-up transition)
+
+- Read-only inspection confirmed P1 `add493d` entered the caught-up band at
+  07:59:53Z, lag 38, on the same running executable. Latest synchronized lag 40;
+  zero mismatch/flush error, 21,780 matches, 54 unreconciled, 30 computed pending.
+  Arrival is established; sustained hold and coverage attribution remain open.
+- [Evidence](docs/reports/2026-09-20-p1-caught-up.md). Running process preserved.
+
 ## 2026-09-20 (A1/P1 direct-ingress profiles and bounded live validation)
 
 - Inspected operator-generated profiles and running identities read-only: A1

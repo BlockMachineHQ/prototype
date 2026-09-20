@@ -208,6 +208,12 @@ the explicit paired-publication decision; no new pin or host deployment is impli
 
 ## Current state
 
+P1 also entered the caught-up band at **September 20 07:59:53Z**, lag 38;
+at 08:00:14Z lag was 40 with 21,780 matches, zero mismatch/flush error,
+54 unreconciled and 30 computed pending. Both hosts have now recorded caught-up
+transitions; sustained tip hold and oracle coverage remain open.
+[P1 arrival evidence](docs/reports/2026-09-20-p1-caught-up.md).
+
 September 20 read-only validation found A1 tracking near tip for about 21 minutes
 (sampled lag 30–57; caught-up band 50), while P1 closed lag 2,356 → 1,257 over
 13 minutes. Direct ingress advances on both hosts; the operator reports the shred
@@ -321,6 +327,7 @@ These are dated evidence, not a substitute for inspecting current host state.
 
 | Observation | Revision / result | Evidence |
 |---|---|---|
+| P1, September 20 08:00Z | `add493d`, same PID/executable; caught-up transition at 07:59:53Z, lag 38. Latest lag 40; computed 21,864 = matched 21,780 + unreconciled 54 + pending 30, zero mismatch/flush error. Left running. | [Caught-up transition](docs/reports/2026-09-20-p1-caught-up.md) |
 | A1/P1, September 20 07:43Z | A1 `685e8cc`: about 21 minutes sampled near-tip tracking, lag 30–57. P1 `add493d`: lag 2,356 → 1,257 over 13 minutes. Direct ingress active, zero observed mismatch/flush error; unreconciled 12 / 35 with shared age-out witnesses. Both left running. | [Profiles and bounded live validation](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md) |
 | A1, September 19 21:01Z | `ce19d97`; Linux gate and clean-store resume passed, 359 new exact matches, zero mismatch/flush error, one additional unreconciled. Running repair-driven; sustained acceptance open. | [Entry-batch deployment](docs/reports/2026-09-20-a1-entry-batch-deployment.md) |
 | A1, September 19 17:56Z | `8b13cdb`; clean stop/reopen and bounded before/after profiling. Preimages lower; retirement rose, whole-root improvement unproven. Running repair-driven with zero mismatch/flush error and 3,020 new matches. | [Preimage experiment](docs/reports/2026-09-19-a1-root-preimage-results.md) |
