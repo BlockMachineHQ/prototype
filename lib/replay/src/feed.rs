@@ -13,7 +13,9 @@ use crossbeam_channel::{
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
-use solana_entry::entry::{self, Entry, EntrySlice, EntryType, UnverifiedSignatures};
+#[cfg(test)]
+use solana_entry::entry::EntrySlice;
+use solana_entry::entry::{self, Entry, EntryType, UnverifiedSignatures};
 use solana_hash::Hash;
 use solana_message::VersionedMessage;
 use solana_packet::PACKET_DATA_SIZE;
@@ -2975,17 +2977,6 @@ impl ReplayEntryInput {
             Self::Harness(entries) => entries,
         }
     }
-
-    fn entry_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-        let (ranges, harness) = match self {
-            Self::Completed(input) => (input.ranges(), None),
-            Self::Harness(entries) => (&[][..], Some(0..entries.len())),
-        };
-        ranges
-            .iter()
-            .map(|range| range.entries.clone())
-            .chain(harness)
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3020,6 +3011,12 @@ pub(crate) fn replay_slot(
         .iter()
         .map(|entry| entry.transactions.len() as u64)
         .sum::<u64>();
+    // Reserve before preparation creates verification/evidence buffers or native
+    // sanitized transactions. This charge outlives execution and verification;
+    // scheduler and DAG allocations retain their own independent reservations.
+    let _preparation_charge = driver
+        .store
+        .reserve_retained_bytes(preparation_retained_bytes(entries)?)?;
     // Synthesize the per-slot sysvars (Clock/SlotHashes) for this slot BEFORE
     // executing it. The slot's blockhash is the final entry hash checked above.
     let prepare_start = Instant::now();
@@ -3034,6 +3031,29 @@ pub(crate) fn replay_slot(
     // once and shared by reference across the group's parallel executors.
     let exec_env = driver.slot_exec_env();
 
+    // Compact native PoH input lets sanitation consume the transactions. Compute
+    // the pure complete-slot tick result while raw entries are available, but
+    // retain its existing propagation point until RA-4 orchestration is aligned.
+    let (ticks_per_slot, hashes_per_tick) = driver.tick_params(slot);
+    let tick_result = verify_ticks(slot, parent_slot, entries, ticks_per_slot, hashes_per_tick);
+    let poh_entries = entry::entries_to_verification_data(entries);
+    let (provenance, entries, ranges) = match input {
+        ReplayEntryInput::Completed(input) => {
+            let (identity, generation, entries, ranges) = input.into_parts();
+            (Some((identity, generation)), entries, ranges)
+        }
+        ReplayEntryInput::Harness(entries) => (None, entries, Vec::new()),
+    };
+    // Retain actual shred ranges/finality and identity through the scoped replay.
+    // Harness input has one synthetic entry batch, never synthetic shred ranges.
+    let _provenance = provenance;
+    let entry_ranges: Vec<_> = if ranges.is_empty() {
+        std::iter::once(0..entries.len()).collect()
+    } else {
+        ranges.iter().map(|range| range.entries.clone()).collect()
+    };
+    let mut entries = entries.into_iter();
+
     // Phase 1 — sanitize transactions and derive account locks after prepare_slot
     // populated the child SlotHashes needed for dynamic ALT loading.
     let mut votes = Vec::new();
@@ -3042,27 +3062,34 @@ pub(crate) fn replay_slot(
     let mut transaction_locks: Vec<TransactionLocks> = Vec::new();
     let mut unverified = Vec::new();
     wall.enter(1);
-    // Preserve raw batch coordinates while retaining the existing one-entry
-    // sanitation call. Native batch preparation/admission is the next slice;
-    // changing its error/submission order is not part of boundary preservation.
-    for (entry_index, entry) in input.entry_ranges().flat_map(|range| {
-        entries[range.clone()]
-            .iter()
-            .enumerate()
-            .map(move |(index, entry)| (range.start + index, entry))
-    }) {
-        if entry.transactions.is_empty() {
-            continue;
-        }
+    for range in entry_ranges {
         let sanitize_start = Instant::now();
-        let entry_address_loader = address_loader.clone().with_entry_index(entry_index);
-        let (txs, sigs) = sanitize_entry(entry, &entry_address_loader, &sanitize, pool, driver)?;
+        let batch = entries.by_ref().take(range.len()).collect();
+        let prepared = sanitize_owned_batch(
+            batch,
+            range.start,
+            &address_loader,
+            &sanitize,
+            pool,
+            driver,
+            &_preparation_charge,
+        );
         profile.sanitize_verify_ns = profile
             .sanitize_verify_ns
             .saturating_add(elapsed_ns(sanitize_start));
-        unverified.push(sigs);
-        entry_txs.push(txs);
+        let prepared = prepared?;
+        unverified.push(prepared.unverified_signatures);
+        for (offset, entry) in prepared.entries.into_iter().enumerate() {
+            if let EntryType::Transactions(txs) = entry {
+                positions.extend((0..txs.len()).map(|index| (range.start + offset, index)));
+                entry_txs.push(txs);
+            }
+        }
     }
+    assert!(
+        entries.next().is_none(),
+        "validated ranges cover owned input"
+    );
 
     wall.enter(2);
     for txs in &entry_txs {
@@ -3088,14 +3115,6 @@ pub(crate) fn replay_slot(
             .saturating_mul(512)
             .saturating_add(tx_count.saturating_mul(256)),
     )?;
-    for ((entry_index, _), txs) in entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| !entry.transactions.is_empty())
-        .zip(&entry_txs)
-    {
-        positions.extend((0..txs.len()).map(|tx_index| (entry_index, tx_index)));
-    }
     let locks_start = Instant::now();
     for tx in entry_txs.iter().flatten() {
         transaction_locks.push(TransactionLocks::from_transaction(tx));
@@ -3131,7 +3150,6 @@ pub(crate) fn replay_slot(
     // fidelity gap — bm previously never checked the PoH chain or tick structure.
     // A verify failure is fatal, exactly as agave refuses to freeze an unverified
     // block.
-    let (ticks_per_slot, hashes_per_tick) = driver.tick_params(slot);
     let poh_start_hash = exec_env.poh_start_hash();
     let mut svm_ns_by_transaction = vec![0u64; transaction_locks.len()];
     let cache_sample = crate::svm_metrics::CacheSample::new(
@@ -3144,15 +3162,12 @@ pub(crate) fn replay_slot(
     );
     wall.enter(3);
     let execution_result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
-        let entries_ref: &[Entry] = entries;
         let verify_handle = scope.spawn(move || {
-            verify_block(
+            verify_prepared_block(
                 slot,
-                parent_slot,
-                entries_ref,
+                tick_result,
+                &poh_entries,
                 &poh_start_hash,
-                ticks_per_slot,
-                hashes_per_tick,
                 &unverified,
                 pool,
             )
@@ -3708,34 +3723,73 @@ fn create_replay_transaction(
     )
 }
 
-/// Hash + sanitize one entry's transactions, WITHOUT verifying signatures. The
-/// `unverified_signatures` are returned for the caller to verify asynchronously
-/// (overlapping execute) — agave's `confirm_slot_entries` defers sig-verify off
-/// the serial prefix the same way (blockstore_processor.rs:1892-1927). Borrows
-/// `&entry` (cloning only its transactions) so the raw entry stays available for
-/// the PoH entry-hash chain verify.
-fn sanitize_entry(
-    entry: &Entry,
+/// Conservative expansion reservation at Agave de2305da. The serialized-size
+/// term covers evidence bytes, native serialized messages, copied signatures,
+/// instruction allocations and their vector slack. The per-transaction term
+/// covers inline runtime metadata, native parallel collection intermediates,
+/// signature SmallVecs, positions and allocation headers. ALT indexes can expand
+/// one byte into a Pubkey plus writable metadata, so charge those separately.
+/// This bounds preparation expansion, not the decoder's already allocated raw
+/// input, account reads, scheduler, or DAG ownership. It is not an RSS estimate.
+fn preparation_retained_bytes(entries: &[Entry]) -> Result<u64, ReplayFeedError> {
+    let mut bytes = 4096u64.saturating_add((entries.len() as u64).saturating_mul(1024));
+    for tx in entries.iter().flat_map(|entry| &entry.transactions) {
+        let serialized = wincode::serialized_size(tx)
+            .map_err(|error| ReplayFeedError::BankState(format!("preparation size: {error}")))?;
+        let loaded = match &tx.message {
+            VersionedMessage::V0(message) => message
+                .address_table_lookups
+                .iter()
+                .map(|lookup| {
+                    (lookup.writable_indexes.len() as u64)
+                        .saturating_add(lookup.readonly_indexes.len() as u64)
+                })
+                .fold(0u64, u64::saturating_add),
+            _ => 0,
+        };
+        bytes = bytes
+            .saturating_add(serialized.saturating_mul(16))
+            .saturating_add(4096)
+            .saturating_add(loaded.saturating_mul(128));
+    }
+    Ok(bytes)
+}
+
+/// Consume one actual completed batch using native threshold, parallelism and
+/// error selection. The caller reserves the full preparation lifetime before
+/// constructing this batch. Evidence is temporary, serialized before ownership
+/// transfer so even native failures before the callback retain exact input.
+#[allow(clippy::too_many_arguments)]
+fn sanitize_owned_batch(
+    entries: Vec<Entry>,
+    entry_offset: usize,
     address_loader: &StoreAddressLoader,
     sanitize: &SanitizeParams,
     pool: &ThreadPool,
     driver: &ReplayDriver,
-) -> Result<(Vec<ReplayTransaction>, UnverifiedSignatures), ReplayFeedError> {
-    // Pinned confirm_slot_entries rejects any sanitation/address-loading error;
-    // never remove transactions from the block or its signature-verification set.
-    let num_txs = entry.transactions.len();
-    let record_failure = |tx_index: usize, error: String| {
-        let evidence_tx = &entry.transactions[tx_index];
-        let transaction_signature = evidence_tx.signatures.first().copied();
+    charge: &crate::overlay::RetainedCharge,
+) -> Result<entry::ValidatedHashedTransactions<ReplayTransaction>, ReplayFeedError> {
+    let evidence: Vec<Vec<Vec<u8>>> = entries
+        .iter()
+        .map(|entry| entry.transactions.iter().map(wincode::serialize).collect())
+        .collect::<Result<_, _>>()
+        .map_err(|error| ReplayFeedError::BankState(format!("preparation evidence: {error}")))?;
+    let num_txs = entries.iter().map(|entry| entry.transactions.len()).sum();
+    let record_failure = |index: entry::EntryTransactionIndex, error: String| {
+        let tx_bytes = &evidence[index.entry_index][index.transaction_index];
+        let tx: solana_transaction::versioned::VersionedTransaction =
+            wincode::deserialize(tx_bytes).expect("self-serialized sanitation evidence");
+        let entry_index = entry_offset + index.entry_index;
+        let transaction_signature = tx.signatures.first().copied();
         tracing::warn!(
             slot = address_loader.current_slot(),
-            entry_index = ?address_loader.entry_index(),
-            transaction_index = tx_index,
+            entry_index,
+            transaction_index = index.transaction_index,
             ?transaction_signature,
             %error,
             "transaction sanitation failed"
         );
-        let referenced_tables = match &evidence_tx.message {
+        let referenced_tables = match &tx.message {
             VersionedMessage::V0(message) => message
                 .address_table_lookups
                 .iter()
@@ -3744,17 +3798,18 @@ fn sanitize_entry(
             _ => Vec::new(),
         };
         driver.record_fatal_tx(crate::driver::FatalTxCapture {
+            _preparation_charge: Some(charge.clone()),
             slot: address_loader.current_slot(),
-            entry_index: address_loader.entry_index().unwrap_or(0),
-            transaction_index: Some(tx_index),
+            entry_index,
+            transaction_index: Some(index.transaction_index),
             signature: transaction_signature,
             error,
-            tx_bytes: wincode::serialize(evidence_tx).unwrap_or_default(),
+            tx_bytes: tx_bytes.clone(),
             referenced_tables,
         });
     };
-    let validated = entry::validate_and_hash_transactions_with_indexes(
-        vec![entry.clone()],
+    entry::validate_and_hash_transactions_with_indexes(
+        entries,
         num_txs,
         pool,
         |index, versioned_tx, serialized_message| {
@@ -3763,27 +3818,47 @@ fn sanitize_entry(
                     versioned_tx,
                     serialized_message,
                     sanitize,
-                    address_loader.clone(),
+                    address_loader
+                        .clone()
+                        .with_entry_index(entry_offset + index.entry_index),
                 )
             }));
             match result {
                 Ok(result) => result,
                 Err(payload) => {
-                    record_failure(
-                        index.transaction_index,
-                        "panic during transaction sanitation".into(),
-                    );
+                    record_failure(index, "panic during transaction sanitation".into());
                     std::panic::resume_unwind(payload);
                 }
             }
         },
     )
     .map_err(|failure| {
-        // Capture only the error selected by native collection, including errors
-        // raised before its callback. Callback visitation order is not identity.
-        record_failure(failure.index.transaction_index, failure.error.to_string());
+        record_failure(failure.index, failure.error.to_string());
         ReplayFeedError::Transaction(failure.error)
-    })?;
+    })
+}
+
+/// Compatibility for single-entry test fixtures; production moves whole batches.
+#[cfg(test)]
+fn sanitize_entry(
+    entry: &Entry,
+    address_loader: &StoreAddressLoader,
+    sanitize: &SanitizeParams,
+    pool: &ThreadPool,
+    driver: &ReplayDriver,
+) -> Result<(Vec<ReplayTransaction>, UnverifiedSignatures), ReplayFeedError> {
+    let charge = driver
+        .store
+        .reserve_retained_bytes(preparation_retained_bytes(std::slice::from_ref(entry))?)?;
+    let validated = sanitize_owned_batch(
+        vec![entry.clone()],
+        address_loader.entry_index().unwrap_or(0),
+        address_loader,
+        sanitize,
+        pool,
+        driver,
+        &charge,
+    )?;
 
     let sanitized = match validated
         .entries
@@ -3797,13 +3872,8 @@ fn sanitize_entry(
     Ok((sanitized, validated.unverified_signatures))
 }
 
-/// Block verification that runs CONCURRENTLY with execute and is joined before
-/// freeze — agave `confirm_slot_entries` (blockstore_processor.rs:1734). Three
-/// checks, each fatal on failure (bm previously did only sig-verify, and inline,
-/// so the PoH chain + tick structure were unverified 1:1 gaps):
-///   1. tick structure (`verify_ticks`),
-///   2. the PoH entry-hash chain (`EntrySlice::verify`, :1822-1846),
-///   3. the deferred transaction signatures (:1892-1927).
+/// Test adapter for raw complete-slot input.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn verify_block(
     slot: Slot,
@@ -3815,13 +3885,38 @@ fn verify_block(
     unverified: &[UnverifiedSignatures],
     pool: &ThreadPool,
 ) -> Result<(), ReplayFeedError> {
+    verify_prepared_block(
+        slot,
+        verify_ticks(slot, parent_slot, entries, ticks_per_slot, hashes_per_tick),
+        &entry::entries_to_verification_data(entries),
+        poh_start_hash,
+        unverified,
+        pool,
+    )
+}
+
+/// Block verification that runs CONCURRENTLY with execute and is joined before
+/// freeze — agave `confirm_slot_entries` (blockstore_processor.rs:1734). Three
+/// checks, each fatal on failure (bm previously did only sig-verify, and inline,
+/// so the PoH chain + tick structure were unverified 1:1 gaps):
+///   1. tick structure (`verify_ticks`),
+///   2. the PoH entry-hash chain (`EntrySlice::verify`, :1822-1846),
+///   3. the deferred transaction signatures (:1892-1927).
+fn verify_prepared_block(
+    slot: Slot,
+    tick_result: Result<(), ReplayFeedError>,
+    entries: &[entry::EntryVerificationData],
+    poh_start_hash: &Hash,
+    unverified: &[UnverifiedSignatures],
+    pool: &ThreadPool,
+) -> Result<(), ReplayFeedError> {
     let mut wall = crate::wall_metrics::Wall::new("verify", crate::wall_metrics::VERIFY);
-    verify_ticks(slot, parent_slot, entries, ticks_per_slot, hashes_per_tick)?;
+    tick_result?;
     wall.enter(1);
 
     // PoH entry-hash chain from the parent slot's blockhash (agave's block start
     // hash). `EntrySlice::verify` is agave's own routine, reused verbatim.
-    if !entries.verify(poh_start_hash, pool).status() {
+    if !entry::verify_entries_cpu_in_pool(entries, poh_start_hash, pool).status() {
         return Err(ReplayFeedError::BlockVerify {
             slot,
             reason: "PoH entry-hash chain",
@@ -11958,6 +12053,171 @@ mod tests {
         );
         drop(loader);
         drop(pool);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn owned_batch_preparation_matches_native_thresholds_and_preserves_poh() {
+        let (driver, worker, dir, hash) = replay_test_driver();
+        let pool = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let loader = driver.address_loader(driver.current_slot());
+        let sanitize = driver.sanitize_params();
+        let payer = Keypair::new();
+        for count in [0, 1, 199, 200, 201] {
+            let mut previous = hash;
+            let mut entries = vec![Entry::new(&previous, 1, vec![])];
+            previous = entries[0].hash;
+            for _ in 0..count {
+                let tx = Transaction::new_signed_with_payer(
+                    &[solana_system_interface::instruction::transfer(
+                        &payer.pubkey(),
+                        &Pubkey::new_unique(),
+                        1,
+                    )],
+                    Some(&payer.pubkey()),
+                    &[&payer],
+                    hash,
+                );
+                let entry = Entry::new(&previous, 1, vec![tx]);
+                previous = entry.hash;
+                entries.push(entry);
+            }
+            entries.push(Entry::new(&previous, 1, vec![]));
+            let native = entry::validate_and_hash_transactions(
+                entries.clone(),
+                count,
+                &pool,
+                |tx, bytes| create_replay_transaction(tx, bytes, &sanitize, loader.clone()),
+            )
+            .unwrap();
+            let baseline = driver.store.retained_bytes();
+            let charge = driver
+                .store
+                .reserve_retained_bytes(preparation_retained_bytes(&entries).unwrap())
+                .unwrap();
+            let poh = entry::entries_to_verification_data(&entries);
+            let prepared =
+                sanitize_owned_batch(entries, 17, &loader, &sanitize, &pool, &driver, &charge)
+                    .unwrap();
+            assert_eq!(prepared.entries.len(), count + 2);
+            for (actual, expected) in prepared.entries.iter().zip(&native.entries) {
+                match (actual, expected) {
+                    (EntryType::Tick(a), EntryType::Tick(b)) => assert_eq!(a, b),
+                    (EntryType::Transactions(a), EntryType::Transactions(b)) => {
+                        assert_eq!(a.len(), b.len());
+                        for (a, b) in a.iter().zip(b) {
+                            assert_eq!(a.message_hash(), b.message_hash());
+                            assert_eq!(a.account_keys(), b.account_keys());
+                            assert_eq!(a.signature(), b.signature());
+                        }
+                    }
+                    _ => panic!("native entry kind/order changed"),
+                }
+            }
+            assert_eq!(
+                prepared.unverified_signatures.verify(),
+                native.unverified_signatures.verify()
+            );
+            assert!(entry::verify_entries_cpu_in_pool(&poh, &hash, &pool).status());
+            assert_eq!(driver.store.retained_bytes(), baseline + charge.bytes());
+            drop((prepared, poh, charge));
+            assert_eq!(driver.store.retained_bytes(), baseline);
+        }
+        drop(loader);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn owned_batch_preparation_captures_selected_parallel_failure_after_move() {
+        for parallel in [false, true] {
+            let (driver, worker, dir, hash) = replay_test_driver();
+            let pool = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+            let loader = driver.address_loader(driver.current_slot());
+            let sanitize = driver.sanitize_params();
+            let payer = Keypair::new();
+            let good =
+                Transaction::new_signed_with_payer(&[], Some(&payer.pubkey()), &[&payer], hash);
+            let mut bad: VersionedTransaction = good.clone().into();
+            let VersionedMessage::Legacy(message) = &mut bad.message else {
+                unreachable!()
+            };
+            message.header.num_required_signatures = 2;
+            let evidence = wincode::serialize(&bad).unwrap();
+            let count = if parallel { 200 } else { 3 };
+            let mut entries: Vec<_> = (0..count)
+                .map(|_| Entry::new(&hash, 1, vec![good.clone()]))
+                .collect();
+            entries.insert(0, Entry::new(&hash, 1, vec![]));
+            entries[2].transactions[0] = bad.clone();
+            entries[count].transactions[0] = bad;
+            let baseline = driver.store.retained_bytes();
+            let charge = driver
+                .store
+                .reserve_retained_bytes(preparation_retained_bytes(&entries).unwrap())
+                .unwrap();
+            let result =
+                sanitize_owned_batch(entries, 37, &loader, &sanitize, &pool, &driver, &charge);
+            assert!(matches!(
+                result,
+                Err(ReplayFeedError::Transaction(
+                    TransactionError::SanitizeFailure
+                ))
+            ));
+            let capture = driver.fatal_tx_capture().unwrap();
+            assert!(capture.entry_index == 39 || (parallel && capture.entry_index == 37 + count));
+            assert_eq!(capture.transaction_index, Some(0));
+            assert_eq!(capture.tx_bytes, evidence);
+            assert_eq!(capture.error, TransactionError::SanitizeFailure.to_string());
+            let charged = charge.bytes();
+            drop(charge);
+            assert_eq!(driver.store.retained_bytes(), baseline + charged);
+            assert_eq!(
+                capture._preparation_charge.as_ref().unwrap().bytes(),
+                charged
+            );
+            drop(capture);
+            drop(loader);
+            drop(driver);
+            worker.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn owned_batch_preparation_reservation_refuses_before_slot_mutation() {
+        let (driver, worker, dir, hash) = replay_test_driver();
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let before = driver.shutdown_checkpoint(1);
+        let baseline = driver.store.retained_bytes();
+        let exhausted = driver
+            .store
+            .reserve_retained_bytes(crate::overlay::MAX_RETAINED_BYTES - baseline)
+            .unwrap();
+        let result = super::replay_slot(
+            2,
+            1,
+            vec![Entry::new(&hash, 2, vec![])],
+            &driver,
+            &pool,
+            &pool,
+            1,
+            0,
+        );
+        assert!(matches!(
+            result,
+            Err(ReplayFeedError::Overlay(
+                OverlayError::RetentionExceeded { .. }
+            ))
+        ));
+        assert_eq!(driver.current_slot(), 1);
+        assert!(driver.fatal_tx_capture().is_none());
+        assert_retained_checkpoint_unchanged(&driver, &before);
+        drop(exhausted);
+        assert_eq!(driver.store.retained_bytes(), baseline);
         drop(driver);
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();

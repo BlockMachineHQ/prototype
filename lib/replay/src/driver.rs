@@ -1152,8 +1152,11 @@ pub(crate) fn admit_transactions<
 /// (P0-1): enough to reconstruct the exact failure offline — the failing slot,
 /// entry, signature, error, the raw transaction bytes, and every address
 /// lookup table the message references.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FatalTxCapture {
+    /// Shared preparation reservation, retained through diagnostic ownership and
+    /// speculative restoration. Legacy/test captures have no preparation owner.
+    pub(crate) _preparation_charge: Option<RetainedCharge>,
     pub slot: Slot,
     pub entry_index: usize,
     /// Original within-entry coordinate; absent for captures without that context.
@@ -1165,6 +1168,23 @@ pub struct FatalTxCapture {
     pub tx_bytes: Vec<u8>,
     /// Every `MessageAddressTableLookup.account_key` of the failing message.
     pub referenced_tables: Vec<Pubkey>,
+}
+
+impl std::fmt::Debug for FatalTxCapture {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Diagnostic identity excludes shared, concurrently changing budget
+        // bookkeeping. Keep the existing exact transaction-evidence format.
+        formatter
+            .debug_struct("FatalTxCapture")
+            .field("slot", &self.slot)
+            .field("entry_index", &self.entry_index)
+            .field("transaction_index", &self.transaction_index)
+            .field("signature", &self.signature)
+            .field("error", &self.error)
+            .field("tx_bytes", &self.tx_bytes)
+            .field("referenced_tables", &self.referenced_tables)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -9581,6 +9601,7 @@ mod tests {
             block_id: Hash::new_unique(),
         };
         driver.record_fatal_tx(FatalTxCapture {
+            _preparation_charge: None,
             slot: 2,
             entry_index: 0,
             transaction_index: None,
@@ -9651,6 +9672,7 @@ mod tests {
                             )?;
                             assert_eq!(cache.stake_account_count(), 1);
                             driver.record_fatal_tx(FatalTxCapture {
+                                _preparation_charge: None,
                                 slot: 3,
                                 entry_index: 0,
                                 transaction_index: None,
@@ -10139,6 +10161,7 @@ mod tests {
             .build()
             .unwrap();
         let before = driver.shutdown_checkpoint(1);
+        let retained_before = driver.store.retained_bytes();
         let result = tracing::subscriber::with_default(EvidenceLog(events.clone()), || {
             driver.with_retained_parent(&parent, metadata, || {
                 crate::feed::replay_slot(
@@ -10171,6 +10194,7 @@ mod tests {
         assert_eq!(fields["version_tag"], metadata.version_tag.to_string());
         assert_eq!(fields["parent_block_id"], parent.id.block_id.to_string());
         let evidence = FatalTxCapture {
+            _preparation_charge: None,
             slot: 2,
             entry_index: 0,
             transaction_index: Some(0),
@@ -10181,6 +10205,7 @@ mod tests {
         };
         assert_eq!(fields["capture"], format!("{evidence:?}"));
         assert!(driver.fatal_capture.lock().unwrap().is_none());
+        assert_eq!(driver.store.retained_bytes(), retained_before);
         assert_eq!(driver.shutdown_checkpoint(1).sections, before.sections);
         assert_eq!(driver.current_bank_id(), parent.id);
         assert!(driver.bank_hash_at(2).is_none());
@@ -13633,6 +13658,7 @@ mod tests {
         };
         let tx_bytes = wincode::serialize(&tx).unwrap();
         driver.record_fatal_tx(FatalTxCapture {
+            _preparation_charge: None,
             slot: 2,
             entry_index: 3,
             transaction_index: Some(1),
@@ -13698,6 +13724,7 @@ mod tests {
         let (driver, _cache, _worker, dir) = stake_cache_test_driver();
 
         let first = FatalTxCapture {
+            _preparation_charge: None,
             slot: 77,
             entry_index: 3,
             transaction_index: Some(2),
@@ -13709,6 +13736,7 @@ mod tests {
         driver.record_fatal_tx(first);
         // A later capture must not overwrite the first.
         driver.record_fatal_tx(FatalTxCapture {
+            _preparation_charge: None,
             slot: 99,
             entry_index: 0,
             transaction_index: None,

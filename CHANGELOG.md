@@ -1,5 +1,23 @@
 # bm — changelog
 
+## 2026-09-20 (RA-2 owned batch preparation, local validation)
+
+- Production now moves actual completed entry batches into shared native indexed
+  sanitation and derives owned native PoH input. Batch-local serialized evidence
+  preserves exact native-selected failures, including pre-callback errors.
+- Conservative preparation-expansion reservations precede slot mutation and
+  allocation; selected diagnostic captures retain shared reservation ownership
+  through restoration. Full raw-decoder/pressure acceptance remains open.
+- Complete final local `make gate` passed: 455 replay tests (three existing manual
+  ignores), 101 shred tests, seven provenance tests, workspace checks/release build
+  and profiling selftests. An intermediate diagnostic-format regression from the
+  new charge field was fixed while retaining the exact evidence-format check.
+- Implemented on BM base `685e8cc`; operator authorized commit/push after local
+  validation. Agave pin/features unchanged. The base
+  already contains committed RA-4A, superseding its earlier uncommitted handoff.
+  No Linux/live/performance validation or host operation in this slice.
+  [Evidence and limitations](docs/reports/2026-09-20-ra2-owned-batch-preparation.md).
+
 ## 2026-09-20 (RA-4A shared verification interface and local tick integration)
 
 - Published Agave `de2305da6e56195a65a9c2491d07552c413088a2`: native Bank delegates

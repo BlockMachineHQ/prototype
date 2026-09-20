@@ -157,6 +157,14 @@ fn native_replay_uses_shared_indexed_sanitation() {
     ));
     assert!(shared.contains("constPARALLEL_VERIFY_THRESHOLD:usize=200;"));
     assert!(shared.contains(".into_par_iter().enumerate()"));
+    let feed = include_str!("../../replay/src/feed.rs");
+    let replay = body(feed, "replay_slot", 0);
+    assert!(replay.contains("sanitize_owned_batch("));
+    assert!(!replay.contains("sanitize_entry("));
+    let owned = body(feed, "sanitize_owned_batch", 0);
+    assert!(owned.contains("entry::validate_and_hash_transactions_with_indexes("));
+    assert!(!owned.contains("entry.clone()"));
+    assert!(body(feed, "verify_prepared_block", 0).contains("entry::verify_entries_cpu_in_pool("));
 }
 
 #[test]

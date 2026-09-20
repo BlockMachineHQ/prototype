@@ -23,7 +23,7 @@ Historical handoffs and their permissions are not current instructions.
 | ID | Target | State / next gate |
 |---|---|---|
 | RA-1 | Root maintenance | Preimage batching deployed/profiled on A1; target cost lower, whole-root acceptance open; parity blockers remain |
-| RA-2 | Sanitation and preparation | Indexed sanitation/evidence and completed entry ranges deployed on A1; local/Linux gates and bounded resume passed; owned batch preparation/admission/incremental input remain open |
+| RA-2 | Sanitation and preparation | Owned native batch preparation/evidence reservations locally gated; earlier entry ranges deployed on A1; admission, incremental input and resource/performance acceptance remain open |
 | RA-3 | Scheduler delivery and lifecycle | Source comparison and entry-input prerequisite validated/deployed; pending RA-2 preparation/submission integration, native priority, reusable sessions, completion |
 | RA-4 | Verification orchestration | Shared native tick/async interface published; BM tick delegation locally validated; orchestration pending RA-2/RA-3 |
 | RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
@@ -85,32 +85,30 @@ Record exact checks and unfinished work; do not append another running history.
 
 ### RA-2 current slice and next action
 
-- **Slice:** completed entry-batch preservation, the RA-2 prerequisite selected
-  while continuing the RA-3 plan. Published/deployed with local/Linux gates and
-  bounded clean-store resume validation. Neither phase
-  is closed. [Current evidence](docs/reports/2026-09-20-ra3-entry-batch-prerequisite.md).
-- **Identity:** implementation/deployed BM `ce19d97ebc8a5e6dbe2b89d9ef0527808a4c6ef8`,
-  superseding A1 `155bf788f0810e4d2c503e4e634780c80f55d5d1`.
-  Agave `c39d0733c7dcb8bb4802f1dedef515177d6c54d7` pinned. No package-version,
-  dependency-pin or declared-feature changes.
-- **Changes/findings:** decoder now preserves actual shred/entry/transaction ranges,
-  finality and exact identity/generation in owned input through live replay.
-  One-entry sanitation and front-loaded admission still remain. Prior
-  [sanitation audit](docs/reports/2026-09-19-ra2-indexed-sanitation.md) supplies the
-  existing shared-native constructor/evidence context.
-- **Validation:** focused checks and complete local `make gate` passed for the
-  range slice: 101 shred tests and 451 replay tests (3 existing manual ignores).
-  Native production Blockstore comparisons cover ranges/contents, including
-  head-sharing siblings in RAM/on disk; real-SVM batch-input regression passed.
-  A1 complete Linux gate also passed. Same-clean-store resume produced 359 new
-  exact matches by September 19 21:01:50Z, zero mismatch/flush error; unreconciled
-  rose by one. Full-Bank independent replay parity and sustained performance,
-  memory/pressure and coverage acceptance remain open.
-- **Next action:** integrate owned native batch preparation using the preserved
-  ranges, with exact failure evidence and reservations before expansion; then
-  native admission/submission with RA-3. Partial-arrival identity/cancellation
-  and RA-3/RA-4 sessions/cumulative barriers remain open.
-- **Runtime:** A1 clean checkpoint at 448509439, then same-store resume at `ce19d97`;
+- **Slice:** owned native batch preparation and pre-expansion reservations implemented
+  and locally gated after the operator selected the orchestration plan. Neither
+  RA-2 nor RA-3 is closed. [Current evidence](docs/reports/2026-09-20-ra2-owned-batch-preparation.md).
+- **Identity:** owned batch integration based on BM `685e8cc`; Agave
+  `de2305da6e56195a65a9c2491d07552c413088a2`, verified against the clean sibling
+  checkout. No dependency-pin, package-version or declared-feature changes.
+- **Changes/findings:** production consumes actual completed batches in native
+  indexed sanitation, retains exact failure evidence and derives compact native
+  PoH data. Preparation expansion is reserved before slot mutation; selected
+  diagnostic captures share the reservation until their final owner drops.
+  Front-loaded admission and whole-slot verification remain parity gaps.
+- **Validation:** focused checks and complete final local `make gate` passed:
+  455 replay tests (3 existing manual ignores), 101 shred tests, seven provenance
+  tests, workspace checks/build and profiling selftests. Native entry-API threshold
+  comparisons, real-SVM batch regression, capacity refusal and evidence/refund
+  checks passed. This is not independent full-Bank replay parity. Linux/live,
+  matched-input performance, peak-allocation and sustained-pressure acceptance for
+  this slice are unrun; decoder raw-allocation reservation remains open.
+- **Next action:** integrate native admission/submission with RA-3 using the owned
+  batch/evidence contract; establish the narrow shared production delivery seam
+  before any cap removal. Keep preparation performance/allocation validation open.
+  Partial arrival follows reusable sessions and cumulative verification barriers.
+- **Runtime:** no host inspected or changed in this slice. Last recorded A1 clean
+  checkpoint at 448509439, then same-store resume at `ce19d97`;
   PID 2508257, tmux `0:0.1` / `@16` (`ra3-run`), default flags. At September 19
   21:01:50Z phase 9, lag 13,202, repair input active, direct-ingress tip zero.
   Reopen took 878 seconds; unreconciled was 2,918, computed pending 24. Exact
@@ -118,17 +116,20 @@ Record exact checks and unfinished work; do not append another running history.
   [deployment report](docs/reports/2026-09-20-a1-entry-batch-deployment.md).
   Leave the running checkout at its tested executable revision; later prose commits
   are not a reason to pull or restart.
-- **Boundary:** RA-1 parity remains independently open; ancestry/account design
+- **Boundary:** operator authorized commit/push of this locally validated slice;
+  deployment and Linux/live validation remain open. RA-1 parity remains
+  independently open; ancestry/account design
   remains RA-G/RA-5 gated. Operator explicitly authorized commit/push and A1
-  deployment of the range slice: clean stop from the unchanged checkout, exact
+  deployment of the earlier range slice: clean stop from the unchanged checkout, exact
   revision Linux gate, then same-clean-store resume with existing flags. Stop on
   failed checkpoint, dirty or unclassified state; no repair/replacement or signal
   escalation is authorized. The approved deployment and bounded validation passed.
 
 ### RA-3 next integration slices
 
-- Preserve the RA-2 owned batch/evidence/budget contract before changing production
-  submission ordering. Current decoder prerequisite is deployed/validated above.
+- Preserve the locally gated RA-2 owned batch/evidence/budget contract before
+  changing production submission ordering; its Linux/live and performance gates
+  remain open. The earlier decoder prerequisite is deployed/validated above.
 - Share native delivery and both scheduler/handler priority paths; remove the
   width cap only with native-priority integration and bounded-memory progress
   evidence. The existing native handler interface is still Bank-bound; any shared
@@ -146,8 +147,8 @@ Record exact checks and unfinished work; do not append another running history.
 - **Slice:** RA-4A native verification interface and BM tick delegation completed
   locally. Async orchestration, cumulative production progress and phase closure
   remain open. [Source comparison and validation](docs/reports/2026-09-20-ra4-verification-primitives.md).
-- **Identity:** BM base `42fa800c7cd82bbc59573f1df2aedb78d112c2be` plus local
-  uncommitted integration; published/pinned Agave
+- **Identity:** BM prerequisite committed as `685e8cc` (verified at this session's
+  startup; supersedes the earlier uncommitted handoff); published/pinned Agave
   `de2305da6e56195a65a9c2491d07552c413088a2`. Pin/lock/provenance updated together;
   no package-version or declared-feature changes. Native publication and BM
   pin/integration were explicitly approved by the operator.
@@ -161,8 +162,8 @@ Record exact checks and unfinished work; do not append another running history.
   local gate targets passed (452 replay tests, three existing manual ignores;
   seven provenance tests). Provenance mismatch was fixed; timed-out gate continued
   with `make test build profile-selftest`. Linux/live/performance gates unrun.
-- **Next action:** complete RA-2 owned batch preparation with reservations and
-  RA-3 submission/session completion, then RA-4B early per-batch PoH, independent
+- **Next action:** integrate the locally gated RA-2 preparation with RA-3
+  submission/session completion, then RA-4B early per-batch PoH, independent
   signatures and cumulative barriers using the published interface. Cover worker
   supervision, verification-memory pressure, stop/restoration and cross-bank
   isolation within that integration; historical incident closure remains separate.
@@ -175,6 +176,32 @@ Record exact checks and unfinished work; do not append another running history.
   exact matches. September 19 22:33:17Z inspection found clean checkout `ce19d97`,
   matching running executable/PID 2508257, phase 9 and zero mismatch/flush error.
   Stop on failed checkpoint or dirty/incompatible state; no repair or escalation.
+
+### Remaining orchestration order and adjacent coverage
+
+Operator selected this sequence on September 20; each implementation remains a
+bounded slice with the operation's independent closure gates:
+
+1. RA-2 owned preparation (locally gated above), then RA-2/RA-3 native admission
+   and submission, including valid-prefix/later-failure ordering.
+2. RA-3 native scheduler/handler priority together with bounded-memory cap removal;
+   correct post-commit cost errors and completion visibility.
+3. RA-3 healthy reusable sessions, token ownership and aborted-session retirement.
+4. RA-4 early per-batch PoH, independent signatures, cumulative progress and native
+   error/completion collection before freeze/restoration.
+5. RA-2/RA-3/RA-4 partial arrival with exact identity/generation, cancellation and
+   bounded pending ownership, after complete-slot batch integration is proven.
+6. Integrated independent parity, resource, Linux/live and performance gates, then
+   RA-G. RA-1 remains independently actionable, starting with Tower-only authority
+   and joining at root/retirement/quiescence boundaries.
+
+Include scheduler/verification worker supervision, queue/session/verification-byte
+pressure, commit/root fanout ordering and stop/checkpoint quiescence within these
+slices. Historical STRAND, oracle starvation and program incidents still require
+their own reproductions; full duplicate/dead-bank recovery, snapshot expansion,
+epoch/reward parity and serving acceptance are separate evidence scopes. Account
+redesign remains RA-G/RA-5 approval-gated. A new shared Agave extraction still needs
+the explicit paired-publication decision; no new pin or host deployment is implied.
 
 ## Current state
 

@@ -144,6 +144,19 @@ impl CompletedSlotEntries {
     pub fn into_entries(self) -> Vec<Entry> {
         self.entries
     }
+
+    /// Consume the validated snapshot without cloning its payload or losing the
+    /// identity/range provenance needed by owned replay preparation.
+    pub fn into_parts(
+        self,
+    ) -> (
+        CompletedSlotVersion,
+        u64,
+        Vec<Entry>,
+        Vec<CompletedEntryRange>,
+    ) {
+        (self.identity, self.generation, self.entries, self.ranges)
+    }
 }
 
 #[derive(Debug, Clone)]
