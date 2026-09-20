@@ -88,7 +88,7 @@ Record exact checks and unfinished work; do not append another running history.
 - **Slice:** owned native batch preparation and pre-expansion reservations implemented
   and locally gated after the operator selected the orchestration plan. Neither
   RA-2 nor RA-3 is closed. [Current evidence](docs/reports/2026-09-20-ra2-owned-batch-preparation.md).
-- **Identity:** owned batch integration based on BM `685e8cc`; Agave
+- **Identity:** owned batch integration committed as BM `add493d`, based on `685e8cc`; Agave
   `de2305da6e56195a65a9c2491d07552c413088a2`, verified against the clean sibling
   checkout. No dependency-pin, package-version or declared-feature changes.
 - **Changes/findings:** production consumes actual completed batches in native
@@ -100,24 +100,26 @@ Record exact checks and unfinished work; do not append another running history.
   455 replay tests (3 existing manual ignores), 101 shred tests, seven provenance
   tests, workspace checks/build and profiling selftests. Native entry-API threshold
   comparisons, real-SVM batch regression, capacity refusal and evidence/refund
-  checks passed. This is not independent full-Bank replay parity. Linux/live,
-  matched-input performance, peak-allocation and sustained-pressure acceptance for
-  this slice are unrun; decoder raw-allocation reservation remains open.
+  checks passed. This is not independent full-Bank replay parity. Subsequent bounded
+  P1 live observations are linked below; Linux gate provenance, matched-input
+  performance, peak-allocation and sustained-pressure acceptance remain open.
+  Decoder raw-allocation reservation remains open.
 - **Next action:** integrate native admission/submission with RA-3 using the owned
   batch/evidence contract; establish the narrow shared production delivery seam
   before any cap removal. Keep preparation performance/allocation validation open.
   Partial arrival follows reusable sessions and cumulative verification barriers.
-- **Runtime:** no host inspected or changed in this slice. Last recorded A1 clean
-  checkpoint at 448509439, then same-store resume at `ce19d97`;
-  PID 2508257, tmux `0:0.1` / `@16` (`ra3-run`), default flags. At September 19
-  21:01:50Z phase 9, lag 13,202, repair input active, direct-ingress tip zero.
-  Reopen took 878 seconds; unreconciled was 2,918, computed pending 24. Exact
-  accounting, executable digest, paths and Linux gate evidence are in the
-  [deployment report](docs/reports/2026-09-20-a1-entry-batch-deployment.md).
-  Leave the running checkout at its tested executable revision; later prose commits
-  are not a reason to pull or restart.
+- **Runtime:** September 20 follow-up inspection found A1 running `685e8cc`
+  and P1 running owned preparation `add493d`, both clean with matching live/checkout
+  executable digests and advancing direct ingress. A1 reached the caught-up band;
+  P1 was closing lag. Bounded live evidence and exact identities are in the
+  [direct-ingress baseline](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md).
+  This does not reconstruct the newer deployments' Linux gates or close preparation
+  performance/resource acceptance. Earlier clean-stop/reopen evidence remains in
+  the [deployment report](docs/reports/2026-09-20-a1-entry-batch-deployment.md).
+  Preserve the running legs; later prose commits are not a reason to pull or restart.
 - **Boundary:** operator authorized commit/push of this locally validated slice;
-  deployment and Linux/live validation remain open. RA-1 parity remains
+  P1 deployment is now observed, while A1 owned-preparation deployment and full
+  Linux/live acceptance remain open. RA-1 parity remains
   independently open; ancestry/account design
   remains RA-G/RA-5 gated. Operator explicitly authorized commit/push and A1
   deployment of the earlier range slice: clean stop from the unchanged checkout, exact
@@ -167,9 +169,10 @@ Record exact checks and unfinished work; do not append another running history.
   signatures and cumulative barriers using the published interface. Cover worker
   supervision, verification-memory pressure, stop/restoration and cross-bank
   isolation within that integration; historical incident closure remains separate.
-- **Runtime:** no host inspected or changed in this slice. Last verified A1
-  identity remains the RA-2 deployment above; local pin changes do not authorize
-  pulling or replacing its running checkout.
+- **Runtime:** September 20 follow-up inspection verified A1 running this
+  prerequisite at `685e8cc`, and P1 running it plus owned preparation at `add493d`.
+  See the RA-2 runtime handoff and direct-ingress baseline; newer Linux gate and
+  deployment history were not reconstructed by the read-only inspection.
 - **Deployment decision:** operator approved BM commit/push and A1 deployment of
   this slice: unchanged-checkout `make stop`, verified clean checkpoint, exact
   revision Linux gate, then same-store/default-flag resume and at least 128 new
@@ -205,10 +208,15 @@ the explicit paired-publication decision; no new pin or host deployment is impli
 
 ## Current state
 
-The latest recorded September 15 P1 work established catch-up/tip hold in one
-window, then workload/depth/page-cache sensitivity. Root flush-barrier
-decoupling and two root-cost iterations passed their recorded local/Linux gates.
-Those results do not establish sustained headroom or 48-hour acceptance.
+September 20 read-only validation found A1 tracking near tip for about 21 minutes
+(sampled lag 30–57; caught-up band 50), while P1 closed lag 2,356 → 1,257 over
+13 minutes. Direct ingress advances on both hosts; the operator reports the shred
+stream enabled for today. Preserve these running legs and their fresh profile
+baselines. Both have zero observed mismatch/flush error, but common oracle
+coverage holes age out on both revisions. [Evidence and exact runtime identities](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md).
+Sustained headroom and 48-hour acceptance remain open. Earlier September 15
+catch-up/tip hold and later workload/depth/page-cache sensitivity remain historical
+evidence, as do the recorded root-maintenance gates.
 
 Native scheduler logic and a shared native program cache are integrated, but
 native-component reuse does not prove orchestration parity. Earlier custom
@@ -231,6 +239,9 @@ liveness remain open.
   remain open. Missing successful vote execution, restored state, and intake
   behavior require attribution. Bounded age-outs and zero mismatches do not
   prove complete coverage. [View-hole evidence](docs/reports/2026-09-04-alt-view-hole-findings.md).
+  September 20 A1/P1 logs identify five shared age-out slots starting at 448657162;
+  next bounded diagnostic is same-slot vote execution/intake/threshold attribution.
+  [Current witnesses](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md#tip-hold-and-coverage-findings-from-current-run-logs).
 - **Identity/recovery:** observed invalid-entry failure attribution, independent
   shred/FEC corpus parity, and full native duplicate/dead-bank repair behavior
   remain open. Rejection-to-repair work is partial, not closure of native recovery.
@@ -310,13 +321,14 @@ These are dated evidence, not a substitute for inspecting current host state.
 
 | Observation | Revision / result | Evidence |
 |---|---|---|
+| A1/P1, September 20 07:43Z | A1 `685e8cc`: about 21 minutes sampled near-tip tracking, lag 30–57. P1 `add493d`: lag 2,356 → 1,257 over 13 minutes. Direct ingress active, zero observed mismatch/flush error; unreconciled 12 / 35 with shared age-out witnesses. Both left running. | [Profiles and bounded live validation](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md) |
 | A1, September 19 21:01Z | `ce19d97`; Linux gate and clean-store resume passed, 359 new exact matches, zero mismatch/flush error, one additional unreconciled. Running repair-driven; sustained acceptance open. | [Entry-batch deployment](docs/reports/2026-09-20-a1-entry-batch-deployment.md) |
 | A1, September 19 17:56Z | `8b13cdb`; clean stop/reopen and bounded before/after profiling. Preimages lower; retirement rose, whole-root improvement unproven. Running repair-driven with zero mismatch/flush error and 3,020 new matches. | [Preimage experiment](docs/reports/2026-09-19-a1-root-preimage-results.md) |
 | P1, September 15 15:19Z profile | `4433296`; 1.93–2.00 slots/s, growing lag, zero mismatch; execute 366.9 ms/advanced slot, root rebase 23.3 ms/application; workload, depth and colder page-cache factors. Leg left running; report says no third restart without a new decision. | [Lag profile](docs/reports/2026-09-15-p1-lag-episode-final-profile.md) |
 | P1, September 15 earlier tip hold | `772ea5e`; caught up 11.7k lag and held tip 1h49m, then workload-sensitive lag; not 48-hour acceptance. | [Tip hold](docs/reports/2026-09-15-p1-tip-hold-772ea5e.md) |
 
-A1's named current leg was inspected above; other archived host narratives have
-not been revalidated here. Inspect revision, worktree, tmux, exact executable and
+Both current legs were inspected in the September 20 report; archived host narratives
+are evidence for their named runs. Inspect revision, worktree, tmux, exact executable and
 store classification before host work under the current procedure. Historical profiling/publication
 authorizations are not renewed by this operation.
 

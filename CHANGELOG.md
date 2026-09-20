@@ -1,5 +1,18 @@
 # bm — changelog
 
+## 2026-09-20 (A1/P1 direct-ingress profiles and bounded live validation)
+
+- Inspected operator-generated profiles and running identities read-only: A1
+  `685e8cc`, P1 `add493d`, clean worktrees and matching live/checkout executable
+  digests. Both direct-ingress tips advance; running legs preserved.
+- A1 entered the 50-slot caught-up band at 07:22:31Z and sampled lag stayed 30–57
+  for about 21 minutes. P1 closed lag 2,356 → 1,257 over 13 minutes. Zero observed
+  mismatch/flush error; this is bounded evidence, not sustained acceptance.
+- Identified five common oracle age-out slots across the two runs. Recorded
+  exact accounting, profile boundaries and remaining attribution; no replay code,
+  dependency pin, host checkout or runtime-store change.
+- [Evidence and limitations](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md).
+
 ## 2026-09-20 (RA-2 owned batch preparation, local validation)
 
 - Production now moves actual completed entry batches into shared native indexed
