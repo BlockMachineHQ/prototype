@@ -1,5 +1,17 @@
 # bm — changelog
 
+## 2026-09-20 (P1 native delivery deployment and clean resume)
+
+- Committed/pushed BM `223b1af` and deployed to P1 following the operator's
+  P1-first selection. Old run checkpointed cleanly at 448749717; exact-revision
+  Linux `make gate` passed, then the same store resumed with unchanged flags.
+- At 14:05:01Z the new run had 1,401 additional exact matches, zero mismatch,
+  flush error and prefetch faults; unreconciled increased by seven. Phase 9,
+  advancing direct ingress, lag about 2.3k after deployment downtime.
+- Left running as PID 389740 in `ra23-deploy:2.1`. A1 preserved. Bounded deployment
+  validation is not sustained parity, coverage, performance or resource acceptance.
+  [Evidence and handoff](docs/reports/2026-09-20-p1-native-delivery-deployment.md).
+
 ## 2026-09-20 (RA-2/RA-3 shared native batch delivery, local validation)
 
 - Published Agave `58e65ed9f3eec5653d62207b918cb00c2da26b7f` with operator

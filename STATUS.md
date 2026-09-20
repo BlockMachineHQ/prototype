@@ -23,8 +23,8 @@ Historical handoffs and their permissions are not current instructions.
 | ID | Target | State / next gate |
 |---|---|---|
 | RA-1 | Root maintenance | Preimage batching deployed/profiled on A1; target cost lower, whole-root acceptance open; parity blockers remain |
-| RA-2 | Sanitation and preparation | Owned preparation and native admission/delivery locally gated; per-batch sanitation/submission boundaries, incremental input and resource/performance acceptance remain open |
-| RA-3 | Scheduler delivery and lifecycle | Shared native batch delivery locally gated; native scheduler/handler priority, reusable sessions and completion remain open |
+| RA-2 | Sanitation and preparation | Owned preparation and native admission/delivery deployed on P1 with Linux/bounded live validation; per-batch boundaries, incremental input and resource/performance acceptance remain open |
+| RA-3 | Scheduler delivery and lifecycle | Shared native batch delivery deployed/validated on P1; native scheduler/handler priority, reusable sessions and completion remain open |
 | RA-4 | Verification orchestration | Shared native tick/async interface published; BM tick delegation locally validated; orchestration pending RA-2/RA-3 |
 | RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
 | RA-5 | Account-layer optimization | Last; blocked on RA-G and explicit operator design approval |
@@ -89,10 +89,10 @@ Record exact checks and unfinished work; do not append another running history.
   gated on top of owned preparation. Neither RA-2 nor RA-3 is closed.
   [Current evidence](docs/reports/2026-09-20-ra23-native-batch-delivery.md);
   [preparation evidence](docs/reports/2026-09-20-ra2-owned-batch-preparation.md).
-- **Identity:** BM changes local/uncommitted on `658a9c9`; published/pinned Agave
+- **Identity:** BM committed/deployed as `223b1af`, based on `658a9c9`; published/pinned Agave
   `58e65ed9f3eec5653d62207b918cb00c2da26b7f`. Operator explicitly authorized
   native commit/push and BM pin/lock/provenance integration. Package versions and
-  declared features unchanged; no deployment performed for this slice.
+  declared features unchanged. Operator selected P1-first deployment; A1 preserved.
 - **Changes/findings:** BM and native production share lock/drain/retry and
   unlock/submit/error ordering. The whole-slot admission sweep is removed; valid
   prefixes can execute before a later entry-admission failure. Preparation/evidence
@@ -105,42 +105,34 @@ Record exact checks and unfinished work; do not append another running history.
   `make gate` passed: 460 replay tests (3 existing manual ignores), 101 shred tests,
   eight provenance tests, workspace checks/build and profiling selftests. Native
   Bank and BM real-SVM fixtures establish bounded prefix behavior, not independent
-  full-Bank same-input replay parity. Linux/live, matched-input performance,
-  peak-allocation and sustained-pressure acceptance remain open, as does raw
-  decoder allocation reservation.
+  full-Bank same-input replay parity. P1 exact-revision Linux gate and bounded
+  clean-resume/live validation passed; matched-input performance, peak-allocation,
+  sustained-pressure and A1 deployment acceptance remain open, as does raw decoder
+  allocation reservation.
 - **Next action:** RA-3 scheduler/handler priority and post-commit cost completion,
   followed by healthy reusable sessions. Preserve the shared admission seam and
   integrate actual completed-range preparation/submission and ticks with RA-4
   cumulative verification before claiming complete-slot batch parity. No width-cap
   removal without both priority paths and bounded-memory progress evidence.
-- **Runtime:** September 20 follow-up inspection found A1 running `685e8cc`
-  and P1 running owned preparation `add493d`, both clean with matching live/checkout
-  executable digests and advancing direct ingress. A1 reached the caught-up band;
-  P1 was closing lag. Bounded live evidence and exact identities are in the
-  [direct-ingress baseline](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md).
-  This does not reconstruct the newer deployments' Linux gates or close preparation
-  performance/resource acceptance. Earlier clean-stop/reopen evidence remains in
-  the [deployment report](docs/reports/2026-09-20-a1-entry-batch-deployment.md).
-  Preserve the running legs; later prose commits are not a reason to pull or restart.
-- **Boundary:** operator selected P1-first deployment of this slice: BM commit/push,
-  unchanged-checkout clean stop, exact-revision Linux gate, same-clean-store resume
-  with existing flags and bounded live validation. A1's current soak is preserved.
-  Stop on failed checkpoint or unclean/incompatible state; no replacement, repair
-  or signal escalation. Deployment is in progress; implementation gate results
-  above are local only. The earlier owned-preparation commit/push
-  was authorized and its P1 deployment is observed, while A1 owned-preparation
-  deployment and full Linux/live acceptance remain open. RA-1 parity remains
-  independently open; ancestry/account design remains RA-G/RA-5 gated.
-  Operator explicitly authorized commit/push and A1
-  deployment of the earlier range slice: clean stop from the unchanged checkout, exact
-  revision Linux gate, then same-clean-store resume with existing flags. Stop on
-  failed checkpoint, dirty or unclassified state; no repair/replacement or signal
-  escalation is authorized. The approved deployment and bounded validation passed.
+- **Runtime:** P1 checkpointed cleanly at 448749717 and resumed `223b1af` in
+  `ra23-deploy:2.1`, PID 389740, existing paths/default flags. At September 20
+  14:05:01Z: phase 9, 1,401 additional exact matches, zero mismatch/flush/prefetch
+  errors, seven additional unreconciled age-outs, advancing direct ingress and lag
+  about 2.3k after deployment downtime. Checkout/live binary digests match; left
+  running. [Deployment evidence](docs/reports/2026-09-20-p1-native-delivery-deployment.md).
+  A1 was not contacted; its last verified runtime remains the
+  [earlier direct-ingress baseline](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md).
+- **Boundary:** authorized P1-first commit/push, clean stop, Linux gate and
+  same-clean-store resume passed. A1 deployment was not selected. Preserve the
+  running legs; later prose commits are not a reason to pull or restart. Stop on
+  failed checkpoint or unclean/incompatible state; no replacement, repair or signal
+  escalation. RA-1 parity and RA-G/RA-5 design gates remain independent.
 
 ### RA-3 next integration slices
 
-- Preserve the locally gated RA-2 owned batch/evidence/budget contract and shared
-  native admission/delivery seam; Linux/live and performance gates remain open.
+- Preserve the RA-2 owned batch/evidence/budget contract and shared native
+  admission/delivery seam, now P1 Linux/bounded-live validated; sustained resource,
+  independent parity and performance gates remain open.
   The earlier decoder prerequisite is deployed/validated above.
 - Share both scheduler/handler priority paths; remove the
   width cap only with native-priority integration and bounded-memory progress
@@ -173,7 +165,8 @@ Record exact checks and unfinished work; do not append another running history.
   interface fixture and production-library check passed. BM focused checks and all
   local gate targets passed (452 replay tests, three existing manual ignores;
   seven provenance tests). Provenance mismatch was fixed; timed-out gate continued
-  with `make test build profile-selftest`. Linux/live/performance gates unrun.
+  with `make test build profile-selftest`. Subsequent P1 Linux/bounded-live
+  validation is recorded in RA-2 above; performance acceptance remains open.
 - **Next action:** complete RA-3 priority/cost/session integration on the locally
   gated batch-delivery seam, then RA-4B early per-batch PoH, independent
   signatures and cumulative barriers using the published interface. Cover worker
@@ -221,6 +214,14 @@ extractions need their own explicit paired-publication decision; no host deploym
 is implied.
 
 ## Current state
+
+P1 is now running **`223b1af`** after the September 20 authorized clean deployment.
+At **14:05:01Z**, bounded validation recorded 1,401 additional exact matches, zero
+mismatch/flush/prefetch errors, seven additional age-outs and phase 9. Lag was about
+2.3k after stop/build/reopen downtime; sustained catch-up headroom remains open.
+[Deployment and handoff](docs/reports/2026-09-20-p1-native-delivery-deployment.md).
+A1's existing run was preserved. The caught-up observations below describe the
+earlier legs, not current P1 tip hold.
 
 P1 also entered the caught-up band at **September 20 07:59:53Z**, lag 38;
 at 08:00:14Z lag was 40 with 21,780 matches, zero mismatch/flush error,
@@ -341,6 +342,7 @@ These are dated evidence, not a substitute for inspecting current host state.
 
 | Observation | Revision / result | Evidence |
 |---|---|---|
+| P1, September 20 14:05Z | `223b1af`; Linux gate and clean resume from 448749717 passed. 1,401 additional matches; computed 101845 = matched 101463 + unreconciled 348 + pending 34, zero mismatch/flush/prefetch error. Lag 2284; PID 389740 left running. | [Native delivery deployment](docs/reports/2026-09-20-p1-native-delivery-deployment.md) |
 | P1, September 20 08:00Z | `add493d`, same PID/executable; caught-up transition at 07:59:53Z, lag 38. Latest lag 40; computed 21,864 = matched 21,780 + unreconciled 54 + pending 30, zero mismatch/flush error. Left running. | [Caught-up transition](docs/reports/2026-09-20-p1-caught-up.md) |
 | A1/P1, September 20 07:43Z | A1 `685e8cc`: about 21 minutes sampled near-tip tracking, lag 30–57. P1 `add493d`: lag 2,356 → 1,257 over 13 minutes. Direct ingress active, zero observed mismatch/flush error; unreconciled 12 / 35 with shared age-out witnesses. Both left running. | [Profiles and bounded live validation](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md) |
 | A1, September 19 21:01Z | `ce19d97`; Linux gate and clean-store resume passed, 359 new exact matches, zero mismatch/flush error, one additional unreconciled. Running repair-driven; sustained acceptance open. | [Entry-batch deployment](docs/reports/2026-09-20-a1-entry-batch-deployment.md) |
