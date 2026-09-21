@@ -1,5 +1,82 @@
 # bm — changelog
 
+## 2026-09-21 (native-session experiment integrated into maintained branches)
+
+- Merged experiment `b1e16d9` into `bm-replay-root-cost-experiment`, preserving
+  whole-process profiling revision `38e508d`. Agave's maintained
+  `bm-storage-independent-replay` branch fast-forwards to the already validated
+  `81df517003`; runtime code, Cargo pin/lock and provenance match the experiment.
+- Updated profiler role mapping for native verification handlers and scheduler
+  threads, with export/render coverage so they remain in replay/worker views.
+  The whole-process reporting and conservative wait attribution are preserved.
+- The merged local `make gate` passed: 462 replay tests (four manual ignores),
+  101 shred tests, nine provenance tests, workspace checks/Clippy/tests/build and
+  profiling selftests. This integration did not perform host operations; the
+  earlier D1 evidence remains specific to its recorded tested revision.
+
+## 2026-09-21 (D1 native-session gates and matched-input benchmark)
+
+- D1 validated BM `27d53e4` / Agave `81df517003` in isolated checkouts after the
+  approved clean stop at checkpoint 449056274. Full Linux `make gate` passed:
+  462 replay, 101 shred, nine provenance tests and all other gate targets.
+- All 99 selected native tests and the production-library check passed. Repeated
+  transaction-error, panic and backend-fault retirement each left zero additional
+  retained Rust-heap bytes in the bounded D1 fixture.
+- The 64-transfer benchmark preserved identical hashes. Median outer replay wall
+  was 3.386 → 2.620 ms at one handler (22.6% lower), and 2.672 → 2.728 ms at four
+  (2.1% higher). Short synthetic evidence does not establish live throughput gains.
+- D1's original checkout/binary and checkpoint were preserved; no replay process
+  remained at final inspection. Validation logs/exit files remain on-host, although
+  the completed validation tmux session was absent. [Exact evidence, commands,
+  compiler choice and limitations](docs/reports/2026-09-21-d1-native-session-validation.md).
+
+## 2026-09-21 (typed execution-service faults and panic-hook regression)
+
+- Corrected the temporary infrastructure-panic bridge in `7d8bd79`: main's panic
+  hook fences clean publication even for caught panics. Native backend failures
+  now use an explicit non-protocol result; BM retains typed store/pressure evidence
+  and handles it only after quiescence. Genuine panics keep their fatal behavior.
+- Published/pinned Agave `81df517003`; eight native session-interface tests, native
+  pool/attachment tests and error/panic/backend-fault heap checks pass. A bounded BM
+  child regression verifies capacity refusal does not invoke the process panic
+  hook. The full local gate passes again (462 replay, 101 shred, nine provenance).
+  [Correction evidence](docs/reports/2026-09-21-native-backend-fault-contract.md).
+- D1's selected run stopped cleanly at 12:33:17Z, checkpoint 449056274. Isolated
+  Linux validation is in progress; the original checkout/binary and stores are
+  preserved. No replay restart has been performed.
+
+## 2026-09-21 (native session integration and local gate)
+
+- Integrated native scheduler/session and attachment orchestration with exact-bank
+  execution leases; moved actual-cost checking after commit and before task
+  completion. The former coordinator is test-only for matched-input measurement.
+- Published/pinned Agave `ffb73eece9`, including fatal-result supervision and
+  coordinator-owned retirement of cyclic task/usage-queue ownership. A 16-abort
+  heap witness improved from 1,746,656 retained bytes to zero for transaction
+  errors and 64 bytes for panics in the measured process.
+- Native focused tests and resource checks passed. Local `make gate` passed with
+  462 replay tests, 101 shred tests, nine provenance tests, workspace build/checks
+  and profiling selftests. The new manual benchmark verifies equal hashes on
+  identical synthetic input; it is not live throughput acceptance.
+- D1 clean stop and isolated Linux tests/benchmarks are explicitly approved and
+  pending at this handoff. [Evidence](docs/reports/2026-09-21-native-session-integration.md).
+
+## 2026-09-21 (native session extraction experiment, local validation)
+
+- Created paired `experiment/replay-session-extraction` worktrees from BM
+  `3c29e83` and pinned Agave `58e65ed9f3`. The native production worker/session
+  engine now accepts opaque execution contexts/services; Bank-backed production
+  and a Bank-free external fixture share the same orchestration.
+- All 28 native pool tests and five external-interface tests passed, together
+  with production-library check, all-target warnings-denied Clippy and formatting.
+  Operator subsequently approved commit/push of both experiment branches; Agave
+  published as `62f7d3afeb6ccc9a1126e86e4bcdd8c228d0e828`. BM production code and
+  dependency pins are unchanged. The linked report preserves pre-publication
+  validation evidence, including exact source digests.
+- Reproduced native panic propagation before another handler finishes, with a
+  related successful-result/panic detection race. This blocks treating native
+  completion alone as a BM restoration barrier. No runtime/performance acceptance.
+  [Evidence and ownership assessment](docs/reports/2026-09-21-native-session-extraction-experiment.md).
 ## 2026-09-21 (whole-process profiling report, local validation)
 
 - Added `make profile-report` to capture/export/render the exact returned session.

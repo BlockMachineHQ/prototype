@@ -965,6 +965,38 @@ struct EpochContext {
 }
 
 pub struct ReplayDriver {
+    state: Arc<ReplayDriverState>,
+}
+
+impl std::ops::Deref for ReplayDriver {
+    type Target = ReplayDriverState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for ReplayDriver {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::get_mut(&mut self.state).expect("configuration requires exclusive driver ownership")
+    }
+}
+
+/// Shared lifetime for execution access; account representation and the serial
+/// branch workspace remain unchanged. Only an attempt-bound lease clones it.
+#[doc(hidden)]
+pub struct ReplayDriverState {
+    pub(crate) native_session: Mutex<
+        Option<(
+            usize,
+            solana_unified_scheduler_pool::replay_session::IdleReplaySession<
+                crate::feed::NativeTaskHandler,
+            >,
+        )>,
+    >,
+    next_execution_generation: AtomicU64,
+    active_execution_generation: AtomicU64,
     identity: Arc<()>,
     /// Exact tip whose unrooted deployments may inhabit the shared native cache.
     /// A different parent (including a same-slot sibling) discards unrooted
@@ -1103,14 +1135,11 @@ struct BranchLocalState {
     /// the slot executes (agave's replay checks committed costs post-
     /// execution in `blockstore_processor::check_block_cost_limits`).
     cost_tracker: Mutex<CostTracker>,
-    /// Actual-executed-cost tracker (agave `get_transaction_costs` +
-    /// `check_block_cost_limits`): fed per PROCESSED transaction with real
-    /// executed units + loaded data size after SVM execution. An over-limit
-    /// result is what kills a block in agave replay; here it sets
-    /// `actual_cost_exceeded` for the post-replay taxonomy split
-    /// (speculative dead-bank vs canonical evidence).
+    /// Actual committed costs, checked after commit and before native task
+    /// completion. A rejection is returned as the native TransactionError.
     actual_cost_tracker: Mutex<CostTracker>,
-    /// Set when `actual_cost_tracker.try_add` rejected; read after replay.
+    /// Legacy restoration-fixture flag. Production cost admission returns its
+    /// error synchronously and does not set this deferred classification flag.
     actual_cost_exceeded: AtomicBool,
 }
 
@@ -1204,6 +1233,7 @@ type TransactionStatusUpdate = (Hash, Hash, [u8; 64], Result<(), TransactionErro
 /// non-conflicting entries can be produced concurrently and committed afterwards
 /// — the structural basis for multicore replay.
 pub(crate) struct EntryExec {
+    pub(crate) actual_cost_inputs: Vec<(usize, u64, u32)>,
     oracle_votes: Vec<(Pubkey, Slot, Hash)>,
     status_bank: Option<StatusBankId>,
     status_updates: Vec<TransactionStatusUpdate>,
@@ -1249,6 +1279,7 @@ pub(crate) struct EntryExec {
 /// a group's parallel `execute_entry` calls. Hoisting these out of the per-entry
 /// path removes a `recent_blockhashes` mutex lock + 151-entry `HashSet` clone
 /// from every entry on every core — pure contention/work the slot doesn't vary.
+#[derive(Clone)]
 pub(crate) struct SlotExecEnv {
     /// The PARENT slot's blockhash (agave's `bank.last_blockhash()` during slot
     /// execution); held constant for the whole slot.
@@ -1261,6 +1292,59 @@ pub(crate) struct SlotExecEnv {
     next_durable_nonce: DurableNonce,
 }
 
+/// An idle worker may retain this object, but revocation removes its driver
+/// access. The read guard covers the complete execute/commit operation.
+pub(crate) struct ExecutionLease {
+    driver: RwLock<Option<ReplayDriver>>,
+    bank: StatusBankId,
+    generation: u64,
+}
+
+impl std::fmt::Debug for ExecutionLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionLease")
+            .field("bank", &self.bank)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExecutionLease {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn with_driver<T>(&self, execute: impl FnOnce(&ReplayDriver) -> T) -> T {
+        let driver = self.driver.read().unwrap();
+        let driver = driver.as_ref().expect("execution lease has been revoked");
+        assert_eq!(
+            driver.current_bank_id(),
+            self.bank,
+            "foreign execution bank"
+        );
+        assert_eq!(
+            driver.active_execution_generation.load(Ordering::Acquire),
+            self.generation,
+            "foreign execution attempt"
+        );
+        execute(driver)
+    }
+}
+
+pub(crate) struct ExecutionLeaseGuard(pub(crate) Arc<ExecutionLease>);
+
+impl Drop for ExecutionLeaseGuard {
+    fn drop(&mut self) {
+        // Taking the write lock waits for every in-flight state access. Old
+        // queued/context references thereafter fail before accessing the driver.
+        let driver = self.0.driver.write().unwrap().take().unwrap();
+        assert_eq!(
+            driver.active_execution_generation.swap(0, Ordering::AcqRel),
+            self.0.generation
+        );
+    }
+}
+
 impl SlotExecEnv {
     /// The parent slot's blockhash — the PoH chain `start_hash` for verifying
     /// this slot's entries (agave's block start hash = parent's last blockhash).
@@ -1270,6 +1354,34 @@ impl SlotExecEnv {
 }
 
 impl ReplayDriver {
+    pub(crate) fn execution_lease(&self) -> ExecutionLeaseGuard {
+        let generation = self
+            .next_execution_generation
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .expect("execution generation exhausted");
+        let bank = self.current_bank_id();
+        self.active_execution_generation
+            .compare_exchange(0, generation, Ordering::AcqRel, Ordering::Acquire)
+            .expect("overlapping execution attempts");
+        ExecutionLeaseGuard(Arc::new(ExecutionLease {
+            driver: RwLock::new(Some(ReplayDriver {
+                state: self.state.clone(),
+            })),
+            bank,
+            generation,
+        }))
+    }
+
+    fn assert_execution_quiescent(&self) {
+        assert_eq!(
+            self.active_execution_generation.load(Ordering::Acquire),
+            0,
+            "branch replacement requires revoked execution access"
+        );
+    }
+
     pub(crate) fn observer_root_ready(&self) -> Result<Arc<FrozenBank>, String> {
         if self.is_speculative()
             || self.active_scratch().is_some()
@@ -2195,52 +2307,57 @@ impl ReplayDriver {
         };
 
         Self {
-            store,
-            identity: Arc::new(()),
-            program_cache_bank: Mutex::new(None),
-            status: Mutex::new(None),
-            processor: RwLock::new(processor),
-            fork_graph,
-            active_scratch: Mutex::new(None),
-            active_parent: Mutex::new(None),
-            active_fork_graph: Mutex::new(None),
-            canonical_block: Mutex::new(None),
-            sysvar_template_bytes,
-            replay_started: AtomicBool::new(false),
-            speculative: AtomicBool::new(false),
-            applied_root: AtomicU64::new(slot),
-            epoch: RwLock::new(Arc::new(epoch_ctx)),
-            epoch_stake_catalog,
-            stakes_cache,
-            stakes_cache_ready: AtomicBool::new(false),
-            stakes_cache_seed_slot: slot,
-            epoch_source: None,
-            epoch_schedule,
-            hard_forks,
-            branch: BranchLocalState {
-                execution: Mutex::new(None),
-                completion: Mutex::new(None),
-                parent_hash: Mutex::new(None),
-                oracle_votes: Mutex::new(Vec::new()),
-                blockhash_ages: Mutex::new(VecDeque::new()),
-                capitalization: AtomicU64::new(capitalization),
-                block_height: AtomicU64::new(block_height),
-                reward_status: Mutex::new(crate::rewards::RewardStatus::Inactive),
-                slot: AtomicU64::new(slot),
-                sysvars: Mutex::new(sysvars),
-                bankhash: Mutex::new(bankhash),
-                vote_timestamp_ns: AtomicU64::new(0),
-                recent_blockhashes: Mutex::new(recent_blockhashes),
-                #[cfg(test)]
-                slot_write_delta: Mutex::new(BTreeMap::new()),
-                cost_tracker: Mutex::new(CostTracker::default()),
-                actual_cost_tracker: Mutex::new(CostTracker::default()),
-                actual_cost_exceeded: AtomicBool::new(false),
-            },
-            ticks_per_slot,
-            hashes_per_tick_enabled: hashes_per_tick.is_some(),
-            fatal_capture: Mutex::new(None),
-            fatal_evidence_dir: Mutex::new(None),
+            state: Arc::new(ReplayDriverState {
+                native_session: Mutex::new(None),
+                next_execution_generation: AtomicU64::new(1),
+                active_execution_generation: AtomicU64::new(0),
+                store,
+                identity: Arc::new(()),
+                program_cache_bank: Mutex::new(None),
+                status: Mutex::new(None),
+                processor: RwLock::new(processor),
+                fork_graph,
+                active_scratch: Mutex::new(None),
+                active_parent: Mutex::new(None),
+                active_fork_graph: Mutex::new(None),
+                canonical_block: Mutex::new(None),
+                sysvar_template_bytes,
+                replay_started: AtomicBool::new(false),
+                speculative: AtomicBool::new(false),
+                applied_root: AtomicU64::new(slot),
+                epoch: RwLock::new(Arc::new(epoch_ctx)),
+                epoch_stake_catalog,
+                stakes_cache,
+                stakes_cache_ready: AtomicBool::new(false),
+                stakes_cache_seed_slot: slot,
+                epoch_source: None,
+                epoch_schedule,
+                hard_forks,
+                branch: BranchLocalState {
+                    execution: Mutex::new(None),
+                    completion: Mutex::new(None),
+                    parent_hash: Mutex::new(None),
+                    oracle_votes: Mutex::new(Vec::new()),
+                    blockhash_ages: Mutex::new(VecDeque::new()),
+                    capitalization: AtomicU64::new(capitalization),
+                    block_height: AtomicU64::new(block_height),
+                    reward_status: Mutex::new(crate::rewards::RewardStatus::Inactive),
+                    slot: AtomicU64::new(slot),
+                    sysvars: Mutex::new(sysvars),
+                    bankhash: Mutex::new(bankhash),
+                    vote_timestamp_ns: AtomicU64::new(0),
+                    recent_blockhashes: Mutex::new(recent_blockhashes),
+                    #[cfg(test)]
+                    slot_write_delta: Mutex::new(BTreeMap::new()),
+                    cost_tracker: Mutex::new(CostTracker::default()),
+                    actual_cost_tracker: Mutex::new(CostTracker::default()),
+                    actual_cost_exceeded: AtomicBool::new(false),
+                },
+                ticks_per_slot,
+                hashes_per_tick_enabled: hashes_per_tick.is_some(),
+                fatal_capture: Mutex::new(None),
+                fatal_evidence_dir: Mutex::new(None),
+            }),
         }
     }
 
@@ -2563,7 +2680,9 @@ impl ReplayDriver {
         Arc::get_mut(&mut *self.epoch.write().unwrap())
             .expect("epoch source must be attached before retaining banks")
             .frozen_epochs = Arc::new(frozen);
-        self.epoch_source = Some(source);
+        Arc::get_mut(&mut self.state)
+            .expect("epoch source must be configured before execution leases")
+            .epoch_source = Some(source);
     }
 
     /// Fold the current durable post-snapshot delta into the manifest-restored
@@ -5145,11 +5264,8 @@ impl ReplayDriver {
     /// (`get_transaction_costs` + `check_block_cost_limits`,
     /// ledger/src/blockstore_processor.rs:342-381): the cost model consumes
     /// the real executed units + loaded data size, and `try_add` enforces
-    /// the block budget with first-offender semantics. Over-limit here is
-    /// what kills a block in agave; bm's split is the drop-vs-halt taxonomy:
-    /// a SPECULATIVE bank over limit dies (`DeadClass::OverCost`), the
-    /// canonical single-fork path stays evidence-mode (it cannot skip a
-    /// 52%-confirmed block).
+    /// the block budget with first-offender semantics. The caller checks this
+    /// after commit and returns the native error before task completion.
     pub(crate) fn admit_actual_cost(
         &self,
         tx: &ReplayTransaction,
@@ -5167,9 +5283,15 @@ impl ReplayDriver {
         tracker.try_add(&cost).map(|_| ())
     }
 
-    /// Whether the slot's ACTUAL executed costs exceeded the block budget
-    /// (checked after replay; evidence for canonical slots, dead-bank for
-    /// speculative ones). Reset by the next `prepare_slot`.
+    #[cfg(test)]
+    pub(crate) fn set_actual_cost_limits_for_test(&self, block_cost: u64) {
+        self.branch.actual_cost_tracker.lock().unwrap().set_limits(
+            solana_cost_model::cost_tracker::CostTrackerLimits::new(u64::MAX, block_cost, u64::MAX),
+        );
+    }
+
+    /// Legacy flag retained by branch-restoration fixtures. Production committed
+    /// cost failures return directly from the execution adapter instead.
     pub(crate) fn actual_cost_exceeded(&self) -> bool {
         self.branch.actual_cost_exceeded.load(Ordering::Relaxed)
     }
@@ -5390,6 +5512,7 @@ impl ReplayDriver {
         let mut stake_cache_updates = Vec::new();
         let mut program_updates = Vec::new();
         let mut status_updates = Vec::new();
+        let mut actual_cost_inputs = Vec::new();
         let mut vote_funnel = [[0u64; VOTE_FUNNEL_ERRORS.len()]; VOTE_FUNNEL_VERDICTS.len()];
         for (tx_index, (tx, result)) in txs.iter().zip(output.processing_results.iter()).enumerate()
         {
@@ -5492,21 +5615,12 @@ impl ReplayDriver {
                 tx.signature().as_ref().try_into().expect("signature size"),
                 processed.status(),
             ));
-            // Actual-cost admission (agave replay's committed-cost
-            // verification): every PROCESSED tx feeds its real executed
-            // units + loaded data size into the slot's actual tracker.
-            if self
-                .admit_actual_cost(
-                    tx,
-                    processed.executed_units(),
-                    processed.loaded_accounts_data_size(),
-                )
-                .is_err()
-            {
-                self.branch
-                    .actual_cost_exceeded
-                    .store(true, Ordering::Relaxed);
-            }
+            // Cost admission belongs after commit, as in native execute_batch.
+            actual_cost_inputs.push((
+                tx_index,
+                processed.executed_units(),
+                processed.loaded_accounts_data_size(),
+            ));
             signature_count = signature_count.saturating_add(tx.num_transaction_signatures());
             let fee_details = processed.fee_details();
             transaction_fee = transaction_fee.saturating_add(fee_details.transaction_fee());
@@ -5582,6 +5696,7 @@ impl ReplayDriver {
         }
 
         Ok(EntryExec {
+            actual_cost_inputs,
             oracle_votes,
             status_bank: Some(status_bank),
             status_updates,
@@ -6079,6 +6194,7 @@ impl ReplayDriver {
     /// Capture the one reusable resume checkpoint after replay has stopped at a
     /// fully sealed slot boundary.
     pub fn shutdown_checkpoint(&self, slot: Slot) -> bm_store::Checkpoint {
+        self.assert_execution_quiescent();
         let guard = lock_recover(&self.branch.bankhash);
         let bh = &*guard;
         let lt_hash = bh.accumulator.to_bytes().to_vec();
@@ -6282,6 +6398,7 @@ impl ReplayDriver {
     }
 
     fn install_branch_state(&self, state: FrozenBranchState) {
+        self.assert_execution_quiescent();
         *lock_recover(&self.branch.execution) = state.execution;
         *lock_recover(&self.branch.completion) = state.completion;
         *lock_recover(&self.branch.parent_hash) = state.parent_hash;
@@ -6437,6 +6554,7 @@ impl ReplayDriver {
     /// Restore canonical workspace immediately. A successful retained capture
     /// already detached its scratch; failures discard the remaining private view.
     pub(crate) fn end_speculative(&self, snapshot: SpeculativeSnapshot) {
+        self.assert_execution_quiescent();
         let abandoned_status = self
             .active_scratch()
             .is_some()
@@ -11526,6 +11644,7 @@ mod tests {
                             oracle_votes: Vec::new(),
                             status_bank: None,
                             status_updates: Vec::new(),
+                            actual_cost_inputs: Vec::new(),
                             writes: vec![(untouched, system.clone()), (voter, system.clone())],
                             initial_states: [untouched, voter]
                                 .into_iter()
@@ -13460,6 +13579,7 @@ mod tests {
                             oracle_votes: Vec::new(),
                             status_bank: None,
                             status_updates: Vec::new(),
+                            actual_cost_inputs: Vec::new(),
                             writes: vec![(voter, system.clone())],
                             initial_states: HashMap::from([(voter, Some(parent_vote.clone()))]),
                             signature_count: 0,
@@ -13561,6 +13681,7 @@ mod tests {
                     oracle_votes: Vec::new(),
                     status_bank: None,
                     status_updates: Vec::new(),
+                    actual_cost_inputs: Vec::new(),
                     writes: vec![(rollback_pubkey, test_stake_account(Pubkey::new_unique()))],
                     initial_states: HashMap::from([(rollback_pubkey, None)]),
                     signature_count: 0,

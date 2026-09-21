@@ -31,8 +31,10 @@ FRAME = re.compile(r'^\s+([0-9a-f]+)\s+(.*?)\s+\((.*)\)\s*$')
 
 
 def role(name):
-    if name.startswith('bmReplayFlow'):
+    if name.startswith(('bmReplayFlow','solScHandleV')):
         return 'Transaction handlers'
+    if name.startswith('solScheduleV'):
+        return 'Native replay scheduler'
     if name.startswith('bmReplayExec'):
         return 'Exec pool / rebase / helpers'
     if name.startswith('bmReplayVerify'):
@@ -148,7 +150,7 @@ def cpu_profile(events,observations,checkpoints=None,hz=100):
         tids.add(e['tid']); comm=e['comm']; frames=e['stack'] or ['[missing stack]']
         if comm.startswith(':'):
             choices=names[e['tid']]
-            preferred=[n for n in choices if n.startswith('bmReplayFlow')]
+            preferred=[n for n in choices if n.startswith(('bmReplayFlow','solScHandleV'))]
             if preferred:
                 comm=preferred[-1]; quality['role_from_proc_observation']+=1
             elif len(choices)==1:
@@ -559,7 +561,7 @@ def render(directory, quiet=False, final_only=False):
     blocked=expanded(data,sched,'blocked_stacks') if sched else []
     is_replay=lambda s: s[0] in ('Transaction handlers','Transaction handlers (stack-inferred)',
         'Feed / coordinator (shared name)','Verification','Flush','Exec pool / rebase / helpers',
-        'SBF execution (JIT leaf, unwound-truncated)','Other replay')
+        'SBF execution (JIT leaf, unwound-truncated)','Other replay','Native replay scheduler')
     is_worker=lambda s: s[0].startswith('Transaction handlers') or s[0] in (
         'Exec pool / rebase / helpers','SBF execution (JIT leaf, unwound-truncated)')
     worker_role=('Transaction handlers' if 'Transaction handlers' in sched['roles'] else 'Exec pool / rebase / helpers') if sched else None
@@ -816,6 +818,14 @@ def self_test():
         assert summary['whole_process']['resource_series'][0]['wall_seconds']['feed']['idle']==1
         trace=json.loads((directory/'threads.perfetto.json').read_text())
         assert trace['traceEvents']
+        native_events=[dict(t=1,period=5,tid=1,comm=':renamed',stack=['f (bm)']),
+                       dict(t=2,period=7,tid=2,comm='solScheduleV',stack=['g (bm)'])]
+        fixture['cpu']=cpu_profile(native_events,[dict(tid=1,comm='solScHandleV00')])
+        assert fixture['cpu']['roles']=={'Transaction handlers':5,'Native replay scheduler':7}
+        (directory/'profile.json').write_text(json.dumps(fixture))
+        render(directory,quiet=True)
+        assert 'Native replay scheduler' in (directory/'cpu-replay.svg').read_text()
+        assert 'Transaction handlers' in (directory/'cpu-handlers.svg').read_text()
         del fixture['scheduler']
         (directory/'profile.json').write_text(json.dumps(fixture))
         render(directory,quiet=True,final_only=True)
