@@ -63,6 +63,7 @@ pub fn sweep_stale_test_dirs(prefix: &str) {
 mod oracle;
 mod read_cache;
 mod rewards;
+#[cfg(test)]
 mod scheduler;
 pub mod shadow;
 mod svm_metrics;

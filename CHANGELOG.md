@@ -1,5 +1,21 @@
 # bm — changelog
 
+## 2026-09-21 (native session integration and local gate)
+
+- Integrated native scheduler/session and attachment orchestration with exact-bank
+  execution leases; moved actual-cost checking after commit and before task
+  completion. The former coordinator is test-only for matched-input measurement.
+- Published/pinned Agave `ffb73eece9`, including fatal-result supervision and
+  coordinator-owned retirement of cyclic task/usage-queue ownership. A 16-abort
+  heap witness improved from 1,746,656 retained bytes to zero for transaction
+  errors and 64 bytes for panics in the measured process.
+- Native focused tests and resource checks passed. Local `make gate` passed with
+  462 replay tests, 101 shred tests, nine provenance tests, workspace build/checks
+  and profiling selftests. The new manual benchmark verifies equal hashes on
+  identical synthetic input; it is not live throughput acceptance.
+- D1 clean stop and isolated Linux tests/benchmarks are explicitly approved and
+  pending at this handoff. [Evidence](docs/reports/2026-09-21-native-session-integration.md).
+
 ## 2026-09-21 (native session extraction experiment, local validation)
 
 - Created paired `experiment/replay-session-extraction` worktrees from BM

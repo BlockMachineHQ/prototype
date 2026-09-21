@@ -1,5 +1,5 @@
 # Original source origin: BlockMachineHQ/agave 3e516432e5d4029c16ee88c59a9bda02e997cb5a
-# Resolved revision: 58e65ed9f3eec5653d62207b918cb00c2da26b7f
+# Resolved revision: ffb73eece9080db3900df6a45e5a23ea1b3d0905
 # Original Tower source blob: e59db1939cd49316d27c44026aeff880386a271a core/src/consensus.rs
 # Current Tower source differs from origin only by removal of an unused import.
 # Original repair reference blob: 63f8ebcd75194b75c5a564e6c6d11786642ff27c core/src/repair/cluster_slot_state_verifier.rs
@@ -53,8 +53,12 @@ af6f24b45e5c742c7dcaa69079f2f0489569a83f program-runtime/src/program_metrics.rs
 8d8fbe8bac1edc0b8c849887cc41459a94d5da9b svm/Cargo.toml
 # Shared schedule-next-task primitive and FIFO capacity constructor, native pool
 # caller, and external consumer contract tests.
-a8e336e9dffd47b93d66ec8ce9ecd7bf822836dc unified-scheduler-logic/src/lib.rs
-0273b811a92adffdd629a43136c2b04c7c93205b unified-scheduler-pool/src/lib.rs
+08b0cf0a6062c26ede3b6fffef78e7e241751f99 unified-scheduler-logic/src/lib.rs
+93d32f28965470350ab6f45fee4ee49c177cfd89 unified-scheduler-pool/src/lib.rs
+29929f99b3bef59e992e1400d4d871761aa8b805 unified-scheduler-pool/src/replay_session.rs
+6c28c204eed5d254e18e01033ca0d59951a0bf41 runtime/src/installed_scheduler_pool.rs
+a8dfd981ba7ee7f21c6685add2f86c324a71ec69 unified-scheduler-pool/tests/replay_session_exports.rs
+eb2f52374ee7b0ceb2725f0a058d3c57b6ed01a5 unified-scheduler-pool/tests/replay_session_memory.rs
 5fe1fb4ca24fa6ab50cebdfb9801a9014409e3da unified-scheduler-logic/tests/schedule_next_task.rs
 # Unconditional preexisting-lock batch check.
 558bbee054f69dd53fa4bdde7a39ad18242fc332 accounts-db/src/account_locks.rs

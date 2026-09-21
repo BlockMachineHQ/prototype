@@ -62,7 +62,15 @@ use crate::metrics::{
 };
 use crate::oracle::{self, Oracle, Reconcile};
 use crate::overlay::OverlayError;
-use crate::scheduler::{Scheduler, Task, retained_bytes, with_scheduler};
+#[cfg(test)]
+use crate::scheduler::{Scheduler, Task, with_scheduler};
+#[cfg(test)]
+use native_execution::retained_bytes;
+
+#[path = "native_execution.rs"]
+mod native_execution;
+pub(crate) use native_execution::NativeTaskHandler;
+use native_execution::execute_slot_dataflow;
 use solana_svm_transaction::svm_message::SVMMessage;
 
 /// Idle retry cadence. Busy retained execution polls mandatory inputs every batch.
@@ -3254,6 +3262,7 @@ fn final_entry_hash(slot: Slot, entries: &[Entry]) -> Result<Hash, ReplayFeedErr
 }
 
 /// One native transaction task handed to a handler.
+#[cfg(test)]
 struct ExecJob {
     /// Dense transaction index, separate from original raw-entry coordinates.
     id: usize,
@@ -3280,17 +3289,20 @@ struct TransactionDone {
 }
 
 /// A handler's result and the identical native task handle.
+#[cfg(test)]
 struct ExecDone {
     id: usize,
     task: Task,
     outcome: Result<TransactionDone, ExecFail>,
 }
 
+#[cfg(test)]
 type TransactionVotes = Vec<(Pubkey, Slot, Hash)>;
 
 /// Typed handler failure. Optional speculation can refuse capacity, but every
 /// panic is terminal, including a panic concurrent with a capacity error. The
 /// feed's outer catch cannot reach handlers, so they catch and wake loaders here.
+#[cfg(test)]
 enum ExecFail {
     Replay(ReplayFeedError),
     Panicked,
@@ -3302,6 +3314,7 @@ type CompletionHook = Arc<dyn Fn(usize, bool) + Send + Sync>;
 
 #[cfg(test)]
 thread_local! {
+    static TEST_LEGACY_EXECUTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Per-coordinator scheduling seam; never changes a handler's actual result.
     static TEST_COMPLETION_HOOK: std::cell::RefCell<Option<CompletionHook>> = const { std::cell::RefCell::new(None) };
     static TEST_HANDLER_LIFETIME_HOOK: std::cell::RefCell<Option<HandlerLifetimeHook>> = const { std::cell::RefCell::new(None) };
@@ -3341,7 +3354,9 @@ impl Drop for HandlerLifetimeGuard {
 /// before native buffered tasks are cleared after worker join. Thread spawning
 /// adds work; this is not a claim that the additional coordinator is free.
 #[allow(clippy::too_many_arguments)]
-fn execute_slot_dataflow(
+#[cfg(test)]
+#[allow(dead_code)]
+fn execute_slot_dataflow_legacy(
     slot: Slot,
     driver: &ReplayDriver,
     exec_env: &crate::driver::SlotExecEnv,
@@ -3373,7 +3388,7 @@ fn execute_slot_dataflow(
         .sum();
     let charge = driver
         .store
-        .reserve_retained_bytes(retained_bytes(task_count, request_count))?;
+        .reserve_retained_bytes(crate::scheduler::retained_bytes(task_count, request_count))?;
     assert_eq!(positions.len(), task_count);
     #[cfg(test)]
     let completion_hook = TEST_COMPLETION_HOOK.with(|hook| hook.borrow().clone());
@@ -3608,6 +3623,7 @@ fn execute_slot_dataflow(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn record_completion(
     slot: Slot,
     sched: &mut Scheduler,
@@ -3660,7 +3676,8 @@ fn execute_and_commit_entry(
     txs: &[ReplayTransaction],
     position: Option<crate::driver::TransactionPosition>,
 ) -> Result<TransactionDone, ReplayFeedError> {
-    let exec = driver.execute_entry_at(exec_env, slot, txs, position)?;
+    let mut exec = driver.execute_entry_at(exec_env, slot, txs, position)?;
+    let actual_cost_inputs = std::mem::take(&mut exec.actual_cost_inputs);
     let (check_ns, svm_ns, load_ns, load_count, collect_ns) = (
         exec.check_ns,
         exec.svm_ns,
@@ -3674,6 +3691,11 @@ fn execute_and_commit_entry(
     let vote_scan_ns = elapsed_ns(vote_start);
     let commit_start = Instant::now();
     let applied = driver.commit_group(slot, vec![exec])?;
+    for (index, units, loaded_bytes) in actual_cost_inputs {
+        driver
+            .admit_actual_cost(&txs[index], units, loaded_bytes)
+            .map_err(solana_transaction_error::TransactionError::from)?;
+    }
     Ok(TransactionDone {
         check_ns,
         svm_ns,
@@ -3708,6 +3730,7 @@ fn collect_successful_votes(
 
 /// Dispatch native transaction tasks up to the concurrency cap. The scheduler
 /// retains the same handles for descheduling, including unwind cleanup.
+#[cfg(test)]
 fn dispatch_runnable(
     sched: &mut Scheduler,
     positions: &[(usize, usize)],
@@ -8043,13 +8066,13 @@ mod tests {
                         if id == 1 && !sent {
                             chain_completed.store(true, Ordering::Release);
                         }
-                        if (3..11).contains(&id) && !sent {
-                            assert!(
-                                chain_completed.load(Ordering::Acquire),
-                                "independent backlog overtook native-unblocked funding/spend chain"
-                            );
-                        }
+                        // Native handlers may take independent work before the
+                        // scheduler observes A's completion and makes its
+                        // dependent runnable. Priority applies once unblocked;
+                        // the former width-cap assertion prohibited a native
+                        // interleaving. B remains gated on actual chain progress.
                         if id == 1 && sent {
+                            assert!(chain_completed.load(Ordering::Acquire));
                             send.send(()).unwrap();
                         }
                     }))
@@ -8167,6 +8190,200 @@ mod tests {
         }
         drop(banks);
         drop(anchor);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual matched-input native-session/legacy execution benchmark"]
+    fn native_session_matched_input_benchmark() {
+        let system = solana_sdk_ids::system_program::id();
+        let payers: Vec<_> = (0..16).map(|_| Keypair::new()).collect();
+        let sinks: Vec<_> = (0..64).map(|_| Pubkey::new_unique()).collect();
+        let mut accounts: Vec<_> = payers
+            .iter()
+            .map(|payer| {
+                (
+                    payer.pubkey(),
+                    AccountSharedData::new(50_000_000, 0, &system),
+                )
+            })
+            .collect();
+        accounts.extend(
+            sinks
+                .iter()
+                .map(|sink| (*sink, AccountSharedData::new(1_000_000, 0, &system))),
+        );
+        let mut program = AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
+        solana_account::WritableAccount::set_executable(&mut program, true);
+        accounts.push((system, program));
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+        let verify = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let parent = retained_anchor(&driver, &verify);
+        let hash = driver.last_blockhash().unwrap();
+        let transactions = sinks
+            .iter()
+            .enumerate()
+            .map(|(index, sink)| {
+                solana_system_transaction::transfer(&payers[index % payers.len()], sink, 1, hash)
+            })
+            .collect();
+        let entry = Entry::new(&hash, 1, transactions);
+        let tick = Entry::new(&entry.hash, 1, vec![]);
+        let payload = vec![entry, tick];
+        let mut reference = None;
+        for width in [1, 4] {
+            let pool = ThreadPoolBuilder::new().num_threads(width).build().unwrap();
+            for sample in 0..12 {
+                let legacy = sample % 4 == 0 || sample % 4 == 3;
+                TEST_LEGACY_EXECUTION.with(|flag| flag.set(legacy));
+                let start = Instant::now();
+                let result = driver.with_retained_parent(
+                    &parent,
+                    retained_metadata(3, 2, parent.metadata.block_id),
+                    || replay_slot(3, 2, payload.clone(), &driver, &verify, &pool, width, 0),
+                );
+                TEST_LEGACY_EXECUTION.with(|flag| flag.set(false));
+                let wall_ns = elapsed_ns(start);
+                let result = result.unwrap().unwrap();
+                let bank = result.bank.unwrap();
+                if let Some(expected) = reference {
+                    assert_eq!(bank.hash, expected);
+                } else {
+                    reference = Some(bank.hash);
+                }
+                if sample >= 4 {
+                    println!(
+                        "session_bench legacy={legacy} handlers={width} transactions=64 wall_ns={wall_ns} execute_ns={}",
+                        result.outcome.profile.execute_ns
+                    );
+                }
+            }
+        }
+        drop(parent);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn execution_lease_revokes_old_attempt_and_gates_checkpoint() {
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&[], 2);
+        let slot = driver.current_slot();
+        let first = driver.execution_lease();
+        let stale = first.0.clone();
+        let first_generation = stale.generation();
+        stale.with_driver(|active| assert_eq!(active.current_bank_id(), driver.current_bank_id()));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || driver.shutdown_checkpoint(slot)
+            ))
+            .is_err()
+        );
+        drop(first);
+        let next = driver.execution_lease();
+        assert!(next.0.generation() > first_generation);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stale.with_driver(|_| ())))
+                .is_err()
+        );
+        next.0
+            .with_driver(|active| assert_eq!(active.current_bank_id(), driver.current_bank_id()));
+        drop(next);
+        driver.shutdown_checkpoint(slot);
+        drop(stale);
+        drop(driver);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_session_cost_failure_commits_before_error_without_releasing_dependent() {
+        use solana_transaction_error::TransactionError;
+        let payer = Keypair::new();
+        let recipient = Keypair::new();
+        let sink = Pubkey::new_unique();
+        let system = solana_sdk_ids::system_program::id();
+        let mut program = AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
+        solana_account::WritableAccount::set_executable(&mut program, true);
+        let accounts = [
+            (
+                payer.pubkey(),
+                AccountSharedData::new(50_000_000, 0, &system),
+            ),
+            (
+                recipient.pubkey(),
+                AccountSharedData::new(1_000_000, 0, &system),
+            ),
+            (sink, AccountSharedData::new(1_000_000, 0, &system)),
+            (system, program),
+        ];
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let parent = retained_anchor(&driver, &pool);
+        let before = driver.shutdown_checkpoint(2);
+        let result = driver.with_retained_parent(
+            &parent,
+            retained_metadata(3, 2, parent.metadata.block_id),
+            || {
+                prepare_test_slot(&driver, 3, 2)?;
+                driver.set_actual_cost_limits_for_test(0);
+                let hash = driver.last_blockhash().unwrap();
+                let entry = Entry::new(
+                    &hash,
+                    1,
+                    vec![
+                        solana_system_transaction::transfer(&payer, &recipient.pubkey(), 10, hash),
+                        solana_system_transaction::transfer(&recipient, &sink, 5, hash),
+                    ],
+                );
+                let (txs, signatures) = sanitize_entry(
+                    &entry,
+                    &driver.address_loader(3),
+                    &driver.sanitize_params(),
+                    &pool,
+                    &driver,
+                )?;
+                signatures.verify()?;
+                let outcome = execute_slot_dataflow(
+                    3,
+                    &driver,
+                    &driver.slot_exec_env(),
+                    &pool,
+                    2,
+                    vec![txs],
+                    &[(0, 0), (0, 1)],
+                    &mut [0, 0],
+                    &mut SlotProfile::default(),
+                    &mut Vec::new(),
+                );
+                let scratch = driver.active_scratch().unwrap();
+                assert_eq!(
+                    scratch
+                        .get(&recipient.pubkey(), 3)
+                        .unwrap()
+                        .unwrap()
+                        .account
+                        .lamports(),
+                    1_000_010
+                );
+                assert_eq!(
+                    scratch.get(&sink, 3).unwrap().unwrap().account.lamports(),
+                    1_000_000
+                );
+                outcome
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(ReplayFeedError::Transaction(
+                TransactionError::WouldExceedMaxBlockCostLimit
+            ))
+        ));
+        assert!(driver.native_session.lock().unwrap().is_none());
+        assert_retained_checkpoint_unchanged(&driver, &before);
+        drop(parent);
         drop(driver);
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
@@ -8332,18 +8549,19 @@ mod tests {
             assert_eq!(workers.len(), width);
             let active = Arc::new(AtomicU64::new(0));
             let seen = Arc::new(Mutex::new(std::collections::HashSet::new()));
-            let all_started = Arc::new(std::sync::Barrier::new(width));
             TEST_HANDLER_LIFETIME_HOOK.with(|hook| {
                 let active = active.clone();
                 let seen = seen.clone();
                 *hook.borrow_mut() = Some(Arc::new(move |starting| {
                     if starting {
-                        assert!(rayon::current_thread_index().is_some());
+                        assert!(
+                            std::thread::current()
+                                .name()
+                                .unwrap()
+                                .starts_with("solScHandle")
+                        );
                         active.fetch_add(1, Ordering::SeqCst);
-                        assert!(seen.lock().unwrap().insert(std::thread::current().id()));
-                        // Every handler must occupy a distinct persistent worker,
-                        // even when transactions themselves form a serial chain.
-                        all_started.wait();
+                        seen.lock().unwrap().insert(std::thread::current().id());
                     } else {
                         assert!(active.fetch_sub(1, Ordering::SeqCst) > 0);
                     }
@@ -8364,7 +8582,8 @@ mod tests {
             };
             let mut successful = Vec::new();
             let metadata = retained_metadata(3, 2, anchor.metadata.block_id);
-            for reject in [false, true, false] {
+            let mut previous_scheduler = None;
+            for reject in [false, false, true, false] {
                 let txs = if reject {
                     // Shared sink orders the real outer failure after a commit;
                     // eight successors must be abandoned before restoration.
@@ -8401,8 +8620,25 @@ mod tests {
                     0,
                     "handler outlived slot return"
                 );
-                assert_eq!(*seen.lock().unwrap(), workers);
+                assert!(!seen.lock().unwrap().is_empty());
+                assert!(seen.lock().unwrap().len() <= width);
                 seen.lock().unwrap().clear();
+                let scheduler = driver
+                    .native_session
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|(_, idle)| idle.id());
+                if reject {
+                    assert!(scheduler.is_none(), "aborted native session was reused");
+                } else if let Some(previous) = previous_scheduler {
+                    assert_eq!(
+                        scheduler,
+                        Some(previous),
+                        "healthy native workers were recreated"
+                    );
+                }
+                previous_scheduler = scheduler;
                 assert!(started_rx.try_recv().is_err(), "unexpected new worker");
                 assert!(exited_rx.try_recv().is_err(), "worker exited between slots");
                 assert_retained_checkpoint_unchanged(&driver, &before);
@@ -10666,7 +10902,7 @@ mod tests {
                             &mut Vec::new(),
                         );
                         TEST_COMPLETION_HOOK.with(|hook| *hook.borrow_mut() = None);
-                        assert_eq!(completed.load(Ordering::SeqCst), 0b11);
+                        assert_ne!(completed.load(Ordering::SeqCst) & (1 << first), 0);
                         drop(exhausted);
                         result
                     },

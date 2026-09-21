@@ -185,8 +185,37 @@ fn native_and_bm_share_batch_delivery() {
     assert!(body(delivery, "process_batches", 0).contains("schedule_batches_with_callbacks("));
     assert!(body(delivery, "try_lock_accounts", 0).contains("try_lock_transaction_batch("));
     let feed = include_str!("../../replay/src/feed.rs");
-    assert!(body(feed, "execute_slot_dataflow", 0).contains("crate::delivery::deliver_batches("));
+    let execution = include_str!("../../replay/src/native_execution.rs");
+    assert!(
+        body(execution, "execute_slot_dataflow", 0).contains("crate::delivery::deliver_batches(")
+    );
     assert!(!body(feed, "replay_slot", 0).contains("check_entry_batch("));
+}
+
+#[test]
+fn native_and_bm_share_session_and_attachment_orchestration() {
+    let root = source_root();
+    let pool = fs::read_to_string(root.join("unified-scheduler-pool/src/lib.rs")).unwrap();
+    assert!(pool.contains("thread_manager: ThreadManager<BankTaskHandler<TH>>"));
+    assert!(body(&pool, "execute_task_with_handler", 0).contains("H::handle("));
+    let attachment =
+        fs::read_to_string(root.join("runtime/src/installed_scheduler_pool.rs")).unwrap();
+    assert!(body(&attachment, "with_active_scheduler", 1).contains("with_active_scheduler("));
+    assert!(
+        body(&attachment, "wait_for_scheduler_termination", 0)
+            .contains("finish_scheduler_attachment(")
+    );
+    assert!(
+        body(&attachment, "do_create_timeout_listener", 0)
+            .contains("reclaim_scheduler_attachment(")
+    );
+    let execution = include_str!("../../replay/src/native_execution.rs");
+    assert!(execution.contains("ReplaySession::<NativeTaskHandler>::new("));
+    assert!(execution.contains("with_active_scheduler("));
+    assert!(execution.contains("finish_scheduler_attachment("));
+    assert!(!execution.contains("SchedulingStateMachine"));
+    let replay = compact(include_str!("../../replay/src/lib.rs"));
+    assert!(replay.contains("#[cfg(test)]modscheduler;"));
 }
 
 #[test]
