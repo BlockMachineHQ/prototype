@@ -3,14 +3,14 @@ use {
     super::*,
     crate::driver::{ExecutionLease, SlotExecEnv},
     solana_runtime::installed_scheduler_pool::{
-        SchedulerStatus, finish_scheduler_attachment, recover_scheduler_error,
-        with_active_scheduler,
+        SchedulerStatus, finish_scheduler_attachment, initialized_result_with_timings,
+        recover_scheduler_error_with, with_active_scheduler,
     },
     solana_svm_timings::ExecuteTimings,
     solana_transaction_error::TransactionResult,
     solana_unified_scheduler_logic::Task,
     solana_unified_scheduler_pool::replay_session::{
-        ReplaySession, ReplaySessionContext, ReplaySessionHandler,
+        ExecutionFault, ReplaySession, ReplaySessionContext, ReplaySessionHandler,
     },
 };
 
@@ -62,7 +62,7 @@ impl ReplaySessionHandler for NativeTaskHandler {
         context: &NativeContext,
         task: &Task,
         _services: &(),
-    ) {
+    ) -> Result<(), ExecutionFault> {
         let context = &context.0;
         let _dispatch = tracing::dispatcher::set_default(&context.dispatch);
         let _timings = crate::svm_metrics::WorkerTimings::new();
@@ -100,14 +100,21 @@ impl ReplaySessionHandler for NativeTaskHandler {
             }
             Ok(Err(error)) => {
                 let mut failure = context.infrastructure_error.lock().unwrap();
-                if failure.is_none() {
+                if failure.is_none()
+                    || (matches!(
+                        failure.as_ref(),
+                        Some(ReplayFeedError::Overlay(
+                            OverlayError::RetentionExceeded { .. }
+                        ))
+                    ) && !matches!(
+                        &error,
+                        ReplayFeedError::Overlay(OverlayError::RetentionExceeded { .. })
+                    ))
+                {
                     *failure = Some(error);
                 }
                 drop(failure);
-                // Infrastructure failures retire the native session through its
-                // fatal path; the typed BM error remains separate from protocol
-                // TransactionError and is recovered only after all joins.
-                panic!("BM execution infrastructure failure");
+                return Err(ExecutionFault);
             }
             Err(panic) => {
                 context.panicked.store(true, Ordering::Release);
@@ -115,6 +122,7 @@ impl ReplaySessionHandler for NativeTaskHandler {
                 std::panic::resume_unwind(panic);
             }
         }
+        Ok(())
     }
 
     fn task_delivered(context: &NativeContext, id: u128) {
@@ -256,10 +264,20 @@ pub(super) fn execute_slot_dataflow(
                     },
                 );
                 if scheduled.is_err() {
-                    return Err(ReplayFeedError::Transaction(recover_scheduler_error(
-                        &attachment,
-                        |session| session.recover_error_after_abort(),
-                    )));
+                    return Err(
+                        match recover_scheduler_error_with(&attachment, Ok, |session| {
+                            session.recover_error_after_abort()
+                        }) {
+                            Ok(error) => ReplayFeedError::Transaction(error),
+                            Err(ExecutionFault) => context
+                                .0
+                                .infrastructure_error
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .expect("execution backend fault must have typed evidence"),
+                        },
+                    );
                 }
                 Ok(())
             },
@@ -267,12 +285,19 @@ pub(super) fn execute_slot_dataflow(
         profile.transaction_locks_ns = profile
             .transaction_locks_ns
             .saturating_add(elapsed_ns(delivery_start));
+        let mut backend_fault = false;
         let (_, execution) = finish_scheduler_attachment(
             &attachment,
             false,
             |session| session.pause_for_recent_blockhash(),
             |session| {
-                let (execution, idle) = session.finish();
+                let (execution, idle) = match session.finish_outcome() {
+                    Ok(outcome) => outcome,
+                    Err(ExecutionFault) => {
+                        backend_fault = true;
+                        return initialized_result_with_timings();
+                    }
+                };
                 if let Some(mut idle) = idle.filter(|_| delivery.is_ok()) {
                     idle.clear_usage_queues();
                     *driver.native_session.lock().unwrap() = Some((exec_threads, idle));
@@ -281,7 +306,17 @@ pub(super) fn execute_slot_dataflow(
             },
         );
         let execution = execution.expect("active native attachment result");
-        delivery.and(execution.0.map_err(ReplayFeedError::Transaction))
+        delivery?;
+        if backend_fault {
+            return Err(context
+                .0
+                .infrastructure_error
+                .lock()
+                .unwrap()
+                .take()
+                .expect("execution backend fault must have typed evidence"));
+        }
+        execution.0.map_err(ReplayFeedError::Transaction)
     }));
     // On an adapter/coordinator unwind, dropping the active attachment invokes
     // the facade's explicit drain before revoking state access.
@@ -291,20 +326,28 @@ pub(super) fn execute_slot_dataflow(
     // ownership cycle before branch restoration is permitted.
     drop(lease);
     profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(start));
-    if context.0.panicked.load(Ordering::Acquire) {
+    if context.0.panicked.load(Ordering::Acquire) || result.is_err() {
         return Err(ReplayFeedError::SlotReplayPanicked { slot });
     }
-    if let Some(error) = context.0.infrastructure_error.lock().unwrap().take() {
-        if matches!(
-            error,
+    let mut outcome = result.expect("panics handled above");
+    if let Some(error) = context.0.infrastructure_error.lock().unwrap().take()
+        && (!matches!(
+            &error,
             ReplayFeedError::Overlay(OverlayError::RetentionExceeded { .. })
-        ) && let Some(invalid) = context.0.transaction_error.lock().unwrap().take()
-        {
-            return Err(ReplayFeedError::Transaction(invalid));
-        }
-        return Err(error);
+        ) || outcome.is_ok())
+    {
+        outcome = Err(error);
     }
-    result.map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
+    if matches!(
+        &outcome,
+        Err(ReplayFeedError::Overlay(
+            OverlayError::RetentionExceeded { .. }
+        ))
+    ) && let Some(invalid) = context.0.transaction_error.lock().unwrap().take()
+    {
+        return Err(ReplayFeedError::Transaction(invalid));
+    }
+    outcome?;
     driver.store.check_flush_worker()?;
     for (id, done) in context.0.results.lock().unwrap().iter_mut().enumerate() {
         let done = done

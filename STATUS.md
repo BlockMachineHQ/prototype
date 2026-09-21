@@ -131,8 +131,9 @@ Record exact checks and unfinished work; do not append another running history.
 - **Slice (September 21):** operator selected completion of experiment slices A–D
   and D1 tests. Native engine/attachment, exact-attempt BM leases, committed-cost
   completion and production coordinator replacement are implemented and locally
-  gated. BM starts from `d0a50b0`; published/pinned Agave is
-  `ffb73eece9080db3900df6a45e5a23ea1b3d0905`. Pins, lock and provenance agree.
+  gated. BM integration `7d8bd79` has a follow-on typed-backend-fault correction;
+  published/pinned Agave is `81df517003e157faf79b712424ba2c58550f4fd6`.
+  Pins, lock and provenance agree.
   [Integration, resource evidence and checks](docs/reports/2026-09-21-native-session-integration.md).
 - **Findings/validation:** native fatal completion now waits for handlers and
   cannot return an ordinary success on handler panic. Repeated-abort testing also
@@ -142,13 +143,20 @@ Record exact checks and unfinished work; do not append another running history.
   provenance tests and all other gate targets. The legacy coordinator is test-only
   for matched-input measurement. Independent full replay and sustained resource/
   performance acceptance remain open.
-- **Next action / runtime boundary:** recheck D1 checkout, executable and process
-  identity; perform the explicitly approved unchanged-checkout `make stop`, require
-  a clean checkpoint, then run isolated exact-revision Linux gates and synthetic
-  benchmarks in tmux. Preflight found PID 3426415 at `/home/bm/prototype`, clean
-  `d0a50b0`, matching executable, tmux `84:1.1`. Stop on identity change or failed
-  checkpoint. D1 testing is separately approved under P1-equivalent rules; no
-  historical-store operation or restart is included. P1/A1 remain untouched.
+- **Additional correction:** BM's process panic hook makes even caught panics
+  fatal. The temporary infrastructure-panic bridge in `7d8bd79` is superseded by
+  explicit native `ExecutionFault`/`finish_outcome` handling. Capacity refusal now
+  triggers no panic hook; a bounded child regression and the full local gate pass.
+  Genuine panics remain terminal and fully drained before restoration.
+  [Correction and validation](docs/reports/2026-09-21-native-backend-fault-contract.md).
+- **Next action / runtime boundary:** finish isolated D1 Linux gates and synthetic
+  benchmarks on the corrected revision. The approved unchanged-checkout stop
+  completed cleanly at **12:33:17Z**, checkpoint **449056274**; old PID 3426415 is
+  gone. `/home/bm/prototype` remains at `d0a50b0`; isolated validation worktrees are
+  `/home/bm/prototype-session-validation` and `/home/bm/agave-session-validation`.
+  Logs are in `/home/bm/replay-session-validation-20260921`, tmux `ra3-validation`.
+  D1 testing is approved under P1-equivalent rules; no historical-store operation
+  or restart is included. P1/A1 remain untouched.
 - Preserve the RA-2 owned batch/evidence/budget contract and shared native
   admission/delivery seam, now P1 Linux/bounded-live validated; sustained resource,
   independent parity and performance gates remain open.

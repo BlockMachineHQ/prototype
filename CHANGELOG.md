@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-09-21 (typed execution-service faults and panic-hook regression)
+
+- Corrected the temporary infrastructure-panic bridge in `7d8bd79`: main's panic
+  hook fences clean publication even for caught panics. Native backend failures
+  now use an explicit non-protocol result; BM retains typed store/pressure evidence
+  and handles it only after quiescence. Genuine panics keep their fatal behavior.
+- Published/pinned Agave `81df517003`; eight native session-interface tests, native
+  pool/attachment tests and error/panic/backend-fault heap checks pass. A bounded BM
+  child regression verifies capacity refusal does not invoke the process panic
+  hook. The full local gate passes again (462 replay, 101 shred, nine provenance).
+  [Correction evidence](docs/reports/2026-09-21-native-backend-fault-contract.md).
+- D1's selected run stopped cleanly at 12:33:17Z, checkpoint 449056274. Isolated
+  Linux validation is in progress; the original checkout/binary and stores are
+  preserved. No replay restart has been performed.
+
 ## 2026-09-21 (native session integration and local gate)
 
 - Integrated native scheduler/session and attachment orchestration with exact-bank

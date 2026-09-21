@@ -10927,6 +10927,21 @@ mod tests {
 
     #[test]
     fn retained_handler_capacity_refusal_does_not_cancel_program_cache() {
+        if !in_bounded_execution_child(
+            "feed::tests::retained_handler_capacity_refusal_does_not_cancel_program_cache",
+            "BM_TEST_TYPED_PRESSURE_CHILD",
+        ) {
+            return;
+        }
+        // main fences the process fatal in its global panic hook, even for
+        // caught panics. A typed capacity refusal must never invoke that hook.
+        let panic_count = Arc::new(AtomicU64::new(0));
+        let observed_panics = panic_count.clone();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            observed_panics.fetch_add(1, Ordering::SeqCst);
+            previous(info);
+        }));
         let exec_pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let payer = Keypair::new_from_array([107; 32]);
         let system = solana_sdk_ids::system_program::id();
@@ -11005,6 +11020,11 @@ mod tests {
                     &mut Vec::new(),
                 );
                 drop(exhausted);
+                assert_eq!(
+                    panic_count.load(Ordering::SeqCst),
+                    0,
+                    "capacity refusal invoked process-fatal panic hook"
+                );
                 assert!(matches!(
                     result,
                     Err(ReplayFeedError::Overlay(
