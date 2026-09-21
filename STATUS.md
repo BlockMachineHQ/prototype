@@ -24,7 +24,7 @@ Historical handoffs and their permissions are not current instructions.
 |---|---|---|
 | RA-1 | Root maintenance | Preimage batching deployed/profiled on A1; target cost lower, whole-root acceptance open; parity blockers remain |
 | RA-2 | Sanitation and preparation | Owned preparation and native admission/delivery deployed on P1 with Linux/bounded live validation; per-batch boundaries, incremental input and resource/performance acceptance remain open |
-| RA-3 | Scheduler delivery and lifecycle | Shared native engine/attachment, priority and reusable sessions integrated locally; local gate passed; D1 validation and wider acceptance pending |
+| RA-3 | Scheduler delivery and lifecycle | Shared native engine/attachment, priority and reusable sessions integrated; local/D1 gates and bounded resource/benchmark checks passed; wider acceptance remains |
 | RA-4 | Verification orchestration | Shared native tick/async interface published; BM tick delegation locally validated; orchestration pending RA-2/RA-3 |
 | RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
 | RA-5 | Account-layer optimization | Last; blocked on RA-G and explicit operator design approval |
@@ -109,8 +109,8 @@ Record exact checks and unfinished work; do not append another running history.
   clean-resume/live validation passed; matched-input performance, peak-allocation,
   sustained-pressure and A1 deployment acceptance remain open, as does raw decoder
   allocation reservation.
-- **Next action:** validate the locally integrated RA-3 engine on D1 as recorded
-  below, then integrate actual completed-range preparation/submission and ticks
+- **Next action:** on the D1-validated RA-3 engine recorded below, integrate
+  actual completed-range preparation/submission and ticks
   with RA-4 cumulative verification before claiming complete-slot batch parity.
 - **Runtime:** P1 checkpointed cleanly at 448749717 and resumed `223b1af` in
   `ra23-deploy:2.1`, PID 389740, existing paths/default flags. At September 20
@@ -130,8 +130,9 @@ Record exact checks and unfinished work; do not append another running history.
 
 - **Slice (September 21):** operator selected completion of experiment slices A–D
   and D1 tests. Native engine/attachment, exact-attempt BM leases, committed-cost
-  completion and production coordinator replacement are implemented and locally
-  gated. BM integration `7d8bd79` has a follow-on typed-backend-fault correction;
+  completion and production coordinator replacement are implemented and validated
+  locally and on D1. BM tested revision is `27d53e4`, including the typed-backend-fault
+  correction;
   published/pinned Agave is `81df517003e157faf79b712424ba2c58550f4fd6`.
   Pins, lock and provenance agree.
   [Integration, resource evidence and checks](docs/reports/2026-09-21-native-session-integration.md).
@@ -143,18 +144,28 @@ Record exact checks and unfinished work; do not append another running history.
   provenance tests and all other gate targets. The legacy coordinator is test-only
   for matched-input measurement. Independent full replay and sustained resource/
   performance acceptance remain open.
+  D1's final gate passed on the exact pair: 462 replay, 101 shred, nine provenance
+  tests and all other gate targets; 99 selected native tests and production check
+  passed. The synthetic 64-transfer benchmark matched hashes: median total wall
+  was 22.6% lower at one handler and 2.1% higher at four. This is bounded evidence,
+  not a live-throughput claim. [D1 results](docs/reports/2026-09-21-d1-native-session-validation.md).
 - **Additional correction:** BM's process panic hook makes even caught panics
   fatal. The temporary infrastructure-panic bridge in `7d8bd79` is superseded by
   explicit native `ExecutionFault`/`finish_outcome` handling. Capacity refusal now
   triggers no panic hook; a bounded child regression and the full local gate pass.
   Genuine panics remain terminal and fully drained before restoration.
   [Correction and validation](docs/reports/2026-09-21-native-backend-fault-contract.md).
-- **Next action / runtime boundary:** finish isolated D1 Linux gates and synthetic
-  benchmarks on the corrected revision. The approved unchanged-checkout stop
+- **Next action / runtime boundary:** proceed to RA-2/RA-4 complete-slot per-range
+  preparation/ticks and cumulative verification on this shared session seam;
+  preserve remaining independent parity and sustained resource/performance gates.
+  The approved D1 unchanged-checkout stop
   completed cleanly at **12:33:17Z**, checkpoint **449056274**; old PID 3426415 is
   gone. `/home/bm/prototype` remains at `d0a50b0`; isolated validation worktrees are
   `/home/bm/prototype-session-validation` and `/home/bm/agave-session-validation`.
-  Logs are in `/home/bm/replay-session-validation-20260921`, tmux `ra3-validation`.
+  At 14:04:32Z both validation checkouts were clean and no bm process was running.
+  Logs are in `/home/bm/replay-session-validation-20260921`; the completed validation
+  tmux session was absent at final inspection. All final test/benchmark exit files
+  were zero.
   D1 testing is approved under P1-equivalent rules; no historical-store operation
   or restart is included. P1/A1 remain untouched.
 - Preserve the RA-2 owned batch/evidence/budget contract and shared native
@@ -191,7 +202,7 @@ Record exact checks and unfinished work; do not append another running history.
   seven provenance tests). Provenance mismatch was fixed; timed-out gate continued
   with `make test build profile-selftest`. Subsequent P1 Linux/bounded-live
   validation is recorded in RA-2 above; performance acceptance remains open.
-- **Next action:** finish the RA-3 validation handoff above, then RA-4B early per-batch PoH, independent
+- **Next action:** RA-4B early per-batch PoH, independent
   signatures and cumulative barriers using the published interface. Cover worker
   supervision, verification-memory pressure, stop/restoration and cross-bank
   isolation within that integration; historical incident closure remains separate.
@@ -215,9 +226,9 @@ bounded slice with the operation's independent closure gates:
    gated above. Later admission failure preserves valid-prefix effects; per-range
    sanitation/submission interleaving and later sanitation failure remain open.
 2. RA-3 native scheduler/handler priority, uncapped native admission and post-commit
-   errors are locally integrated/gated above; D1 and wider acceptance remain.
+   errors are integrated and locally/D1 gated above; wider acceptance remains.
 3. RA-3 reusable sessions, token ownership and aborted-session retirement are
-   locally integrated/gated above; sustained resource acceptance remains.
+   locally/D1 gated above; sustained resource acceptance remains.
 4. RA-2/RA-4 complete-slot per-batch preparation/delivery boundaries, synchronous
    ticks, early PoH, independent signatures, cumulative progress and native
    error/completion collection before freeze/restoration.

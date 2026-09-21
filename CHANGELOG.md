@@ -1,5 +1,21 @@
 # bm — changelog
 
+## 2026-09-21 (D1 native-session gates and matched-input benchmark)
+
+- D1 validated BM `27d53e4` / Agave `81df517003` in isolated checkouts after the
+  approved clean stop at checkpoint 449056274. Full Linux `make gate` passed:
+  462 replay, 101 shred, nine provenance tests and all other gate targets.
+- All 99 selected native tests and the production-library check passed. Repeated
+  transaction-error, panic and backend-fault retirement each left zero additional
+  retained Rust-heap bytes in the bounded D1 fixture.
+- The 64-transfer benchmark preserved identical hashes. Median outer replay wall
+  was 3.386 → 2.620 ms at one handler (22.6% lower), and 2.672 → 2.728 ms at four
+  (2.1% higher). Short synthetic evidence does not establish live throughput gains.
+- D1's original checkout/binary and checkpoint were preserved; no replay process
+  remained at final inspection. Validation logs/exit files remain on-host, although
+  the completed validation tmux session was absent. [Exact evidence, commands,
+  compiler choice and limitations](docs/reports/2026-09-21-d1-native-session-validation.md).
+
 ## 2026-09-21 (typed execution-service faults and panic-hook regression)
 
 - Corrected the temporary infrastructure-panic bridge in `7d8bd79`: main's panic
