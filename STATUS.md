@@ -130,14 +130,33 @@ Record exact checks and unfinished work; do not append another running history.
 
 ### RA-3 next integration slices
 
+- **Experiment (September 21):** operator selected paired
+  `experiment/replay-session-extraction` worktrees. BM base `3c29e83`, Agave base
+  `58e65ed9f3eec5653d62207b918cb00c2da26b7f`; native extraction published as
+  `62f7d3afeb6ccc9a1126e86e4bcdd8c228d0e828` following explicit operator
+  commit/push approval for both experiment branches.
+  Existing native production now uses opaque context/services on its shared
+  worker/session engine. All 28 native pool tests and five Bank-free interface
+  tests pass, with production check, Clippy and formatting. BM runtime and pins
+  have not changed. [Worktrees, exact evidence and limitations](docs/reports/2026-09-21-native-session-extraction-experiment.md).
+- **Integration blocker / next action:** design the exact-bank owned execution
+  lease and failure-quiescence boundary while preserving BM's serial workspace
+  and root-writer authority. The experiment reproduces native panic propagation
+  before another handler completes; native result delivery can also race panic
+  detection. A caught panic or idle handle cannot authorize BM branch restoration.
+  Runtime attachment sharing, real post-commit cost correction and memory-pressure
+  validation remain open. Experiment publication is approved; BM pin integration,
+  account redesign and host deployment are not authorized by that publication.
 - Preserve the RA-2 owned batch/evidence/budget contract and shared native
   admission/delivery seam, now P1 Linux/bounded-live validated; sustained resource,
   independent parity and performance gates remain open.
   The earlier decoder prerequisite is deployed/validated above.
 - Share both scheduler/handler priority paths; remove the
   width cap only with native-priority integration and bounded-memory progress
-  evidence. The existing native handler interface is still Bank-bound; any shared
-  Agave extraction requires production reuse and a new paired-publication decision.
+  evidence. The BM-pinned native handler interface remains Bank-bound; the
+  published generic-engine experiment above proves a narrower seam. Further
+  integration, validation and an approved pin update are required before BM
+  production adoption.
 - Correct committed-cost error timing and task completion, then implement healthy
   reusable sessions with token ownership, aborted-session retirement, quiescence
   before branch restoration, and cross-bank isolation.

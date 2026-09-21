@@ -1,5 +1,22 @@
 # bm — changelog
 
+## 2026-09-21 (native session extraction experiment, local validation)
+
+- Created paired `experiment/replay-session-extraction` worktrees from BM
+  `3c29e83` and pinned Agave `58e65ed9f3`. The native production worker/session
+  engine now accepts opaque execution contexts/services; Bank-backed production
+  and a Bank-free external fixture share the same orchestration.
+- All 28 native pool tests and five external-interface tests passed, together
+  with production-library check, all-target warnings-denied Clippy and formatting.
+  Operator subsequently approved commit/push of both experiment branches; Agave
+  published as `62f7d3afeb6ccc9a1126e86e4bcdd8c228d0e828`. BM production code and
+  dependency pins are unchanged. The linked report preserves pre-publication
+  validation evidence, including exact source digests.
+- Reproduced native panic propagation before another handler finishes, with a
+  related successful-result/panic detection race. This blocks treating native
+  completion alone as a BM restoration barrier. No runtime/performance acceptance.
+  [Evidence and ownership assessment](docs/reports/2026-09-21-native-session-extraction-experiment.md).
+
 ## 2026-09-20 (P1 native delivery deployment and clean resume)
 
 - Committed/pushed BM `223b1af` and deployed to P1 following the operator's
