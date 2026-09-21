@@ -13,6 +13,8 @@ from pathlib import Path
 import subprocess
 import re
 import time
+import hashlib
+import threading
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -49,22 +51,47 @@ def threads(pid):
 
 
 def snapshot(pid):
+    started = time.monotonic_ns()
     p = Path('/proc')/str(pid)
     metrics = {}
     with urllib.request.urlopen('http://127.0.0.1:9100/metrics', timeout=4) as stream:
-        for line in stream.read(4 << 20).decode().splitlines():
+        payload=stream.read((4 << 20)+1)
+        if len(payload)>4 << 20:
+            raise RuntimeError('Metrics response exceeds 4 MiB bound')
+        for line in payload.decode().splitlines():
             if line and not line.startswith('#'):
                 key, value = line.rsplit(' ', 1)
-                if key == 'bm_phase' or key.startswith(('bm_fatal', 'bm_replay_', 'bm_overlay_', 'bm_bankhash_', 'bm_tip_', 'bm_ingest_live_tip')):
+                if key.startswith('bm_'):
                     metrics[key] = float(value)
     if metrics.get('bm_phase') != 9 or any(v for k,v in metrics.items() if k.startswith('bm_fatal') or k in ('bm_bankhash_mismatched_total','bm_overlay_flush_error')):
         raise RuntimeError('Target is not in healthy replay; stop profiling')
-    return dict(utc=datetime.now(timezone.utc).isoformat(), monotonic=time.monotonic(),
+    group=Path('/sys/fs/cgroup')/(p/'cgroup').read_text().strip().split('::',1)[1].lstrip('/')
+    cgroups={}
+    while str(group).startswith('/sys/fs/cgroup'):
+        cgroups[str(group)]={n:(group/n).read_text() for n in ('cpu.stat','memory.events') if (group/n).is_file()}
+        group=group.parent
+    result = dict(utc=datetime.now(timezone.utc).isoformat(), monotonic=time.monotonic(),
                  pid=pid, proc=stat(p/'stat'), threads=threads(pid), metrics=metrics,
                  memory=Path('/proc/meminfo').read_text(),
                  process_status=(p/'status').read_text(), process_io=(p/'io').read_text(),
                  cpu=Path('/proc/stat').read_text(),
-                 pressure={name: (Path('/proc/pressure')/name).read_text() for name in ('cpu','io','memory')})
+                  pressure={name: (Path('/proc/pressure')/name).read_text() for name in ('cpu','io','memory')}, cgroups=cgroups)
+    result.update(read_start_ns=started, read_end_ns=time.monotonic_ns())
+    return result
+
+
+class SampleSeries:
+    """One bounded health/resource sampler shared by concurrent recorders."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.samples = []
+
+    def sample(self, pid):
+        with self.lock:
+            if not self.samples or time.monotonic()-self.samples[-1]['monotonic'] >= 1:
+                if len(self.samples) >= 128:
+                    raise RuntimeError('Resource sample bound exceeded')
+                self.samples.append(snapshot(pid))
 
 
 def verify_target(pid, identity):
@@ -101,7 +128,7 @@ def size(directory):
     return sum(p.stat().st_size for p in directory.iterdir() if p.is_file())
 
 
-def capture(directory, pid, identity, name, seconds, options):
+def capture(directory, pid, identity, name, seconds, options, series=None):
     verify_target(pid,identity)
     if any((directory/(name+suffix)).exists() for suffix in ('.data','.log','.json')):
         raise RuntimeError('Refusing to overwrite an existing capture')
@@ -122,7 +149,10 @@ def capture(directory, pid, identity, name, seconds, options):
                 verify_target(pid,identity)
                 if time.monotonic()-last_checkpoint >= 1:
                     checkpoints.append(dict(monotonic_ns=time.monotonic_ns(),proc=stat(Path('/proc')/str(pid)/'stat')))
-                    snapshot(pid)  # health check; no inference from missing data
+                    if series is None:
+                        snapshot(pid)
+                    else:
+                        series.sample(pid)
                     last_checkpoint=time.monotonic()
                 for tid, s in threads(pid).items():
                     key=f'{tid}:{s["starttime"]}:{s["comm"]}'
@@ -156,6 +186,15 @@ def capture(directory, pid, identity, name, seconds, options):
 def self_test():
     from unittest.mock import patch
     from types import SimpleNamespace
+    series=SampleSeries()
+    with patch(__name__+'.snapshot',return_value={'monotonic':10}) as read, patch('time.monotonic',return_value=10):
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(series.sample,[123,123,123]))
+        assert read.call_count==1 and len(series.samples)==1
+    with patch(__name__+'.snapshot',side_effect=RuntimeError('unhealthy')), patch('time.monotonic',return_value=12):
+        try: series.sample(123)
+        except RuntimeError: pass
+        else: raise AssertionError('Health failures must propagate')
     with patch.object(Path,'iterdir',return_value=iter([Path('/proc/123')])):
         with patch(__name__+'.stat',return_value={'ppid':900}):
             with patch.object(subprocess,'run',return_value=SimpleNamespace(stdout='/usr/bin/perf\n')) as command:
@@ -220,6 +259,8 @@ def main():
                       utc=datetime.now(timezone.utc).isoformat(),directory=str(directory),
                       executable=str(EXE),command=(proc/'cmdline').read_bytes().replace(b'\0',b' ').decode(),
                       build_id=run(['readelf','-n',str(proc/'exe')]),
+                      executable_sha256=run(['sha256sum',str(proc/'exe')]),
+                      collector_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest() if Path(__file__).is_file() else None,
                       revision=revision,
                       worktree=run(['git','-C','/home/bm/prototype','status','--short','--branch']),
                       perf=run(['perf','version','--build-options']),env=env,
@@ -260,10 +301,18 @@ def main():
               ('scheduler',min(args.seconds,10),['-a','-e','sched:sched_switch,sched:sched_wakeup,sched:sched_wakeup_new,sched:sched_process_fork,sched:sched_process_exit']),
               ('switch-fp',min(args.seconds,10),['-e','sched:sched_switch','-c','32','--call-graph','fp','-p',str(pid)])]
         stamp=datetime.now(timezone.utc).strftime('%H%M%S')
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            futures=[pool.submit(capture,directory,pid,identity,f'{n}-{stamp}',s,opt) for n,s,opt in jobs]
-            for f in futures:
-                f.result()
+        resource_path=directory/f'resources-{stamp}.json'
+        if resource_path.exists():
+            raise RuntimeError('Refusing to overwrite resource series')
+        series=SampleSeries()
+        try:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures=[pool.submit(capture,directory,pid,identity,f'{n}-{stamp}',s,opt,series) for n,s,opt in jobs]
+                for f in futures:
+                    f.result()
+        finally:
+            with resource_path.open('x') as stream:
+                json.dump({'samples':series.samples},stream)
         return
     if args.mode in ('pilot','cpu'):
         options=['-e','cpu-clock','-F',str(args.frequency),'--sample-cpu','--call-graph','dwarf,8192','-p',str(pid)]

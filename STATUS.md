@@ -310,6 +310,11 @@ Supporting corrections: [account-lock/snapshot verification](docs/reports/2026-0
 
 ## Targets to meet
 
+Profiling tooling: the whole-process report and shared bounded resource sampler
+are locally validated (September 21; [usage and attribution limits](docs/development/hosts.md#reading-the-report)).
+Live capture/overhead validation and application phase/task markers remain open.
+This tooling does not close replay or performance acceptance gates.
+
 - [ ] Complete RA-1–RA-4 parity/resource/validation gates and RA-G measurement.
 - [ ] Attribute residual account-layer costs and obtain RA-5 design approval
   before optimization; do not claim all residual time is caused by BM design.

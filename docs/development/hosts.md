@@ -94,6 +94,10 @@ revision and purpose, as the D1 sessions did.
 Standard flow, in a second tmux pane/window beside the `make run` pane on the
 same unchanged checkout:
 
+- `make profile-report` — explicit combined capture, export and render. Uses the
+  exact session directory returned by capture, never a later "newest" lookup.
+  Produces self-contained HTML, numeric summary, flamegraphs and a Perfetto trace.
+  This has the same per-session profiling authorization requirement above.
 - `make profile` — full recipe: an unprofiled `baseline` bracket window, a
   `joint` attach (CPU sampling plus scheduler trace plus process-local
   switch stacks), and a `memory` `/proc`+cgroup snapshot, all in one session
@@ -120,6 +124,30 @@ manual capture-name flags are needed for new sessions (explicit flags still
 reproduce the historical D1 reports). Raw scheduler traces stay on-host; only
 BM-filtered stacks are exported. Both scripts carry `self-test` modes wired
 into `make gate` and run no host commands.
+
+### Reading the report
+
+The report covers progress/correctness, every reported lifecycle wall scope,
+whole-process CPU, every observed thread role, waits, memory/I/O/pressure and
+the captured BM metric families. Scope-local wall percentages are not additive
+across nested lifecycles. Per-advanced-slot costs and per-completed-attempt costs
+have different denominators; counter publication can straddle capture boundaries.
+CPU weights, blocked thread-seconds and foreground wall seconds are separate
+accounts, not a combined bottleneck score.
+
+Joint captures share a bounded approximately one-second health/resource sampler.
+Its read brackets and samples are retained, including host PSI and cgroup counter
+snapshots. CPU samples within the actual observed scheduler overlap have their
+own account beside whole-capture CPU. All observed thread lanes are retained;
+coarse progress samples are included in the Perfetto export. Application phase
+and task markers are not yet emitted, so the scripts cannot reconstruct exact
+dependency-ready work, task critical paths or completion-to-dispatch delays.
+
+Older exports render with explicit unavailable fields. Their stack classifications
+remain historical; re-export raw evidence to apply the conservative classifier
+that distinguishes recognized Rayon sleep from unresolved Rayon synchronization.
+The manifest separates checkout revision, executable build ID/digest and tool
+identity; a checkout revision alone is not executable-source provenance.
 
 ## Data-state rules
 

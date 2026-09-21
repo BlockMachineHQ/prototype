@@ -1,5 +1,23 @@
 # bm — changelog
 
+## 2026-09-21 (whole-process profiling report, local validation)
+
+- Added `make profile-report` to capture/export/render the exact returned session.
+  The report covers progress, all wall scopes, whole-process CPU and waits, every
+  observed thread role, memory/I/O/pressure, and captured BM metric endpoints.
+  Added scope-local/per-attempt denominators, normalized pool accounting, per-role
+  CPU leaves, common CPU/scheduler-window accounting and all-thread trace lanes.
+- Joint captures retain a shared bounded health/resource time series and read
+  brackets, cgroup counters and executable/tool identity. Missing metrics remain
+  unavailable; reset wall counters are not reported as negative costs. Rayon wake
+  stacks and ambiguous channel receives no longer imply proven idle parking or
+  a specific task cause.
+- Local profiling selftests, shell syntax and whitespace checks passed. Fixtures
+  cover conservative wait classification, shared sampling, historical/modern
+  offline rendering, zero advancement and counter resets. Live Linux capture,
+  profiler overhead measurement and application phase/task tracing remain open;
+  no runtime or host deployment was performed.
+
 ## 2026-09-20 (P1 native delivery deployment and clean resume)
 
 - Committed/pushed BM `223b1af` and deployed to P1 following the operator's

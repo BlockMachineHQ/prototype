@@ -61,7 +61,7 @@ EXTRA_FLAGS ?=
 STOP_TIMEOUT ?= 900
 
 .PHONY: help all build run stop test clean fmt-check check clippy gate \
-	profile profile-export profile-render profile-selftest
+	profile profile-report profile-export profile-render profile-selftest
 
 help: ## show this help
 	@awk 'BEGIN { FS = ":.*## " } \
@@ -146,13 +146,16 @@ PROFILE_MODE    ?= full
 PROFILE_SECONDS ?= 30
 PROFILE_DIR     ?=
 
+profile-report: ## capture, export and render one exact profiling session
+	PROFILE_SECONDS="$(PROFILE_SECONDS)" PROFILE_DIR="$(PROFILE_DIR)" ops/profile-attach.sh report
+
 profile: ## attach profiler to running bm (MODE=full|joint|cpu|scheduler|switch-stacks|memory|baseline|pilot, SECONDS=30)
 	PROFILE_SECONDS=$(PROFILE_SECONDS) PROFILE_DIR=$(PROFILE_DIR) \
 		ops/profile-attach.sh $(PROFILE_MODE)
 
 # Opt-in on-host decode (bounded sudo perf script); produces export.json inside
 # the session directory. Capture and export are separate so the sudo decode is
-# never an automatic side effect of profiling. An unset PROFILE_DIR selects the
+# only combined by the explicit profile-report target. An unset PROFILE_DIR selects the
 # newest profile-* session (stamp-named directories sort chronologically).
 profile-export: ## decode+filter session captures into export.json (PROFILE_DIR=<session dir>, default newest)
 	@set -u; \

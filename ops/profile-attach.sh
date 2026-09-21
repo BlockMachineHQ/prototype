@@ -17,6 +17,7 @@ usage() {
 usage: ops/profile-attach.sh [mode]     (or: make profile [PROFILE_MODE=...] [PROFILE_SECONDS=30] [PROFILE_DIR=])
 
 modes:
+  report         full capture -> export -> render, bound to the exact session
   full           baseline -> joint (cpu+scheduler+switch-fp) -> memory   [default]
   baseline       unprofiled bracket window (PROFILE_SECONDS)
   joint          cpu + scheduler + switch-fp captures from one attach
@@ -34,7 +35,7 @@ MODE=${1:-full}
 PROFILE_SECONDS=${PROFILE_SECONDS:-30}
 PROFILE_DIR=${PROFILE_DIR:-}
 case "$MODE" in
-  full|baseline|joint|cpu|scheduler|switch-stacks|memory|pilot) ;;
+  report|full|baseline|joint|cpu|scheduler|switch-stacks|memory|pilot) ;;
   -h|--help|help) usage; exit 0 ;;
   *) usage; die "unknown mode: $MODE" ;;
 esac
@@ -64,13 +65,22 @@ run_step() {
 
 case "$MODE" in
   memory) run_step memory "" ;;
-  full)
+  full|report)
     run_step baseline "$PROFILE_SECONDS"
     run_step joint "$PROFILE_SECONDS"
     run_step memory ""
     ;;
   *) run_step "$MODE" "$PROFILE_SECONDS" ;;
 esac
+
+if [ "$MODE" = report ]; then
+  python3 "$ROOT/ops/profile-replay-analyze.py" export "$PROFILE_DIR" >/dev/null
+  mkdir -p "$PROFILE_DIR/report"
+  cp "$PROFILE_DIR/export.json" "$PROFILE_DIR/report/profile.json"
+  python3 "$ROOT/ops/profile-replay-analyze.py" render "$PROFILE_DIR/report" --quiet
+  echo "complete report: ${PROFILE_DIR}/report/index.html"
+  exit 0
+fi
 
 echo
 echo "session directory: ${PROFILE_DIR}"
