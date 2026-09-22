@@ -27,7 +27,7 @@ Historical handoffs and their permissions are not current instructions.
 | RA-3 | Scheduler delivery and lifecycle | Shared native engine/attachment, priority and reusable sessions integrated; local/D1 gates and bounded resource/benchmark checks passed; wider acceptance remains |
 | RA-4 | Verification orchestration | Shared native tick/async interface published; BM tick delegation locally validated; orchestration pending RA-2/RA-3 |
 | RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
-| RA-5 | Account-layer optimization | Isolated pre-RA-G RAM-first experiment explicitly approved September 22; implementation/local validation in progress; production approval and RA-G remain open |
+| RA-5 | Account-layer optimization | Opt-in experiment `b35bce7` locally/D1 gated and clean-stop/reopen validated; bounded live write elision measured, cold-pressure timing regressed; production approval and RA-G remain open |
 
 All phases remain unchecked. Each uses the operation's common closure checklist;
 source audit, local gate, live validation, and performance acceptance are separate
@@ -258,6 +258,14 @@ is implied.
 
 ## Current state
 
+**D1 isolated store experiment, September 22:** exact `b35bce7` passed local and
+D1 Linux gates, drain-inclusive store benchmarks, bounded live replay and clean
+stop/reopen. D1 was left **cleanly stopped at 449411162**; 15:24:15Z inspection
+confirmed clean checkout, valid checkpoint markers and no bm process. The live
+leg demonstrated encoded-write elision, not segment-space or matched replay
+improvement. [Report and remaining gates](docs/reports/2026-09-22-ram-first-store-experiment.md).
+P1/A1 were not contacted during this experiment.
+
 P1 was last verified running **`4243335`**, branch `bm-store-audit`, on September 22
 at **09:24–09:26Z**, following the authorized clean deployment and exact-revision
 Linux gate. Clean checkout, PID 1358666 in tmux `store-audit-run:1.1`, and matching
@@ -376,10 +384,16 @@ This tooling does not close replay or performance acceptance gates.
   Initial read-only D1 inspection: clean `4f1f62e`, branch
   `bm-replay-root-cost-experiment`, PID 3756982, matching checkout/running binary
   SHA-256 `5424758a7f85228462e2a8266d00ae70dc85171deea170fe598544b44951ec9d`.
-  Opt-in implementation and complete local `make gate` passed (478 replay, 55
-  store and 101 shred tests; manual benchmark ignores are separate). D1 deployment
-  is next; no live improvement is established. The experiment contract records
-  retained publication-adapter and startup/export ownership limits.
+  **Completed bounded experiment:** `b35bce7`; complete local/D1 `make gate`
+  passed (478 replay, 55 store and 101 shred tests; manual benchmark ignores
+  separate). Live drain-inclusive encoded-byte elision was 97.4334%, with no
+  eviction pressure reached and no segment-space reduction. Synthetic hot median
+  total time improved 10.51%; cold-pressure median regressed 22.07%. Same-store
+  reopen added 216 exact matches, zero mismatch/flush error and one age-out, then
+  stopped cleanly at 449411162. [Exact report and evidence](docs/reports/2026-09-22-ram-first-store-experiment.md).
+  Keep opt-in. Next evaluation must address sustained live eviction/pinning,
+  container memory, cold-pressure cost and matched replay performance; full
+  startup/export ownership consolidation and RA-G/production approval remain open.
 
 - **Baseline established (September 22): audit/measurement only, not RA-G
   acceptance.** Always-on telemetry/profiler revision `4243335` is P1-deployed;
@@ -451,6 +465,7 @@ These are dated evidence, not a substitute for inspecting current host state.
 
 | Observation | Revision / result | Evidence |
 |---|---|---|
+| D1, September 22 15:24:15Z | Clean stopped `b35bce7`, checkpoint 449411162, no bm process. Linux gate, benchmark and same-store live/reopen passed; encoded-write elision measured, segment-space and replay gains unproven. | [RAM-first experiment](docs/reports/2026-09-22-ram-first-store-experiment.md) |
 | P1, September 22 09:24–09:26Z | Read-only follow-up: clean `4243335`, same PID 1358666 and matching executable. Phase 9; at 09:25:49Z computed 19711 = matched 19668 + unreconciled 27 + pending 16, lag 3043, zero mismatch/flush/prefetch errors. Left running. | [Working-set/coalescing review and observations](docs/reports/2026-09-22-store-working-set-coalescing-review.md) |
 | P1, September 22 09:14Z | `4243335`; Linux gate, clean resume from 449327962 and profile passed. 4,099 additional matches; computed 17139 = matched 17101 + unreconciled 18 + pending 20. Zero mismatch/flush/prefetch errors. Lag 2940, repair-driven. PID 1358666 left running. | [Store-access deployment/profile](docs/reports/2026-09-22-p1-store-access/README.md) |
 | P1, September 20 14:05Z | `223b1af`; Linux gate and clean resume from 448749717 passed. 1,401 additional matches; computed 101845 = matched 101463 + unreconciled 348 + pending 34, zero mismatch/flush/prefetch error. Lag 2284; PID 389740 left running. | [Native delivery deployment](docs/reports/2026-09-20-p1-native-delivery-deployment.md) |

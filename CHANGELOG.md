@@ -1,5 +1,22 @@
 # bm — changelog
 
+## 2026-09-22 (D1 RAM-first store validation and writeback report)
+
+- Deployed exact implementation `b35bce7` after unchanged-checkout clean stop of
+  D1 `4f1f62e` at 449409132. Full D1 Linux gate and three drain-inclusive store
+  benchmark trials passed. No schema or Agave-pin changes.
+- Bounded repair-driven live run: 14,453,715,774 observed root-attempt encoded
+  bytes became 370,964,630 backing bytes including the clean-stop drain (97.4334%
+  elision). No live eviction occurred; segment capacity increased by 1,099,835
+  bytes, so no space reduction or sustained-pressure acceptance is claimed.
+- Hot synthetic median total time improved 10.51%; cold-pressure median regressed
+  22.07% with unchanged final bytes. Keep the feature opt-in. Neither synthetic
+  results nor unmatched live windows establish replay-throughput improvement.
+- Same-store resume from 449410839 added 216 exact matches with zero mismatch/flush
+  error and one additional age-out, then stopped cleanly at 449411162. At 15:24:15Z,
+  D1 checkout was clean, checkpoint markers valid, and no bm process was running.
+  [Report, exact accounting, resource limits and evidence paths](docs/reports/2026-09-22-ram-first-store-experiment.md).
+
 ## 2026-09-22 (isolated RAM-first writeback experiment, local validation)
 
 - Added opt-in `--ram-first-store`: shared native rooted cache, single-flight
