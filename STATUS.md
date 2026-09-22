@@ -258,13 +258,18 @@ is implied.
 
 ## Current state
 
-P1 is now running **`4243335`**, branch `bm-store-audit`, following the September 22
-authorized clean deployment and exact-revision Linux gate. At **09:14:03Z**, PID
-1358666 in tmux `store-audit-run:1.1` was phase 9, lag 2,940, with 4,099 additional
-matches since clean stop, four additional age-outs and zero mismatch/flush/prefetch
-errors. Same-store resume and the bounded profile passed. Direct-ingress tip is
-zero; this leg is repair-driven. [Deployment, profile and handoff](docs/reports/2026-09-22-p1-store-access/README.md).
-A1 was not contacted. Earlier caught-up observations below are not current P1 tip hold.
+P1 was last verified running **`4243335`**, branch `bm-store-audit`, on September 22
+at **09:24–09:26Z**, following the authorized clean deployment and exact-revision
+Linux gate. Clean checkout, PID 1358666 in tmux `store-audit-run:1.1`, and matching
+running/checkout binary digests were confirmed read-only. Phase 9 replay continued;
+at 09:25:49Z, lag was 3,043, with exact oracle accounting:
+`19,711 computed = 19,668 matched + 27 unreconciled + 16 pending`.
+Mismatch/flush/prefetch errors were zero. Left running; A1 was not contacted.
+[Follow-up observations and audit](docs/reports/2026-09-22-store-working-set-coalescing-review.md).
+Same-store resume and the earlier bounded profile passed; that capture was
+repair-driven with direct-ingress tip zero. The follow-up did not re-establish
+ingress health. [Deployment/profile evidence](docs/reports/2026-09-22-p1-store-access/README.md).
+Earlier caught-up observations below are not current P1 tip hold.
 
 P1 also entered the caught-up band at **September 20 07:59:53Z**, lag 38;
 at 08:00:14Z lag was 40 with 21,780 matches, zero mismatch/flush error,
@@ -359,16 +364,36 @@ P1 bounded live capture passed September 22; matched overhead validation and
 application phase/task markers remain open.
 This tooling does not close replay or performance acceptance gates.
 
-Store measurement (September 22): always-on telemetry/profiler revision `4243335`
-is published and P1-deployed. Local split gate and P1 full Linux gate passed;
-bounded live profile retained 45 valid sampled windows with zero loss/overflow.
-Repeated root-write bytes show a substantial ideal coalescing upper bound, not
-proven semantic eligibility or achieved savings. [Measured results and artifacts](docs/reports/2026-09-22-p1-store-access/README.md).
-**Next action:** assess sample precision and semantic eligibility/ownership of
-repeated root writes before selecting an account-layer design. Preserve the
-running P1 leg; evidence/report-only updates do not require pull or restart.
-Store-caused slowdown and matched instrumentation overhead remain unquantified.
-RA-G and RA-5 design approval gates remain in force.
+### Store working-set and coalescing baseline
+
+- **Baseline established (September 22): audit/measurement only, not RA-G
+  acceptance.** Always-on telemetry/profiler revision `4243335` is P1-deployed;
+  local split gate, P1 full Linux gate and bounded live profile passed. The capture
+  retained 45 valid sampled windows with zero loss/overflow.
+  [Capture and artifacts](docs/reports/2026-09-22-p1-store-access/README.md).
+- **Findings:** root-attempt telemetry measures worker-service attempts after
+  existing within-bank coalescing. The two sampled 60-second ideal encoded-byte
+  reductions are 84.70–89.01%, not confidence bounds, eligible savings, physical-I/O
+  reductions or replay benefit. Existing aggregates lack the identity, lifecycle,
+  barrier and ownership information needed to quantify eligibility. Working-set
+  payload estimates do not establish sufficient RAM/cache capacity; additional
+  proven savings remain unestablished.
+  [Source audit, precision and ownership review](docs/reports/2026-09-22-store-working-set-coalescing-review.md).
+- **Next bounded slice: measurement specification.** Define opportunity among
+  queued and in-flight requests under existing backpressure before modeling longer
+  write-back horizons. Specify bank/request identity, original modification slots,
+  completion/barrier correlation (including empty banks), baseline-relative
+  allocation lifetimes and retained charges, and per-key statistical precision.
+  Separate potentially eligible, ineligible and unknown observations. A sampled
+  time window does not authorize a matching buffering horizon or changed pressure
+  policy.
+- **Boundary:** preserve the running P1 leg; documentation changes require no pull
+  or restart. Store-caused slowdown, matched instrumentation overhead, semantic
+  eligibility and sufficient RAM remain unquantified. Account-layer implementation
+  remains blocked on RA-G and explicit RA-5 design approval. This baseline neither
+  closes replay alignment nor selects a storage design.
+
+### Replay acceptance targets
 
 - [ ] Complete RA-1–RA-4 parity/resource/validation gates and RA-G measurement.
 - [ ] Attribute residual account-layer costs and obtain RA-5 design approval
@@ -402,6 +427,7 @@ These are dated evidence, not a substitute for inspecting current host state.
 
 | Observation | Revision / result | Evidence |
 |---|---|---|
+| P1, September 22 09:24–09:26Z | Read-only follow-up: clean `4243335`, same PID 1358666 and matching executable. Phase 9; at 09:25:49Z computed 19711 = matched 19668 + unreconciled 27 + pending 16, lag 3043, zero mismatch/flush/prefetch errors. Left running. | [Working-set/coalescing review and observations](docs/reports/2026-09-22-store-working-set-coalescing-review.md) |
 | P1, September 22 09:14Z | `4243335`; Linux gate, clean resume from 449327962 and profile passed. 4,099 additional matches; computed 17139 = matched 17101 + unreconciled 18 + pending 20. Zero mismatch/flush/prefetch errors. Lag 2940, repair-driven. PID 1358666 left running. | [Store-access deployment/profile](docs/reports/2026-09-22-p1-store-access/README.md) |
 | P1, September 20 14:05Z | `223b1af`; Linux gate and clean resume from 448749717 passed. 1,401 additional matches; computed 101845 = matched 101463 + unreconciled 348 + pending 34, zero mismatch/flush/prefetch error. Lag 2284; PID 389740 left running. | [Native delivery deployment](docs/reports/2026-09-20-p1-native-delivery-deployment.md) |
 | P1, September 20 08:00Z | `add493d`, same PID/executable; caught-up transition at 07:59:53Z, lag 38. Latest lag 40; computed 21,864 = matched 21,780 + unreconciled 54 + pending 30, zero mismatch/flush error. Left running. | [Caught-up transition](docs/reports/2026-09-20-p1-caught-up.md) |

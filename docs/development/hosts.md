@@ -173,7 +173,10 @@ hidden between endpoints and feed-publication skew cannot be reconstructed.
 environment opt-in, CLI flag or runtime configuration. Schema v2 uses process-keyed
 Bernoulli **key** selection at 1/64, shared across `svm`, `alt`, `root_attempt`
 and process-relative tumbling **1/10/60-second** windows. SVM/ALT include all view
-tiers; root events are pre-commit attempts. Selected-key totals are scaled by 64.
+tiers; root events are attempts observed at flush-worker service immediately
+before `commit_slot`, after within-bank coalescing. They do not timestamp root
+staging or establish successful application/persistence. Selected-key totals are
+scaled by 64.
 Three 16,384-slot tables each admit at most 8,192 identities; queue and staging
 buffer each hold at most 16,384 events. Sixteen counter shards per scope cover
 all observed events. The tested storage budget is under 16 MiB, excluding metric
@@ -209,11 +212,35 @@ are not idle periods. Zero sampled support does not prove zero demand; estimates
 have sampling uncertainty and no confidence intervals. Latest/max payload sums
 are not exact RAM, simultaneous peak memory or residency. Encoded live root records
 are `64 + data.len()` bytes; deletes encode no record. Coalescible bytes estimate
-`64 × (sampled_encoded_bytes − latest_encoded_bytes)`: an ideal upper bound,
-not eligible/successful writes, realizable savings or permission to omit writes.
+`64 × (sampled_encoded_bytes − latest_encoded_bytes)`: the ideal reduction from
+keeping the last observed action per key within that window, ignoring barriers.
+This is a sampled estimate of that policy-specific upper bound, not a statistical
+upper confidence bound, eligible/successful writes, realizable savings or permission
+to omit writes.
 Read-after-write order is not storage happens-before; reuse is neither I/O latency
 nor a cache miss curve. See the [store audit](../reports/2026-09-22-store-access-audit.md)
 for local pressure evidence and remaining measurement gates.
+
+Eligibility and sampling precision are separate gaps. Published aggregates lack
+bank/request identity, modification slots, lifecycle outcomes, barriers, resolving
+read versions and allocation ownership; they cannot reconstruct an eligible
+fraction. Empty banks and barriers are absent from account events. Treat unknown
+eligibility as unknown, not eligible. Shared key selection also makes persistent-key
+observations across windows correlated; byte/ratio precision needs per-key moments
+and covariance absent from this schema.
+
+A telemetry window is not a feasible write-back horizon. Evaluate queued and
+in-flight opportunity under the current source-defined pressure/drain behavior
+before proposing longer buffering. Incremental RAM must account for extended
+allocation lifetimes versus the baseline, distinct from conservative retained
+charges. See the [working-set/coalescing review](../reports/2026-09-22-store-working-set-coalescing-review.md)
+for revision-specific constraints and evidence.
+
+Use distinct completion terms: **staged/sealed** overlay publication/submission,
+**store-applied** worker completion and watermark advancement, and
+**clean-checkpoint persisted/reusable** after controlled shutdown persistence.
+`commit_slot` is not a per-slot fsync or rollback-atomic transaction; dirty-store
+refusal governs partial failure. A completed request alone does not authorize reuse.
 
 ## Data-state rules
 

@@ -1,5 +1,24 @@
 # bm — changelog
 
+## 2026-09-22 (store working-set and coalescing baseline review)
+
+- Established the audit/measurement baseline and next specification slice in
+  STATUS after source/summary analysis and an independent adversarial agent review.
+  Existing within-bank coalescing precedes telemetry; the 84.70–89.01% sampled
+  minute-window ideal is not an eligible fraction or achieved saving. Neither
+  sufficient RAM nor additional savings is established.
+- Recorded missing identity/barrier/ownership evidence, existing queue/drain
+  constraints, baseline-relative memory accounting and sampling-precision limits.
+  Clarified store-applied versus checkpoint-persisted completion terminology.
+  [Review and source findings](docs/reports/2026-09-22-store-working-set-coalescing-review.md).
+- Recorded the session's September 22 09:24–09:26Z read-only P1 observations:
+  clean `4243335`, matching executable/PID 1358666, phase 9, zero mismatch/flush/
+  prefetch errors, and exact oracle accounting at 09:25:49Z. Left running.
+  Documentation-only follow-up; RA-G/RA-5 remain open and approval-gated.
+- Validation: local documentation link targets, minute-window reduction/union
+  arithmetic and oracle accounting checked; `git diff --check` passed. No runtime
+  tests or new host operations for the documentation update.
+
 ## 2026-09-22 (P1 store telemetry deployment and live profile)
 
 - Published/deployed `4243335` on `bm-store-audit`; P1 clean-stopped the unchanged
