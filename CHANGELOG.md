@@ -1,5 +1,24 @@
 # bm — changelog
 
+## 2026-09-22 (P1 store telemetry deployment and live profile)
+
+- Published/deployed `4243335` on `bm-store-audit`; P1 clean-stopped the unchanged
+  `4f1f62e` checkout at 449327962, switched/pulled and passed full Linux `make gate`.
+  Same-store default-flag resume reopened in 27.2 seconds.
+- After warmup, bounded `make profile-report` passed capture/export/render. All
+  45 sampled windows were valid with no loss/overflow. Latest 60s point estimates:
+  413.68 MiB latest SVM payload and 84.70% ideal encoded root-write reduction.
+  Neither is cache-capacity proof, semantic coalescing approval or achieved speedup.
+- At 09:14Z, 4,099 additional matches, four additional age-outs and zero
+  mismatch/flush/prefetch errors; left repair-driven P1 running at lag 2,940.
+  [Report and filtered artifacts](docs/reports/2026-09-22-p1-store-access/README.md).
+- Clarified the analyzer's legacy-counter caveat: the separate v2 section does
+  supply logical bytes and sampled footprints. Captured artifacts retain their
+  original rendering; no runtime change or redeployment for this wording fix.
+  Final analyzer selftest and `git diff --check` passed.
+
+## 2026-09-22 (completed local release gate)
+
 - September 22 final local validation: workspace fmt/check/Clippy passed;
   `make gate` reached release tests after a fresh dependency build and hit the
   200-second tool timeout. `make test build profile-selftest` then passed all

@@ -258,13 +258,13 @@ is implied.
 
 ## Current state
 
-P1 is now running **`223b1af`** after the September 20 authorized clean deployment.
-At **14:05:01Z**, bounded validation recorded 1,401 additional exact matches, zero
-mismatch/flush/prefetch errors, seven additional age-outs and phase 9. Lag was about
-2.3k after stop/build/reopen downtime; sustained catch-up headroom remains open.
-[Deployment and handoff](docs/reports/2026-09-20-p1-native-delivery-deployment.md).
-A1's existing run was preserved. The caught-up observations below describe the
-earlier legs, not current P1 tip hold.
+P1 is now running **`4243335`**, branch `bm-store-audit`, following the September 22
+authorized clean deployment and exact-revision Linux gate. At **09:14:03Z**, PID
+1358666 in tmux `store-audit-run:1.1` was phase 9, lag 2,940, with 4,099 additional
+matches since clean stop, four additional age-outs and zero mismatch/flush/prefetch
+errors. Same-store resume and the bounded profile passed. Direct-ingress tip is
+zero; this leg is repair-driven. [Deployment, profile and handoff](docs/reports/2026-09-22-p1-store-access/README.md).
+A1 was not contacted. Earlier caught-up observations below are not current P1 tip hold.
 
 P1 also entered the caught-up band at **September 20 07:59:53Z**, lag 38;
 at 08:00:14Z lag was 40 with 21,780 matches, zero mismatch/flush error,
@@ -355,22 +355,20 @@ Supporting corrections: [account-lock/snapshot verification](docs/reports/2026-0
 
 Profiling tooling: the whole-process report and shared bounded resource sampler
 are locally validated (September 21; [usage and attribution limits](docs/development/hosts.md#reading-the-report)).
-Live capture/overhead validation and application phase/task markers remain open.
+P1 bounded live capture passed September 22; matched overhead validation and
+application phase/task markers remain open.
 This tooling does not close replay or performance acceptance gates.
 
-Store measurement (September 22): always-on `store_access.rs` v2 telemetry and
-profiler integration are implemented on the `4f1f62e` base, with separate sampled
-1/10/60-second windows and full-observed cumulative gauges. Local replay validation
-passed 476 tests (5 ignored); telemetry passed 14 (1 manual ignore). Corrected
-bounded-queue pressure evidence is local, not P1 overhead acceptance. Parent-session
-P1 identity/health inspection at 08:06:16Z is recorded in the
-[audit report](docs/reports/2026-09-22-store-access-audit.md#p1-observation-and-pending-deployment).
-**Next action:** operator-authorized commit/push of `bm-store-audit`, unchanged-checkout
-P1 clean stop, branch switch, exact-revision Linux gate, restart, wait for healthy
-replay and profile. Deployment and Linux gate are pending; the current instrumented
-runtime baseline has not yet been captured. Loss-invalidity and sampled uncertainty
-must accompany interpretation; store-caused slowdown remains unquantified.
-RA-G and RA-5 approval gates remain in force.
+Store measurement (September 22): always-on telemetry/profiler revision `4243335`
+is published and P1-deployed. Local split gate and P1 full Linux gate passed;
+bounded live profile retained 45 valid sampled windows with zero loss/overflow.
+Repeated root-write bytes show a substantial ideal coalescing upper bound, not
+proven semantic eligibility or achieved savings. [Measured results and artifacts](docs/reports/2026-09-22-p1-store-access/README.md).
+**Next action:** assess sample precision and semantic eligibility/ownership of
+repeated root writes before selecting an account-layer design. Preserve the
+running P1 leg; evidence/report-only updates do not require pull or restart.
+Store-caused slowdown and matched instrumentation overhead remain unquantified.
+RA-G and RA-5 design approval gates remain in force.
 
 - [ ] Complete RA-1–RA-4 parity/resource/validation gates and RA-G measurement.
 - [ ] Attribute residual account-layer costs and obtain RA-5 design approval
@@ -404,6 +402,7 @@ These are dated evidence, not a substitute for inspecting current host state.
 
 | Observation | Revision / result | Evidence |
 |---|---|---|
+| P1, September 22 09:14Z | `4243335`; Linux gate, clean resume from 449327962 and profile passed. 4,099 additional matches; computed 17139 = matched 17101 + unreconciled 18 + pending 20. Zero mismatch/flush/prefetch errors. Lag 2940, repair-driven. PID 1358666 left running. | [Store-access deployment/profile](docs/reports/2026-09-22-p1-store-access/README.md) |
 | P1, September 20 14:05Z | `223b1af`; Linux gate and clean resume from 448749717 passed. 1,401 additional matches; computed 101845 = matched 101463 + unreconciled 348 + pending 34, zero mismatch/flush/prefetch error. Lag 2284; PID 389740 left running. | [Native delivery deployment](docs/reports/2026-09-20-p1-native-delivery-deployment.md) |
 | P1, September 20 08:00Z | `add493d`, same PID/executable; caught-up transition at 07:59:53Z, lag 38. Latest lag 40; computed 21,864 = matched 21,780 + unreconciled 54 + pending 30, zero mismatch/flush error. Left running. | [Caught-up transition](docs/reports/2026-09-20-p1-caught-up.md) |
 | A1/P1, September 20 07:43Z | A1 `685e8cc`: about 21 minutes sampled near-tip tracking, lag 30–57. P1 `add493d`: lag 2,356 → 1,257 over 13 minutes. Direct ingress active, zero observed mismatch/flush error; unreconciled 12 / 35 with shared age-out witnesses. Both left running. | [Profiles and bounded live validation](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md) |
