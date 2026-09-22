@@ -618,6 +618,14 @@ impl Base {
     }
 
     pub(crate) fn get(&self, pubkey: &Pubkey) -> Result<Option<AccountView>> {
+        self.get_bounded(pubkey, usize::MAX)
+    }
+
+    pub(crate) fn get_bounded(
+        &self,
+        pubkey: &Pubkey,
+        available: usize,
+    ) -> Result<Option<AccountView>> {
         let arr = pubkey.as_array();
         let Some(entry) = self.shards[arr[0] as usize].get(arr) else {
             return Ok(None);
@@ -639,6 +647,12 @@ impl Base {
                 }
             })?;
         debug_assert_eq!(&rec.pubkey, arr, "base index points at the wrong record");
+        if rec.data.len() > available {
+            return Err(StoreError::CapacityExceeded {
+                requested: rec.data.len(),
+                available,
+            });
+        }
         Ok(Some(AccountView {
             pubkey: *pubkey,
             modification_slot: append_vec.modification_slot,

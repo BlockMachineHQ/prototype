@@ -2,6 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("account cache capacity exceeded: requested {requested}, available {available}")]
+    CapacityExceeded { requested: usize, available: usize },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("malformed {context}: {reason}")]

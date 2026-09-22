@@ -17,12 +17,16 @@
 
 mod appendvec;
 mod base;
+mod cache;
+#[cfg(test)]
+mod cache_tests;
 mod delta;
 mod encode;
 mod error;
 mod store;
 
 pub use base::{BaseRecord, IndexEntry};
+pub use cache::{RamStats, SharedAccount};
 pub use error::{Result, StoreError};
 pub use store::{
     AccountLocation, AccountView, AccountWrite, AccountsStore, Checkpoint, DeltaAccountIndexEntry,

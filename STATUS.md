@@ -27,7 +27,7 @@ Historical handoffs and their permissions are not current instructions.
 | RA-3 | Scheduler delivery and lifecycle | Shared native engine/attachment, priority and reusable sessions integrated; local/D1 gates and bounded resource/benchmark checks passed; wider acceptance remains |
 | RA-4 | Verification orchestration | Shared native tick/async interface published; BM tick delegation locally validated; orchestration pending RA-2/RA-3 |
 | RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
-| RA-5 | Account-layer optimization | Last; blocked on RA-G and explicit operator design approval |
+| RA-5 | Account-layer optimization | Isolated pre-RA-G RAM-first experiment explicitly approved September 22; implementation/local validation in progress; production approval and RA-G remain open |
 
 All phases remain unchecked. Each uses the operation's common closure checklist;
 source audit, local gate, live validation, and performance acceptance are separate
@@ -316,8 +316,8 @@ liveness remain open.
   remain open. Rejection-to-repair work is partial, not closure of native recovery.
 - **Memory/progress:** sustained retained-memory behavior under stalls, lag and
   shorter slots, oracle/status growth, and store/page-cache headroom remain gates.
-- **RA-5:** account-layer design approval is outstanding. Audit and measurement
-  may identify its costs; optimization/redesign waits for RA-G and approval.
+- **RA-5:** isolated pre-RA-G RAM-first experimentation is now explicitly approved
+  below. Production acceptance, full ownership consolidation and RA-G remain open.
 
 ## Known problems
 
@@ -366,6 +366,21 @@ This tooling does not close replay or performance acceptance gates.
 
 ### Store working-set and coalescing baseline
 
+- **September 22 operator authorization:** implement an isolated RAM-first store
+  experiment before RA-G, using the reviewed ownership/failure requirements;
+  commit/push the tested revision and validate on D1 with unchanged-checkout
+  `make stop`, Linux `make gate`, and tmux `make run`. Reuse only a verified clean,
+  compatible current store; historical closed stores remain excluded. Report
+  drain-inclusive write/segment, memory and replay measurements. This explicitly
+  changes experiment sequencing, not replay-parity or production acceptance.
+  Initial read-only D1 inspection: clean `4f1f62e`, branch
+  `bm-replay-root-cost-experiment`, PID 3756982, matching checkout/running binary
+  SHA-256 `5424758a7f85228462e2a8266d00ae70dc85171deea170fe598544b44951ec9d`.
+  Opt-in implementation and complete local `make gate` passed (478 replay, 55
+  store and 101 shred tests; manual benchmark ignores are separate). D1 deployment
+  is next; no live improvement is established. The experiment contract records
+  retained publication-adapter and startup/export ownership limits.
+
 - **Baseline established (September 22): audit/measurement only, not RA-G
   acceptance.** Always-on telemetry/profiler revision `4243335` is P1-deployed;
   local split gate, P1 full Linux gate and bounded live profile passed. The capture
@@ -379,19 +394,28 @@ This tooling does not close replay or performance acceptance gates.
   payload estimates do not establish sufficient RAM/cache capacity; additional
   proven savings remain unestablished.
   [Source audit, precision and ownership review](docs/reports/2026-09-22-store-working-set-coalescing-review.md).
-- **Next bounded slice: measurement specification.** Define opportunity among
-  queued and in-flight requests under existing backpressure before modeling longer
-  write-back horizons. Specify bank/request identity, original modification slots,
-  completion/barrier correlation (including empty banks), baseline-relative
-  allocation lifetimes and retained charges, and per-key statistical precision.
-  Separate potentially eligible, ineligible and unknown observations. A sampled
-  time window does not authorize a matching buffering horizon or changed pressure
-  policy.
+- **Operator design direction (September 22):** record the
+  [RAM-first account-store proposal](docs/design/ram-first-account-store.md).
+  Selected requirements are eviction-driven dirty writeback with clean-stop-only
+  reuse, cohesive store ownership with replay-owned version semantics, and shared
+  payload uniqueness per retained account version. The proposal owns detailed
+  requirements and unresolved choices. The original documentation-only boundary
+  is superseded for the isolated experiment by the explicit authorization above.
+- **Baseline specification (preserved input to the approved experiment).** Audit native payload ownership, publication and reservation ordering,
+  direct backing reads/scans, slot-watermark consumers, barriers and checkpoint
+  finalization. Establish how retained versions stay discoverable without duplicate
+  materialization and how pinned/in-flight ownership remains bounded. Preserve the
+  existing queued/in-flight opportunity, identity/barrier, allocation-lifetime and
+  per-key-precision measurement specification as baseline input. Separate eligible,
+  ineligible and unknown observations; sampled windows do not authorize residency
+  horizons, memory budgets or changes to current pressure behavior.
 - **Boundary:** preserve the running P1 leg; documentation changes require no pull
   or restart. Store-caused slowdown, matched instrumentation overhead, semantic
   eligibility and sufficient RAM remain unquantified. Account-layer implementation
-  remains blocked on RA-G and explicit RA-5 design approval. This baseline neither
-  closes replay alignment nor selects a storage design.
+  has isolated experimental approval above; production acceptance still requires
+  RA-G and explicit RA-5 approval. This baseline neither
+  closes replay alignment nor establishes feasibility or approval of the proposed
+  storage implementation.
 
 ### Replay acceptance targets
 

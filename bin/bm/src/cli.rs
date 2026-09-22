@@ -324,6 +324,11 @@ pub struct CliArgs {
     )]
     pub read_cache_bytes: usize,
 
+    /// Experimental eviction-driven rooted RAM store, using --read-cache-bytes
+    /// instead of the separate read cache. Clean-stop-only reuse; no WAL.
+    #[arg(long, help_heading = "TVU")]
+    pub ram_first_store: bool,
+
     // ---- Spool bootstrap (parallel snapshot+TVU). On the network-fetch path,
     //      TVU spools live turbine into the shred window while the snapshot
     //      downloads. Zero RPC: the leader schedule comes from the manifest's

@@ -494,6 +494,17 @@ impl OverlayInner {
             });
         }
         self.read_stats.get_base.fetch_add(1, Ordering::Relaxed);
+        if self.base.ram_first_enabled() {
+            return self.base.get_shared(pubkey).map(|(value, location)| {
+                (
+                    value.map(|v| OverlayAccount {
+                        account: v.account,
+                        slot: v.modification_slot,
+                    }),
+                    overlay_location(location),
+                )
+            });
+        }
         if let Some(cache) = &self.read_cache
             && let Some((account, slot)) = cache.load(pubkey)
         {
@@ -661,7 +672,8 @@ impl OverlayStore {
     pub fn spawn(base: Arc<AccountsStore>, read_cache_bytes: usize) -> (Self, OverlayFlushWorker) {
         let (flush_tx, flush_rx) = crossbeam_channel::bounded(FLUSH_QUEUE_CAPACITY);
         let (stopped_tx, flush_stopped) = crossbeam_channel::bounded(0);
-        let read_cache = (read_cache_bytes > 0).then(|| ReadCache::new(read_cache_bytes));
+        let read_cache = (read_cache_bytes > 0 && !base.ram_first_enabled())
+            .then(|| ReadCache::new(read_cache_bytes));
         let inner = Arc::new(OverlayInner {
             #[cfg(test)]
             fail_next_flush: AtomicBool::new(false),
@@ -979,6 +991,9 @@ impl OverlayStore {
                 "stage_commit for slot {slot} at/below the sealed floor {sealed_floor}"
             );
         }
+        if self.inner.base.ram_first_enabled() {
+            self.inner.base.begin_ram_publication()?;
+        }
         let mut pending = self.inner.pending.lock().unwrap();
         let mut hot = self.inner.writes.write().unwrap();
         // Reserve the complete unsealed batch before changing pins, hot state,
@@ -1293,6 +1308,14 @@ impl OverlayStore {
     /// Drain all sealed-slot writes before reading the durable delta for a
     /// fatal-evidence artifact. Current unsealed writes remain in the hot tier.
     pub fn drain_for_fatal_evidence(&self) -> Result<()> {
+        self.drain_publications()?;
+        self.inner.base.drain_ram_for_evidence()?;
+        Ok(())
+    }
+
+    /// Queue completion is logical store adoption; RAM-first mode does not
+    /// materialize backing records at this ordinary backpressure boundary.
+    pub(crate) fn drain_publications(&self) -> Result<()> {
         self.check_flush_error()?;
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         self.flush_tx
@@ -1454,6 +1477,8 @@ impl OverlayStore {
 
 fn overlay_location(location: AccountLocation) -> OverlayAccountLocation {
     match location {
+        AccountLocation::Ram => OverlayAccountLocation::Hot,
+        AccountLocation::RamTombstone => OverlayAccountLocation::HotTombstone,
         AccountLocation::Delta => OverlayAccountLocation::Delta,
         AccountLocation::DeltaTombstone => OverlayAccountLocation::DeltaTombstone,
         AccountLocation::Base => OverlayAccountLocation::Base,
@@ -1533,12 +1558,21 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
         .collect();
     crate::store_access::writes(&writes, &request.deletes);
     let commit_start = std::time::Instant::now();
-    inner.base.commit_slot(
-        request.slot,
-        &writes,
-        &request.deletes,
-        request.checkpoint.as_ref(),
-    )?;
+    if inner.base.ram_first_enabled() {
+        inner.base.publish_shared(
+            request.slot,
+            &request.writes,
+            &request.deletes,
+            request.checkpoint.as_ref(),
+        )?;
+    } else {
+        inner.base.commit_slot(
+            request.slot,
+            &writes,
+            &request.deletes,
+            request.checkpoint.as_ref(),
+        )?;
+    }
     inner.flush_commit_ns.fetch_add(
         commit_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
         Ordering::Relaxed,
@@ -1645,6 +1679,38 @@ mod tests {
         }
         let runtime = new_birth_trace_set(Some("1")).unwrap();
         assert!(runtime.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ram_first_fatal_poison_drains_already_queued_publications_only() {
+        let (base, dir) = landed_base(&[], None);
+        base.enable_ram_first(1 << 20).unwrap();
+        let (overlay, worker) = OverlayStore::spawn(base.clone(), 1 << 20);
+        let hold = overlay.hold_flush_worker();
+        let key = Pubkey::new_unique();
+        overlay
+            .stage_commit(101, vec![(key, test_account(10, b"accepted"))])
+            .unwrap();
+        overlay.seal_slot(101).unwrap();
+        base.record_fatal_exit().unwrap();
+        drop(hold);
+        overlay.drain_for_fatal_evidence().unwrap();
+        assert_eq!(base.backing_write_stats().0, 1);
+        assert_eq!(
+            base.get_shared(&key).unwrap().0.unwrap().account.data(),
+            b"accepted"
+        );
+        assert!(
+            overlay
+                .stage_commit(102, vec![(key, test_account(20, b"late"))])
+                .is_err()
+        );
+        assert!(base.persist_on_shutdown().is_err());
+        drop(overlay);
+        worker.join().unwrap();
+        drop(base);
+        assert!(AccountsStore::open(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1796,7 +1862,7 @@ mod tests {
 
     #[test]
     fn pinned_unread_base_values_and_absence_survive_flush_and_recreation() {
-        for cache_bytes in [0, 1 << 20] {
+        for cache_bytes in [0, 1 << 20, 2 << 20] {
             let written = Pubkey::new_unique();
             let deleted = Pubkey::new_unique();
             let created = Pubkey::new_unique();
@@ -1811,9 +1877,13 @@ mod tests {
                 ],
                 None,
             );
+            if cache_bytes == 2 << 20 {
+                base.enable_ram_first(cache_bytes).unwrap();
+            }
             let (mut overlay, rx) = overlay_without_worker(base.clone());
-            Arc::get_mut(&mut overlay.inner).unwrap().read_cache =
-                (cache_bytes != 0).then(|| ReadCache::new(cache_bytes));
+            Arc::get_mut(&mut overlay.inner).unwrap().read_cache = (cache_bytes != 0
+                && !base.ram_first_enabled())
+            .then(|| ReadCache::new(cache_bytes));
             let pin = overlay.pin_current().unwrap();
             assert!(pin.anchor.preimages.lock().unwrap().is_empty());
             overlay
@@ -1843,7 +1913,11 @@ mod tests {
             assert_account(overlay.get(&created).unwrap(), Some((&new, 101)));
             assert_eq!(
                 base.get_with_location(&deleted).unwrap().1,
-                AccountLocation::DeltaTombstone
+                if base.ram_first_enabled() {
+                    AccountLocation::RamTombstone
+                } else {
+                    AccountLocation::DeltaTombstone
+                }
             );
 
             let after_delete = overlay.pin_current().unwrap();
@@ -1864,7 +1938,11 @@ mod tests {
             assert!(pin.get(&created).unwrap().is_none());
             assert_eq!(
                 base.get_with_location(&created).unwrap().1,
-                AccountLocation::Absent
+                if base.ram_first_enabled() {
+                    AccountLocation::RamTombstone
+                } else {
+                    AccountLocation::Absent
+                }
             );
             // Historical reads never seed W2 with a preimage.
             assert_account(overlay.get(&deleted).unwrap(), Some((&new, 102)));

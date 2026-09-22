@@ -146,6 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         repair_validators,
         replay_exec_threads,
         read_cache_bytes,
+        ram_first_store,
         leader_window_behind,
         leader_window_ahead,
         metrics_bind,
@@ -396,13 +397,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         slot_pubkeys,
         epoch_stake_catalog,
         ..
-    } = init_replay(
+    } = init_replay_with_ram(
         &store,
         &extract_dir,
         &manifest_seed,
         bank_slot,
         read_cache_bytes,
         spool.as_ref().map(|spool| &spool.epoch_stake_catalog),
+        ram_first_store,
     )?;
 
     // ---- Bridge: the API plugins' single substrate surface.
@@ -868,10 +870,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     if may_persist_shutdown(feed_exit, shutdown_failed, fatal.load(Ordering::Relaxed)) {
         match store.persist_on_shutdown() {
-            Ok(()) => tracing::info!(
-                bank_slot = store.bank_slot(),
-                "store checkpoint persisted (clean exit)"
-            ),
+            Ok(()) => {
+                let (backing_records, backing_encoded_bytes) = store.backing_write_stats();
+                tracing::info!(bank_slot = store.bank_slot(), backing_records, backing_encoded_bytes,
+                    ram = ?store.ram_stats(), "store checkpoint persisted (clean exit)");
+            }
             Err(e) => {
                 ::metrics::gauge!(bm_replay::metrics::BM_FATAL, "reason" => "store_persist")
                     .set(1.0);
@@ -1213,13 +1216,34 @@ struct ReplayInit {
 /// restore with its sidecar/section consistency refusals, and driver
 /// construction. One function so a production start, a warm resume, and the
 /// integrated boundary test's restart leg cannot diverge.
+#[cfg(test)]
 fn init_replay(
+    store: &Arc<bm_store::AccountsStore>,
+    extract_dir: &std::path::Path,
+    manifest_seed: &bm_snapshot::ManifestSeed,
+    bank_slot: u64,
+    read_cache_bytes: usize,
+    shared_epoch_stake_catalog: Option<&bm_shred::EpochStakeCatalog>,
+) -> Result<ReplayInit, Box<dyn std::error::Error + Send + Sync>> {
+    init_replay_with_ram(
+        store,
+        extract_dir,
+        manifest_seed,
+        bank_slot,
+        read_cache_bytes,
+        shared_epoch_stake_catalog,
+        false,
+    )
+}
+
+fn init_replay_with_ram(
     store: &Arc<AccountsStore>,
     extract_dir: &std::path::Path,
     manifest_seed: &ManifestSeed,
     bank_slot: Slot,
     read_cache_bytes: usize,
     spool_catalog: Option<&bm_shred::EpochStakeCatalog>,
+    ram_first_store: bool,
 ) -> Result<ReplayInit, Box<dyn std::error::Error + Send + Sync>> {
     let bootstrap = bm_snapshot::load_bootstrap_status_cache(
         extract_dir,
@@ -1640,6 +1664,10 @@ fn init_replay(
     let durable_stake_delta = store
         .delta_accounts()
         .map_err(|error| format!("scan durable stake-cache delta: {error}"))?;
+
+    if ram_first_store {
+        store.enable_ram_first(read_cache_bytes)?;
+    }
 
     let (overlay_store, overlay_flush) =
         bm_replay::OverlayStore::spawn(store.clone(), read_cache_bytes);

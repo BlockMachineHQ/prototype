@@ -14,15 +14,17 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use bincode::Options;
 use serde::{Deserialize, Serialize};
+use solana_account::{AccountSharedData, ReadableAccount};
 use solana_clock::Slot;
 use solana_pubkey::Pubkey;
 
 use crate::base::{self, Base, BaseRecord, IndexEntry};
+use crate::cache::{RamCache, RamStats, SharedAccount};
 use crate::delta::{Delta, DeltaSnapshot, DeltaSnapshotRef, DeltaStats, Lookup};
 use crate::encode;
 use crate::error::{Result, StoreError};
@@ -76,6 +78,8 @@ pub struct AccountView {
 /// ordinary replay read path does not carry diagnostic metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccountLocation {
+    Ram,
+    RamTombstone,
     Delta,
     DeltaTombstone,
     Base,
@@ -287,6 +291,12 @@ pub fn write_bootstrap_meta(db_dir: &Path, bank_slot: Slot) -> Result<()> {
 }
 
 pub struct AccountsStore {
+    #[cfg(test)]
+    pub(crate) before_writeback: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    ram: OnceLock<RamCache>,
+    backing_records: AtomicU64,
+    backing_encoded_bytes: AtomicU64,
+    logical_len: AtomicU64,
     dir: PathBuf,
     base: Option<Base>,
     base_count: u64,
@@ -399,7 +409,14 @@ impl AccountsStore {
             let delta = Delta::create(&delta_dir(dir))?;
             (bank_slot, None, delta)
         };
+        let logical_len = (base_count as i64 + delta.extra_len()).max(0) as u64;
         Ok(Self {
+            #[cfg(test)]
+            before_writeback: Mutex::new(None),
+            ram: OnceLock::new(),
+            backing_records: AtomicU64::new(0),
+            backing_encoded_bytes: AtomicU64::new(0),
+            logical_len: AtomicU64::new(logical_len),
             dir: dir.to_path_buf(),
             base,
             base_count,
@@ -416,6 +433,191 @@ impl AccountsStore {
 
     pub fn bank_slot(&self) -> Slot {
         self.bank_slot.load(Ordering::Relaxed)
+    }
+
+    /// Experiment-only startup configuration, before sharing with replay.
+    /// The byte limit replaces the separate replay read cache in this mode.
+    pub fn enable_ram_first(&self, bytes: usize) -> Result<()> {
+        if self.dirty_marked.load(Ordering::Acquire) || self.lifecycle.load(Ordering::Acquire) != 0
+        {
+            return Err(StoreError::StoreClosed {
+                dir: self.dir.clone(),
+            });
+        }
+        self.logical_len.store(self.len(), Ordering::Relaxed);
+        self.ram
+            .set(RamCache::new(bytes)?)
+            .map_err(|_| StoreError::Corrupt("RAM cache already configured".into()))
+    }
+
+    pub fn ram_first_enabled(&self) -> bool {
+        self.ram.get().is_some()
+    }
+
+    /// Called before replay hot publication, which precedes queued adoption.
+    pub fn begin_ram_publication(&self) -> Result<()> {
+        if self.lifecycle.load(Ordering::Acquire) != 0
+            || self.refuse_persist.load(Ordering::Acquire)
+        {
+            return Err(StoreError::StoreClosed {
+                dir: self.dir.clone(),
+            });
+        }
+        self.ensure_dirty_before_mutation()
+    }
+
+    pub fn ram_stats(&self) -> Option<RamStats> {
+        self.ram.get().map(RamCache::stats)
+    }
+
+    /// Actual successful backing live records and encoded bytes, including drains.
+    /// Tombstone index changes do not encode live records.
+    pub fn backing_write_stats(&self) -> (u64, u64) {
+        (
+            self.backing_records.load(Ordering::Relaxed),
+            self.backing_encoded_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn get_shared(&self, key: &Pubkey) -> Result<(Option<SharedAccount>, AccountLocation)> {
+        match self.ram.get() {
+            Some(cache) => cache.get(self, key),
+            None => self
+                .backing_get_bounded(key, usize::MAX)
+                .map(|(v, l)| (v.map(SharedAccount::from), l)),
+        }
+    }
+
+    /// Adopt native allocations from the authorized replay writer. Accepted slot
+    /// is logical RAM-plus-backing progress, not a disk/durability watermark.
+    pub fn publish_shared(
+        &self,
+        slot: Slot,
+        writes: &[(Pubkey, AccountSharedData)],
+        deletes: &[Pubkey],
+        checkpoint: Option<&Checkpoint>,
+    ) -> Result<()> {
+        let cache = self
+            .ram
+            .get()
+            .ok_or_else(|| StoreError::Corrupt("RAM cache not configured".into()))?;
+        let _io = cache.io.lock().unwrap();
+        // Already queued authoritative publications may drain after fatal poison
+        // for evidence. Poison forbids checkpoints, not those accepted writes.
+        if self.lifecycle.load(Ordering::Acquire) != 0
+            || (checkpoint.is_some() && self.refuse_persist.load(Ordering::Acquire))
+        {
+            return Err(StoreError::StoreClosed {
+                dir: self.dir.clone(),
+            });
+        }
+        if checkpoint.is_some_and(|c| c.running_state.is_empty()) {
+            return Err(StoreError::InvalidCheckpoint {
+                reason: "running_state is empty",
+            });
+        }
+        if (checkpoint.is_none() && slot <= self.bank_slot())
+            || (checkpoint.is_some()
+                && (slot != self.bank_slot() || !writes.is_empty() || !deletes.is_empty()))
+        {
+            return Err(StoreError::Corrupt(
+                "RAM publication/checkpoint is not at the ordered logical frontier".into(),
+            ));
+        }
+        self.ensure_dirty_before_mutation()?;
+        if let Err(error) = cache.publish(self, slot, writes, deletes) {
+            self.refuse_persist.store(true, Ordering::Release);
+            return Err(error);
+        }
+        self.bank_slot.store(slot, Ordering::Release);
+        if let Some(checkpoint) = checkpoint {
+            *self.checkpoint.lock().unwrap() = Some(StoredCheckpoint::from(checkpoint));
+            self.lifecycle.store(1, Ordering::Release);
+            if let Err(error) = cache.drain(self) {
+                self.refuse_persist.store(true, Ordering::Release);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Exceptional backing-evidence barrier. Ordinary root queue barriers must
+    /// not call this: dirty residency is eviction-driven, not queue-driven.
+    pub fn drain_ram_for_evidence(&self) -> Result<()> {
+        if let Some(cache) = self.ram.get() {
+            let _io = cache.io.lock().unwrap();
+            cache.drain(self).inspect_err(|_| {
+                self.refuse_persist.store(true, Ordering::Release);
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_shared_record(
+        &self,
+        key: &Pubkey,
+        value: Option<&SharedAccount>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_writeback.lock().unwrap().take() {
+            hook();
+        }
+        match value {
+            None => self.apply_delete(key),
+            Some(value) => {
+                let account = &value.account;
+                let mut encoded = self
+                    .ram
+                    .get()
+                    .expect("shared writer requires cache")
+                    .workspace
+                    .lock()
+                    .unwrap();
+                if encode::HEADER_LEN + account.data().len() > encoded.capacity() {
+                    return Err(StoreError::CapacityExceeded {
+                        requested: encode::HEADER_LEN + account.data().len(),
+                        available: encoded.capacity(),
+                    });
+                }
+                encode::write_record(
+                    &mut encoded,
+                    value.modification_slot,
+                    account.lamports(),
+                    account.rent_epoch(),
+                    account.owner().as_array(),
+                    account.executable(),
+                    account.data(),
+                );
+                let prev = self.delta.put(key.as_array(), &encoded).inspect_err(|_| {
+                    self.refuse_persist.store(true, Ordering::Release);
+                })?;
+                if !prev.unwrap_or_else(|| self.base_contains(key)) {
+                    self.delta.add_extra_len(1);
+                }
+                self.backing_records.fetch_add(1, Ordering::Relaxed);
+                self.backing_encoded_bytes
+                    .fetch_add(encoded.len() as u64, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn backing_contains(&self, key: &Pubkey) -> bool {
+        self.delta
+            .presence(key)
+            .unwrap_or_else(|| self.base_contains(key))
+    }
+
+    pub(crate) fn update_logical_len(&self, before: bool, after: bool) {
+        match (before, after) {
+            (false, true) => {
+                self.logical_len.fetch_add(1, Ordering::Relaxed);
+            }
+            (true, false) => {
+                self.logical_len.fetch_sub(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
     }
 
     /// Record a reconciled bank-hash mismatch before the feed declares its fatal
@@ -498,6 +700,9 @@ impl AccountsStore {
     }
 
     pub fn len(&self) -> u64 {
+        if self.ram.get().is_some() {
+            return self.logical_len.load(Ordering::Relaxed);
+        }
         let n = self.base_count as i64 + self.delta.extra_len();
         n.max(0) as u64
     }
@@ -521,11 +726,26 @@ impl AccountsStore {
         &self,
         pubkey: &Pubkey,
     ) -> Result<(Option<AccountView>, AccountLocation)> {
-        match self.delta.get(pubkey)? {
+        if self.ram.get().is_some() {
+            // Owned diagnostic/compatibility export. Ordinary replay must use
+            // get_shared so native payload ownership survives without a copy.
+            return self
+                .get_shared(pubkey)
+                .map(|(v, l)| (v.map(|v| v.owned_view(*pubkey)), l));
+        }
+        self.backing_get_bounded(pubkey, usize::MAX)
+    }
+
+    pub(crate) fn backing_get_bounded(
+        &self,
+        pubkey: &Pubkey,
+        available: usize,
+    ) -> Result<(Option<AccountView>, AccountLocation)> {
+        match self.delta.get_bounded(pubkey, available)? {
             Lookup::Deleted => Ok((None, AccountLocation::DeltaTombstone)),
             Lookup::Found(view) => Ok((Some(view), AccountLocation::Delta)),
             Lookup::NotInDelta => match &self.base {
-                Some(base) => match base.get(pubkey)? {
+                Some(base) => match base.get_bounded(pubkey, available)? {
                     Some(view) => Ok((Some(view), AccountLocation::Base)),
                     None => Ok((None, AccountLocation::Absent)),
                 },
@@ -551,6 +771,11 @@ impl AccountsStore {
     /// Every live account is returned regardless of owner so owner transitions
     /// can be replayed into derived caches; tombstones remain explicit.
     pub fn delta_accounts(&self) -> Result<DeltaAccountScan> {
+        if self.ram.get().is_some() {
+            return Err(StoreError::Corrupt(
+                "delta_accounts is a quiescent startup-only scan in RAM-first mode".into(),
+            ));
+        }
         let mut live = Vec::new();
         let mut tombstones = Vec::new();
         for (key, is_live) in self.delta.index_snapshot() {
@@ -572,6 +797,8 @@ impl AccountsStore {
     /// Return a metadata-only, bounded view of the current delta index.
     /// Account data is read one record at a time and discarded immediately.
     pub fn bounded_delta_account_index(&self, limit: usize) -> Result<DeltaAccountIndex> {
+        // Explicitly a partial backing index in RAM-first mode. Fatal callers
+        // that require the rooted image first request the evidence drain.
         let (snapshot, live_count, tombstone_count) = self.delta.bounded_index_snapshot(limit);
         let mut entries = Vec::with_capacity(snapshot.len());
         for (key, is_live) in snapshot {
@@ -605,6 +832,11 @@ impl AccountsStore {
     /// A full store walk — used once per epoch by the epoch-boundary reward +
     /// stakes recompute (enumerate stake / vote accounts), never on the hot path.
     pub fn accounts_by_owner(&self, owners: &[Pubkey]) -> Result<Vec<(Pubkey, AccountView)>> {
+        if self.ram.get().is_some() {
+            return Err(StoreError::Corrupt(
+                "owned backing owner scan is unavailable during RAM-first replay".into(),
+            ));
+        }
         let owners_set: std::collections::HashSet<Pubkey> = owners.iter().copied().collect();
         let mut out: Vec<(Pubkey, AccountView)> = Vec::new();
         // Delta first: it holds the newest version of every post-snapshot write.
@@ -663,6 +895,11 @@ impl AccountsStore {
         deletes: &[Pubkey],
         checkpoint: Option<&Checkpoint>,
     ) -> Result<()> {
+        if self.ram.get().is_some() {
+            return Err(StoreError::Corrupt(
+                "RAM-first publication requires native shared allocations".into(),
+            ));
+        }
         if self.lifecycle.load(Ordering::Acquire) != 0 {
             return Err(StoreError::StoreClosed {
                 dir: self.dir.clone(),
@@ -693,6 +930,9 @@ impl AccountsStore {
                 write.data,
             );
             let prev = self.delta.put(write.pubkey.as_array(), &encoded)?;
+            self.backing_records.fetch_add(1, Ordering::Relaxed);
+            self.backing_encoded_bytes
+                .fetch_add(encoded.len() as u64, Ordering::Relaxed);
             let present_before = match prev {
                 Some(live) => live,
                 None => self.base_contains(&write.pubkey),
@@ -797,6 +1037,7 @@ impl AccountsStore {
     }
 
     fn persist_state(&self) -> Result<()> {
+        let _io = self.ram.get().map(|cache| cache.io.lock().unwrap());
         let _persistence = self.persistence_gate.lock().unwrap();
         if self.refuse_persist.load(Ordering::Acquire) {
             return Err(StoreError::PersistenceRefused {
@@ -815,6 +1056,9 @@ impl AccountsStore {
                     dir: self.dir.clone(),
                 });
             }
+        }
+        if let Some(cache) = self.ram.get() {
+            cache.drain(self)?;
         }
         self.delta.flush_segments()?;
         let bank_slot = self.bank_slot();
@@ -849,7 +1093,17 @@ impl AccountsStore {
         File::open(&self.dir)?.sync_all()?;
         ensure_resume_marker(&self.dir)?;
         self.lifecycle.store(2, Ordering::Release);
-        clear_dirty(&self.dir)?;
+        if let Err(error) = clear_dirty(&self.dir) {
+            self.refuse_persist.store(true, Ordering::Release);
+            // Unlink may already have succeeded. Bypass the cached marker flag.
+            self.dirty_marked.store(false, Ordering::Release);
+            if let Err(poison) = self.ensure_dirty_locked() {
+                return Err(StoreError::Corrupt(format!(
+                    "clean marker publication failed: {error}; re-dirty failed: {poison}"
+                )));
+            }
+            return Err(error);
+        }
         self.dirty_marked.store(false, Ordering::Release);
         Ok(())
     }
@@ -897,11 +1151,25 @@ fn ensure_dirty(dir: &Path) -> Result<()> {
 fn clear_dirty(dir: &Path) -> Result<()> {
     let delta = delta_dir(dir);
     match fs::remove_file(delta.join(DIRTY_FILE)) {
-        Ok(()) => File::open(delta)?.sync_all()?,
+        Ok(()) => {
+            #[cfg(test)]
+            if FAIL_CLEAR_DIR_SYNC.with(|fail| fail.replace(false)) {
+                return Err(std::io::Error::other(
+                    "injected directory sync failure after dirty unlink",
+                )
+                .into());
+            }
+            File::open(delta)?.sync_all()?;
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_CLEAR_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn ensure_resume_marker(dir: &Path) -> Result<()> {

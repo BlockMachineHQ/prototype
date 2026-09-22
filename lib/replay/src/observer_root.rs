@@ -451,7 +451,7 @@ impl<'a> ObserverRootWriter<'a> {
                 // by the checkpoint/fatal-evidence barriers. Wait only under
                 // backpressure (charge bounding and flush-failure cadence).
                 if self.driver.store.flush_backlog() >= ROOT_FLUSH_BACKLOG_DRAIN_LIMIT {
-                    self.driver.store.drain_for_fatal_evidence()?;
+                    self.driver.store.drain_publications()?;
                 }
                 wall.enter(4);
                 self.driver
@@ -1061,6 +1061,17 @@ mod tests {
             crate::overlay::OverlayFlushWorker,
             Arc<Source>,
         ) {
+            self.open_with_ram(false)
+        }
+
+        fn open_with_ram(
+            &self,
+            ram: bool,
+        ) -> (
+            ReplayDriver,
+            crate::overlay::OverlayFlushWorker,
+            Arc<Source>,
+        ) {
             let store = Arc::new(AccountsStore::open(&self.dir.join("db")).unwrap());
             let slot = store.bank_slot();
             let clock: Clock =
@@ -1142,6 +1153,10 @@ mod tests {
                     hard_forks: vec![],
                 }))
             };
+            let delta = store.delta_accounts().unwrap();
+            if ram {
+                store.enable_ram_first(16 << 20).unwrap();
+            }
             let (overlay, worker) = crate::overlay::OverlayStore::spawn(store.clone(), 1 << 20);
             let mut driver = ReplayDriver::new(
                 Arc::new(overlay),
@@ -1151,7 +1166,6 @@ mod tests {
                 Some(cache),
                 seed,
             );
-            let delta = store.delta_accounts().unwrap();
             driver
                 .initialize_stakes_cache_from_durable_delta(
                     delta.live.into_iter().map(|(key, a)| {
@@ -1401,8 +1415,17 @@ mod tests {
 
     #[test]
     fn production_coordinator_executes_no_vote_siblings_roots_winner_and_drains_served_bank() {
+        coordinator_store_roundtrip(false);
+    }
+
+    #[test]
+    fn ram_first_coordinator_roots_siblings_drains_and_reopens() {
+        coordinator_store_roundtrip(true);
+    }
+
+    fn coordinator_store_roundtrip(ram: bool) {
         let fixture = Fixture::new(1024);
-        let (mut driver, worker, _) = fixture.open();
+        let (mut driver, worker, _) = fixture.open_with_ram(ram);
         let mut writer = ObserverRootWriter::enable(&mut driver).unwrap();
         let bridge = bm_bridge::Bridge::new();
         for level in [
@@ -1783,7 +1806,7 @@ mod tests {
         worker.join().unwrap();
         base.persist_on_shutdown().unwrap();
         drop(base);
-        let (mut resumed, worker, _) = fixture.open();
+        let (mut resumed, worker, _) = fixture.open_with_ram(ram);
         assert_eq!(resumed.chain_head(), (4, parent_hash));
         assert!(resumed.store.get(&fixture.loser).unwrap().is_none());
         let writer = ObserverRootWriter::enable(&mut resumed).unwrap();

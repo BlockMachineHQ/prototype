@@ -124,6 +124,7 @@ A correctness fix needing such a redesign must surface the approval blocker.
 | Active replay-alignment method and session handoff | `docs/design/agave-replay-alignment.md`; current slice/order/approvals in `STATUS.md` |
 | Bank hash and vote oracle | `lib/replay/src/bankhash.rs`, `oracle.rs` |
 | Persistence/restart contract | `lib/store/src/store.rs`, `bin/bm/src/main.rs` |
+| RAM-first account-store proposal and ownership requirements | `docs/design/ram-first-account-store.md`; current sequencing/approvals in `STATUS.md` |
 | Snapshot discovery/extract | `lib/snapshot/src/`, `bin/bm/src/main.rs` |
 | Shred/FEC/window/completion and repair | `lib/shred/src/window.rs`, `decode.rs`, `repair.rs` |
 | Epoch transitions/artifacts | `lib/replay/src/driver.rs`, `bin/bm/src/epoch_source.rs` |

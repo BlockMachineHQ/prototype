@@ -188,6 +188,11 @@ pub const OVERLAY_SLOTS_COMMITTED: &str = "bm_overlay_slots_committed_total";
 pub const OVERLAY_ACCOUNTS_WRITTEN: &str = "bm_overlay_accounts_written_total";
 // ---- delta tier (bounded slab/free-list store; in-place slot reuse) ----
 pub const OVERLAY_DELTA_SEGMENTS: &str = "bm_overlay_delta_segments";
+pub const STORE_BACKING_RECORDS: &str = "bm_store_backing_records_total";
+pub const STORE_BACKING_ENCODED_BYTES: &str = "bm_store_backing_encoded_bytes_total";
+pub const STORE_RAM_EVENTS: &str = "bm_store_ram_events_total";
+pub const STORE_RAM_BYTES: &str = "bm_store_ram_bytes";
+pub const STORE_RAM_DIRTY: &str = "bm_store_ram_dirty_entries";
 pub const OVERLAY_DELTA_ALIVE_BYTES: &str = "bm_overlay_delta_alive_bytes";
 pub const OVERLAY_DELTA_CAPACITY_BYTES: &str = "bm_overlay_delta_capacity_bytes";
 // Bounded-delta health (docs/design/bounded-slab-delta.md "Storage metrics").
@@ -726,11 +731,11 @@ pub fn describe() {
     );
     describe_counter!(
         OVERLAY_SLOTS_COMMITTED,
-        "Rooted selected-lineage slots committed to the durable delta base"
+        "Rooted selected-lineage slots adopted by the store; RAM-first adoption does not imply backing write or durability"
     );
     describe_counter!(
         OVERLAY_ACCOUNTS_WRITTEN,
-        "Rooted selected-lineage account writes committed to the durable delta base"
+        "Rooted selected-lineage account writes adopted by the store; use bm_store_backing_records_total for encoded backing writes"
     );
     describe_gauge!(
         OVERLAY_DELTA_SEGMENTS,
@@ -758,11 +763,31 @@ pub fn describe() {
     );
     describe_counter!(
         OVERLAY_FLUSH_COMMIT_NS,
-        "Nanoseconds committing flushed slots into the mutable delta; detects storage sliding before backlog explodes"
+        "Writer time adopting rooted batches, including pressure writeback in RAM-first mode; not pure disk latency"
     );
     describe_gauge!(
         STORE_DISK_AVAILABLE_BYTES,
         "Filesystem runway before delta segment allocation would fail"
+    );
+    describe_counter!(
+        STORE_BACKING_RECORDS,
+        "Successful encoded backing live records, including evidence/checkpoint drains; excludes tombstone index changes"
+    );
+    describe_counter!(
+        STORE_BACKING_ENCODED_BYTES,
+        "Successful backing record bytes encoded, including drains; not physical device writes"
+    );
+    describe_counter!(
+        STORE_RAM_EVENTS,
+        "RAM-first cache events by stat: hits, misses, evictions, publications, superseded_dirty"
+    );
+    describe_gauge!(
+        STORE_RAM_BYTES,
+        "RAM-first conservative record charges, retained container-capacity estimate and preallocated encoding workspace by kind; not RSS or unique allocation census"
+    );
+    describe_gauge!(
+        STORE_RAM_DIRTY,
+        "Rooted RAM entries with outstanding backing obligations, including tombstones"
     );
     describe_counter!(
         REPLAY_VOTE_TIMESTAMP_NS,

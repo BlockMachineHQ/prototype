@@ -4298,6 +4298,29 @@ fn emit_log(
     gauge!(OVERLAY_FLUSH_BACKLOG).set(driver.store.flush_backlog() as f64);
     gauge!(OVERLAY_FLUSH_ERROR).set(driver.store.check_flush_error().is_err() as u8 as f64);
     let delta = driver.store.delta_stats();
+    let (records, encoded_bytes) = driver.store.base().backing_write_stats();
+    counter!(crate::metrics::STORE_BACKING_RECORDS).absolute(records);
+    counter!(crate::metrics::STORE_BACKING_ENCODED_BYTES).absolute(encoded_bytes);
+    if let Some(ram) = driver.store.base().ram_stats() {
+        for (stat, value) in [
+            ("hits", ram.hits),
+            ("misses", ram.misses),
+            ("evictions", ram.evictions),
+            ("publications", ram.publications),
+            ("superseded_dirty", ram.superseded_dirty),
+        ] {
+            counter!(crate::metrics::STORE_RAM_EVENTS, "stat" => stat).absolute(value);
+        }
+        for (kind, value) in [
+            ("resident_records", ram.resident_bytes),
+            ("retired_records", ram.retired_bytes),
+            ("containers", ram.container_bytes),
+            ("workspace", ram.workspace_bytes),
+        ] {
+            gauge!(crate::metrics::STORE_RAM_BYTES, "kind" => kind).set(value as f64);
+        }
+        gauge!(crate::metrics::STORE_RAM_DIRTY).set(ram.dirty_entries as f64);
+    }
     gauge!(OVERLAY_DELTA_SEGMENTS).set(delta.segments as f64);
     gauge!(OVERLAY_DELTA_ALIVE_BYTES).set(delta.alive_bytes as f64);
     gauge!(OVERLAY_DELTA_CAPACITY_BYTES).set(delta.capacity_bytes as f64);

@@ -1,5 +1,40 @@
 # bm — changelog
 
+## 2026-09-22 (isolated RAM-first writeback experiment, local validation)
+
+- Added opt-in `--ram-first-store`: shared native rooted cache, single-flight
+  misses, pressure-driven writeback, conservative native-owner retention, explicit
+  logical publication and checkpoint drain. Original mode remains the comparison.
+  No persisted format or dependency-pin change; bm-store now uses the already
+  pinned `solana-account` package.
+- Fixed failed-stop dirty-marker handling after successful unlink followed by
+  directory-sync failure. Added escaped-handle, metadata-only rewrite, pressure,
+  fast-hit/writeback, close/publication and fatal-evidence regressions, plus
+  RAM-enabled production-coordinator sibling/root/checkpoint/reopen coverage.
+- Complete local `make gate` passed: 478 replay tests (five manual ignores),
+  55 store tests (one new manual benchmark ignore), 101 shred tests, workspace
+  checks/build and profiling selftests. First gate hit the 120-second tool limit;
+  the complete rerun passed. The drain-inclusive local hot/pressure benchmark
+  passed; D1 deployment and performance evidence remain pending at this entry.
+- The [experiment contract](docs/design/ram-first-account-store.md#september-22-isolated-experiment-contract)
+  records scope, extra container/workspace accounting and remaining startup/export
+  ownership consolidation. This is not RA-G or RA-5 production acceptance.
+
+## 2026-09-22 (RAM-first account-store design context)
+
+- Recorded operator-directed eviction-driven writeback, clean-stop-only reuse,
+  cohesive `AccountsStore` ownership and shared heap payload identity per retained
+  account version in the [design proposal](docs/design/ram-first-account-store.md).
+  Distinguished requirements from unresolved native ownership, publication,
+  pressure, encoding and diagnostic contracts.
+- Updated STATUS's next specification slice and agent/historical-design routing.
+  Existing coalescing evidence remains baseline input; RA-G and explicit RA-5
+  implementation approval remain open. This is a documentation/design event,
+  not a shipped storage change or runtime validation result.
+- Validation: reviewed local link targets and requirement/approval wording;
+  tracked diff and new-file whitespace checks passed. No runtime tests were run
+  for this documentation-only update.
+
 ## 2026-09-22 (store working-set and coalescing baseline review)
 
 - Established the audit/measurement baseline and next specification slice in

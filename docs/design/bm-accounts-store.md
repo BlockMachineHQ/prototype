@@ -1,5 +1,10 @@
 # Fast-start account store: mmap base + append delta (replacing the rocksdb unpack)
 
+> **New proposal:** [RAM-first account store](ram-first-account-store.md) owns the
+> September 22 eviction-driven writeback and shared-payload design requirements.
+> Its isolated experiment contract describes the opt-in implementation;
+> sequencing and acceptance remain in STATUS.
+
 > **Current work boundary:** account-layer optimization is RA-5 in
 > [Agave replay alignment](agave-replay-alignment.md), after the post-alignment
 > assessment and explicit design approval recorded in [STATUS](../../STATUS.md).

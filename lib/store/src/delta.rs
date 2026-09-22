@@ -826,6 +826,18 @@ impl Delta {
     }
 
     pub(crate) fn get(&self, pubkey: &Pubkey) -> Result<Lookup> {
+        self.get_bounded(pubkey, usize::MAX)
+    }
+
+    pub(crate) fn presence(&self, pubkey: &Pubkey) -> Option<bool> {
+        self.index[pubkey.as_array()[0] as usize]
+            .read()
+            .unwrap()
+            .get(pubkey.as_array())
+            .map(|loc| matches!(loc, Loc::Live { .. }))
+    }
+
+    pub(crate) fn get_bounded(&self, pubkey: &Pubkey, available: usize) -> Result<Lookup> {
         let arr = pubkey.as_array();
         let shard = arr[0] as usize;
         let index = self.index[shard].read().unwrap();
@@ -849,6 +861,12 @@ impl Delta {
                 reason: reason.into(),
             }
         })?;
+        if rec.data.len() > available {
+            return Err(StoreError::CapacityExceeded {
+                requested: rec.data.len(),
+                available,
+            });
+        }
         Ok(Lookup::Found(AccountView {
             pubkey: *pubkey,
             modification_slot: rec.modification_slot,
