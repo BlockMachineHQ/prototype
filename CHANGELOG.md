@@ -1,5 +1,39 @@
 # bm — changelog
 
+- September 22 final local validation: workspace fmt/check/Clippy passed;
+  `make gate` reached release tests after a fresh dependency build and hit the
+  200-second tool timeout. `make test build profile-selftest` then passed all
+  remaining gate targets (476 replay tests, five manual ignores; 101 shred and
+  43 store tests). This is a completed split gate, not an uninterrupted invocation.
+
+## 2026-09-22 (always-on store-access v2 telemetry and local validation)
+
+- Implemented always-on bounded key sampling and profiler schema-v2 reporting:
+  1/10/60-second windows, separate full-observed cumulative gauges, collection
+  health, explicit loss invalidity, legacy rendering and provenance/conflict handling.
+- Rejected the initial global-lock collector after 29.3% measured losses; selection
+  now precedes the bounded queue and unselected events use sharded atomics only.
+- Local replay tests: 476 passed / 5 ignored; telemetry: 14 passed / 1 manual ignore.
+  Optimized local pressure fixture: four producers, 60k events/s for 62 s,
+  3.72m events, 60,138 selected, zero loss; 81 ns/event loop versus 4 ns control,
+  poll mean 69 µs / max 1.694 ms, valid windows 62/6/1. Selected-hot-key and burst
+  loops measured 394 and 152 ns/event. No P1 overhead acceptance is inferred.
+- P1 deployment/gate/profile is authorized and pending; the instrumented runtime
+  baseline is not yet captured. [Contract, evidence and handoff](docs/reports/2026-09-22-store-access-audit.md).
+
+## 2026-09-22 (store-demand profiler reporting)
+
+- Added existing-metric store-demand and delta-space analysis to profiler HTML and
+  JSON, preserving source operands, units, counter/gauge semantics and explicit
+  missing/reset/nonfinite/zero-denominator statuses. Checkpoint-mismatched flush
+  timing/count populations produce an unavailable ratio rather than a latency.
+- Added known-count, invalid-evidence, population-mismatch and historical-export
+  fixtures. `make profile-selftest` passed; final analyzer selftest and
+  `git diff --check` passed after the flush-population correction.
+- Recorded the [store access audit and measurement follow-up](docs/reports/2026-09-22-store-access-audit.md).
+  No runtime instrumentation, dependency changes, host operations or slowdown
+  acceptance in this slice.
+
 ## 2026-09-21 (native-session experiment integrated into maintained branches)
 
 - Merged experiment `b1e16d9` into `bm-replay-root-cost-experiment`, preserving

@@ -9,6 +9,7 @@ from datetime import datetime
 import hashlib
 import html
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -425,6 +426,325 @@ def speedscope(stacks,name,filename):
         'activeProfileIndex':0,'exporter':'bm perf evidence analyzer'},separators=(',',':'))+'\n')
 
 
+def store_analysis(endpoints, seconds):
+    """Endpoint-only demand evidence; no reset repair or caller attribution.
+
+    Contracts: replay/metrics.rs; publishers: feed.rs and overlay::flush_request;
+    populations: callback::get_account_shared_data, overlay::resolve_with_hot,
+    overlay diagnostics and read_cache::load. Byte gauges describe delta slabs,
+    not the snapshot tier, RSS or physical I/O.
+    """
+    counters={
+        'callback_count':'bm_replay_svm_load_count_total',
+        'callback_ns':'bm_replay_svm_load_ns_total',
+        'cache_hits':'bm_overlay_base_cache_hit_total',
+        'cache_misses':'bm_overlay_base_cache_miss_total',
+        'staged_writes':'bm_replay_staged_writes_total',
+        'flushed_writes':'bm_overlay_accounts_written_total',
+        'supermajority_roots':'bm_replay_root_applied_supermajority_total',
+        'tower_roots':'bm_replay_root_applied_tower_total',
+        'allocations':'bm_overlay_delta_allocations_total',
+        'reused_allocations':'bm_overlay_delta_reused_allocations_total',
+        'replayed_transactions':'bm_replay_transactions_total',
+        'scratch_reads':'bm_overlay_get_scratch_total',
+        'hot_reads':'bm_overlay_get_hot_total',
+        'base_reads':'bm_overlay_get_base_total',
+        'flush_commit_ns':'bm_overlay_flush_commit_ns_total',
+        'committed_slots':'bm_overlay_slots_committed_total',
+    }
+    gauges={
+        'alive_bytes':'bm_overlay_delta_alive_bytes',
+        'capacity_bytes':'bm_overlay_delta_capacity_bytes',
+        'occupied_slot_bytes':'bm_overlay_delta_occupied_slot_bytes',
+        'cache_bytes':'bm_overlay_base_cache_bytes',
+        'disk_available_bytes':'bm_store_disk_available_bytes',
+    }
+    def validity(value):
+        if value is None: return 'missing'
+        if not isinstance(value,(int,float)) or isinstance(value,bool): return 'invalid'
+        if not math.isfinite(value): return 'nonfinite'
+        return 'negative' if value<0 else 'ok'
+    sources={}
+    for alias,metric in {**counters,**gauges}.items():
+        raw=[endpoints.get(side,{}).get(metric) for side in ('start','end')]
+        statuses=[validity(v) for v in raw]
+        values=[v if s=='ok' else None for v,s in zip(raw,statuses)]
+        status=next((s for s in statuses if s!='ok'),'ok')
+        delta=values[1]-values[0] if status=='ok' else None
+        if delta is not None and not math.isfinite(delta): status='nonfinite'
+        if status=='ok' and alias in counters and delta<0: status='reset'
+        sources[alias]=dict(metric=metric,kind='counter' if alias in counters else 'gauge',
+                            start=values[0],end=values[1],endpoint_status=dict(zip(('start','end'),statuses)),
+                            delta=delta if status=='ok' else None,status=status)
+    time_status=validity(seconds)
+    if time_status=='ok' and seconds==0: time_status='zero_denominator'
+    window=dict(value=seconds if validity(seconds)=='ok' else None,status=time_status,
+                source='envelope.seconds (end.monotonic - start.monotonic)',unit='seconds')
+    measures={}
+    def operand(names,field='delta',operation='sum'):
+        entries=[sources[n] for n in names]
+        statuses=[e['status'] if field=='delta' else e['endpoint_status'][field] for e in entries]
+        status=next((s for s in statuses if s!='ok'),'ok')
+        vals=[e[field] for e in entries]
+        value=(sum(vals) if operation=='sum' else vals[0]-vals[1]) if status=='ok' else None
+        if value is not None and not math.isfinite(value): status='nonfinite'; value=None
+        return dict(sources=[e['metric'] for e in entries],field=field,operation=operation,value=value,status=status)
+    def measure(name,numerator,denominator=None,unit='ratio'):
+        status=numerator['status']; value=numerator['value']
+        if status=='ok' and value<0: status='inconsistent'
+        if denominator is not None:
+            if status=='ok': status=denominator['status']
+            if status=='ok' and denominator['value']==0: status='zero_denominator'
+            if status=='ok': value/=denominator['value']
+        if status=='ok' and not math.isfinite(value): status='nonfinite'
+        if status=='ok' and unit=='ratio' and value>1: status='inconsistent'
+        measures[name]=dict(value=value if status=='ok' else None,status=status,unit=unit,
+                            numerator=numerator,denominator=denominator)
+    for alias in counters:
+        measure(alias+'_per_second',operand([alias]),window,'ns/s' if alias.endswith('_ns') else 'count/s')
+    measure('callback_mean_ns',operand(['callback_ns']),operand(['callback_count']),'ns/callback')
+    measure('callback_loads_per_replayed_transaction',operand(['callback_count']),operand(['replayed_transactions']),'callbacks/replayed transaction')
+    # No existing counter separates checkpoint elapsed time from this numerator.
+    # Retain operands for audit, but never present an incompatible-population ratio.
+    measures['flush_commit_ns_per_committed_slot']=dict(
+        value=None,status='population_mismatch',unit='ns/committed slot',
+        numerator=operand(['flush_commit_ns']),denominator=operand(['committed_slots']))
+    measure('cache_hit_ratio',operand(['cache_hits']),operand(['cache_hits','cache_misses']))
+    measure('allocation_reuse_ratio',operand(['reused_allocations']),operand(['allocations']))
+    roots=operand(['supermajority_roots','tower_roots'])
+    for alias in ('staged_writes','flushed_writes'):
+        measure(alias+'_per_applied_root',operand([alias]),roots,'writes/applied root')
+    for side in ('start','end'):
+        measure(side+'_live_utilization',operand(['alive_bytes'],side),operand(['capacity_bytes'],side))
+        measure(side+'_occupied_utilization',operand(['occupied_slot_bytes'],side),operand(['capacity_bytes'],side))
+        measure(side+'_slab_slack_bytes',operand(['occupied_slot_bytes','alive_bytes'],side,'subtract'),unit='bytes')
+        measure(side+'_unoccupied_capacity_bytes',operand(['capacity_bytes','occupied_slot_bytes'],side,'subtract'),unit='bytes')
+    return dict(window=window,sources=sources,measures=measures)
+
+
+def store_access_analysis(data):
+    """Versioned sampled windows, collection snapshots and separate population deltas."""
+    window_fields=('sequence duration_seconds inclusion_probability selected_keys drops loss_total '
+                   'overflow_ops pending_at_close valid complete skipped_windows key_capacity table_storage_bytes').split()
+    scope_fields=('observed_ops observed_payload_bytes observed_absent_ops observed_zero_live_ops '
+                  'observed_encoded_bytes sampled_ops sampled_payload_bytes sampled_absent_ops '
+                  'sampled_encoded_bytes distinct_keys latest_payload_bytes max_payload_bytes '
+                  'latest_live_keys latest_encoded_bytes reused_read_ops read_after_write_ops').split()
+    estimates=('estimated_distinct_keys estimated_latest_payload_bytes estimated_max_payload_bytes '
+               'estimated_latest_encoded_bytes estimated_coalescible_encoded_bytes').split()
+    observed_fields=[k for k in scope_fields if k.startswith('observed_')]
+    collection_fields=('schema_version loss_total sampled_events_total queue_depth buffered_events '
+                       'pending_producers drain_deferred queue_capacity buffer_capacity safe_cutoff_seconds '
+                       'poll_seconds late_events_total stopped').split()
+    caveats=[
+        'Always-on store_access.rs telemetry: process-keyed Bernoulli key selection at 1/64, shared across scopes and windows. Published estimates scale selected-key totals by 64; they are estimates, not exact cardinalities. No averaging or sums across overlapping scopes/windows are performed.',
+        'SVM and ALT cover all view tiers. Schema v2 windows contain selected-key demand only: sampled_ops counts repeats, distinct_keys is per scope, and selected_keys is the shared window table population. Full-population observed_* values are cumulative sharded atomics published at poll, including unsampled events, independent of sampled queue/window admission. They are never attached to a sampled window as its exact population, and no per-window unsampled ratios are computed. Legacy unversioned/v1 window observed_* fields retain their original admitted population.',
+        'Cumulative observed endpoint deltas/rates use collector-envelope seconds, not sampled-window duration or poll time. Poll publication and sharded reads are not atomic and can lag captures; rates are interval demand evidence, not exact event-boundary rates. Missing/nonfinite values, resets and invalid/zero durations remain unavailable without zero substitution or reset repair. Separate captures can overlap: do not sum their deltas. Collection loss does not remove full-population observations.',
+        'Drops, table overflow, pending-at-close producers or late events invalidate window estimates. V2 late_events and collection late_events_total are sticky session faults: any positive captured value withholds all v2 window estimates in this export, including earlier snapshots. Skipped windows may contain dropped demand and are not idle. Current queue depth, buffered events, pending producers and drain_deferred describe collection at poll, not loss in every previously completed window.',
+        'Latest payload sums the last observed data length per selected key; max payload sums each key’s maximum data length in that window, not simultaneous peak RAM. Absent/deleted keys have zero latest payload; live zero-data accounts are distinct from absence. RAM metadata, indexes, allocator/slab overhead, checkpoint and filesystem bytes are not included.',
+        'Root_attempt records pre-commit attempts, not eligible or successful writes. Encoded live records are 64 + data bytes; deletes encode no record. Estimated coalescible encoded bytes is 64 times sampled_encoded_bytes minus latest_encoded_bytes: an ideal upper bound, not realizable savings or permission to discard intermediate writes.',
+        'Read-after-write counts selected-key reads after a root attempt within the window. V2 sorts producer timestamps with sampled-event sequence tie breaks; legacy unversioned/v1 uses telemetry lock admission order. Neither is storage happens-before or underlying I/O latency. Reuse spans SVM and ALT reads within a window and is attributed to the current read scope. Bucket 0 is zero ns; buckets 1–62 cover [2^(b-1), 2^b) ns; bucket 63 includes the saturated tail. This is a reuse time bucket distribution, not a cache miss curve or stack-distance model.',
+        'V2 collection poll_seconds and safe_cutoff_seconds are telemetry-process-relative times, not UTC. Their difference is publication-time cutoff lag, not poll execution duration, queue latency or current snapshot age. A safe cutoff requires pending producers == 0 followed by an empty queue; drain_deferred can delay windows. Queue and staging capacity are each 16384 events. table_storage_bytes covers three v2 key tables (six in legacy v1), not total telemetry memory, channel/staging overhead or recorder allocations.',
+        'Sources are capture endpoint snapshots or resource sample snapshots of the last published window. A start endpoint can contain a preexisting window. The schema has no absolute window-start timestamp or telemetry origin: capture coverage/timestamps do not establish that a window occurred entirely in capture. Sequence is process-relative; duration is reported separately from the 1s/10s/60s track label. Missing publications and skipped intervals cannot be reconstructed.',
+        'Gauge publication and capture reads are not atomic. Conflicting snapshots for one sequence/track are retained as variants with estimates withheld, never silently repaired. Missing/NaN estimates remain unavailable even when raw counts could be scaled. Deduplication is within this export’s common process identity only; no cross-export or cross-process merging is attempted.',
+    ]
+    manifest=data.get('manifest',{})
+    identity={k:manifest.get(k) for k in ('host','pid','executable','executable_sha256','build_id','revision')}
+    identity['starttime']=manifest.get('proc',{}).get('starttime')
+    report=dict(schema_version=2,process_identity=identity,caveats=caveats,windows=[],
+                collection_snapshots=[],observed_intervals=[],session_late_events=False,status='missing')
+    snapshots=[]
+    for capture,ends in data.get('metric_endpoints',{}).items():
+        envelope=data.get('envelopes',{}).get(capture,{})
+        for side,metrics in ends.items():
+            timing=data.get('metric_endpoint_times',{}).get(capture,{}).get(side,{})
+            source=dict(kind='capture_endpoint_snapshot',capture=capture,endpoint=side,
+                        utc=timing.get('utc',envelope.get(side)),
+                        capture_start_utc=envelope.get('start'),capture_end_utc=envelope.get('end'),
+                        **{k:timing.get(k) for k in ('monotonic','read_start_ns','read_end_ns')})
+            snapshots.append((metrics,source))
+    for capture,record in data.get('resource_series',{}).items():
+        for index,sample in enumerate(record.get('samples',[])):
+            source=dict(kind='resource_sample_snapshot',capture=capture,sample_index=index,
+                        **{k:sample.get(k) for k in ('utc','monotonic','read_start_ns','read_end_ns')})
+            snapshots.append((sample.get('metrics',{}),source))
+    def field(value,integer=True):
+        status='ok'
+        if value is None: status='missing'
+        elif isinstance(value,bool) or not isinstance(value,(int,float)): status='invalid'
+        elif not math.isfinite(value): status='nonfinite'
+        elif value<0: status='negative'
+        elif integer and (value!=int(value) or value>2**53-1): status='invalid_integer'
+        return dict(value=value if status=='ok' else None,status=status)
+    def parse_metrics(metrics):
+        parsed={}
+        for key,value in metrics.items():
+            match=re.fullmatch(r'bm_store_access_(window|scope|reuse|observed|collection)\{(.*)\}',key)
+            if not match: continue
+            family=match[1]; labels=dict(re.findall(r'(\w+)="([^"]*)"',match[2]))
+            identity_key=(family,labels.get('window'),labels.get('scope'),labels.get('field') if family!='reuse' else labels.get('bucket'))
+            parsed[identity_key]=value if identity_key not in parsed else None
+        return parsed
+    def schema(raw,present,modern=False):
+        if not present: return 'missing_v2_version' if modern else 'legacy_unversioned'
+        version=field(raw)
+        if version['status']!='ok': return 'invalid_version'
+        return {1:'v1',2:'v2'}.get(version['value'],'unsupported_version')
+    groups={}; endpoint_snapshots={}
+    for metrics,source in snapshots:
+        parsed=parse_metrics(metrics); tracks={}
+        modern=any(k[0] in ('observed','collection') for k in parsed)
+        health={k:field(parsed.get(('collection',None,None,k)),not k.endswith('_seconds')) for k in collection_fields}
+        health_schema=schema(parsed.get(('collection',None,None,'schema_version')),
+                             ('collection',None,None,'schema_version') in parsed,True)
+        if modern:
+            problems=[k+':'+v['status'] for k,v in health.items() if v['status']!='ok']
+            if health_schema!='v2': problems.append('collection_schema:'+health_schema)
+            for key in ('drain_deferred','stopped'):
+                if health[key]['value'] not in (0,1): problems.append(key+':invalid_flag')
+            for key in ('queue_capacity','buffer_capacity'):
+                if health[key]['value']!=16384: problems.append(key+':unexpected_capacity')
+            for small,large in [('queue_depth','queue_capacity'),('buffered_events','buffer_capacity'),
+                                ('safe_cutoff_seconds','poll_seconds')]:
+                if health[small]['value'] is not None and health[large]['value'] is not None and health[small]['value']>health[large]['value']:
+                    problems.append(small+'>'+large)
+            cutoff,poll=health['safe_cutoff_seconds'],health['poll_seconds']
+            lag_status=next((v['status'] for v in (cutoff,poll) if v['status']!='ok'),'ok')
+            lag=poll['value']-cutoff['value'] if lag_status=='ok' else None
+            if lag is not None and lag<0: lag_status='inconsistent'
+            if health_schema!='v2': lag_status='invalid_schema'
+            observed={s:{k:field(parsed.get(('observed',None,s,k))) for k in observed_fields} for s in ('svm','alt','root_attempt')}
+            record=dict(source=source,runtime_schema=health_schema,fields=health,issues=problems,
+                        cutoff_lag_seconds=dict(value=lag if lag_status=='ok' else None,status=lag_status),
+                        observed_cumulative=observed)
+            report['collection_snapshots'].append(record)
+            if source['kind']=='capture_endpoint_snapshot': endpoint_snapshots[(source['capture'],source['endpoint'])]=record
+            if health['late_events_total']['value'] is not None and health['late_events_total']['value']>0:
+                report['session_late_events']=True
+        for (family,label,scope,name),value in parsed.items():
+            if family in ('window','scope','reuse'): tracks.setdefault(label,{})[(family,scope,name)]=value
+        for label,raw in tracks.items():
+            version_key=('window',None,'schema_version')
+            classification=schema(raw.get(version_key),version_key in raw,modern or ('window',None,'late_events') in raw)
+            legacy=classification in ('legacy_unversioned','v1')
+            fields=window_fields+(['schema_version'] if classification=='v1' else [] if legacy else ['schema_version','late_events'])
+            metadata={k:field(raw.get(('window',None,k)),k not in ('duration_seconds','inclusion_probability')) for k in fields}
+            issues=[k+':'+v['status'] for k,v in metadata.items() if v['status']!='ok']
+            if not legacy and classification!='v2': issues.append('window_schema:'+classification)
+            if not legacy:
+                late=metadata['late_events']['value']
+                if late!=0: issues.append('late_events')
+                if late is not None and late>0: report['session_late_events']=True
+                if modern and health_schema!='v2': issues.append('collection_schema:'+health_schema)
+                if modern and health['late_events_total']['status']!='ok': issues.append('collection_late_events_unavailable')
+            m={k:v['value'] for k,v in metadata.items()}
+            widths={'1s':1,'10s':10,'60s':60}
+            if label not in widths: issues.append('unknown_window_label')
+            if m['valid']!=1: issues.append('not_valid')
+            if m['complete']!=1: issues.append('incomplete')
+            for key in ('drops','overflow_ops','pending_at_close'):
+                if m[key]!=0: issues.append(key)
+            if m['inclusion_probability']!=1/64: issues.append('inclusion_probability')
+            if m['key_capacity']!=8192: issues.append('key_capacity')
+            if m['selected_keys'] is not None and m['selected_keys']>8192: issues.append('selected_keys_capacity')
+            if m['duration_seconds']!=widths.get(label) or m['duration_seconds']==0: issues.append('duration_seconds')
+            for small,large in [('drops','loss_total'),('skipped_windows','sequence')]:
+                if m[small] is not None and m[large] is not None and m[small]>m[large]: issues.append(small+'>'+large)
+            scopes={}
+            for scope in ('svm','alt','root_attempt'):
+                counts={k:field(raw.get(('scope',scope,k))) for k in scope_fields if legacy or not k.startswith('observed_')}
+                reuse={str(b):field(raw.get(('reuse',scope,str(b)))) for b in range(64)}
+                errors=[k+':'+v['status'] for k,v in counts.items() if v['status']!='ok']
+                c={k:v['value'] for k,v in counts.items()}
+                for small,large in [('sampled_ops','observed_ops'),('distinct_keys','sampled_ops'),
+                                    ('latest_live_keys','distinct_keys'),('latest_payload_bytes','max_payload_bytes'),
+                                    ('max_payload_bytes','sampled_payload_bytes'),('sampled_payload_bytes','observed_payload_bytes'),
+                                    ('sampled_absent_ops','observed_absent_ops'),('observed_absent_ops','observed_ops'),
+                                    ('sampled_absent_ops','sampled_ops'),('observed_zero_live_ops','observed_ops'),
+                                    ('latest_encoded_bytes','sampled_encoded_bytes'),('sampled_encoded_bytes','observed_encoded_bytes'),
+                                    ('reused_read_ops','sampled_ops'),('read_after_write_ops','sampled_ops')]:
+                    if c.get(small) is not None and c.get(large) is not None and c[small]>c[large]: errors.append(small+'>'+large)
+                if c['distinct_keys'] is not None and m['selected_keys'] is not None and c['distinct_keys']>m['selected_keys']:
+                    errors.append('distinct_keys>selected_keys')
+                if all(v['status']=='ok' for v in counts.values()):
+                    if legacy and c['observed_absent_ops']+c['observed_zero_live_ops']>c['observed_ops']:
+                        errors.append('absent_plus_zero_live>observed_ops')
+                    for prefix in (('observed','sampled','latest') if legacy else ('sampled','latest')):
+                        live=c['latest_live_keys'] if prefix=='latest' else c[prefix+'_ops']-c[prefix+'_absent_ops']
+                        encoded=64*live+c[prefix+'_payload_bytes'] if scope=='root_attempt' else 0
+                        if c[prefix+'_encoded_bytes']!=encoded: errors.append(prefix+'_encoded_bytes_inconsistent')
+                    if scope=='root_attempt' and (c['reused_read_ops'] or c['read_after_write_ops']):
+                        errors.append('root_attempt_read_counts')
+                reuse_issues=[b+':'+v['status'] for b,v in reuse.items() if v['status']!='ok']
+                if not reuse_issues and c['reused_read_ops'] is not None and sum(v['value'] for v in reuse.values())!=c['reused_read_ops']:
+                    reuse_issues.append('bucket_total!=reused_read_ops')
+                published={k:field(raw.get(('scope',scope,k))) for k in estimates}
+                # Validate the emitter's arithmetic, but never synthesize a replacement.
+                operands=[c['distinct_keys'],c['latest_payload_bytes'],c['max_payload_bytes'],c['latest_encoded_bytes'],
+                          max(0,c['sampled_encoded_bytes']-c['latest_encoded_bytes']) if c['sampled_encoded_bytes'] is not None and c['latest_encoded_bytes'] is not None else None]
+                for name,operand in zip(estimates,operands):
+                    value=published[name]
+                    if value['status']=='ok' and operand is not None and value['value']!=operand*64:
+                        value.update(value=None,status='inconsistent_estimate')
+                for value in published.values():
+                    if value['status']=='ok' and (issues or errors): value.update(value=None,status='invalid_window_or_scope')
+                scopes[scope]=dict(counts=counts,estimates=published,reuse_ns_log2=reuse,reuse_issues=reuse_issues,issues=errors)
+            variant=dict(runtime_schema=classification,metadata=metadata,scopes=scopes,issues=issues,sources=[source])
+            seq=m['sequence']
+            # Invalid identity cannot safely deduplicate unrelated windows.
+            key=(classification,label,seq) if seq is not None else (classification,label,None,len(report['windows']))
+            if key not in groups:
+                window=dict(runtime_schema=classification,window=label,sequence=seq,variants=[],status='ok')
+                groups[key]=window; report['windows'].append(window)
+            window=groups[key]
+            signature=json.dumps([metadata,scopes,issues],sort_keys=True,allow_nan=False)
+            existing=next((v for sig,v in window['variants'] if sig==signature),None)
+            if existing is not None: existing['sources'].append(source)
+            else: window['variants'].append((signature,variant))
+    for window in report['windows']:
+        window['variants']=[v for _,v in window['variants']]
+        if report['session_late_events'] and window['runtime_schema']=='v2':
+            for variant in window['variants']:
+                variant['issues'].append('session_late_events')
+                for scope in variant['scopes'].values():
+                    for value in scope['estimates'].values():
+                        if value['status']=='ok': value.update(value=None,status='session_late_events')
+        if len(window['variants'])>1:
+            window['status']='conflicting_snapshots'
+            for variant in window['variants']:
+                for scope in variant['scopes'].values():
+                    for value in scope['estimates'].values():
+                        if value['status']=='ok': value.update(value=None,status='conflicting_snapshots')
+        elif any(v['issues'] or any(s['issues'] or any(e['status']!='ok' for e in s['estimates'].values())
+                                   for s in v['scopes'].values()) for v in window['variants']):
+            window['status']='unavailable_estimates'
+    # Full-population cumulative gauges have a different clock/population than
+    # window tables. Keep deltas exclusively on their capture endpoints.
+    for capture,ends in data.get('metric_endpoints',{}).items():
+        if not any((capture,side) in endpoint_snapshots for side in ('start','end')): continue
+        endpoints={side:endpoint_snapshots.get((capture,side)) for side in ('start','end')}
+        duration=field(data.get('envelopes',{}).get(capture,{}).get('seconds'),False)
+        if duration['status']=='ok' and duration['value']==0: duration['status']='zero_denominator'
+        measures={}
+        for scope in ('svm','alt','root_attempt'):
+            measures[scope]={}
+            for name in observed_fields:
+                values={side:record['observed_cumulative'][scope][name] if record else field(None) for side,record in endpoints.items()}
+                status=next((v['status'] for v in values.values() if v['status']!='ok'),'ok')
+                if status=='ok' and any(r['runtime_schema']!='v2' for r in endpoints.values()): status='invalid_schema'
+                delta=values['end']['value']-values['start']['value'] if status=='ok' else None
+                if delta is not None and delta<0: status='reset'
+                rate_status=status if status!='ok' else duration['status']
+                rate=delta/duration['value'] if rate_status=='ok' else None
+                if rate is not None and not math.isfinite(rate): rate=None; rate_status='nonfinite'
+                measures[scope][name]=dict(endpoints=values,delta=dict(value=delta if status=='ok' else None,status=status),
+                                          per_second=dict(value=rate,status=rate_status),unit='bytes/s' if name.endswith('_bytes') else 'ops/s')
+        report['observed_intervals'].append(dict(capture=capture,duration_seconds=duration,
+            sources={side:r['source'] if r else None for side,r in endpoints.items()},scopes=measures))
+    if report['windows'] or report['collection_snapshots']: report['status']='observed'
+    return report
+
+
 def story(data):
     """Whole-process account. Every measure retains its population and window."""
     def table(headers, rows):
@@ -479,6 +799,62 @@ def story(data):
             scopes.append('<details open><summary>'+html.escape(scope)+'</summary>'+table(['Stage','Wall seconds','Share within scope %','ms/advanced slot','ms/completed attempt'],[[k,raw.get(k),100*raw[k]/total if total and raw.get(k) is not None else None,stages[k],1000*raw[k]/count if count and count>0 and raw.get(k) is not None else None] for k in ordered])+'</details>')
         wall.append('<details><summary>'+html.escape(name)+'</summary>'+''.join(scopes)+'</details>')
     sections.append(section('wall','Lifecycle wall time', '<p>Each scope partitions its own lifecycle. Feed → candidate → parent → slot and root → root_write → submit/adopt contain nested work; do not add scopes. Verification overlaps execution; its duration is distinct from the exposed verification join tail. All stages, including idle and failed work, remain visible. Shares use reported stage totals; counter publication can cross capture boundaries.</p>'+''.join(wall)))
+    result['store_analysis']={}
+    caveats=[
+        'Rates use collector-envelope seconds, not perf sample span. Endpoint reads and periodic publication are not atomic; resets hidden between endpoints cannot be detected. Missing, nonfinite, negative counter deltas and zero denominators remain unavailable; no reset extrapolation is attempted.',
+        'Callback ns/count is mean observed callback load latency (including scratch/retained-parent and overlay/base reads), not disk latency. Summed callback time overlaps SVM execution and concurrent workers; it is not exposed wall delay or a percentage slowdown estimate.',
+        'Callback loads per replayed transaction uses bm_replay_transactions_total: input transaction counts from completed speculative-slot outcomes, including votes and transactions with execution errors, not only successful transactions, unique signatures or rooted transactions. Callback profile publication can lag transaction-count publication through asynchronous DAG aggregation; this is an interval demand ratio, not a matched per-transaction sample.',
+        'Cache hit ratio is hits/(hits+misses) for shared read-cache probes, not the SVM callback population or all account reads. Other callers, stage preflight and diagnostic cache probes can contribute. Scratch, hot writes and pinned preimages can bypass this cache; disabled or bypassed cache demand is not measured by misses. Misses can include absent accounts, not just successful parses. These counters do not identify caller-specific eligibility or latency.',
+        'Scratch/hot/base path rates are not exhaustive and not SVM-only. Scratch includes active and retained-parent writes and tombstones; hot includes rooted unflushed writes and tombstones. Pinned preimage reads are missing from these path counters. Base counts durable-base fallback, including cache hits and misses, not physical disk reads. Do not add cache probes to base counts or normalize these paths as an exhaustive account-read partition.',
+        'Staged writes include speculative/repeated work. Flushed writes count successful non-checkpoint durable writes, excluding deletes; asynchronous flush crosses window boundaries. Per-root values divide by the sum of the exact supermajority and Tower applied-root counter deltas, requiring both series. They are interval demand ratios, not writes causally assigned to each root; slot frontier distance is never a root count.',
+        'Flush elapsed ns and successful non-checkpoint committed slots retain separate deltas and rates. Timing covers elapsed time inside successful base.commit_slot calls (including checkpoints); the slot counter counts only successful non-checkpoint commits, including empty-write slots. Timing excludes queue wait, write-vector preparation and completion cleanup. Its periodic publication differs from the immediate slot counter. Checkpoint timing cannot be separated in existing evidence: ns per committed slot is unavailable with status population_mismatch, with both operands retained for audit. No frontier proxy or critical-path delay is inferred.',
+        'Space utilization is live or occupied slab bytes / mapped delta capacity at each endpoint. Slab slack is occupied minus live bytes; unoccupied capacity is capacity minus occupied. Gauge decreases are valid. These exclude snapshot storage and are not RSS or filesystem free space; disk available and cache occupancy retain their separate gauges. Reuse is delta reused allocations / delta allocations, not an endpoint lifetime ratio.',
+        'Missing measurements: account read/write byte demand and size, ancestry-depth and latency distributions, caller classifications, and critical-path delay are unavailable in existing evidence. Aggregate elapsed counters and space gauges cannot recover those measurements.',
+    ]
+    body=''.join('<p>'+html.escape(text)+'</p>' for text in caveats)
+    for name in sorted(set(data['envelopes'])|set(data.get('metric_endpoints',{}))):
+        analysis=store_analysis(data.get('metric_endpoints',{}).get(name,{}),data['envelopes'].get(name,{}).get('seconds'))
+        result['store_analysis'][name]=analysis
+        def formula(o):
+            if o is None: return None
+            if 'source' in o: return o['source']+' = '+str(o['value'])
+            join=' - ' if o['operation']=='subtract' else ' + '
+            return join.join(o['field']+'('+s+')' for s in o['sources'])+' = '+str(o['value'])
+        body+='<details open><summary>'+html.escape(name)+'</summary>'+table(
+            ['Measure','Value','Unit','Status','Numerator / source','Denominator'],
+            [[k,m['value'],m['unit'],m['status'],formula(m['numerator']),formula(m['denominator'])] for k,m in analysis['measures'].items()])
+        body+=table(['Source metric','Kind','Start','End','Delta (gauges may decrease)','Status','Endpoint status'],
+                    [[s['metric'],s['kind'],s['start'],s['end'],s['delta'],s['status'],s['endpoint_status']] for s in analysis['sources'].values()])+'</details>'
+    result['store_analysis_caveats']=caveats
+    sections.append(section('store-demand','Store demand and space',body))
+    access=store_access_analysis(data)
+    result['store_access_analysis']=access
+    body=''.join('<p>'+html.escape(text)+'</p>' for text in access['caveats'])
+    if access['status']=='missing': body+='<p>Store-access telemetry unavailable in this export (missing metric families).</p>'
+    elif not access['windows']: body+='<p>Sampled-window telemetry unavailable; only collection/full-population snapshots were captured.</p>'
+    body+='<h3>Collection health snapshots</h3>'
+    if not access['collection_snapshots']: body+='<p>V2 collection health unavailable in this export.</p>'
+    for record in access['collection_snapshots']:
+        source=record['source']
+        body+='<details><summary>'+html.escape(f"{source['capture']} / {source.get('endpoint',source.get('sample_index'))} / {source['utc']} — {record['runtime_schema']}")+'</summary>'
+        body+=table(['Collection field','Value','Status'],[[k,v['value'],v['status']] for k,v in {**record['fields'],'cutoff_lag_seconds':record['cutoff_lag_seconds']}.items()])
+        body+='<pre>'+html.escape(json.dumps(record,indent=2,allow_nan=False))+'</pre></details>'
+    body+='<h3>Full-population cumulative endpoint demand (separate from sampled windows)</h3>'
+    if not access['observed_intervals']: body+='<p>V2 cumulative endpoint rates unavailable in this export.</p>'
+    for interval in access['observed_intervals']:
+        body+='<h4>'+html.escape(interval['capture'])+'</h4>'
+        body+=table(['Scope','Cumulative field','Start','End','Delta','Delta status','Per second','Unit','Rate status'],
+                    [[scope,k,m['endpoints']['start']['value'],m['endpoints']['end']['value'],m['delta']['value'],m['delta']['status'],m['per_second']['value'],m['unit'],m['per_second']['status']]
+                     for scope,measures in interval['scopes'].items() for k,m in measures.items()])
+        body+='<details><summary>Endpoint sources and duration</summary><pre>'+html.escape(json.dumps(interval,indent=2,allow_nan=False))+'</pre></details>'
+    for window in access['windows']:
+        body+='<h3>'+html.escape(f"{window['runtime_schema']} / {window['window']} / sequence {window['sequence']} — {window['status']}")+'</h3>'
+        for variant in window['variants']:
+            body+=table(['Window field','Value','Status'],[[k,v['value'],v['status']] for k,v in variant['metadata'].items()])
+            body+=table(['Scope','Measure','Value','Status'],[[scope,k,v['value'],v['status']] for scope,s in variant['scopes'].items() for k,v in {**s['counts'],**s['estimates']}.items()])
+            body+='<details><summary>Source coverage, snapshot times, validity and reuse time buckets</summary><pre>'+html.escape(json.dumps(variant,indent=2,allow_nan=False))+'</pre></details>'
+    body+='<details><summary>Common export process identity</summary><pre>'+html.escape(json.dumps(access['process_identity'],indent=2))+'</pre></details>'
+    sections.append(section('store-access','Working-set and write-coalescing windows',body))
     if sched:
         categories=defaultdict(Counter)
         for frames,n in expanded(data,sched,'blocked_stacks'): categories[frames[0]][frames[1]]+=n
@@ -798,11 +1174,342 @@ def self_test():
     fixture=dict(manifest=dict(pid=10,host='fixture',utc='2026-09-21',revision={'stdout':'fixture'},env={},hz=100),cpu=pooled,scheduler=r,envelopes={'baseline':envelope},metric_endpoints={'baseline':{'start':{'<metric>':1},'end':{'<metric>':2}}})
     overview,account=story(fixture)
     assert '&lt;metric&gt;' in overview and '<metric>' not in overview
+    assert 'Store demand and space' in overview
+    assert account['store_analysis']['baseline']['measures']['callback_mean_ns']['status']=='missing'
+    # Old exports without metric_endpoints still render explicit unavailable evidence.
+    old=dict(fixture); del old['metric_endpoints']
+    old_page,old_account=story(old)
+    assert 'Store demand and space' in old_page
+    assert old_account['store_analysis']['baseline']['sources']['cache_hits']['status']=='missing'
+    assert old_account['store_access_analysis']['status']=='missing'
+    assert 'Store-access telemetry unavailable' in old_page
+    # Authoritative emit-schema fixture: selected keys, not a 1/64 operation sample.
+    def access_fixture(sequence=7,label='1s'):
+        metrics={}
+        def put(family,labels,value):
+            metrics['bm_store_access_'+family+'{'+','.join(f'{k}="{v}"' for k,v in labels.items())+'}']=value
+        metadata=dict(sequence=sequence,duration_seconds={'1s':1,'10s':10,'60s':60}[label],
+                      inclusion_probability=1/64,selected_keys=2,drops=0,loss_total=4,
+                      overflow_ops=0,pending_at_close=0,valid=1,complete=1,skipped_windows=3,
+                      key_capacity=8192,table_storage_bytes=12582912)
+        for k,v in metadata.items(): put('window',dict(window=label,field=k),v)
+        for scope in ('svm','alt','root_attempt'):
+            root=scope=='root_attempt'
+            counts=dict(observed_ops=100,observed_payload_bytes=1000,observed_absent_ops=1,
+                        observed_zero_live_ops=2,observed_encoded_bytes=7336 if root else 0,
+                        sampled_ops=4,sampled_payload_bytes=40,sampled_absent_ops=1,
+                        sampled_encoded_bytes=232 if root else 0,distinct_keys=2,
+                        latest_payload_bytes=10,max_payload_bytes=30,latest_live_keys=1,
+                        latest_encoded_bytes=74 if root else 0,reused_read_ops=0 if root else 2,
+                        read_after_write_ops=0 if root else 1)
+            counts.update(estimated_distinct_keys=128,estimated_latest_payload_bytes=640,
+                          estimated_max_payload_bytes=1920,estimated_latest_encoded_bytes=4736 if root else 0,
+                          estimated_coalescible_encoded_bytes=10112 if root else 0)
+            for k,v in counts.items(): put('scope',dict(window=label,scope=scope,field=k),v)
+            for b in range(64): put('reuse',dict(window=label,scope=scope,bucket=b),2 if b==4 and not root else 0)
+        return metrics
+    access_metrics=access_fixture()
+    def access_data(metrics):
+        return dict(manifest=dict(host='fixture',pid=10,proc=dict(starttime=123)),
+                    envelopes={'baseline':dict(start='capture-start',end='capture-end')},
+                    metric_endpoints={'baseline':dict(start=metrics,end=metrics)})
+    valid_access=store_access_analysis(access_data(access_metrics))
+    w=valid_access['windows'][0]; v=w['variants'][0]
+    assert w['status']=='ok' and len(v['sources'])==2
+    assert valid_access['process_identity']['starttime']==123
+    assert v['metadata']['skipped_windows']['value']==3 # Information, not an idle interval or validity flag.
+    assert v['sources'][0]['utc']=='capture-start'
+    assert v['sources'][0]['kind']=='capture_endpoint_snapshot'
+    assert v['scopes']['svm']['counts']['sampled_ops']['value']==4
+    assert v['scopes']['svm']['counts']['observed_ops']['value']==100
+    assert v['scopes']['root_attempt']['estimates']['estimated_coalescible_encoded_bytes']['value']==10112
+    repeated=access_data(access_metrics)
+    reordered={re.sub(r'window="1s",field="([^"]+)"',r'field="\1",window="1s"',k):v for k,v in access_metrics.items()}
+    repeated['resource_series']={'resources-fixture':{'samples':[
+        dict(utc=f'sample-{i}',monotonic=i,metrics=reordered) for i in range(5)]}}
+    repeated['metric_endpoints']['later']=dict(start=access_fixture(8),end=access_fixture(8))
+    repeated['metric_endpoints']['wide']=dict(start=access_fixture(7,'10s'),end=access_fixture(7,'10s'))
+    dedup=store_access_analysis(repeated)
+    assert len(dedup['windows'])==3 # Same sequence on different duration tracks stays separate.
+    assert len(dedup['windows'][0]['variants'][0]['sources'])==7
+    assert dedup['windows'][0]['variants'][0]['sources'][-1]['utc']=='sample-4'
+    for field_name,bad_value in [('valid',0),('valid',2),('complete',0),('drops',1),
+                                 ('overflow_ops',1),('pending_at_close',1),('sequence',-1),
+                                 ('sequence',.5),('sequence',2**53),('sequence',float('nan')),
+                                 ('duration_seconds',0),('duration_seconds',float('inf')),
+                                 ('inclusion_probability',0),('selected_keys',8193),
+                                 ('skipped_windows',-1),('key_capacity',-1),('loss_total',-1)]:
+        bad=dict(access_metrics); bad[f'bm_store_access_window{{window="1s",field="{field_name}"}}']=bad_value
+        analysis=store_access_analysis(access_data(bad))
+        for window in analysis['windows']:
+            assert window['status']=='unavailable_estimates'
+            for scope in window['variants'][0]['scopes'].values():
+                assert all(e['value'] is None for e in scope['estimates'].values())
+        json.dumps(analysis,allow_nan=False)
+    # Every required window field missing invalidates estimates, including pending/skipped evidence.
+    for key in [k for k in access_metrics if k.startswith('bm_store_access_window{')]:
+        bad=dict(access_metrics); del bad[key]
+        assert store_access_analysis(access_data(bad))['windows'][0]['status']=='unavailable_estimates'
+    estimate_key='bm_store_access_scope{window="1s",scope="svm",field="estimated_latest_payload_bytes"}'
+    for value in (None,float('nan'),float('inf'),-1,641):
+        bad=dict(access_metrics)
+        if value is None: del bad[estimate_key]
+        else: bad[estimate_key]=value
+        analysis=store_access_analysis(access_data(bad))
+        estimate=analysis['windows'][0]['variants'][0]['scopes']['svm']['estimates']['estimated_latest_payload_bytes']
+        assert estimate['value'] is None # Never repair a missing/NaN estimate from latest_payload_bytes.
+        json.dumps(analysis,allow_nan=False)
+    for name,value in [('observed_ops',None),('sampled_ops',101),('distinct_keys',3),
+                       ('latest_encoded_bytes',1),('observed_payload_bytes',float('nan'))]:
+        bad=dict(access_metrics); key=f'bm_store_access_scope{{window="1s",scope="svm",field="{name}"}}'
+        if value is None: del bad[key]
+        else: bad[key]=value
+        scope=store_access_analysis(access_data(bad))['windows'][0]['variants'][0]['scopes']['svm']
+        assert scope['issues'] and all(e['value'] is None for e in scope['estimates'].values())
+    bad=dict(access_metrics); del bad['bm_store_access_reuse{window="1s",scope="svm",bucket="4"}']
+    scope=store_access_analysis(access_data(bad))['windows'][0]['variants'][0]['scopes']['svm']
+    assert scope['reuse_ns_log2']['4']==dict(value=None,status='missing')
+    assert scope['reuse_issues']==['4:missing']
+    conflict=access_data(access_metrics)
+    conflict['metric_endpoints']['baseline']['end']=dict(access_metrics)
+    conflict['metric_endpoints']['baseline']['end'][estimate_key]=float('nan')
+    conflicting=store_access_analysis(conflict)['windows'][0]
+    assert conflicting['status']=='conflicting_snapshots' and len(conflicting['variants'])==2
+    assert all(e['value'] is None for variant in conflicting['variants'] for s in variant['scopes'].values() for e in s['estimates'].values())
+    access_page,access_account=story(dict(fixture,metric_endpoints=access_data(access_metrics)['metric_endpoints']))
+    assert 'Working-set and write-coalescing windows' in access_page
+    assert 'ideal upper bound' in access_page and 'not a cache miss curve' in access_page
+    assert 'preexisting window' in access_page and 'RAM metadata' in access_page
+    assert access_account['store_access_analysis']['windows'][0]['status']=='ok'
+    assert valid_access['windows'][0]['runtime_schema']=='legacy_unversioned'
+    explicit_v1=dict(access_metrics)
+    explicit_v1['bm_store_access_window{window="1s",field="schema_version"}']=1
+    assert store_access_analysis(access_data(explicit_v1))['windows'][0]['runtime_schema']=='v1'
+    assert store_access_analysis(access_data(explicit_v1))['windows'][0]['status']=='ok'
+    # V2 retains sampled windows but moves all observed demand to cumulative gauges.
+    def access_v2(sequence=7,population=100,poll=10):
+        metrics={}
+        for k,v in access_fixture(sequence).items():
+            if 'field="observed_' in k:
+                metrics[k.replace('_scope{window="1s",','_observed{')]=v*population
+            else: metrics[k]=v
+        metrics['bm_store_access_window{window="1s",field="schema_version"}']=2
+        metrics['bm_store_access_window{window="1s",field="late_events"}']=0
+        health=dict(schema_version=2,loss_total=4,sampled_events_total=80,queue_depth=3,
+                    buffered_events=5,pending_producers=2,drain_deferred=1,queue_capacity=16384,
+                    buffer_capacity=16384,safe_cutoff_seconds=poll-2,poll_seconds=poll,
+                    late_events_total=0,stopped=0)
+        for k,v in health.items(): metrics[f'bm_store_access_collection{{field="{k}"}}']=v
+        return metrics
+    def v2_data():
+        result=access_data(access_v2())
+        result['envelopes']['baseline']['seconds']=10
+        result['metric_endpoints']['baseline']['end']=access_v2(8,102,20)
+        return result
+    v2=store_access_analysis(v2_data())
+    assert v2['schema_version']==2 and len(v2['windows'])==2
+    assert all(w['status']=='ok' and w['runtime_schema']=='v2' for w in v2['windows'])
+    assert all(not k.startswith('observed_') for w in v2['windows'] for s in w['variants'][0]['scopes'].values() for k in s['counts'])
+    assert v2['collection_snapshots'][0]['cutoff_lag_seconds']==dict(value=2,status='ok')
+    assert not v2['collection_snapshots'][0]['issues']
+    demand_v2=v2['observed_intervals'][0]['scopes']['svm']
+    assert demand_v2['observed_ops']['delta']==dict(value=200,status='ok')
+    assert demand_v2['observed_ops']['per_second']==dict(value=20,status='ok')
+    assert demand_v2['observed_payload_bytes']['per_second']==dict(value=200,status='ok')
+    assert v2['observed_intervals'][0]['sources']['start']['utc']=='capture-start'
+    repeated_v2=v2_data()
+    repeated_v2['resource_series']={'resources-v2':{'samples':[
+        dict(utc=f'v2-sample-{i}',metrics=access_v2(7,101+i,11+i)) for i in range(3)]}}
+    repeated_report=store_access_analysis(repeated_v2)
+    assert len(repeated_report['windows'])==2
+    assert len(repeated_report['windows'][0]['variants'])==1 # Changing collection health is not a window conflict.
+    assert len(repeated_report['windows'][0]['variants'][0]['sources'])==4
+    assert len(repeated_report['collection_snapshots'])==5
+    assert len(repeated_report['observed_intervals'])==1
+    # Sticky late faults invalidate previously captured windows, even when the
+    # latest window's own late_events gauge has not yet been republished.
+    for metric in ('bm_store_access_collection{field="late_events_total"}',
+                   'bm_store_access_window{window="1s",field="late_events"}'):
+        late=v2_data(); late['metric_endpoints']['baseline']['end'][metric]=1
+        result=store_access_analysis(late)
+        assert result['session_late_events']
+        assert all(e['value'] is None for w in result['windows'] for s in w['variants'][0]['scopes'].values() for e in s['estimates'].values())
+        assert result['observed_intervals'][0]['scopes']['svm']['observed_ops']['per_second']['value']==20
+    for name,value in [('schema_version',None),('schema_version',3),('schema_version',float('nan')),
+                       ('late_events',None),('late_events',-1),('late_events',float('nan')),
+                       ('sequence',-1),('drops',1),('overflow_ops',1),('pending_at_close',1),('complete',0)]:
+        bad=access_v2(); key=f'bm_store_access_window{{window="1s",field="{name}"}}'
+        if value is None: del bad[key]
+        else: bad[key]=value
+        result=store_access_analysis(access_data(bad))
+        assert all(w['status']=='unavailable_estimates' for w in result['windows'])
+        json.dumps(result,allow_nan=False)
+    # No zero substitution in health or cumulative counters, and no NaN estimate repair.
+    for name in ('schema_version','loss_total','sampled_events_total','queue_depth','buffered_events',
+                 'pending_producers','drain_deferred','queue_capacity','buffer_capacity',
+                 'safe_cutoff_seconds','poll_seconds','late_events_total','stopped'):
+        for value in (None,float('nan'),-1):
+            bad=access_v2(); key=f'bm_store_access_collection{{field="{name}"}}'
+            if value is None: del bad[key]
+            else: bad[key]=value
+            result=store_access_analysis(access_data(bad))
+            record=result['collection_snapshots'][0]
+            assert record['fields'][name]['value'] is None and record['issues']
+            if name in ('poll_seconds','safe_cutoff_seconds'): assert record['cutoff_lag_seconds']['value'] is None
+            json.dumps(result,allow_nan=False)
+    for name,value in [('queue_depth',16385),('buffered_events',16385),('drain_deferred',2),
+                       ('stopped',2),('safe_cutoff_seconds',11)]:
+        bad=access_v2(); bad[f'bm_store_access_collection{{field="{name}"}}']=value
+        result=store_access_analysis(access_data(bad))
+        assert result['collection_snapshots'][0]['issues']
+        if name=='safe_cutoff_seconds': assert result['collection_snapshots'][0]['cutoff_lag_seconds']['value'] is None
+    observed_key='bm_store_access_observed{scope="svm",field="observed_ops"}'
+    for value,status in [(None,'missing'),(float('nan'),'nonfinite'),(-1,'negative'),(9999,'reset')]:
+        bad=v2_data(); end=bad['metric_endpoints']['baseline']['end']
+        if value is None: del end[observed_key]
+        else: end[observed_key]=value
+        result=store_access_analysis(bad)
+        measure=result['observed_intervals'][0]['scopes']['svm']['observed_ops']
+        assert measure['delta']==dict(value=None,status=status)
+        assert measure['per_second']==dict(value=None,status=status)
+        assert all(w['status']=='ok' for w in result['windows']) # Not a matched window population.
+        json.dumps(result,allow_nan=False)
+    for duration,status in [(None,'missing'),(0,'zero_denominator'),(-1,'negative'),(float('nan'),'nonfinite')]:
+        bad=v2_data(); bad['envelopes']['baseline']['seconds']=duration
+        result=store_access_analysis(bad)
+        measure=result['observed_intervals'][0]['scopes']['svm']['observed_ops']
+        assert measure['delta']['value']==200 and measure['per_second']==dict(value=None,status=status)
+        json.dumps(result,allow_nan=False)
+    bad=v2_data(); del bad['metric_endpoints']['baseline']['start']
+    assert store_access_analysis(bad)['observed_intervals'][0]['scopes']['svm']['observed_ops']['per_second']['status']=='missing'
+    bad=access_v2(); bad[estimate_key]=float('nan')
+    assert store_access_analysis(access_data(bad))['windows'][0]['variants'][0]['scopes']['svm']['estimates']['estimated_latest_payload_bytes']==dict(value=None,status='nonfinite')
+    v2_render=dict(fixture,metric_endpoints=v2_data()['metric_endpoints'],
+                   envelopes={'baseline':dict(envelope,seconds=10)})
+    v2_page,v2_account=story(v2_render)
+    assert 'Collection health snapshots' in v2_page and 'Full-population cumulative endpoint demand' in v2_page
+    assert 'cutoff_lag_seconds' in v2_page and 'producer timestamps' in v2_page
+    assert v2_account['store_access_analysis']['observed_intervals'][0]['scopes']['svm']['observed_ops']['per_second']['value']==20
+    health_only={k:v for k,v in access_v2().items() if k.startswith(('bm_store_access_collection{','bm_store_access_observed{'))}
+    health_page,health_account=story(dict(fixture,metric_endpoints=access_data(health_only)['metric_endpoints']))
+    assert 'only collection/full-population snapshots' in health_page
+    assert health_account['store_access_analysis']['windows']==[]
+    bad=v2_data(); bad['metric_endpoints']['baseline']['end']=access_v2()
+    assert store_access_analysis(bad)['observed_intervals'][0]['scopes']['svm']['observed_ops']['per_second']==dict(value=0,status='ok')
+    bad['metric_endpoints']['baseline']['end']['bm_store_access_collection{field="schema_version"}']=3
+    assert store_access_analysis(bad)['observed_intervals'][0]['scopes']['svm']['observed_ops']['per_second']==dict(value=None,status='invalid_schema')
+    # Known nonzero baselines distinguish interval deltas from lifetime ratios.
+    start={
+        'bm_replay_svm_load_count_total':100, 'bm_replay_svm_load_ns_total':10000,
+        'bm_overlay_base_cache_hit_total':200, 'bm_overlay_base_cache_miss_total':100,
+        'bm_replay_staged_writes_total':1000, 'bm_overlay_accounts_written_total':400,
+        'bm_replay_root_applied_supermajority_total':30, 'bm_replay_root_applied_tower_total':20,
+        'bm_overlay_delta_allocations_total':100, 'bm_overlay_delta_reused_allocations_total':10,
+        'bm_overlay_delta_alive_bytes':600, 'bm_overlay_delta_occupied_slot_bytes':800,
+        'bm_overlay_delta_capacity_bytes':2000, 'bm_overlay_base_cache_bytes':100,
+        'bm_store_disk_available_bytes':9000,
+    }
+    increments=dict(zip(list(start)[:10],[20,6000,30,10,80,40,1,3,20,15]))
+    end={k:v+increments.get(k,0) for k,v in start.items()}
+    end.update(bm_overlay_delta_alive_bytes=300,bm_overlay_delta_occupied_slot_bytes=400,
+               bm_overlay_delta_capacity_bytes=1000,bm_overlay_base_cache_bytes=50)
+    for metric,before,after in [
+        ('bm_replay_transactions_total',500,505),
+        ('bm_overlay_get_scratch_total',100,160),
+        ('bm_overlay_get_hot_total',200,220),
+        ('bm_overlay_get_base_total',300,350),
+        ('bm_overlay_flush_commit_ns_total',100000,112000),
+        ('bm_overlay_slots_committed_total',50,53),
+    ]:
+        start[metric]=before; end[metric]=after
+    ends=dict(start=start,end=end)
+    demand=store_analysis(ends,10); m=demand['measures']
+    expected={'callback_mean_ns':300,'callback_count_per_second':2,'callback_ns_per_second':600,
+              'cache_hits_per_second':3,'cache_misses_per_second':1,'cache_hit_ratio':.75,
+              'staged_writes_per_second':8,'flushed_writes_per_second':4,
+              'staged_writes_per_applied_root':20,'flushed_writes_per_applied_root':10,
+              'allocation_reuse_ratio':.75,'allocations_per_second':2,'reused_allocations_per_second':1.5,
+              'start_live_utilization':.3,'end_live_utilization':.3,'end_occupied_utilization':.4,
+              'start_slab_slack_bytes':200,'end_slab_slack_bytes':100,'end_unoccupied_capacity_bytes':600}
+    expected.update(callback_loads_per_replayed_transaction=4,replayed_transactions_per_second=.5,
+                    scratch_reads_per_second=6,hot_reads_per_second=2,base_reads_per_second=5,
+                    flush_commit_ns_per_second=1200,committed_slots_per_second=.3)
+    for key,value in expected.items(): assert m[key]['value']==value,(key,m[key])
+    assert m['flushed_writes_per_applied_root']['denominator']['value']==4
+    assert m['callback_mean_ns']['numerator']['sources']==['bm_replay_svm_load_ns_total']
+    assert m['callback_loads_per_replayed_transaction']['denominator']['sources']==['bm_replay_transactions_total']
+    assert m['flush_commit_ns_per_committed_slot']['denominator']['sources']==['bm_overlay_slots_committed_total']
+    flush_ratio=m['flush_commit_ns_per_committed_slot']
+    assert flush_ratio['status']=='population_mismatch' and flush_ratio['value'] is None
+    assert flush_ratio['numerator']['value']==12000
+    assert flush_ratio['denominator']['value']==3
+    assert demand['sources']['capacity_bytes']['delta']==-1000
+    assert demand['sources']['capacity_bytes']['status']=='ok'
+    assert demand['sources']['cache_bytes']['delta']==-50
+    # One absent/reset source must invalidate dependent sums, never substitute zero.
+    for metric,measure in [('bm_overlay_base_cache_miss_total','cache_hit_ratio'),
+                           ('bm_replay_svm_load_count_total','callback_mean_ns'),
+                           ('bm_replay_root_applied_tower_total','flushed_writes_per_applied_root'),
+                           ('bm_overlay_delta_allocations_total','allocation_reuse_ratio'),
+                           ('bm_replay_transactions_total','callback_loads_per_replayed_transaction'),
+                           ('bm_overlay_slots_committed_total','committed_slots_per_second'),
+                           ('bm_overlay_flush_commit_ns_total','flush_commit_ns_per_second')]:
+        for side in ('start','end'):
+            broken={k:dict(v) for k,v in ends.items()}; del broken[side][metric]
+            assert store_analysis(broken,10)['measures'][measure]['status']=='missing'
+        broken=dict(start=start,end=dict(end)); broken['end'][metric]=start[metric]-1
+        reset=store_analysis(broken,10)
+        assert reset['measures'][measure]['status']=='reset'
+        assert reset['measures'][measure]['value'] is None
+    zero=store_analysis(dict(start=start,end=start),10)['measures']
+    assert zero['callback_count_per_second']['value']==0
+    for key in ('callback_mean_ns','cache_hit_ratio','allocation_reuse_ratio','staged_writes_per_applied_root',
+                'callback_loads_per_replayed_transaction'):
+        assert zero[key]['status']=='zero_denominator'
+    assert zero['flush_commit_ns_per_committed_slot']['status']=='population_mismatch'
+    assert zero['flush_commit_ns_per_committed_slot']['value'] is None
+    for duration,status in [(0,'zero_denominator'),(-1,'negative'),(None,'missing'),(float('inf'),'nonfinite')]:
+        bad=store_analysis(ends,duration)
+        assert bad['measures']['staged_writes_per_second']['status']==status
+        assert bad['measures']['callback_mean_ns']['value']==300
+        json.dumps(bad,allow_nan=False)
+    for value in (float('nan'),float('inf'),float('-inf')):
+        broken=dict(start=start,end=dict(end)); broken['end']['bm_replay_svm_load_ns_total']=value
+        broken['end']['bm_overlay_delta_capacity_bytes']=value
+        bad=store_analysis(broken,10)
+        assert bad['measures']['callback_mean_ns']['status']=='nonfinite'
+        assert bad['measures']['end_live_utilization']['status']=='nonfinite'
+        assert bad['measures']['start_live_utilization']['value']==.3
+        json.dumps(bad,allow_nan=False)
+    broken=dict(start=start,end=dict(end)); broken['end']['bm_overlay_delta_capacity_bytes']=0
+    assert store_analysis(broken,10)['measures']['end_live_utilization']['status']=='zero_denominator'
+    assert store_analysis(broken,10)['measures']['end_unoccupied_capacity_bytes']['status']=='inconsistent'
+    measured=dict(fixture,metric_endpoints={'baseline':ends},envelopes={'baseline':dict(envelope,seconds=10)})
+    measured_page,measured_account=story(measured)
+    assert measured_account['store_analysis']['baseline']==demand
+    assert 'bm_replay_svm_load_count_total' in measured_page and 'ns/callback' in measured_page
+    assert 'percentage slowdown' in measured_page
+    assert 'not exhaustive and not SVM-only' in measured_page
+    assert 'Checkpoint timing cannot be separated' in measured_page
+    assert 'population_mismatch' in measured_page
+    assert 'Missing measurements:' in measured_page
     handler=next(p for p in account['pool_accounting'] if p['role']=='Transaction handlers')
     assert handler['thread_seconds']==sum(t['lifetime_ns'] for t in r['threads'] if t['role']=='Transaction handlers')/1e9
     assert abs(sum(handler['states_percent'].values())-100)<1e-9
     with tempfile.TemporaryDirectory() as tmp:
         directory=Path(tmp)
+        access_render=dict(fixture,metric_endpoints=access_data(access_metrics)['metric_endpoints'])
+        (directory/'profile.json').write_text(json.dumps(access_render))
+        render(directory,quiet=True,final_only=True)
+        access_summary=json.loads((directory/'summary.json').read_text())['whole_process']['store_access_analysis']
+        assert access_summary['windows'][0]['variants'][0]['scopes']['svm']['estimates']['estimated_distinct_keys']['value']==128
+        assert 'Working-set and write-coalescing windows' in (directory/'index.html').read_text()
+        (directory/'profile.json').write_text(json.dumps(v2_render))
+        render(directory,quiet=True,final_only=True)
+        v2_summary=json.loads((directory/'summary.json').read_text())['whole_process']['store_access_analysis']
+        assert v2_summary['schema_version']==2
+        assert v2_summary['observed_intervals'][0]['scopes']['svm']['observed_ops']['per_second']['value']==20
+        assert 'Collection health snapshots' in (directory/'index.html').read_text()
         (directory/'profile.json').write_text(json.dumps(fixture))
         render(directory,quiet=True,final_only=True)
         page=(directory/'index.html').read_text()
@@ -892,7 +1599,7 @@ def self_test():
     ET.fromstring(svg)
     assert HEADER.match(' :123 10/123 [001] 123.000000001: 42 cpu-clock: ')
     assert HEADER.match(' :123 10/123 123.000000001: 42 cpu-clock: ')
-    print('Passed: blocked/runnable/CPU partition, missing transitions, ambiguous joins, weights, SVG parsing and capture selection')
+    print('Passed: blocked/runnable/CPU partition, missing transitions, ambiguous joins, weights, SVG parsing, capture selection, store demand counts/rates/space, store-access v2/legacy schemas, collection health/sticky late faults, separate cumulative rates/resets, window validity/support/dedup/conflicts/provenance/HTML/JSON, invalid evidence and old-artifact rendering')
 
 
 def classify_capture(name, argv):
@@ -1002,6 +1709,7 @@ def export(directory):
                  analyzer_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest() if Path(__file__).is_file() else None,
                  resource_series={k:v for k,v in files.items() if k.startswith('resources-')},
                  metric_endpoints={k:{side:v[side]['metrics'] for side in ('start','end')} for k,v in files.items() if 'start' in v},
+                 metric_endpoint_times={k:{side:{field:v[side].get(field) for field in ('utc','monotonic','read_start_ns','read_end_ns')} for side in ('start','end')} for k,v in files.items() if 'start' in v},
                   memory_snapshots={k:v for k,v in files.items() if k.startswith('memory-')},
                   resource_endpoints={k:{side:{field:v[side].get(field) for field in ('memory','process_status','process_io','pressure','cgroups','read_start_ns','read_end_ns')} for side in ('start','end')} for k,v in files.items() if 'start' in v},
                  envelopes={k:metrics_summary(v,manifest['hz']) for k,v in files.items() if 'start' in v},

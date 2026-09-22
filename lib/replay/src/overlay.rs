@@ -1531,6 +1531,7 @@ fn flush_request(inner: &OverlayInner, request: FlushRequest) -> Result<()> {
             data: account.data(),
         })
         .collect();
+    crate::store_access::writes(&writes, &request.deletes);
     let commit_start = std::time::Instant::now();
     inner.base.commit_slot(
         request.slot,

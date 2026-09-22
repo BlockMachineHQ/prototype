@@ -358,6 +358,20 @@ are locally validated (September 21; [usage and attribution limits](docs/develop
 Live capture/overhead validation and application phase/task markers remain open.
 This tooling does not close replay or performance acceptance gates.
 
+Store measurement (September 22): always-on `store_access.rs` v2 telemetry and
+profiler integration are implemented on the `4f1f62e` base, with separate sampled
+1/10/60-second windows and full-observed cumulative gauges. Local replay validation
+passed 476 tests (5 ignored); telemetry passed 14 (1 manual ignore). Corrected
+bounded-queue pressure evidence is local, not P1 overhead acceptance. Parent-session
+P1 identity/health inspection at 08:06:16Z is recorded in the
+[audit report](docs/reports/2026-09-22-store-access-audit.md#p1-observation-and-pending-deployment).
+**Next action:** operator-authorized commit/push of `bm-store-audit`, unchanged-checkout
+P1 clean stop, branch switch, exact-revision Linux gate, restart, wait for healthy
+replay and profile. Deployment and Linux gate are pending; the current instrumented
+runtime baseline has not yet been captured. Loss-invalidity and sampled uncertainty
+must accompany interpretation; store-caused slowdown remains unquantified.
+RA-G and RA-5 approval gates remain in force.
+
 - [ ] Complete RA-1–RA-4 parity/resource/validation gates and RA-G measurement.
 - [ ] Attribute residual account-layer costs and obtain RA-5 design approval
   before optimization; do not claim all residual time is caused by BM design.

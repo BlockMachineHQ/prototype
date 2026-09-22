@@ -160,6 +160,7 @@ impl TransactionProcessingCallback for StoreCallback {
                 ),
             }
         }
+        crate::store_access::read(pubkey, entry.as_ref().map(|e| &e.account), false);
         let entry = entry?;
         Some((entry.account, entry.slot))
     }

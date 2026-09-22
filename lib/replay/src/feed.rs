@@ -983,6 +983,7 @@ fn run(
                     .into());
             }
             wall.enter(7);
+            crate::store_access::poll();
             maybe_log(&mut stats, &slots, writer.driver(), writer.oracle(), &tip);
             observer_forks.emit_metrics(writer.driver().store.retained_bytes());
             emit_confirmed_chain_metrics(&confirmed_chain, writer.driver());
@@ -997,6 +998,7 @@ fn run(
         wall.outcome("ok");
     }
     drop(wall);
+    crate::store_access::finish();
     flush_metrics(
         &mut stats,
         &slots,

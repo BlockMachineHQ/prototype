@@ -66,6 +66,7 @@ mod rewards;
 #[cfg(test)]
 mod scheduler;
 pub mod shadow;
+mod store_access;
 mod svm_metrics;
 mod sysvars;
 mod timestamp;

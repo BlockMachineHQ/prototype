@@ -92,6 +92,11 @@ impl StoreAddressLoader {
                         panic!("fatal store error loading ALT {}: {e}", lookup.account_key)
                     })
             };
+        crate::store_access::read(
+            &lookup.account_key,
+            account.as_ref().map(|e| &e.account),
+            true,
+        );
         let Some(account) = account else {
             tracing::warn!(
                 slot = self.current_slot,

@@ -149,6 +149,72 @@ that distinguishes recognized Rayon sleep from unresolved Rayon synchronization.
 The manifest separates checkout revision, executable build ID/digest and tool
 identity; a checkout revision alone is not executable-source provenance.
 
+### Store demand report
+
+The HTML report's **Store demand and space** section and
+`summary.json` → `whole_process.store_analysis` derive account/cache demand,
+write rates, delta-space utilization and allocation reuse from captured metric
+endpoints. Source names, numerator/denominator values and validity statuses are
+retained. Existing local exports can be rendered again; absent series remain
+unavailable rather than zero.
+
+Rates use collector-envelope duration. Callback elapsed is overlapping worker
+time, not disk latency or removable replay wall time. Cache and read-path counters
+are not an exhaustive SVM-only partition. Per-root writes are interval ratios,
+not causally matched root write sets. The checkpoint-inclusive flush timer cannot
+be divided by the checkpoint-exclusive committed-slot counter; that measure is
+explicitly unavailable with `population_mismatch`. Space gauges describe delta
+slabs, not total RSS, snapshot bytes or physical I/O.
+
+Missing, nonfinite, reset and zero-denominator evidence is flagged. Counter resets
+hidden between endpoints and feed-publication skew cannot be reconstructed.
+
+**Always-on access telemetry:** `lib/replay/src/store_access.rs` requires no
+environment opt-in, CLI flag or runtime configuration. Schema v2 uses process-keyed
+Bernoulli **key** selection at 1/64, shared across `svm`, `alt`, `root_attempt`
+and process-relative tumbling **1/10/60-second** windows. SVM/ALT include all view
+tiers; root events are pre-commit attempts. Selected-key totals are scaled by 64.
+Three 16,384-slot tables each admit at most 8,192 identities; queue and staging
+buffer each hold at most 16,384 events. Sixteen counter shards per scope cover
+all observed events. The tested storage budget is under 16 MiB, excluding metric
+recorder allocations. Feed polling drains/sorts selected events without a telemetry
+thread; ordinary producers never take the consumer mutex. Nonblocking queue APIs
+do not guarantee bounded producer latency. Feed exit makes one bounded drain and
+publishes incomplete tails; subsequent shutdown/checkpoint work is excluded.
+
+All five metric families are gauges:
+
+| Family / labels | Contract |
+|---|---|
+| `bm_store_access_window{window,field}` | Schema 2, sequence/duration, inclusion probability, support/capacity, completion/validity, drops/overflow/pending/late/skipped evidence |
+| `bm_store_access_scope{window,scope,field}` | Selected-key operations, payload/encoded bytes, distinct/latest/max values, reuse/read-after-write counts and scaled estimates |
+| `bm_store_access_reuse{window,scope,bucket}` | 64 log2-nanosecond reuse buckets; bucket 0 is zero, 1–62 cover `[2^(b-1),2^b)`, 63 includes the saturated tail |
+| `bm_store_access_observed{scope,field}` | Separate full-observed cumulative `observed_ops`, `observed_payload_bytes`, `observed_absent_ops`, `observed_zero_live_ops`, `observed_encoded_bytes` |
+| `bm_store_access_collection{field}` | Schema 2, cumulative loss/selected events, queue/buffer/pending/deferred state, capacities, safe-cutoff/poll times, sticky late-event fault and stopped state |
+
+The HTML **Working-set and write-coalescing windows** section and
+`<session>/report/summary.json` → `whole_process.store_access_analysis` preserve
+windows, collection snapshots and separate observed endpoint deltas/rates. The
+analyzer also recognizes legacy unversioned/v1 windows with their original
+admitted populations. V2 cumulative observations include unselected events and
+are independent of queue admission; they are never exact sampled-window totals.
+Rates use capture-envelope seconds and retain publication skew/reset uncertainty.
+Snapshots deduplicate only within one export/process identity; conflicts withhold
+estimates. Last-published windows can predate capture; missing windows cannot be
+reconstructed. Cutoff lag is not poll cost or queue latency.
+
+Drops, overflow, pending-at-close or incomplete tails invalidate window estimates;
+late events invalidate all captured v2 estimates as a sticky session fault. Skips
+are not idle periods. Zero sampled support does not prove zero demand; estimates
+have sampling uncertainty and no confidence intervals. Latest/max payload sums
+are not exact RAM, simultaneous peak memory or residency. Encoded live root records
+are `64 + data.len()` bytes; deletes encode no record. Coalescible bytes estimate
+`64 × (sampled_encoded_bytes − latest_encoded_bytes)`: an ideal upper bound,
+not eligible/successful writes, realizable savings or permission to omit writes.
+Read-after-write order is not storage happens-before; reuse is neither I/O latency
+nor a cache miss curve. See the [store audit](../reports/2026-09-22-store-access-audit.md)
+for local pressure evidence and remaining measurement gates.
+
 ## Data-state rules
 
 Reuse is clean-only. Read `lib/store/src/store.rs`, `bin/bm/src/main.rs`, and the
