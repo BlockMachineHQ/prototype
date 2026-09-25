@@ -6,9 +6,12 @@
 use std::{cell::RefCell, collections::HashSet, ops::Range};
 
 use solana_accounts_db::account_locks::{AccountLocks, validate_account_locks};
+use solana_hash::Hash;
+#[cfg(test)]
+use solana_ledger::blockstore_processor::queue_batches_with_lock_retry;
 use solana_ledger::blockstore_processor::{
-    LockedTransactionsWithIndexes, ReplayBatchProcessor, queue_batches_with_lock_retry,
-    schedule_batches_with_callbacks,
+    LockedTransactionsWithIndexes, ReplayBatchProcessor, ReplayEntry, ReplayEntryProcessor,
+    process_entries_with_processor, schedule_batches_with_callbacks,
 };
 use solana_pubkey::Pubkey;
 use solana_runtime_transaction::transaction_meta::TransactionMeta;
@@ -18,6 +21,7 @@ use solana_transaction_error::{TransactionError, TransactionResult};
 
 use crate::{ReplayTransaction, feed::ReplayFeedError};
 
+#[cfg(test)]
 pub(crate) fn deliver_batches(
     entries: Vec<Vec<ReplayTransaction>>,
     account_lock_limit: usize,
@@ -36,6 +40,84 @@ pub(crate) fn deliver_batches(
         starting_index = next_index;
     }
     processor.process_batches(batches.into_iter())
+}
+
+/// One completed entry range, through the same transaction/tick ordering as Bank.
+/// The attachment and cumulative height belong to the caller, not to this range.
+pub(crate) fn deliver_entries(
+    entries: Vec<ReplayEntry>,
+    account_lock_limit: usize,
+    tick_height: &mut u64,
+    max_tick_height: u64,
+    submit: impl FnMut(Vec<ReplayTransaction>, Range<usize>) -> Result<(), ReplayFeedError>,
+    boundary: impl FnMut(&Hash) -> Result<(), ReplayFeedError>,
+) -> Result<(), ReplayFeedError> {
+    let mut processor = EntryDelivery {
+        batches: BatchDelivery {
+            locks: RefCell::new(AccountLocks::default()),
+            account_lock_limit,
+            submit,
+        },
+        tick_height,
+        max_tick_height,
+        boundary,
+        boundary_error: None,
+    };
+    process_entries_with_processor(&mut processor, entries)?;
+    processor.boundary_error.map_or(Ok(()), Err)
+}
+
+struct EntryDelivery<'a, F, B> {
+    batches: BatchDelivery<F>,
+    tick_height: &'a mut u64,
+    max_tick_height: u64,
+    boundary: B,
+    boundary_error: Option<ReplayFeedError>,
+}
+
+impl<F, B> ReplayBatchProcessor for EntryDelivery<'_, F, B>
+where
+    F: FnMut(Vec<ReplayTransaction>, Range<usize>) -> Result<(), ReplayFeedError>,
+{
+    type Error = ReplayFeedError;
+
+    fn try_lock_accounts(&self, txs: &[ReplayTransaction]) -> Vec<TransactionResult<()>> {
+        self.batches.try_lock_accounts(txs)
+    }
+
+    fn unlock_accounts(&self, txs: &[ReplayTransaction], results: &[TransactionResult<()>]) {
+        self.batches.unlock_accounts(txs, results);
+    }
+
+    fn process_batches(
+        &mut self,
+        batches: impl ExactSizeIterator<Item = LockedTransactionsWithIndexes<SanitizedTransaction>>,
+    ) -> Result<(), ReplayFeedError> {
+        self.batches.process_batches(batches)
+    }
+}
+
+impl<F, B> ReplayEntryProcessor for EntryDelivery<'_, F, B>
+where
+    F: FnMut(Vec<ReplayTransaction>, Range<usize>) -> Result<(), ReplayFeedError>,
+    B: FnMut(&Hash) -> Result<(), ReplayFeedError>,
+{
+    fn tick_height(&self) -> u64 {
+        *self.tick_height
+    }
+
+    fn is_block_boundary(&self, height: u64) -> bool {
+        height == self.max_tick_height
+    }
+
+    fn register_tick(&mut self, hash: &Hash) {
+        if self.is_block_boundary(*self.tick_height + 1) {
+            // Native's callback is infallible. BM's storage failure is retained
+            // until the native range loop returns; no entries follow this tick.
+            self.boundary_error = (self.boundary)(hash).err();
+        }
+        *self.tick_height += 1;
+    }
 }
 
 struct BatchDelivery<F> {

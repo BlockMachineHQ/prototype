@@ -40,6 +40,8 @@ def role(name):
         return 'Exec pool / rebase / helpers'
     if name.startswith('bmReplayVerify'):
         return 'Verification'
+    if name.startswith('bmReplayHash'):
+        return 'Transaction sanitation / hashing'
     if name.startswith('bmReplayFlush'):
         return 'Flush'
     if name.startswith('bmReplayFeed'):

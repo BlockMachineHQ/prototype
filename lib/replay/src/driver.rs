@@ -987,6 +987,7 @@ impl std::ops::DerefMut for ReplayDriver {
 /// branch workspace remain unchanged. Only an attempt-bound lease clones it.
 #[doc(hidden)]
 pub struct ReplayDriverState {
+    pub(crate) verification_queue: Mutex<Option<crate::verification::VerificationQueue>>,
     pub(crate) native_session: Mutex<
         Option<(
             usize,
@@ -1354,6 +1355,32 @@ impl SlotExecEnv {
 }
 
 impl ReplayDriver {
+    /// Idle replay resources are optional owners. Reclaim them before refusing
+    /// a new attempt for capacity held by the same driver.
+    pub(crate) fn reserve_replay_bytes(&self, bytes: u64) -> Result<RetainedCharge, OverlayError> {
+        match self.store.reserve_retained_bytes(bytes) {
+            Err(OverlayError::RetentionExceeded { .. }) => {
+                drop(self.native_session.lock().unwrap().take());
+                drop(self.verification_queue.lock().unwrap().take());
+                self.store.reserve_retained_bytes(bytes)
+            }
+            result => result,
+        }
+    }
+
+    pub(crate) fn verification(
+        &self,
+        slot: Slot,
+    ) -> Result<crate::verification::Verification, OverlayError> {
+        use crate::verification::{QUEUE_RETAINED_BYTES, Verification, VerificationQueue};
+        let cached = self.verification_queue.lock().unwrap().take();
+        let queue = match cached {
+            Some(queue) => queue,
+            None => VerificationQueue::new(self.reserve_replay_bytes(QUEUE_RETAINED_BYTES)?),
+        };
+        Ok(Verification::new(slot, queue))
+    }
+
     pub(crate) fn execution_lease(&self) -> ExecutionLeaseGuard {
         let generation = self
             .next_execution_generation
@@ -2309,6 +2336,7 @@ impl ReplayDriver {
         Self {
             state: Arc::new(ReplayDriverState {
                 native_session: Mutex::new(None),
+                verification_queue: Mutex::new(None),
                 next_execution_generation: AtomicU64::new(1),
                 active_execution_generation: AtomicU64::new(0),
                 store,
@@ -5953,6 +5981,7 @@ impl ReplayDriver {
     /// the T1 parallel lattice fold runs on (idle at freeze — the slot's
     /// handlers have joined). This is bm's foreground net fold, not pinned
     /// Agave's async enqueue/finish implementation in bank/accounts_lt_hash.rs.
+    #[cfg(test)]
     pub fn finalize_slot(
         &self,
         slot: Slot,
@@ -5960,6 +5989,16 @@ impl ReplayDriver {
         last_blockhash: Hash,
         pool: &rayon::ThreadPool,
     ) -> Result<Hash, OverlayError> {
+        self.register_replay_blockhash(slot, last_blockhash)?;
+        self.finalize_replayed_slot(slot, parent_slot, last_blockhash, pool)
+    }
+
+    /// Native boundary-tick effect, called only after pausing the scheduler.
+    pub(crate) fn register_replay_blockhash(
+        &self,
+        slot: Slot,
+        last_blockhash: Hash,
+    ) -> Result<(), OverlayError> {
         // Register this slot's blockhash into the recency window — agave does
         // this at the boundary tick, after all batches; the next slot then reads
         // it as its parent's `last_blockhash`.
@@ -5985,6 +6024,31 @@ impl ReplayDriver {
             }
         }
 
+        let recent = self.active_view(&sysvar::recent_blockhashes::id(), slot)?;
+        let blockhash_fee = {
+            let mut bh = lock_recover(&self.branch.bankhash);
+            let fee = bh.fee_governor.governor.lamports_per_signature;
+            bh.fee_governor.last_blockhash_fee = fee;
+            fee
+        };
+        let account = self.branch.sysvars.lock().unwrap().register_blockhash(
+            last_blockhash,
+            blockhash_fee,
+            &self.epoch_ctx().rent,
+            recent.as_ref().map(|a| &a.account),
+        );
+        self.store_sysvar_account(slot, sysvar::recent_blockhashes::id(), account)
+    }
+
+    /// Freeze after the terminal tick has registered the recent blockhash.
+    pub(crate) fn finalize_replayed_slot(
+        &self,
+        slot: Slot,
+        parent_slot: Slot,
+        last_blockhash: Hash,
+        pool: &rayon::ThreadPool,
+    ) -> Result<Hash, OverlayError> {
+        assert_eq!(self.last_blockhash(), Some(last_blockhash));
         let ec = self.epoch_ctx();
 
         // Snapshot the per-slot state we need (release the lock before overlay
@@ -6104,31 +6168,16 @@ impl ReplayDriver {
         // distribution, so it advances exactly here.
         self.branch.block_height.fetch_add(1, Ordering::Relaxed);
 
-        // SlotHistory marks the current slot present and RecentBlockhashes
-        // registers this slot's blockhash (agave does both in freeze / at the
-        // block boundary); the driver mixes both into the lattice below.
+        // RecentBlockhashes was written at the terminal tick. SlotHistory is a
+        // freeze effect; both writes participate in the net lattice fold below.
         self.apply_writes(slot, writes, None)?;
         let history = self.active_view(&sysvar::slot_history::id(), slot)?;
-        let recent = self.active_view(&sysvar::recent_blockhashes::id(), slot)?;
-        let blockhash_fee = {
-            let mut bh = lock_recover(&self.branch.bankhash);
-            let fee = bh.fee_governor.governor.lamports_per_signature;
-            bh.fee_governor.last_blockhash_fee = fee;
-            fee
-        };
-        let sysvar_writes = self.branch.sysvars.lock().unwrap().finalize(
+        let history = self.branch.sysvars.lock().unwrap().finalize_history(
             slot,
-            last_blockhash,
-            blockhash_fee,
             &ec.rent,
-            [
-                history.as_ref().map(|a| &a.account),
-                recent.as_ref().map(|a| &a.account),
-            ],
+            history.as_ref().map(|a| &a.account),
         );
-        for (id, account) in sysvar_writes {
-            self.store_sysvar_account(slot, id, account)?;
-        }
+        self.store_sysvar_account(slot, sysvar::slot_history::id(), history)?;
 
         // Freeze: fold bm's net delta ONCE, then assemble the bank hash. Pinned
         // Bank::finish_accounts_lt_hash_updates instead joins async updates.
@@ -10281,16 +10330,26 @@ mod tests {
             .unwrap();
         let before = driver.shutdown_checkpoint(1);
         let retained_before = driver.store.retained_bytes();
+        // Native validates tick structure before transaction sanitation. Supply
+        // a complete valid PoH range so this fixture reaches its intended ALT error.
+        let tx_hash = solana_entry::entry::next_hash(
+            &driver.last_blockhash().unwrap(),
+            0,
+            std::slice::from_ref(&tx),
+        );
         let result = tracing::subscriber::with_default(EvidenceLog(events.clone()), || {
             driver.with_retained_parent(&parent, metadata, || {
                 crate::feed::replay_slot(
                     2,
                     1,
-                    vec![Entry {
-                        num_hashes: 1,
-                        hash: Hash::new_unique(),
-                        transactions: vec![tx.clone()],
-                    }],
+                    vec![
+                        Entry {
+                            num_hashes: 0,
+                            hash: tx_hash,
+                            transactions: vec![tx.clone()],
+                        },
+                        Entry::new(&tx_hash, 1, vec![]),
+                    ],
                     &driver,
                     &pool,
                     &pool,
@@ -10324,6 +10383,9 @@ mod tests {
         };
         assert_eq!(fields["capture"], format!("{evidence:?}"));
         assert!(driver.fatal_capture.lock().unwrap().is_none());
+        // A clean drained verification queue is cached independently of this
+        // rejected bank. Reclaim idle ownership before checking attempt refunds.
+        drop(driver.verification_queue.lock().unwrap().take());
         assert_eq!(driver.store.retained_bytes(), retained_before);
         assert_eq!(driver.shutdown_checkpoint(1).sections, before.sections);
         assert_eq!(driver.current_bank_id(), parent.id);

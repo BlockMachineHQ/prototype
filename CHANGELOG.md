@@ -1,5 +1,23 @@
 # bm — changelog
 
+## 2026-09-25 (completed-range replay experiment)
+
+- Replaced production whole-slot sanitation/verification orchestration with actual
+  completed-range preparation and native transaction/tick delivery on one scheduler
+  attachment. PoH starts before sanitation; signatures run independently; cumulative
+  verification drains before freeze/restoration. RecentBlockhashes updates at the
+  terminal tick after scheduler pause; SlotHistory remains a freeze effect.
+- Added charged, clean-only native verification-queue reuse, idle-resource reclamation,
+  panic-result accounting, prefix-failure/resource tests and production provenance
+  assertions. Corrected sanitation fixtures to provide native-valid ticks and
+  replaced the now-invalid legacy/native benchmark with an explicit segmentation
+  comparison. Clarified overlapping pipeline timing and the new hashing-pool role.
+- Complete local `make gate` passed: 484 replay tests (five existing manual ignores),
+  105 shred tests, nine provenance tests, all workspace targets and profiling selftests.
+  Small matched-input segmentation benchmark passed hash comparisons; this is not
+  old/new or live speedup evidence. Intake still waits for complete slots.
+  [Implementation and evidence](docs/reports/2026-09-25-completed-range-replay.md).
+
 ## 2026-09-25 (A1 repair/live-intake profile)
 
 - Profiled operator-deployed `3abef09` without restarting A1. Five-second joint

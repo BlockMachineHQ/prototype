@@ -1,4 +1,5 @@
 //! Execution adapter for the shared native scheduler/session engine.
+use solana_ledger::blockstore_processor::ReplayEntry;
 use {
     super::*,
     crate::driver::{ExecutionLease, SlotExecEnv},
@@ -142,6 +143,7 @@ pub(super) fn retained_bytes(task_count: usize, requests: usize) -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn execute_slot_dataflow(
     slot: Slot,
     driver: &ReplayDriver,
@@ -181,6 +183,89 @@ pub(super) fn execute_slot_dataflow(
         .flatten()
         .map(|tx| tx.account_keys().len())
         .sum::<usize>();
+    execute_slot_ranges(
+        slot,
+        driver,
+        exec_env,
+        _exec_pool,
+        exec_threads,
+        positions,
+        requests,
+        0,
+        u64::MAX,
+        svm_ns_by_transaction,
+        profile,
+        votes,
+        |submit, _profile| {
+            let mut starting_index = 0;
+            let entries = entry_txs
+                .into_iter()
+                .map(|txs| {
+                    let index = starting_index;
+                    starting_index += txs.len();
+                    ReplayEntry {
+                        entry: EntryType::Transactions(txs),
+                        starting_index: index,
+                    }
+                })
+                .collect();
+            submit(entries).map(|_| ())
+        },
+    )
+}
+
+type SubmitRange<'a> = dyn FnMut(Vec<ReplayEntry>) -> Result<u64, ReplayFeedError> + 'a;
+
+/// Keep one native attachment across preparation/delivery of all input ranges.
+/// Coordinates and an account-request upper bound are reserved from raw input;
+/// sanitation is deliberately performed by `deliver` after attachment creation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_slot_ranges(
+    slot: Slot,
+    driver: &ReplayDriver,
+    exec_env: &SlotExecEnv,
+    exec_pool: &ThreadPool,
+    exec_threads: usize,
+    positions: &[(usize, usize)],
+    requests: usize,
+    mut tick_height: u64,
+    max_tick_height: u64,
+    svm_ns_by_transaction: &mut [u64],
+    profile: &mut SlotProfile,
+    votes: &mut Vec<(Pubkey, Slot, Hash)>,
+    deliver: impl FnOnce(&mut SubmitRange<'_>, &mut SlotProfile) -> Result<(), ReplayFeedError>,
+) -> Result<(), ReplayFeedError> {
+    assert!(exec_threads > 0);
+    assert!(exec_threads <= exec_pool.current_num_threads());
+    let task_count = positions.len();
+    if task_count == 0 {
+        // Tick-only banks need no scheduler or lease. In particular, do not
+        // retain an idle worker context merely to register a blockhash.
+        let start = Instant::now();
+        let result = deliver(
+            &mut |entries| {
+                crate::delivery::deliver_entries(
+                    entries,
+                    driver.tx_account_lock_limit(),
+                    &mut tick_height,
+                    max_tick_height,
+                    |txs, _| {
+                        assert!(txs.is_empty());
+                        Ok(())
+                    },
+                    |hash| {
+                        driver
+                            .register_replay_blockhash(slot, *hash)
+                            .map_err(Into::into)
+                    },
+                )?;
+                Ok(tick_height)
+            },
+            profile,
+        );
+        profile.execute_ns = profile.execute_ns.saturating_add(elapsed_ns(start));
+        return result;
+    }
     // Covers channel blocks, tasks, results, position tables and zero-preallocated
     // FIFO usage queues with geometric capacity slack. Queues are released each
     // session; the charge follows contexts retained by idle native workers.
@@ -245,46 +330,61 @@ pub(super) fn execute_slot_dataflow(
     let attachment = std::sync::RwLock::new(SchedulerStatus::<_, ()>::new(Some(session)));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut next = 0;
-        let delivery_start = Instant::now();
-        let delivery = crate::delivery::deliver_batches(
-            entry_txs,
-            driver.tx_account_lock_limit(),
-            |txs, indexes| {
-                assert_eq!(indexes.start, next);
-                let scheduled = with_active_scheduler(
-                    &attachment,
-                    |_, _| unreachable!("full-slot attachment has no arrival timeout"),
-                    |_| {},
-                    |session| {
-                        for tx in txs {
-                            session.schedule_execution(tx, next as u128)?;
-                            next += 1;
+        let delivery = deliver(
+            &mut |entries| {
+                crate::delivery::deliver_entries(
+                    entries,
+                    driver.tx_account_lock_limit(),
+                    &mut tick_height,
+                    max_tick_height,
+                    |txs, indexes| {
+                        assert_eq!(indexes.start, next);
+                        let scheduled = with_active_scheduler(
+                            &attachment,
+                            |_, _| unreachable!("full-slot attachment has no arrival timeout"),
+                            |_| {},
+                            |session| {
+                                for tx in txs {
+                                    session.schedule_execution(tx, next as u128)?;
+                                    next += 1;
+                                }
+                                Ok(())
+                            },
+                        );
+                        if scheduled.is_err() {
+                            return Err(
+                                match recover_scheduler_error_with(&attachment, Ok, |session| {
+                                    session.recover_error_after_abort()
+                                }) {
+                                    Ok(error) => ReplayFeedError::Transaction(error),
+                                    Err(ExecutionFault) => context
+                                        .0
+                                        .infrastructure_error
+                                        .lock()
+                                        .unwrap()
+                                        .take()
+                                        .expect("execution backend fault must have typed evidence"),
+                                },
+                            );
                         }
                         Ok(())
                     },
-                );
-                if scheduled.is_err() {
-                    return Err(
-                        match recover_scheduler_error_with(&attachment, Ok, |session| {
-                            session.recover_error_after_abort()
-                        }) {
-                            Ok(error) => ReplayFeedError::Transaction(error),
-                            Err(ExecutionFault) => context
-                                .0
-                                .infrastructure_error
-                                .lock()
-                                .unwrap()
-                                .take()
-                                .expect("execution backend fault must have typed evidence"),
-                        },
-                    );
-                }
-                Ok(())
+                    |hash| {
+                        finish_scheduler_attachment(
+                            &attachment,
+                            true,
+                            |session| session.pause_for_recent_blockhash(),
+                            |_| unreachable!("tick registration only pauses the attachment"),
+                        );
+                        driver
+                            .register_replay_blockhash(slot, *hash)
+                            .map_err(Into::into)
+                    },
+                )?;
+                Ok(tick_height)
             },
+            profile,
         );
-        profile.transaction_locks_ns = profile
-            .transaction_locks_ns
-            .saturating_add(elapsed_ns(delivery_start));
         let mut backend_fault = false;
         let (_, execution) = finish_scheduler_attachment(
             &attachment,

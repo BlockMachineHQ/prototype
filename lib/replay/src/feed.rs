@@ -10,12 +10,15 @@ use bm_shred::{ShredFilterState, ShredWindow, SlotComplete};
 use crossbeam_channel::{
     Receiver, RecvTimeoutError, Sender, TrySendError, bounded, never, unbounded,
 };
+#[cfg(test)]
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use solana_clock::Slot;
 #[cfg(test)]
 use solana_entry::entry::EntrySlice;
-use solana_entry::entry::{self, Entry, EntryType, UnverifiedSignatures};
+#[cfg(test)]
+use solana_entry::entry::UnverifiedSignatures;
+use solana_entry::entry::{self, Entry, EntryType};
 use solana_hash::Hash;
 use solana_message::VersionedMessage;
 use solana_packet::PACKET_DATA_SIZE;
@@ -70,7 +73,10 @@ use native_execution::retained_bytes;
 #[path = "native_execution.rs"]
 mod native_execution;
 pub(crate) use native_execution::NativeTaskHandler;
+#[cfg(test)]
 use native_execution::execute_slot_dataflow;
+use native_execution::execute_slot_ranges;
+#[cfg(test)]
 use solana_svm_transaction::svm_message::SVMMessage;
 
 /// Maximum idle wait for atomic shutdown/failure and periodic maintenance checks.
@@ -2982,6 +2988,8 @@ impl ReplayHarness {
 pub(crate) enum ReplayEntryInput {
     Completed(bm_shred::CompletedSlotEntries),
     Harness(Vec<Entry>),
+    #[cfg(test)]
+    Ranges(Vec<Entry>, Vec<(std::ops::Range<usize>, bool)>),
 }
 
 impl From<bm_shred::CompletedSlotEntries> for ReplayEntryInput {
@@ -3001,6 +3009,8 @@ impl ReplayEntryInput {
         match self {
             Self::Completed(input) => input.entries(),
             Self::Harness(entries) => entries,
+            #[cfg(test)]
+            Self::Ranges(entries, _) => entries,
         }
     }
 }
@@ -3040,9 +3050,7 @@ pub(crate) fn replay_slot(
     // Reserve before preparation creates verification/evidence buffers or native
     // sanitized transactions. This charge outlives execution and verification;
     // scheduler and DAG allocations retain their own independent reservations.
-    let _preparation_charge = driver
-        .store
-        .reserve_retained_bytes(preparation_retained_bytes(entries)?)?;
+    let _preparation_charge = driver.reserve_replay_bytes(preparation_retained_bytes(entries)?)?;
     // Synthesize the per-slot sysvars (Clock/SlotHashes) for this slot BEFORE
     // executing it. The slot's blockhash is the final entry hash checked above.
     let prepare_start = Instant::now();
@@ -3057,116 +3065,74 @@ pub(crate) fn replay_slot(
     // once and shared by reference across the group's parallel executors.
     let exec_env = driver.slot_exec_env();
 
-    // Compact native PoH input lets sanitation consume the transactions. Compute
-    // the pure complete-slot tick result while raw entries are available, but
-    // retain its existing propagation point until RA-4 orchestration is aligned.
-    let (ticks_per_slot, hashes_per_tick) = driver.tick_params(slot);
-    let tick_result = verify_ticks(slot, parent_slot, entries, ticks_per_slot, hashes_per_tick);
-    let poh_entries = entry::entries_to_verification_data(entries);
-    let (provenance, entries, ranges) = match input {
-        ReplayEntryInput::Completed(input) => {
-            let (identity, generation, entries, ranges) = input.into_parts();
-            (Some((identity, generation)), entries, ranges)
-        }
-        ReplayEntryInput::Harness(entries) => (None, entries, Vec::new()),
-    };
-    // Retain actual shred ranges/finality and identity through the scoped replay.
-    // Harness input has one synthetic entry batch, never synthetic shred ranges.
-    let _provenance = provenance;
-    let entry_ranges: Vec<_> = if ranges.is_empty() {
-        std::iter::once(0..entries.len()).collect()
-    } else {
-        ranges.iter().map(|range| range.entries.clone()).collect()
-    };
-    let mut entries = entries.into_iter();
-
-    // Phase 1 — sanitize transactions and derive account locks after prepare_slot
-    // populated the child SlotHashes needed for dynamic ALT loading.
-    let mut votes = Vec::new();
-    let mut entry_txs: Vec<Vec<ReplayTransaction>> = Vec::new();
-    let mut positions = Vec::new();
-    let mut transaction_locks: Vec<TransactionLocks> = Vec::new();
-    let mut unverified = Vec::new();
-    wall.enter(1);
-    for range in entry_ranges {
-        let sanitize_start = Instant::now();
-        let batch = entries.by_ref().take(range.len()).collect();
-        let prepared = sanitize_owned_batch(
-            batch,
-            range.start,
-            &address_loader,
-            &sanitize,
-            pool,
-            driver,
-            &_preparation_charge,
-        );
-        profile.sanitize_verify_ns = profile
-            .sanitize_verify_ns
-            .saturating_add(elapsed_ns(sanitize_start));
-        let prepared = prepared?;
-        unverified.push(prepared.unverified_signatures);
-        for (offset, entry) in prepared.entries.into_iter().enumerate() {
-            if let EntryType::Transactions(txs) = entry {
-                positions.extend((0..txs.len()).map(|index| (range.start + offset, index)));
-                entry_txs.push(txs);
-            }
-        }
-    }
-    assert!(
-        entries.next().is_none(),
-        "validated ranges cover owned input"
-    );
-
-    wall.enter(2);
-
-    // The asynchronous DAG job owns its locksets beyond the coordinator's life.
-    let request_count = entry_txs
+    // Reserve metadata from raw coordinates before any task can execute. Loaded
+    // ALT keys count toward the request upper bound even before sanitation.
+    let positions: Vec<_> = entries
         .iter()
-        .flatten()
-        .map(|tx| tx.account_keys().len())
+        .enumerate()
+        .flat_map(|(entry, value)| {
+            (0..value.transactions.len()).map(move |transaction| (entry, transaction))
+        })
+        .collect();
+    let request_count = entries
+        .iter()
+        .flat_map(|entry| &entry.transactions)
+        .map(|tx| {
+            tx.message.static_account_keys().len()
+                + tx.message
+                    .address_table_lookups()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|lookup| lookup.writable_indexes.len() + lookup.readonly_indexes.len())
+                    .sum::<usize>()
+        })
         .sum::<usize>();
-    let dag_charge = driver.store.reserve_retained_bytes(
+    let dag_charge = driver.reserve_replay_bytes(
         (request_count as u64)
             .saturating_mul(512)
             .saturating_add(tx_count.saturating_mul(256)),
     )?;
-    let locks_start = Instant::now();
-    for tx in entry_txs.iter().flatten() {
-        transaction_locks.push(TransactionLocks::from_transaction(tx));
-    }
-    profile.transaction_locks_ns = profile
-        .transaction_locks_ns
-        .saturating_add(elapsed_ns(locks_start));
+    let (ticks_per_slot, hashes_per_tick) = driver.tick_params(slot);
+    let mut tick_height = parent_slot
+        .checked_add(1)
+        .and_then(|height| height.checked_mul(ticks_per_slot))
+        .expect("parent tick height overflow");
+    let max_tick_height = slot
+        .checked_add(1)
+        .and_then(|height| height.checked_mul(ticks_per_slot))
+        .expect("maximum tick height overflow");
+    let (provenance, entries, entry_ranges) = match input {
+        ReplayEntryInput::Completed(input) => {
+            let (identity, generation, entries, ranges) = input.into_parts();
+            (
+                Some((identity, generation)),
+                entries,
+                ranges
+                    .into_iter()
+                    .map(|range| (range.entries, range.last_in_slot))
+                    .collect::<Vec<_>>(),
+            )
+        }
+        ReplayEntryInput::Harness(entries) => {
+            let len = entries.len();
+            (None, entries, vec![(0..len, true)])
+        }
+        #[cfg(test)]
+        ReplayEntryInput::Ranges(entries, ranges) => (None, entries, ranges),
+    };
+    // Retain actual shred ranges/finality and identity through the scoped replay.
+    // Harness input has one synthetic entry batch, never synthetic shred ranges.
+    let _provenance = provenance;
+    let mut entries = entries.into_iter();
 
-    // Per-slot block-cost admission (Phase 2 item): estimated
-    // `CostModel::calculate_cost` per sanitized transaction against the
-    // per-slot `CostTracker` (pinned crate, exact limits). Agave replay
-    // checks committed costs POST-execution; the estimates are execution-
-    // independent, so the check runs pre-execution here — the actual-cost
-    // reconciliation moves it post-execution with the observer-bank
-    // integration. On this single-fork runtime an over-limit result is typed
-    // evidence — loud, counted, non-fatal (agave replay would fail block
-    // verification); see `ReplayDriver::check_slot_cost_admission`.
-    if let Err(rejection) = driver.check_slot_cost_admission(&entry_txs) {
-        counter!(REPLAY_COST_ADMISSION_REJECTED).increment(1);
-        tracing::warn!(
-            slot,
-            signature = %rejection.signature,
-            class = ?rejection.class,
-            block_cost = rejection.block_cost,
-            "block-cost admission rejected the slot (estimated-cost evidence mode)"
-        );
-    }
-
-    // Phase 2 — spawn block verification (deferred tx signatures + the PoH
-    // entry-hash chain + tick structure) to run CONCURRENTLY with execute, then
-    // join it before freeze. This hides the verify cost under execute (the serial
-    // `sanitize_verify` prefix is now hash/sanitize only) AND closes the 1:1
-    // fidelity gap — bm previously never checked the PoH chain or tick structure.
-    // A verify failure is fatal, exactly as agave refuses to freeze an unverified
-    // block.
-    let poh_start_hash = exec_env.poh_start_hash();
-    let mut svm_ns_by_transaction = vec![0u64; transaction_locks.len()];
+    let mut votes = Vec::new();
+    let mut transaction_locks: Vec<TransactionLocks> = Vec::new();
+    let mut last_entry_hash = exec_env.poh_start_hash();
+    let mut tick_hash_count = 0;
+    let mut next_transaction = 0;
+    let mut estimated_cost_rejected = false;
+    let mut verification = driver.verification(slot)?;
+    let mut svm_ns_by_transaction = vec![0u64; positions.len()];
     let cache_sample = crate::svm_metrics::CacheSample::new(
         driver
             .processor
@@ -3176,52 +3142,128 @@ pub(crate) fn replay_slot(
             .clone(),
     );
     wall.enter(3);
-    let execution_result = std::thread::scope(|scope| -> Result<(), ReplayFeedError> {
-        let verify_handle = scope.spawn(move || {
-            verify_prepared_block(
-                slot,
-                tick_result,
-                &poh_entries,
-                &poh_start_hash,
-                &unverified,
-                pool,
-            )
-        });
+    let execution_result = execute_slot_ranges(
+        slot,
+        driver,
+        &exec_env,
+        exec_pool,
+        exec_threads,
+        &positions,
+        request_count,
+        tick_height,
+        max_tick_height,
+        &mut svm_ns_by_transaction,
+        &mut profile,
+        &mut votes,
+        |submit, profile| {
+            use solana_ledger::blockstore_processor::{
+                ReplayEntry, TickVerificationContext, verify_ticks_with_context,
+            };
+            for (range, slot_full) in entry_ranges {
+                let batch: Vec<_> = entries.by_ref().take(range.len()).collect();
+                let mut tick_wall =
+                    crate::wall_metrics::Wall::new("verify", crate::wall_metrics::VERIFY);
+                verify_ticks_with_context(
+                    TickVerificationContext {
+                        slot,
+                        tick_height,
+                        max_tick_height,
+                        hashes_per_tick,
+                        alpenglow_ticks: false,
+                    },
+                    &batch,
+                    slot_full,
+                    &mut tick_hash_count,
+                )
+                .map_err(|error| crate::verification::tick_error(slot, error))?;
+                tick_wall.outcome("ok");
+                drop(tick_wall);
+                let next_hash = batch
+                    .last()
+                    .map(|entry| entry.hash)
+                    .unwrap_or(last_entry_hash);
+                verification.poh(
+                    pool,
+                    entry::entries_to_verification_data(&batch),
+                    last_entry_hash,
+                    _preparation_charge.clone(),
+                )?;
 
-        // Admit original entries first, then dispatch singleton transactions.
-        // Keep transaction SVM weights in ledger order for the measured DAG.
-        let execution = {
-            let _join_tail = wall.enter_on_drop(4);
-            execute_slot_dataflow(
-                slot,
-                driver,
-                &exec_env,
-                exec_pool,
-                exec_threads,
-                entry_txs,
-                &positions,
-                &mut svm_ns_by_transaction,
-                &mut profile,
-                &mut votes,
-            )
-        };
-        // Includes the implicit scoped join on an execution error. Preserve the
-        // existing error/panic precedence rather than changing verification policy.
-        execution?;
+                wall.enter(1);
+                let sanitize_start = Instant::now();
+                let prepared = sanitize_owned_batch(
+                    batch,
+                    range.start,
+                    &address_loader,
+                    &sanitize,
+                    transaction_hash_pool(),
+                    driver,
+                    &_preparation_charge,
+                );
+                profile.sanitize_verify_ns = profile
+                    .sanitize_verify_ns
+                    .saturating_add(elapsed_ns(sanitize_start));
+                let prepared = prepared?;
+                verification.signatures(
+                    pool,
+                    prepared.unverified_signatures,
+                    _preparation_charge.clone(),
+                )?;
 
-        // Join block verification before freeze — agave joins its async verify
-        // (`confirm_full_slot:1190-1195`) before `bank.freeze()`. A verify-thread
-        // panic is itself a fatal halt (never a silent skip).
-        verify_handle
-            .join()
-            .map_err(|_| ReplayFeedError::SlotReplayPanicked { slot })??;
-        Ok(())
-    });
+                wall.enter(2);
+                let locks_start = Instant::now();
+                let mut replay_entries = Vec::with_capacity(prepared.entries.len());
+                for entry in prepared.entries {
+                    let starting_index = next_transaction;
+                    if let EntryType::Transactions(txs) = &entry {
+                        next_transaction += txs.len();
+                        transaction_locks
+                            .extend(txs.iter().map(TransactionLocks::from_transaction));
+                        if !estimated_cost_rejected
+                            && let Err(rejection) =
+                                driver.check_slot_cost_admission(std::slice::from_ref(txs))
+                        {
+                            estimated_cost_rejected = true;
+                            counter!(REPLAY_COST_ADMISSION_REJECTED).increment(1);
+                            tracing::warn!(slot, signature = %rejection.signature, class = ?rejection.class,
+                                block_cost = rejection.block_cost, "block-cost estimate rejected the slot (evidence only)");
+                        }
+                    }
+                    replay_entries.push(ReplayEntry {
+                        entry,
+                        starting_index,
+                    });
+                }
+                profile.transaction_locks_ns = profile
+                    .transaction_locks_ns
+                    .saturating_add(elapsed_ns(locks_start));
+                wall.enter(3);
+                tick_height = submit(replay_entries)?;
+                verification.collect()?;
+                last_entry_hash = next_hash;
+            }
+            assert!(
+                entries.next().is_none(),
+                "validated ranges cover owned input"
+            );
+            Ok(())
+        },
+    );
+    wall.enter(4);
+    let verification_result = verification.finish();
+    *driver.verification_queue.lock().unwrap() = verification.into_idle();
     // post_execute covers native cache sample emission and execution-result
     // propagation. Stage indices are labels, not chronological ordering.
     wall.enter(6);
     drop(cache_sample);
+    if matches!(
+        &verification_result,
+        Err(ReplayFeedError::SlotReplayPanicked { .. })
+    ) {
+        return verification_result.map(|_| unreachable!());
+    }
     execution_result?;
+    verification_result?;
     // freeze includes DAG-job/outcome construction and vote projection as well
     // as finalize_slot; keep this scope through the successful return.
     wall.enter(5);
@@ -3236,7 +3278,7 @@ pub(crate) fn replay_slot(
     // (== agave's `last_blockhash`). T1: the lattice fold inside runs on
     // `exec_pool` (idle here — the slot's handlers joined at scope exit).
     let finalize_start = Instant::now();
-    let computed_hash = driver.finalize_slot(slot, parent_slot, block_hash, exec_pool)?;
+    let computed_hash = driver.finalize_replayed_slot(slot, parent_slot, block_hash, exec_pool)?;
     // Charge retained HSF/lockout projections from this bank's actual live
     // vote-account count BEFORE rollback (not the delegation count in tuple .1).
     // 8192 bytes/voter covers the pinned 31-entry
@@ -3838,6 +3880,18 @@ fn preparation_retained_bytes(entries: &[Entry]) -> Result<u64, ReplayFeedError>
     Ok(bytes)
 }
 
+/// Match native's independent four-thread transaction hashing/sanitation pool.
+fn transaction_hash_pool() -> &'static ThreadPool {
+    static POOL: std::sync::OnceLock<ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|index| format!("bmReplayHash{index:02}"))
+            .build()
+            .expect("build replay transaction hash pool")
+    })
+}
+
 /// Consume one actual completed batch using native threshold, parallelism and
 /// error selection. The caller reserves the full preparation lifetime before
 /// constructing this batch. Evidence is temporary, serialized before ownership
@@ -3985,6 +4039,7 @@ fn verify_block(
 ///   1. tick structure (`verify_ticks`),
 ///   2. the PoH entry-hash chain (`EntrySlice::verify`, :1822-1846),
 ///   3. the deferred transaction signatures (:1892-1927).
+#[cfg(test)]
 fn verify_prepared_block(
     slot: Slot,
     tick_result: Result<(), ReplayFeedError>,
@@ -4023,6 +4078,7 @@ fn verify_prepared_block(
 /// A frozen parent's cumulative height includes skipped slots. Incremental bank
 /// heights/finality and migration support remain separate integration work;
 /// this caller still receives only complete Tower slots.
+#[cfg(test)]
 fn verify_ticks(
     slot: Slot,
     parent_slot: Slot,
@@ -4363,7 +4419,7 @@ fn emit_log(
         prepare_slot_ms = ns_to_ms(stats.profile.prepare_slot_ns),
         sanitize_verify_ms = ns_to_ms(stats.profile.sanitize_verify_ns),
         vote_scan_ms = ns_to_ms(stats.profile.vote_scan_ns),
-        execute_ms = ns_to_ms(stats.profile.execute_ns),
+        range_pipeline_ms = ns_to_ms(stats.profile.execute_ns),
         execute_check_ms = ns_to_ms(stats.profile.execute_check_ns),
         execute_svm_ms = ns_to_ms(stats.profile.execute_svm_ns),
         svm_load_ms = ns_to_ms(stats.profile.svm_load_ns),
@@ -4374,8 +4430,8 @@ fn emit_log(
             / (stats.profile.critical_path_dag_ns.max(1) as f64)),
         transaction_locks_ms = ns_to_ms(stats.profile.transaction_locks_ns),
         dag_calc_ms = ns_to_ms(stats.profile.dag_calc_ns),
-        // Summed SVM work / parallel execute wall.
-        realized_parallelism =
+        // Overlapping SVM service / range-pipeline wall, including preparation.
+        svm_work_per_pipeline_wall =
             (stats.profile.execute_svm_ns as f64 / (stats.profile.execute_ns.max(1) as f64)),
         execute_commit_ms = ns_to_ms(stats.profile.execute_commit_ns),
         commit_collect_ms = ns_to_ms(stats.profile.commit_collect_ns),
@@ -4640,12 +4696,15 @@ mod tests {
         accounts.extend((0..4096).map(|_| (Pubkey::new_unique(), delegation.clone())));
         let (driver, worker, dir, blockhash) = replay_test_driver_with_accounts(&accounts, 2);
         assert_eq!(driver.stakes_cache_counts(), Some((1, 4096)));
-        // Leave enough budget for one voter, but not the erroneous 4096 * 8192
-        // reservation. This executes the actual production freeze/capture path.
+        // Leave enough budget for the charged native result queue and one voter,
+        // but not the erroneous 4096 * 8192 voter reservation.
         let pressure = driver
             .store
             .reserve_retained_bytes(
-                crate::overlay::MAX_RETAINED_BYTES - driver.store.retained_bytes() - (8 << 20),
+                crate::overlay::MAX_RETAINED_BYTES
+                    - driver.store.retained_bytes()
+                    - crate::verification::QUEUE_RETAINED_BYTES
+                    - (8 << 20),
             )
             .unwrap();
         let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
@@ -5570,6 +5629,7 @@ mod tests {
     }
 
     include!("feed_repair_rejection_tests.rs");
+    include!("feed_range_tests.rs");
 
     #[test]
     fn duplicate_two_heights_in_one_gossip_pass_skip_already_dumped_descendants() {
@@ -7755,11 +7815,19 @@ mod tests {
                             &[&payer],
                         )
                         .unwrap();
-                        vec![Entry {
-                            num_hashes: 1,
-                            hash: Hash::new_unique(),
-                            transactions: vec![tx],
-                        }]
+                        let hash = entry::next_hash(
+                            &driver.last_blockhash().unwrap(),
+                            1,
+                            std::slice::from_ref(&tx),
+                        );
+                        vec![
+                            Entry {
+                                num_hashes: 1,
+                                hash,
+                                transactions: vec![tx],
+                            },
+                            Entry::new(&hash, 1, vec![]),
+                        ]
                     } else {
                         retained_entries(driver.last_blockhash().unwrap(), None)
                     };
@@ -8300,8 +8368,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "manual matched-input native-session/legacy execution benchmark"]
-    fn native_session_matched_input_benchmark() {
+    #[ignore = "manual matched-input whole-batch/completed-range pipeline benchmark"]
+    fn completed_range_matched_input_benchmark() {
         let system = solana_sdk_ids::system_program::id();
         let payers: Vec<_> = (0..16).map(|_| Keypair::new()).collect();
         let sinks: Vec<_> = (0..64).map(|_| Pubkey::new_unique()).collect();
@@ -8322,33 +8390,59 @@ mod tests {
         let mut program = AccountSharedData::new(1, 0, &solana_sdk_ids::native_loader::id());
         solana_account::WritableAccount::set_executable(&mut program, true);
         accounts.push((system, program));
-        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 2);
+        let (driver, worker, dir, _) = replay_test_driver_with_accounts(&accounts, 65);
         let verify = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let parent = retained_anchor(&driver, &verify);
         let hash = driver.last_blockhash().unwrap();
-        let transactions = sinks
+        let transactions: Vec<_> = sinks
             .iter()
             .enumerate()
             .map(|(index, sink)| {
                 solana_system_transaction::transfer(&payers[index % payers.len()], sink, 1, hash)
             })
             .collect();
-        let entry = Entry::new(&hash, 1, transactions);
-        let tick = Entry::new(&entry.hash, 1, vec![]);
-        let payload = vec![entry, tick];
+        let mut payload = Vec::new();
+        let mut previous = hash;
+        for tx in transactions {
+            let entry = Entry::new(&previous, 1, vec![tx]);
+            previous = entry.hash;
+            payload.push(entry);
+        }
+        payload.push(Entry::new(&previous, 1, vec![]));
         let mut reference = None;
         for width in [1, 4] {
             let pool = ThreadPoolBuilder::new().num_threads(width).build().unwrap();
             for sample in 0..12 {
-                let legacy = sample % 4 == 0 || sample % 4 == 3;
-                TEST_LEGACY_EXECUTION.with(|flag| flag.set(legacy));
+                let split_ranges = sample % 4 == 0 || sample % 4 == 3;
+                let ranges = if split_ranges {
+                    (0..payload.len())
+                        .step_by(8)
+                        .map(|start| {
+                            let end = (start + 8).min(payload.len());
+                            (start..end, end == payload.len())
+                        })
+                        .collect()
+                } else {
+                    vec![(0..payload.len(), true)]
+                };
+                assert_eq!(ranges.len() > 1, split_ranges);
                 let start = Instant::now();
                 let result = driver.with_retained_parent(
                     &parent,
                     retained_metadata(3, 2, parent.metadata.block_id),
-                    || replay_slot(3, 2, payload.clone(), &driver, &verify, &pool, width, 0),
+                    || {
+                        super::replay_slot(
+                            3,
+                            2,
+                            ReplayEntryInput::Ranges(payload.clone(), ranges),
+                            &driver,
+                            &verify,
+                            &pool,
+                            width,
+                            0,
+                        )
+                    },
                 );
-                TEST_LEGACY_EXECUTION.with(|flag| flag.set(false));
                 let wall_ns = elapsed_ns(start);
                 let result = result.unwrap().unwrap();
                 let bank = result.bank.unwrap();
@@ -8359,7 +8453,7 @@ mod tests {
                 }
                 if sample >= 4 {
                     println!(
-                        "session_bench legacy={legacy} handlers={width} transactions=64 wall_ns={wall_ns} execute_ns={}",
+                        "range_bench split_ranges={split_ranges} handlers={width} transactions=64 wall_ns={wall_ns} pipeline_ns={}",
                         result.outcome.profile.execute_ns
                     );
                 }

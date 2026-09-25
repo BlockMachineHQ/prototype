@@ -105,6 +105,7 @@ impl Wall {
 
     /// Transition before an enclosing thread scope joins, even if its body
     /// unwinds. No change to the scope's result or panic precedence.
+    #[cfg(test)]
     pub(crate) fn enter_on_drop(&mut self, stage: usize) -> EnterOnDrop<'_> {
         EnterOnDrop(self, stage)
     }
@@ -123,7 +124,9 @@ impl Wall {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct EnterOnDrop<'a>(&'a mut Wall, usize);
+#[cfg(test)]
 impl Drop for EnterOnDrop<'_> {
     fn drop(&mut self) {
         self.0.enter(self.1);

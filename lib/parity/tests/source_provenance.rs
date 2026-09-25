@@ -164,7 +164,8 @@ fn native_replay_uses_shared_indexed_sanitation() {
     let owned = body(feed, "sanitize_owned_batch", 0);
     assert!(owned.contains("entry::validate_and_hash_transactions_with_indexes("));
     assert!(!owned.contains("entry.clone()"));
-    assert!(body(feed, "verify_prepared_block", 0).contains("entry::verify_entries_cpu_in_pool("));
+    let verification = include_str!("../../replay/src/verification.rs");
+    assert!(body(verification, "poh", 0).contains("entry::verify_entries_cpu("));
 }
 
 #[test]
@@ -181,13 +182,13 @@ fn native_and_bm_share_batch_delivery() {
             .contains("schedule_batches_with_callbacks(")
     );
     let delivery = include_str!("../../replay/src/delivery.rs");
-    assert!(body(delivery, "deliver_batches", 0).contains("queue_batches_with_lock_retry("));
-    assert!(body(delivery, "process_batches", 0).contains("schedule_batches_with_callbacks("));
-    assert!(body(delivery, "try_lock_accounts", 0).contains("try_lock_transaction_batch("));
+    assert!(body(delivery, "deliver_entries", 0).contains("process_entries_with_processor("));
+    assert!(body(delivery, "process_batches", 1).contains("schedule_batches_with_callbacks("));
+    assert!(body(delivery, "try_lock_accounts", 1).contains("try_lock_transaction_batch("));
     let feed = include_str!("../../replay/src/feed.rs");
     let execution = include_str!("../../replay/src/native_execution.rs");
     assert!(
-        body(execution, "execute_slot_dataflow", 0).contains("crate::delivery::deliver_batches(")
+        body(execution, "execute_slot_ranges", 0).contains("crate::delivery::deliver_entries(")
     );
     assert!(!body(feed, "replay_slot", 0).contains("check_entry_batch("));
 }
@@ -233,12 +234,17 @@ fn native_and_bm_share_tick_validation_and_native_async_progress() {
         assert!(native.contains(input), "missing native bank input: {input}");
     }
     let feed = include_str!("../../replay/src/feed.rs");
-    assert!(body(feed, "verify_ticks", 0).contains("verify_ticks_with_context("));
-    assert!(!body(feed, "verify_ticks", 0).contains("verify_tick_hash_count("));
+    assert!(body(feed, "replay_slot", 0).contains("verify_ticks_with_context("));
+    assert!(!body(feed, "replay_slot", 0).contains("verify_tick_hash_count("));
     let confirm = body(&processor, "confirm_slot_entries", 0);
     assert!(confirm.contains("progress.async_verification().spawn("));
     assert!(processor.contains("pub fn collect_available_results("));
     assert!(processor.contains("pub fn wait_for_all_results("));
+    assert!(compact(&processor).contains("constRESULT_CHANNEL_CAPACITY:usize=100000;"));
+    let verification = include_str!("../../replay/src/verification.rs");
+    assert!(verification.contains("AsyncVerificationProgress::new()"));
+    assert!(body(verification, "collect", 0).contains("collect_available_results("));
+    assert!(body(verification, "finish", 0).contains("wait_for_all_results("));
 }
 
 #[test]

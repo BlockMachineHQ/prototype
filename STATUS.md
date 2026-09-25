@@ -23,9 +23,9 @@ Historical handoffs and their permissions are not current instructions.
 | ID | Target | State / next gate |
 |---|---|---|
 | RA-1 | Root maintenance | Preimage batching deployed/profiled on A1; target cost lower, whole-root acceptance open; parity blockers remain |
-| RA-2 | Sanitation and preparation | Owned preparation and native admission/delivery deployed on P1 with Linux/bounded live validation; per-batch boundaries, incremental input and resource/performance acceptance remain open |
+| RA-2 | Sanitation and preparation | Complete-slot per-range preparation/delivery locally validated on incremental-replay experiment; live deployment, incremental input and wider resource/performance acceptance remain open |
 | RA-3 | Scheduler delivery and lifecycle | Shared native engine/attachment, priority and reusable sessions integrated; local/D1 gates and bounded resource/benchmark checks passed; wider acceptance remains |
-| RA-4 | Verification orchestration | Shared native tick/async interface published; BM tick delegation locally validated; orchestration pending RA-2/RA-3 |
+| RA-4 | Verification orchestration | Per-range cumulative ticks, early PoH and independent signatures integrated and locally validated on incremental-replay experiment; partial arrival and wider acceptance remain open |
 | RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
 | RA-5 | Account-layer optimization | Opt-in experiment `b35bce7` locally/D1 gated and clean-stop/reopen validated; bounded live write elision measured, cold-pressure timing regressed; production approval and RA-G remain open |
 
@@ -34,6 +34,31 @@ source audit, local gate, live validation, and performance acceptance are separa
 results. A discovered correctness defect takes precedence over performance
 ordering. If its correction needs account-layer redesign, record the blocker and
 seek approval rather than widening scope.
+
+### Incremental-replay experiment (September 25)
+
+Operator requested implementation/landing in a separate experimental worktree and
+authorized iterative A1 `make stop` / `make run` towards the replay goal. Branch
+`experiment/incremental-replay`, worktree `prototype-incremental-replay`, starts
+at `4ba1d60`; Agave remains `81df517003`. The first implemented slice replaces
+whole-slot preparation/verification with per-completed-range native entry/tick
+delivery, one scheduler attachment and cumulative asynchronous verification.
+Clean native verification queues are budgeted/recycled and idle ownership is
+reclaimed before attempt reservations refuse capacity. Complete local `make gate`
+passed (484 replay tests, five existing manual ignores; 105 shred; nine provenance).
+[Implementation, tests and measurement contracts](docs/reports/2026-09-25-completed-range-replay.md).
+
+Actual intake remains complete-slot. Next code work is the active-attempt lifecycle,
+incremental input coordinates/reservations and a distinct internal bank identity
+before terminal block ID discovery. The retained workspace currently restores only
+after a complete attempt; blocking it on missing input would starve mandatory feed
+duties. No partial-arrival or account-ownership redesign is claimed implemented.
+The older RA-2/RA-4 handoffs below describe the baseline this experiment supersedes.
+
+A1 was inspected at clean `3abef09`, PID 1051095, matching executable digest and
+default Jito flags. A read-only 60-second metric baseline was collected; the old
+leg is still running at this local-validation handoff. Deployment/run outcomes
+must be recorded separately after the authorized unchanged-checkout clean stop.
 
 ### Repair/live-intake experiment (September 25)
 

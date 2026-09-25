@@ -455,7 +455,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_SANITIZE_VERIFY_NS,
-        "Feed-thread nanoseconds spent sanitizing entries before deferred signature verification"
+        "Feed-thread wall nanoseconds waiting for per-range sanitation on the hash pool; overlaps earlier verification/execution and is included in the range-pipeline execute envelope"
     );
     describe_counter!(
         REPLAY_VOTE_SCAN_NS,
@@ -463,7 +463,7 @@ pub fn describe() {
     );
     describe_counter!(
         REPLAY_EXECUTE_NS,
-        "Transaction execution wall nanoseconds, including coordinator spawn/join, native buffering/cleanup and scoped handlers"
+        "Range-pipeline wall nanoseconds, including per-range tick checks, sanitation, submission, available verification collection and native execution drain; overlaps sanitation/worker timers, excludes final verification join and freeze; meaning changed from execution-only at the incremental-replay experiment"
     );
     describe_counter!(
         REPLAY_EXECUTE_CHECK_NS,

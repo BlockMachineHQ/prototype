@@ -167,6 +167,7 @@ impl SlotSysvars {
     /// slot's `blockhash` is registered into RecentBlockhashes (agave's
     /// `register_recent_blockhash` at the block boundary). Both accounts are part
     /// of the slot's accounts-delta; the driver mixes them into the lattice.
+    #[cfg(test)]
     pub fn finalize(
         &mut self,
         slot: Slot,
@@ -175,30 +176,51 @@ impl SlotSysvars {
         rent: &Rent,
         current: [Option<&AccountSharedData>; 2],
     ) -> Vec<(Pubkey, AccountSharedData)> {
+        vec![
+            (
+                sysvar::slot_history::id(),
+                self.finalize_history(slot, rent, current[0]),
+            ),
+            (
+                sysvar::recent_blockhashes::id(),
+                self.register_blockhash(blockhash, lamports_per_signature, rent, current[1]),
+            ),
+        ]
+    }
+
+    pub(crate) fn finalize_history(
+        &mut self,
+        slot: Slot,
+        rent: &Rent,
+        current: Option<&AccountSharedData>,
+    ) -> AccountSharedData {
         self.slot_history.add(slot);
-        let slot_history_account = sysvar_account_from_bytes(
-            current[0],
+        sysvar_account_from_bytes(
+            current,
             &wincode::serialize(&self.slot_history).expect("serialize SlotHistory"),
             SLOT_HISTORY_LEN,
             rent,
-        );
+        )
+    }
 
+    pub(crate) fn register_blockhash(
+        &mut self,
+        blockhash: Hash,
+        lamports_per_signature: u64,
+        rent: &Rent,
+        current: Option<&AccountSharedData>,
+    ) -> AccountSharedData {
         // Prepend this slot's blockhash (newest-first) and re-serialize. `old`
         // entries past 150 fall off the back, matching the BlockhashQueue ring.
         self.recent_blockhashes
             .push_front((blockhash, lamports_per_signature));
         self.recent_blockhashes.truncate(MAX_RECENT_BLOCKHASHES);
-        let recent_blockhashes_account = sysvar_account_from_bytes(
-            current[1],
+        sysvar_account_from_bytes(
+            current,
             &serialize_recent_blockhashes(&self.recent_blockhashes),
             RECENT_BLOCKHASHES_LEN,
             rent,
-        );
-
-        vec![
-            (sysvar::slot_history::id(), slot_history_account),
-            (sysvar::recent_blockhashes::id(), recent_blockhashes_account),
-        ]
+        )
     }
 
     /// A standalone copy of the live SlotHashes for ALT resolution. `SlotHashes`
