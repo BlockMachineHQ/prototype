@@ -1,5 +1,30 @@
 # bm — changelog
 
+## 2026-09-25 (confirmation-first slots experiment, local validation)
+
+- Created isolated worktree `../prototype-confirmation-first` on
+  `experiment/confirmation-first-slots`, based on `e889150`. Added bounded
+  signed block-ID certificates, incremental exact-ancestry selection, immediate
+  speculative fallback and continued exclusion of proven losing ancestry after
+  the target executes. Reused native transaction execution and existing bounded
+  target discovery/repair; dependency pins and store formats are unchanged.
+- Added `--no-speculative-replay`: wait for evidence instead of fallback and
+  suppress processed slot fanout at the bridge source. Required ancestors still
+  execute. Experimental confirmed notifications require an executed matching bank
+  hash. Corrected the unfrozen vote horizon to advance with applied roots.
+- Focused authentication, tally, selection, mismatch and real-SVM successful-vote
+  tests passed. Socket-level bm-stream coverage proves processed suppression even
+  with interslot updates enabled, while confirmed/finalized events still arrive.
+- Full local `make gate` passed: formatting, workspace/all-target check and clippy,
+  release tests (488 replay passed / five existing manual ignores, 101 shred,
+  12 stream unit plus four stream socket tests), release build and both profiling
+  selftests. The first gate attempt exceeded the 200-second tool timeout during
+  the fresh release build; a complete rerun with a longer timeout passed.
+  Release `bm --help` exposes the flag. Operator authorized commit/push of the
+  experimental branch; no hosts were contacted and no live reference-stream parity
+  or execution savings are claimed.
+  [Contract, comparison procedure and remaining gates](docs/design/confirmation-first-slots-experiment.md).
+
 ## 2026-09-22 (D1 Turbine / RAM-first profiling)
 
 - Operator-requested `make profile` on PID 4078178 first failed the 30-second

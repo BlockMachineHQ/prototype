@@ -15,6 +15,7 @@ pub mod feed;
 mod frozen_banks;
 pub mod metrics;
 pub mod overlay;
+pub mod replay_admission;
 pub mod slot_params;
 pub mod stakes;
 pub mod status_cache;

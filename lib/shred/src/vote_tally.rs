@@ -147,6 +147,12 @@ pub struct VoteOutcome {
 }
 
 impl SlotConfirm {
+    /// Whether the native admission kernel retained this exact voter/hash.
+    pub fn contains_vote(&self, voter: &Pubkey, hash: &Hash) -> bool {
+        self.tallies
+            .get(hash)
+            .is_some_and(|tally| tally.voted.contains(voter))
+    }
     /// The duplicate-confirmed (52%) hash for this slot, once one crosses.
     pub fn confirmed(&self) -> Option<Hash> {
         self.confirmed

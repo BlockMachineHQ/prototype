@@ -301,6 +301,12 @@ pub struct CliArgs {
     )]
     pub replay_exec_threads: usize,
 
+    /// Experimental: wait for exact confirmed-chain evidence instead of falling
+    /// back to speculative fork execution. Suppresses processed slot fanout.
+    /// Required ancestors still execute; missing evidence may stall replay/stop.
+    #[arg(long, help_heading = "TVU")]
+    pub no_speculative_replay: bool,
+
     /// Byte budget for the W2 base read cache (agave `ReadOnlyAccountsCache`):
     /// hot base-store accounts are kept deserialized so repeated reads are an
     /// Arc-clone instead of an mmap base read + re-parse. `0` disables it (the
@@ -502,6 +508,16 @@ mod tests {
         let args = parse(&[]).unwrap();
         assert_eq!(args.snapshot_peer, None);
         assert!(!args.snapshot_peer_only);
+    }
+
+    #[test]
+    fn speculative_fallback_is_default_and_can_be_disabled() {
+        assert!(!parse(&[]).unwrap().no_speculative_replay);
+        assert!(
+            parse(&["--no-speculative-replay"])
+                .unwrap()
+                .no_speculative_replay
+        );
     }
 
     #[test]

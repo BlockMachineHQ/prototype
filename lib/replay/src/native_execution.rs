@@ -152,7 +152,7 @@ pub(super) fn execute_slot_dataflow(
     positions: &[(usize, usize)],
     svm_ns_by_transaction: &mut [u64],
     profile: &mut SlotProfile,
-    votes: &mut Vec<(Pubkey, Slot, Hash)>,
+    votes: &mut Vec<crate::replay_admission::IdentifiedVote>,
 ) -> Result<(), ReplayFeedError> {
     #[cfg(test)]
     if TEST_LEGACY_EXECUTION.with(|flag| flag.get()) {

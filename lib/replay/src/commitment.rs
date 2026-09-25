@@ -21,7 +21,15 @@
 //! Raw votes peeked from unreplayed descendant blocks are deliberately NOT fed
 //! here — under the design they carry no commitment role.
 //!
-//! ## Publication is slot-keyed, after the bank exists
+//! ## Experimental publication override
+//!
+//! `enable_confirmation_first` additionally requires the attested bank hash to
+//! have executed before publication. The binary on the experimental branch
+//! enables this policy; the legacy constructor retains the reference behavior
+//! below for differential fixtures. Exact block-ID admission is supplementary
+//! evidence, not a different optimistic-confirmation threshold or root source.
+//!
+//! ## Reference publication is slot-keyed, after the bank exists
 //!
 //! agave's notification carries only the slot, and `notify_or_defer` publishes
 //! on bank freeze without re-checking the hash (Phase 4 re-key, 2026-09-04):
@@ -97,6 +105,7 @@ struct RootAggregation {
 }
 
 pub struct CommitmentTracker {
+    pub(crate) admission: Option<crate::replay_admission::AdmissionEvidence>,
     /// Per-slot distinct-voter tallies, held until the >2/3 crossing latches
     /// (then dropped; `confirmed` preserves the latch), or until vote age-out.
     tallies: HashMap<Slot, SlotConfirm>,
@@ -142,6 +151,7 @@ pub struct CommitmentTracker {
 impl CommitmentTracker {
     pub fn new(committed_frontier: Slot, stake_catalog: EpochStakeCatalog) -> Self {
         Self {
+            admission: None,
             tallies: HashMap::new(),
             confirmed: BTreeMap::new(),
             duplicate_confirmed: BTreeMap::new(),
@@ -177,6 +187,61 @@ impl CommitmentTracker {
         }
     }
 
+    /// Enable the experimental admission policy before listener/feed startup.
+    pub fn enable_confirmation_first(&mut self, speculative: bool) {
+        assert!(self.tallies.is_empty() && self.budget.is_none());
+        self.admission = Some(crate::replay_admission::AdmissionEvidence::new(speculative));
+    }
+
+    fn tally_bytes(&self, voters: usize) -> u64 {
+        // Includes up to two signed ID bindings per voter, source bits, weight
+        // maps and hash-map capacity slack, reserved BEFORE identity insertion.
+        voters as u64 * if self.admission.is_some() { 2048 } else { 512 }
+    }
+
+    pub fn observe_identified_vote(
+        &mut self,
+        vote: crate::replay_admission::IdentifiedVote,
+        source: crate::replay_admission::VoteSource,
+    ) -> (Option<Slot>, VoteOutcome) {
+        let (visible, outcome) =
+            self.observe_vote_with_outcome(vote.voter, vote.slot, vote.bank_hash);
+        if self
+            .tallies
+            .get(&vote.slot)
+            .is_some_and(|t| t.contains_vote(&vote.voter, &vote.bank_hash))
+            && let Some(context) = self.stake_catalog.for_slot(vote.slot)
+            && let Some(admission) = &mut self.admission
+        {
+            admission.observe(
+                vote,
+                source,
+                context.stakes().get(&vote.voter).copied().unwrap_or(0),
+                bm_shred::vote_tally::supermajority_stake(context.total_stake().get()),
+            );
+        }
+        // A late certificate may expose a mismatch with an already frozen bank.
+        // Do not let that same listener tick publish a misleading notification.
+        (visible.filter(|_| !self.evidence_failed()), outcome)
+    }
+
+    fn publication_ready(&self, slot: Slot) -> bool {
+        self.frozen.contains(&slot)
+            && self.admission.as_ref().is_none_or(|admission| {
+                admission.failure.is_none()
+                    && self
+                        .confirmed
+                        .get(&slot)
+                        .is_some_and(|hash| admission.has_hash(slot, *hash))
+            })
+    }
+
+    pub(crate) fn note_computed_bank(&mut self, slot: Slot, block_id: Hash, hash: Hash) {
+        if let Some(admission) = &mut self.admission {
+            admission.note_computed(slot, block_id, hash);
+        }
+    }
+
     /// Attach the shared pool after bootstrap, including any gossip tallies
     /// accumulated before the account store existed. This retains no account pin.
     pub(crate) fn bind_retention_budget(
@@ -208,7 +273,7 @@ impl CommitmentTracker {
                     .len();
                 charges.insert(
                     slot,
-                    self.reserve_vote_bytes(&budget, slot, voters as u64 * 512)?,
+                    self.reserve_vote_bytes(&budget, slot, self.tally_bytes(voters))?,
                 );
                 if let Some(votes) = self.vote_intake.get(&slot) {
                     for &key in votes.keys() {
@@ -273,11 +338,12 @@ impl CommitmentTracker {
     }
 
     pub(crate) fn evidence_failed(&self) -> bool {
-        self.evidence_failed.is_some()
+        self.evidence_failure_reason().is_some()
     }
 
     pub(crate) fn evidence_failure_reason(&self) -> Option<&'static str> {
         self.evidence_failed
+            .or_else(|| self.admission.as_ref().and_then(|a| a.failure))
     }
 
     fn reject_capacity(
@@ -402,7 +468,11 @@ impl CommitmentTracker {
         if slot < self.applied_floor
             || (slot <= self.committed_frontier.saturating_sub(VOTE_RETENTION_SLOTS)
                 && !self.frozen.contains(&slot))
-            || (slot > self.committed_frontier.saturating_add(VOTE_RETENTION_SLOTS)
+            || (slot
+                > self
+                    .committed_frontier
+                    .max(self.applied_floor)
+                    .saturating_add(VOTE_RETENTION_SLOTS)
                 && !self.frozen.contains(&slot))
         {
             self.stats.stale_votes += 1;
@@ -482,7 +552,7 @@ impl CommitmentTracker {
         if !self.tallies.contains_key(&slot)
             && let Some(budget) = &self.budget
         {
-            match self.reserve_vote_bytes(budget, slot, context.records().len() as u64 * 512) {
+            match self.reserve_vote_bytes(budget, slot, self.tally_bytes(context.records().len())) {
                 Ok(charge) => {
                     self.tally_charges.insert(slot, charge);
                 }
@@ -556,7 +626,7 @@ impl CommitmentTracker {
             .vote_intake
             .remove(&slot)
             .map_or(0, |votes| votes.len());
-        if self.frozen.contains(&slot) {
+        if self.publication_ready(slot) {
             // This includes speculative siblings above the committed frontier.
             self.visible_tip = self.visible_tip.max(Some(slot));
             return (Some(slot), outcome);
@@ -582,7 +652,7 @@ impl CommitmentTracker {
             "frozen commitment evidence exceeds bank admission capacity"
         );
         self.frozen.insert(slot);
-        if self.pending.remove(&slot) {
+        if self.publication_ready(slot) && self.pending.remove(&slot) {
             self.visible_tip = self.visible_tip.max(Some(slot));
             vec![slot]
         } else {
@@ -666,6 +736,9 @@ impl CommitmentTracker {
     /// exact boundary can still be checked by the coordinator.
     pub fn note_applied_root(&mut self, root: Slot) {
         self.applied_floor = self.applied_floor.max(root);
+        if let Some(admission) = &mut self.admission {
+            admission.prune(self.applied_floor);
+        }
         self.tallies.retain(|slot, _| *slot >= self.applied_floor);
         self.tally_charges
             .retain(|slot, _| *slot >= self.applied_floor);
@@ -780,6 +853,114 @@ mod tests {
             .publish(EpochStakeContext::new(0, records).unwrap())
             .unwrap();
         catalog
+    }
+
+    #[test]
+    fn confirmation_first_requires_matching_execution_and_publishes_once() {
+        use crate::replay_admission::{IdentifiedVote, VoteSource};
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        tracker.enable_confirmation_first(false);
+        tracker.note_computed_bank(101, h(8), h(9));
+        assert!(tracker.note_frozen(101).is_empty());
+        for voter in 0..7 {
+            assert!(
+                tracker
+                    .observe_identified_vote(
+                        IdentifiedVote {
+                            voter: pk(voter),
+                            slot: 101,
+                            bank_hash: h(1),
+                            block_id: Some(h(2)),
+                        },
+                        VoteSource::Gossip
+                    )
+                    .0
+                    .is_none()
+            );
+        }
+        assert_eq!(tracker.confirmed_hash(101), Some(h(1)));
+        assert_eq!(
+            tracker.confirmed_slot(),
+            None,
+            "other frozen version must not publish"
+        );
+        tracker.note_computed_bank(101, h(2), h(1));
+        assert_eq!(tracker.note_frozen(101), vec![101]);
+        assert!(tracker.note_frozen(101).is_empty());
+        assert_eq!(tracker.observe_vote(pk(8), 101, h(1)), None);
+        assert_eq!(tracker.confirmed_slot(), Some(101));
+    }
+
+    #[test]
+    fn confirmation_first_moves_unfrozen_horizon_with_applied_root() {
+        use crate::replay_admission::{IdentifiedVote, VoteSource};
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        tracker.enable_confirmation_first(true);
+        tracker.note_applied_root(10_000);
+        for voter in 0..7 {
+            tracker.observe_identified_vote(
+                IdentifiedVote {
+                    voter: pk(voter),
+                    slot: 10_001,
+                    bank_hash: h(1),
+                    block_id: Some(h(2)),
+                },
+                VoteSource::Replay,
+            );
+        }
+        assert_eq!(
+            tracker
+                .admission
+                .as_ref()
+                .unwrap()
+                .next_target(10_000)
+                .unwrap()
+                .slot,
+            10_001
+        );
+        assert_eq!(
+            tracker.confirmed_slot(),
+            Some(10_000),
+            "pending proof is not publication"
+        );
+    }
+
+    #[test]
+    fn confirmation_first_missing_id_and_native_hash_cap_cannot_authorize_work() {
+        use crate::replay_admission::{IdentifiedVote, VoteSource};
+        let mut tracker = CommitmentTracker::new(100, catalog_10());
+        tracker.enable_confirmation_first(true);
+        for voter in 0..7 {
+            for hash in [h(1), h(2)] {
+                tracker.observe_identified_vote(
+                    IdentifiedVote {
+                        voter: pk(voter),
+                        slot: 101,
+                        bank_hash: hash,
+                        block_id: None,
+                    },
+                    VoteSource::Gossip,
+                );
+            }
+            let (_, outcome) = tracker.observe_identified_vote(
+                IdentifiedVote {
+                    voter: pk(voter),
+                    slot: 101,
+                    bank_hash: h(3),
+                    block_id: Some(h(4)),
+                },
+                VoteSource::Replay,
+            );
+            assert!(outcome.hash_capped);
+        }
+        assert!(
+            tracker
+                .admission
+                .as_ref()
+                .unwrap()
+                .next_target(100)
+                .is_none()
+        );
     }
 
     #[test]

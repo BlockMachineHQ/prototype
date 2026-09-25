@@ -2,6 +2,10 @@
 
 ## Contract and ownership
 
+The isolated confirmation-first slot experiment has a narrowly authorized
+admission/publication exception recorded in [STATUS](../../STATUS.md#current-decision).
+It does not close or redefine the alignment phases below.
+
 Operator direction, 2026-09-19: **pinned Agave defines replay behavior 1:1**.
 BM optimizes the surrounding shred delivery, low-memory storage and fanout.
 Any divergent replay behavior is a defect to correct, not a policy to preserve.

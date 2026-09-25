@@ -125,12 +125,203 @@ const RETAINED_WEDGE_TIMEOUT: Duration = Duration::from_secs(180);
 /// lost the last 11 MB at 8587055697 of 8589934592).
 #[derive(Default)]
 pub(crate) struct RetentionGuard {
+    confirmation_path: ConfirmationPath,
     since: Option<Instant>,
     root: Slot,
     bytes: u64,
     /// Applied root at the last high-water root-progress admission; the
     /// admission valve closes until the root advances or pressure resets.
     admitted_at_root: Option<Slot>,
+}
+
+/// Compact, budgeted metadata only. The reverse path is built incrementally;
+/// no execution is admitted until it reaches an authenticated retained parent.
+#[derive(Default)]
+struct ConfirmationPath {
+    target: Option<crate::replay_admission::Certificate>,
+    root: Slot,
+    path: Vec<bm_shred::CompletedSlotVersion>,
+    ready: bool,
+    charge: Option<crate::overlay::RetainedCharge>,
+}
+
+enum ConfirmationSelection {
+    Fallback,
+    Wait,
+    Exact(bm_shred::CompletedSlotVersion),
+}
+
+impl ConfirmationPath {
+    fn select(
+        &mut self,
+        window: &ShredWindow,
+        driver: &ReplayDriver,
+        frozen: &crate::frozen_banks::FrozenBanks,
+        commitment: &Mutex<CommitmentTracker>,
+    ) -> Result<ConfirmationSelection, ReplayFeedError> {
+        let root = driver.applied_root();
+        let (target, speculative, confirmed_tip) = {
+            let tracker = commitment.lock().unwrap();
+            if let Some(reason) = tracker.evidence_failure_reason() {
+                return Err(ReplayFeedError::RetainedInvariant(reason));
+            }
+            let Some(admission) = &tracker.admission else {
+                return Ok(ConfirmationSelection::Fallback);
+            };
+            (
+                admission.next_target(root),
+                admission.speculative,
+                admission.executed_tip(root),
+            )
+        };
+        if self.target != target || self.root != root {
+            self.path.clear();
+            self.ready = false;
+            self.target = target;
+            self.root = root;
+        }
+        let Some(target) = target else {
+            window.set_confirmation_repair(None);
+            return Ok(if speculative {
+                ConfirmationSelection::Fallback
+            } else {
+                ConfirmationSelection::Wait
+            });
+        };
+        if self.charge.is_none() {
+            match driver
+                .store
+                .reserve_retained_bytes(crate::observer::MAX_OBSERVER_BANKS as u64 * 512)
+            {
+                Ok(charge) => self.charge = Some(charge),
+                Err(OverlayError::RetentionExceeded { .. }) => {
+                    return Ok(ConfirmationSelection::Wait);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let anchor = driver.current_bank_id();
+        let retained = |slot, id| {
+            (anchor.slot == slot && anchor.block_id == id)
+                || frozen
+                    .banks
+                    .values()
+                    .filter_map(|bank| bank.state.as_ref())
+                    .any(|bank| bank.id.slot == slot && bank.id.block_id == id)
+        };
+        // Each visit validates at most four slots (each has a bounded number of
+        // retained versions). Persist progress instead of rescanning long paths.
+        for _ in 0..4 {
+            if self.ready {
+                break;
+            }
+            let (slot, id) = self
+                .path
+                .last()
+                .map_or((target.slot, target.block_id), |m| {
+                    (m.parent_slot, m.parent_block_id)
+                });
+            if retained(slot, id) {
+                self.ready = true;
+                break;
+            }
+            if slot <= root {
+                return Err(ReplayFeedError::RetainedInvariant(
+                    "certified ancestry conflicts with applied root",
+                ));
+            }
+            window.set_confirmation_repair(Some((root, slot)));
+            let mut found = None;
+            for tag in window.completed_versions(slot) {
+                match window.peek_slot_version(slot, tag) {
+                    Ok(Some((metadata, _))) if metadata.block_id == id => {
+                        found = Some(metadata);
+                        break;
+                    }
+                    Err(error @ bm_shred::WindowError::Io(_)) => return Err(error.into()),
+                    _ => {}
+                }
+            }
+            let Some(metadata) = found else {
+                return Ok(ConfirmationSelection::Wait);
+            };
+            if metadata.parent_slot >= metadata.slot {
+                return Err(ReplayFeedError::RetainedInvariant(
+                    "non-descending certified ancestry",
+                ));
+            }
+            if self.path.len() >= crate::observer::MAX_OBSERVER_BANKS {
+                return Err(ReplayFeedError::RetainedInvariant(
+                    "certified ancestry metadata capacity",
+                ));
+            }
+            self.path.push(metadata);
+        }
+        if !self.ready {
+            return Ok(ConfirmationSelection::Wait);
+        }
+        while self
+            .path
+            .last()
+            .is_some_and(|m| retained(m.slot, m.block_id))
+        {
+            self.path.pop();
+        }
+        let Some(metadata) = self.path.last().copied() else {
+            return Ok(ConfirmationSelection::Wait);
+        };
+        if let Some(tip) = confirmed_tip {
+            let parent_key = frozen
+                .banks
+                .iter()
+                .find_map(|(key, bank)| {
+                    bank.state
+                        .as_ref()
+                        .filter(|bank| {
+                            bank.id.slot == metadata.parent_slot
+                                && bank.id.block_id == metadata.parent_block_id
+                        })
+                        .map(|_| *key)
+                })
+                .or_else(|| {
+                    (anchor.slot == metadata.parent_slot
+                        && anchor.block_id == metadata.parent_block_id)
+                        .then(|| driver.chain_head())
+                });
+            let Some(parent_key) = parent_key else {
+                self.ready = false;
+                return Ok(ConfirmationSelection::Wait);
+            };
+            let tip_id = frozen
+                .banks
+                .get(&tip)
+                .and_then(|bank| bank.state.as_ref())
+                .map(|bank| bank.id.block_id)
+                .or_else(|| (tip == driver.chain_head()).then_some(anchor.block_id));
+            let passes_tip = self
+                .path
+                .iter()
+                .any(|m| m.slot == tip.0 && Some(m.block_id) == tip_id);
+            if !passes_tip && parent_key != tip && !frozen.contains_ancestor(parent_key, tip) {
+                return Err(ReplayFeedError::RetainedInvariant(
+                    "certified ancestry conflicts with executed certificate",
+                ));
+            }
+        }
+        window.set_confirmation_repair(Some((root, metadata.slot)));
+        if frozen
+            .rejected_versions
+            .contains_key(&(metadata.slot, metadata.version_tag))
+            || frozen
+                .rejected_candidates
+                .contains_key(&(metadata.slot, metadata.version_tag))
+        {
+            return Err(ReplayFeedError::RetainedInvariant(
+                "certified ancestry contains rejected payload",
+            ));
+        }
+        Ok(ConfirmationSelection::Exact(metadata))
+    }
 }
 
 impl RetentionGuard {
@@ -398,6 +589,7 @@ pub(crate) struct SlotOutcome {
     /// `(vote_account, voted_slot, attested_bank_hash)` harvested from this
     /// slot's vote txs. The vote account is the oracle's stake-weight key.
     votes: Vec<(Pubkey, Slot, Hash)>,
+    identified_votes: Vec<crate::replay_admission::IdentifiedVote>,
     /// Live candidate-cache projection, captured before speculative rollback.
     bank_vote_lockouts: crate::shadow::BankVoteLockouts,
     selection_charge: Option<crate::overlay::RetainedCharge>,
@@ -1247,7 +1439,15 @@ fn publish_confirmed_bank(
             return Ok(());
         }
     }
-    if let Some(key) = frozen.at_slot(slot) {
+    let key = if tracker.admission.is_some() {
+        tracker
+            .confirmed_hash(slot)
+            .map(|hash| (slot, hash))
+            .filter(|key| frozen.banks.contains_key(key))
+    } else {
+        frozen.at_slot(slot)
+    };
+    if let Some(key) = key {
         publish_selected_bank(
             bridge,
             frozen,
@@ -1682,6 +1882,9 @@ pub fn publish_cluster_confirmed(
     }
     let (tip, pending) = {
         let tracker = commitment.lock().unwrap();
+        if tracker.evidence_failed() {
+            return;
+        }
         (tracker.confirmed_slot(), tracker.pending_len())
     };
     let tip = tip.unwrap_or(0);
@@ -1821,9 +2024,12 @@ fn note_frozen_and_sync(
     if !newly_visible.is_empty() {
         publish_cluster_confirmed(bridge, &newly_visible, commitment);
     }
-    let crossings: Vec<(Slot, Hash)> = {
+    let (crossings, exact): (Vec<(Slot, Hash)>, bool) = {
         let tracker = commitment.lock().unwrap();
-        tracker.confirmed_entries().collect()
+        (
+            tracker.confirmed_entries().collect(),
+            tracker.admission.is_some(),
+        )
     };
     let epoch_schedule = driver.epoch_schedule();
     let base_epoch = epoch_schedule.get_epoch(driver.current_slot());
@@ -1832,9 +2038,16 @@ fn note_frozen_and_sync(
     // sibling version. Unresolved slots stay pending (fail-closed).
     let frozen = std::mem::take(&mut confirmed_chain.frozen);
     let resolve = |slot: Slot,
-                   _attested: Hash|
+                   attested: Hash|
      -> Option<bm_parity::vendored::heaviest_subtree_fork_choice::SlotHashKey> {
-        frozen.at_slot(slot)
+        if exact {
+            frozen
+                .banks
+                .contains_key(&(slot, attested))
+                .then_some((slot, attested))
+        } else {
+            frozen.at_slot(slot)
+        }
     };
     let before = confirmed_chain.stats().ambiguous;
     confirmed_chain.sync(
@@ -2069,6 +2282,18 @@ fn publish_repair_selection(
         duplicate_repairs: frozen.duplicate_repairs.clone(),
         ..Default::default()
     };
+    // Reuse the bounded native-shaped discovery/duplicate repair path for a
+    // certified target, including when our current complete version is wrong.
+    // This expected BANK hash is not substituted for any shred/block identity.
+    if let Some(target) = tracker
+        .admission
+        .as_ref()
+        .and_then(|a| a.next_target(window.root()))
+    {
+        selection
+            .duplicate_repairs
+            .insert(target.slot, target.bank_hash);
+    }
     for (&key, bank) in &frozen.banks {
         let Some(execution) = &bank.execution else {
             continue;
@@ -2212,10 +2437,17 @@ fn select_speculative_work(
     peeks: &mut usize,
     frozen: &crate::frozen_banks::FrozenBanks,
     root_progress_only: bool,
+    mut exact: Option<bm_shred::CompletedSlotVersion>,
+    confirmed_tip: Option<(Slot, Hash)>,
 ) -> Result<Option<SpeculativeWork>, ReplayFeedError> {
     // One discovery peek reserves the rest for execution selection. Cursor
     // advancement also caps cheap lookups over empty/known window slots.
-    let mut discovery_steps = SPECULATIVE_DISCOVERY_STEPS;
+    let directed = exact.is_some();
+    let mut discovery_steps = if directed {
+        0
+    } else {
+        SPECULATIVE_DISCOVERY_STEPS
+    };
     while let Some((slot, tag)) =
         forks.next_discovery(slots, driver.current_slot(), &mut discovery_steps, |slot| {
             window.completed_versions(slot)
@@ -2240,7 +2472,12 @@ fn select_speculative_work(
     }
     let mut selection_steps = SPECULATIVE_SELECTION_STEPS;
     while *peeks < SPECULATIVE_PEEKS_PER_WAIT {
-        let Some((slot, tag, cached)) = forks.next_pending(&mut selection_steps) else {
+        let next = if directed {
+            exact.take().map(|m| (m.slot, m.version_tag, Some(m)))
+        } else {
+            forks.next_pending(&mut selection_steps)
+        };
+        let Some((slot, tag, cached)) = next else {
             break;
         };
         if frozen.rejected_versions.contains_key(&(slot, tag))
@@ -2326,6 +2563,16 @@ fn select_speculative_work(
         if parent.is_none() && !root_parent {
             forks.retry_evicted_parent(&metadata);
             continue;
+        }
+        if !directed && let Some(tip) = confirmed_tip {
+            let parent_key = parent
+                .as_ref()
+                .map_or(driver.chain_head(), |p| (p.id.slot, p.hash));
+            if metadata.slot <= tip.0
+                || (parent_key != tip && !frozen.contains_ancestor(parent_key, tip))
+            {
+                continue;
+            }
         }
         if parent.as_ref().is_some_and(|parent| {
             parent.accounts.depth < frozen.depth_limit
@@ -2450,7 +2697,27 @@ pub(crate) fn run_speculative_step(
             .chain(commitment.lock().unwrap().confirmed_slot())
             .collect(),
     );
+    let directed = match retention.confirmation_path.select(
+        window,
+        driver,
+        &confirmed_chain.frozen,
+        commitment,
+    )? {
+        ConfirmationSelection::Exact(metadata) => Some(metadata),
+        ConfirmationSelection::Fallback => None,
+        ConfirmationSelection::Wait => {
+            counter!(crate::metrics::ADMISSION_WAIT).increment(1);
+            wall.outcome("confirmation_wait");
+            return Ok(None);
+        }
+    };
     let mut peeks = 0;
+    let confirmed_tip = commitment
+        .lock()
+        .unwrap()
+        .admission
+        .as_ref()
+        .and_then(|a| a.executed_tip(driver.applied_root()));
     let selection = select_speculative_work(
         slots,
         window,
@@ -2460,6 +2727,8 @@ pub(crate) fn run_speculative_step(
         &mut peeks,
         &confirmed_chain.frozen,
         root_progress_only,
+        directed,
+        confirmed_tip,
     );
     #[cfg(test)]
     {
@@ -2497,9 +2766,22 @@ pub(crate) fn run_speculative_step(
         }
         Err(error) => return Err(error),
     };
+    // Selection is the bank boundary. Evidence arriving during payload discovery
+    // gets another chance before a speculative bank starts execution.
+    if directed.is_none()
+        && commitment
+            .lock()
+            .unwrap()
+            .admission
+            .as_ref()
+            .is_some_and(|a| a.next_target(driver.applied_root()).is_some())
+    {
+        return Ok(None);
+    }
     let slot = metadata.slot;
     let root = metadata.version_tag;
     let started = Instant::now();
+    counter!(crate::metrics::ADMISSION_EXECUTIONS, "mode" => if directed.is_some() { "confirmed_chain" } else { "speculative" }).increment(1);
     wall.enter(1);
     let result = driver.with_retained_parent(&parent, metadata, || {
         replay_slot(
@@ -2522,6 +2804,11 @@ pub(crate) fn run_speculative_step(
             // a speculative candidate dies with evidence instead of
             // freezing (the canonical chain above stays evidence-mode).
             if executed.overcost {
+                if directed.is_some() {
+                    return Err(ReplayFeedError::RetainedInvariant(
+                        "certified ancestry exceeds block cost",
+                    ));
+                }
                 confirmed_chain.frozen.reject_candidate(
                     metadata,
                     crate::observer::DeadClass::OverCost,
@@ -2556,6 +2843,13 @@ pub(crate) fn run_speculative_step(
                     .bank
                     .expect("successful retained freeze has no bank");
                 assert_eq!(bank.hash, outcome.computed_hash);
+                {
+                    let mut tracker = commitment.lock().unwrap();
+                    tracker.note_computed_bank(slot, metadata.block_id, bank.hash);
+                    if let Some(reason) = tracker.evidence_failure_reason() {
+                        return Err(ReplayFeedError::RetainedInvariant(reason));
+                    }
+                }
                 confirmed_chain.frozen.record(
                     (slot, bank.hash),
                     (parent.id.slot, parent.hash),
@@ -2634,10 +2928,17 @@ pub(crate) fn run_speculative_step(
                 let visible: Vec<_> = {
                     let mut tracker = commitment.lock().unwrap();
                     outcome
-                        .votes
+                        .identified_votes
                         .iter()
                         .filter(|_| first_observation)
-                        .filter_map(|&(voter, slot, hash)| tracker.observe_vote(voter, slot, hash))
+                        .filter_map(|&vote| {
+                            tracker
+                                .observe_identified_vote(
+                                    vote,
+                                    crate::replay_admission::VoteSource::Replay,
+                                )
+                                .0
+                        })
                         .collect()
                 };
                 publish_cluster_confirmed(bridge, &visible, commitment);
@@ -2680,6 +2981,9 @@ pub(crate) fn run_speculative_step(
             }
         }
         Err(error @ (ReplayFeedError::BlockVerify { .. } | ReplayFeedError::Transaction(_))) => {
+            if directed.is_some() {
+                return Err(error);
+            }
             confirmed_chain.frozen.reject_candidate(
                 metadata,
                 crate::observer::DeadClass::ExecutionFailed,
@@ -3247,7 +3551,11 @@ pub(crate) fn replay_slot(
         tx_count,
         profile,
         computed_hash,
-        votes,
+        votes: votes
+            .iter()
+            .map(crate::replay_admission::IdentifiedVote::bank_vote)
+            .collect(),
+        identified_votes: votes,
         bank_vote_lockouts,
         dag_job: Some(dag_job),
     })
@@ -3287,7 +3595,7 @@ struct TransactionDone {
     apply_calls: u64,
     staged_writes: u64,
     vote_scan_ns: u64,
-    votes: Vec<(Pubkey, Slot, Hash)>,
+    votes: Vec<crate::replay_admission::IdentifiedVote>,
 }
 
 /// A handler's result and the identical native task handle.
@@ -3299,7 +3607,7 @@ struct ExecDone {
 }
 
 #[cfg(test)]
-type TransactionVotes = Vec<(Pubkey, Slot, Hash)>;
+type TransactionVotes = Vec<crate::replay_admission::IdentifiedVote>;
 
 /// Typed handler failure. Optional speculation can refuse capacity, but every
 /// panic is terminal, including a panic concurrent with a capacity error. The
@@ -3368,7 +3676,7 @@ fn execute_slot_dataflow_legacy(
     positions: &[(usize, usize)],
     svm_ns_by_transaction: &mut [u64],
     profile: &mut SlotProfile,
-    votes: &mut Vec<(Pubkey, Slot, Hash)>,
+    votes: &mut Vec<crate::replay_admission::IdentifiedVote>,
 ) -> Result<(), ReplayFeedError> {
     assert!(exec_threads > 0, "replay execution width must be positive");
     assert!(
@@ -3716,14 +4024,16 @@ fn execute_and_commit_entry(
 fn collect_successful_votes(
     txs: &[ReplayTransaction],
     exec: &EntryExec,
-    out: &mut Vec<(Pubkey, Slot, Hash)>,
+    out: &mut Vec<crate::replay_admission::IdentifiedVote>,
 ) {
     for &index in &exec.successful_tx_indices {
         let tx = txs
             .get(index)
             .expect("successful transaction index must reference its entry");
         if tx.is_simple_vote_transaction()
-            && let Some(vote) = oracle::vote_bank_hash(tx)
+            && let Some((voter, vote, _, _)) =
+                solana_vote::vote_parser::parse_sanitized_vote_transaction(tx)
+            && let Some(vote) = crate::replay_admission::IdentifiedVote::from_parsed(voter, &vote)
         {
             out.push(vote);
         }
@@ -5028,6 +5338,190 @@ mod tests {
         payer: Keypair,
         signer: Keypair,
         voters: Vec<Pubkey>,
+    }
+
+    fn certify_fixture(f: &AdversarialReplay, slot: Slot, hash: Hash, id: Hash) {
+        for &voter in &f.voters[..7] {
+            f.commitment.lock().unwrap().observe_identified_vote(
+                crate::replay_admission::IdentifiedVote {
+                    voter,
+                    slot,
+                    bank_hash: hash,
+                    block_id: Some(id),
+                },
+                crate::replay_admission::VoteSource::Gossip,
+            );
+        }
+    }
+
+    #[test]
+    fn confirmation_first_replays_only_certified_ancestry_and_waits_without_votes() {
+        for speculative in [false, true] {
+            let mut f = AdversarialReplay::new();
+            f.commitment
+                .lock()
+                .unwrap()
+                .enable_confirmation_first(speculative);
+            let root = f.driver.pin_current_bank().unwrap();
+            let first_entries = f.transfer(&root, 1);
+            let first = f.preview(2, &root, first_entries.clone());
+            let child_entries = f.transfer(&first, 2);
+            let child = f.preview(3, &first, child_entries.clone());
+            // Losing sibling is ready FIRST. Neither it nor the winning ancestor
+            // carries its own confirmation; the exact child certificate guides us.
+            let loser =
+                insert_retained_version(&f.window, 2, 1, &f.transfer(&root, 9), root.id.block_id);
+            let winner = insert_retained_version(&f.window, 2, 1, &first_entries, root.id.block_id);
+            let target = insert_retained_version(&f.window, 3, 2, &child_entries, winner.block_id);
+            assert_eq!(target.block_id, child.id.block_id);
+            f.slots.extend([(2, 1), (3, 2)]);
+            if !speculative {
+                f.step().unwrap();
+            }
+            assert!(
+                f.chain.frozen.banks.is_empty(),
+                "strict mode must not execute to obtain votes"
+            );
+            certify_fixture(&f, 3, child.hash, target.block_id);
+            let sub = f.bridge.hub.subscribe_default();
+            f.step().unwrap();
+            assert!(f.chain.frozen.banks.contains_key(&(2, first.hash)));
+            assert!(
+                f.forks
+                    .frozen_hashes_at(2)
+                    .iter()
+                    .all(|(tag, _)| *tag != loser.version_tag)
+            );
+            f.step().unwrap();
+            assert!(f.chain.frozen.banks.contains_key(&(3, child.hash)));
+            let mut confirmed = Vec::new();
+            while let Ok(BridgeEvent::Slot(event)) = sub.recv_timeout(Duration::from_millis(1)) {
+                if event.phase == SlotPhase::Confirmed {
+                    confirmed.push(event.slot);
+                }
+            }
+            assert_eq!(
+                confirmed,
+                vec![3],
+                "ancestor execution does not invent confirmation events"
+            );
+            for _ in 0..8 {
+                f.step().unwrap();
+            }
+            assert_eq!(
+                f.chain.frozen.banks.len(),
+                2,
+                "satisfied certificate must continue to exclude its losing ancestry"
+            );
+            drop(child);
+            drop(first);
+            drop(root);
+            drop(sub);
+            f.finish();
+        }
+    }
+
+    #[test]
+    fn confirmation_first_defaults_to_immediate_fallback_but_waits_for_known_missing_chain() {
+        let mut f = AdversarialReplay::new();
+        f.commitment.lock().unwrap().enable_confirmation_first(true);
+        let root = f.driver.pin_current_bank().unwrap();
+        let entries = f.transfer(&root, 1);
+        insert_retained_version(&f.window, 2, 1, &entries, root.id.block_id);
+        f.slots.insert(2, 1);
+        for _ in 0..4 {
+            f.step().unwrap();
+        }
+        assert_eq!(
+            f.chain.frozen.banks.len(),
+            1,
+            "no grace period or confirmation prerequisite for fallback"
+        );
+        let sibling =
+            insert_retained_version(&f.window, 4, 1, &f.transfer(&root, 9), root.id.block_id);
+        f.slots.insert(4, 1);
+        certify_fixture(&f, 5, Hash::new_unique(), Hash::new_unique());
+        for _ in 0..4 {
+            f.step().unwrap();
+        }
+        assert!(f.forks.frozen_hashes_at(4).is_empty());
+        assert_eq!(f.window.repair_targets(1, 1, 1, &[])[0].slot, 5);
+        assert!(
+            f.window
+                .peek_slot_version(4, sibling.version_tag)
+                .unwrap()
+                .is_some()
+        );
+        drop(root);
+        f.finish();
+    }
+
+    #[test]
+    fn confirmation_first_bounds_and_resumes_reverse_ancestry_discovery() {
+        let f = AdversarialReplay::new();
+        f.commitment
+            .lock()
+            .unwrap()
+            .enable_confirmation_first(false);
+        let root = f.driver.current_bank_id();
+        let mut parent_id = root.block_id;
+        let mut entry_hash = f.driver.last_blockhash().unwrap();
+        let mut target = None;
+        for slot in 2..=10 {
+            let entries = retained_entries(entry_hash, None);
+            entry_hash = entries.last().unwrap().hash;
+            let metadata = insert_retained_version(&f.window, slot, slot - 1, &entries, parent_id);
+            parent_id = metadata.block_id;
+            target = Some(metadata);
+        }
+        certify_fixture(&f, 10, Hash::new_unique(), target.unwrap().block_id);
+        let before = f.driver.store.retained_bytes();
+        let mut cursor = ConfirmationPath::default();
+        for length in [4, 8] {
+            assert!(matches!(
+                cursor
+                    .select(&f.window, &f.driver, &f.chain.frozen, &f.commitment)
+                    .unwrap(),
+                ConfirmationSelection::Wait
+            ));
+            assert_eq!(cursor.path.len(), length);
+        }
+        let ConfirmationSelection::Exact(next) = cursor
+            .select(&f.window, &f.driver, &f.chain.frozen, &f.commitment)
+            .unwrap()
+        else {
+            panic!("complete ancestry required")
+        };
+        assert_eq!(next.slot, 2);
+        assert!(f.driver.store.retained_bytes() > before);
+        drop(cursor);
+        assert_eq!(f.driver.store.retained_bytes(), before);
+        f.finish();
+    }
+
+    #[test]
+    fn confirmation_first_mismatched_target_never_publishes_confirmed() {
+        let mut f = AdversarialReplay::new();
+        f.commitment
+            .lock()
+            .unwrap()
+            .enable_confirmation_first(false);
+        let root = f.driver.pin_current_bank().unwrap();
+        let metadata =
+            insert_retained_version(&f.window, 2, 1, &f.transfer(&root, 1), root.id.block_id);
+        f.slots.insert(2, 1);
+        certify_fixture(&f, 2, Hash::new_unique(), metadata.block_id);
+        let sub = f.bridge.hub.subscribe_default();
+        assert!(matches!(
+            f.step(),
+            Err(ReplayFeedError::RetainedInvariant(
+                "certified block bank hash mismatch"
+            ))
+        ));
+        assert!(sub.recv_timeout(Duration::from_millis(1)).is_err());
+        drop(root);
+        drop(sub);
+        f.finish();
     }
 
     impl AdversarialReplay {
@@ -7155,6 +7649,8 @@ mod tests {
                 &mut peeks,
                 &crate::frozen_banks::FrozenBanks::default(),
                 false,
+                None,
+                None,
             )
             .unwrap()
             .is_none()
@@ -11605,7 +12101,13 @@ mod tests {
         exec.successful_tx_indices = vec![0, 1, 2];
         let mut harvested = Vec::new();
         collect_successful_votes(&txs, &exec, &mut harvested);
-        assert_eq!(harvested, [(vote.pubkey(), 1, bank_hash)]);
+        assert_eq!(
+            harvested
+                .iter()
+                .map(crate::replay_admission::IdentifiedVote::bank_vote)
+                .collect::<Vec<_>>(),
+            [(vote.pubkey(), 1, bank_hash)]
+        );
         exec.successful_tx_indices = vec![1, 2];
         harvested.clear();
         collect_successful_votes(&txs, &exec, &mut harvested);
@@ -11672,11 +12174,17 @@ mod tests {
                 Hash::new_from_array([99; 32])
             };
             assert!(valid_hash || attested != bank_hash);
+            // The native vote program does not validate block_id. Preserve the
+            // signed field only for successful votes; admission still needs a
+            // stake quorum binding this ID, not just transaction success.
+            let signed_block_id = Hash::new_unique();
+            let mut tower_sync = TowerSync::new_from_slot(1, attested);
+            tower_sync.block_id = signed_block_id;
             let tx = Transaction::new_signed_with_payer(
                 &[solana_vote_program::vote_instruction::tower_sync(
                     &vote_pubkey,
                     &authorized.pubkey(),
-                    TowerSync::new_from_slot(1, attested),
+                    tower_sync,
                 )],
                 Some(&payer.pubkey()),
                 &[&payer, &authorized],
@@ -11752,12 +12260,29 @@ mod tests {
                 tx_count: 1,
                 profile: SlotProfile::default(),
                 computed_hash,
-                votes: done.votes,
+                votes: done
+                    .votes
+                    .iter()
+                    .map(crate::replay_admission::IdentifiedVote::bank_vote)
+                    .collect(),
+                identified_votes: done.votes,
                 bank_vote_lockouts: driver.bank_vote_lockouts(2),
                 selection_charge: None,
                 dag_job: None,
             };
             let successful = valid_hash && funded;
+            assert_eq!(
+                outcome
+                    .identified_votes
+                    .iter()
+                    .filter_map(|vote| vote.block_id)
+                    .collect::<Vec<_>>(),
+                if successful {
+                    vec![signed_block_id]
+                } else {
+                    vec![]
+                }
+            );
             assert_eq!(
                 outcome.votes,
                 if successful {

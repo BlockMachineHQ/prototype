@@ -62,6 +62,7 @@ pub const ACCOUNTS_HUB_CAPACITY: usize = 64;
 /// never held by a request during account access or serialization.
 #[derive(Default)]
 pub struct Bridge {
+    suppress_processed_events: bool,
     /// Slot-lifecycle event bus (subscribe/publish).
     pub hub: BridgeHub<BridgeEvent>,
     /// Rooted-account update batches (subscribe/publish). Separate hub so
@@ -93,7 +94,14 @@ impl std::fmt::Debug for Bridge {
 
 impl Bridge {
     pub fn new() -> Arc<Self> {
+        Self::with_processed_events(true)
+    }
+
+    /// Configure slot fanout before bootstrap. Internal pointers and diagnostic
+    /// capture still observe selections; this affects public push events only.
+    pub fn with_processed_events(enabled: bool) -> Arc<Self> {
         Arc::new(Self {
+            suppress_processed_events: !enabled,
             hub: BridgeHub::new(),
             accounts_hub: BridgeHub::new(),
             view: BridgeView::new(),

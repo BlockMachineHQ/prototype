@@ -96,6 +96,81 @@ fn wait_for(count: impl Fn() -> usize, message: &str) {
 }
 
 #[test]
+fn disabled_speculation_suppresses_processed_even_for_interslot_subscribers() {
+    let exit = Arc::new(AtomicBool::new(false));
+    let bridge = Bridge::with_processed_events(false);
+    let handle = bm_stream::spawn(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        exit.clone(),
+        bridge.clone(),
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = GeyserClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        let request = SubscribeRequest {
+            slots: HashMap::from([(
+                "strict".into(),
+                SubscribeRequestFilterSlots {
+                    interslot_updates: Some(true),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let mut stream = client
+            .subscribe(stream_iter(vec![request]))
+            .await
+            .unwrap()
+            .into_inner();
+        wait_for_subscriber(&bridge);
+        // Exercise bootstrap, advancing and regressing processed pointers. All
+        // remain real internal selections, none becomes a SLOT_PROCESSED event.
+        seed(&bridge);
+        for slot in [12, 11, 13] {
+            bridge
+                .publish_bank(Commitment::Processed, bank(slot), None)
+                .unwrap();
+        }
+        assert_eq!(
+            bridge.pin_bank(Commitment::Processed).unwrap().bank.slot(),
+            13
+        );
+        for phase in [SlotPhase::Confirmed, SlotPhase::Rooted] {
+            bridge
+                .hub
+                .publish(BridgeEvent::Slot(SlotEvent::new(12, phase)));
+        }
+        for status in [SlotStatus::SlotConfirmed, SlotStatus::SlotFinalized] {
+            let message = tokio::time::timeout(DEADLINE, stream.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Some(UpdateOneof::Slot(event)) = message.update_oneof else {
+                panic!("slot update required")
+            };
+            assert_eq!(event.slot, 12);
+            assert_eq!(event.status, status as i32);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stream.message())
+                .await
+                .is_err()
+        );
+    });
+    exit.store(true, Ordering::Relaxed);
+    drop(runtime);
+    drop(handle);
+}
+
+#[test]
 fn slot_stream_and_unary_queries_serve_the_bridge() {
     let exit = Arc::new(AtomicBool::new(false));
     let bridge = Bridge::new();

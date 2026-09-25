@@ -2,6 +2,23 @@
 
 ## Current decision
 
+**2026-09-25 — isolated confirmation-first slot experiment.** Operator authorized
+the `experiment/confirmation-first-slots` worktree, based on `e889150`, to prefer
+exact confirmed-chain evidence before each bank, immediately fall back to native
+fork-aware execution when evidence is insufficient, and allow
+`--no-speculative-replay` to disable fallback and processed slot fanout. The
+comparison surface is **bm-stream slots only**. This is a narrow experimental
+exception to the admission/publication parity policy below, not an account-layer,
+root-authority, scheduler, verification, dependency or persistence redesign.
+[Experiment contract and validation procedure](docs/design/confirmation-first-slots-experiment.md).
+Implementation and the full local `make gate` passed in the isolated worktree,
+including exact-ancestry SVM fixtures and a socket-level bm-stream suppression
+test. Operator authorized commit/push of this experimental branch. No deployment, reference-stream
+coverage/latency parity or live execution savings are established. Strict-mode
+catch-up, epoch availability, sustained retained-budget/root progress and clean
+shutdown under evidence loss remain acceptance gates. Preserve existing running
+legs and clean-only store rules.
+
 **2026-09-19 — Agave replay alignment.** Pinned Agave is the replay
 specification. Divergent BM replay behavior is a defect, not an intentional
 policy or an exception to preserve. BM optimizes shred delivery, low-memory

@@ -145,6 +145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         repair_port,
         repair_validators,
         replay_exec_threads,
+        no_speculative_replay,
         read_cache_bytes,
         ram_first_store,
         leader_window_behind,
@@ -417,7 +418,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // sees them. The cluster-confirmed tip seeds at the same slot: the
     // snapshot/finalized root is confirmed by definition, and the tracker
     // (session-local RAM) re-crosses above it from live votes.
-    let bridge = bm_bridge::Bridge::new();
+    let bridge = bm_bridge::Bridge::with_processed_events(!no_speculative_replay);
     {
         let slot = driver.current_slot();
         let height = driver.block_height();
@@ -645,6 +646,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         bank_slot,
         epoch_stake_catalog.clone(),
     )));
+    commitment
+        .lock()
+        .unwrap()
+        .enable_confirmation_first(!no_speculative_replay);
+    tracing::info!(
+        speculative_fallback = !no_speculative_replay,
+        "experimental confirmation-first slot replay"
+    );
 
     // Agave-parity gossip vote listener: 100 ms CRDS drain, full tx
     // sigverify, and the epoch-authorized-voter signer check before exact-hash

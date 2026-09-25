@@ -130,8 +130,9 @@ fn run(
             };
             gate.prune_to_floor(floor);
             // Keep crypto outside the commitment lock and retain exact hashes.
-            let verified = verify_tick_votes(&votes, &epoch_stake_catalog, root, &mut stats);
-            let forwarded = apply_votes(&commitment, &bridge, &verified, &mut gate);
+            let verified =
+                verify_tick_identified_votes(&votes, &epoch_stake_catalog, root, &mut stats);
+            let forwarded = apply_identified_votes(&commitment, &bridge, &verified, &mut gate);
             // The GATED verified stream feeds the shadow selector's
             // switch-proof input (the design's gossip rule: latest-votes
             // evidence only, never subtree weights). The parking structure on
@@ -230,26 +231,60 @@ fn verify_vote(
 /// and auth checks all happen inside the CRDS pull — so an over-bound vote
 /// in an unpublished epoch counts as unsupported epoch rather than
 /// too-far-ahead. It is dropped either way.
+#[cfg(test)]
 fn verify_tick_votes(
     votes: &[Transaction],
     epoch_stake_catalog: &EpochStakeCatalog,
     root: Slot,
     stats: &mut TickStats,
 ) -> Vec<(Pubkey, Slot, Hash, Option<Slot>)> {
+    verify_tick_votes_with_identity(votes, epoch_stake_catalog, root, stats)
+        .into_iter()
+        .map(|(vote, root)| (vote.voter, vote.slot, vote.bank_hash, root))
+        .collect()
+}
+
+/// Retain identity only from the very transaction that passed authentication.
+/// Never join an unauthenticated transaction to a verified bank-hash tuple.
+fn verify_tick_identified_votes(
+    votes: &[Transaction],
+    catalog: &EpochStakeCatalog,
+    root: Slot,
+    stats: &mut TickStats,
+) -> Vec<bm_replay::replay_admission::IdentifiedVote> {
+    verify_tick_votes_with_identity(votes, catalog, root, stats)
+        .into_iter()
+        .map(|(vote, _)| vote)
+        .collect()
+}
+
+fn verify_tick_votes_with_identity(
+    votes: &[Transaction],
+    catalog: &EpochStakeCatalog,
+    root: Slot,
+    stats: &mut TickStats,
+) -> Vec<(bm_replay::replay_admission::IdentifiedVote, Option<Slot>)> {
     votes
         .iter()
-        .filter_map(|tx| match verify_vote(tx, epoch_stake_catalog) {
-            Ok((voter, slot, hash, gossip_root)) => {
-                if slot > root.saturating_add(MAX_VOTE_SLOT_DISTANCE_FROM_ROOT) {
-                    stats.count_reject(VoteReject::TooFarAhead);
+        .filter_map(|tx| {
+            let (voter, _, _, diagnostic_root) = match verify_vote(tx, catalog) {
+                Ok(vote) => vote,
+                Err(error) => {
+                    stats.count_reject(error);
                     return None;
                 }
-                Some((voter, slot, hash, gossip_root))
+            };
+            let (_, parsed, _, _) = vote_parser::parse_vote_transaction(tx)?;
+            if parsed
+                .slots()
+                .iter()
+                .any(|slot| *slot > root.saturating_add(MAX_VOTE_SLOT_DISTANCE_FROM_ROOT))
+            {
+                stats.count_reject(VoteReject::TooFarAhead);
+                return None;
             }
-            Err(reject) => {
-                stats.count_reject(reject);
-                None
-            }
+            bm_replay::replay_admission::IdentifiedVote::from_parsed(voter, &parsed)
+                .map(|vote| (vote, diagnostic_root))
         })
         .collect()
 }
@@ -289,10 +324,31 @@ impl ForwardGate {
 /// stake > 0`) — kernel-counted, not hash-capped, and exactly-once per
 /// `(voter, slot, hash)` (the resolved-stake gate is implied: the tracker
 /// never tallies a zero-stake vote).
+#[cfg(test)]
 fn apply_votes(
     commitment: &Mutex<CommitmentTracker>,
     bridge: &Bridge,
     verified: &[(Pubkey, Slot, Hash, Option<Slot>)],
+    gate: &mut ForwardGate,
+) -> GossipVoteBatch {
+    let votes: Vec<_> = verified
+        .iter()
+        .map(
+            |&(voter, slot, bank_hash, _)| bm_replay::replay_admission::IdentifiedVote {
+                voter,
+                slot,
+                bank_hash,
+                block_id: None,
+            },
+        )
+        .collect();
+    apply_identified_votes(commitment, bridge, &votes, gate)
+}
+
+fn apply_identified_votes(
+    commitment: &Mutex<CommitmentTracker>,
+    bridge: &Bridge,
+    verified: &[bm_replay::replay_admission::IdentifiedVote],
     gate: &mut ForwardGate,
 ) -> GossipVoteBatch {
     if verified.is_empty() {
@@ -302,14 +358,14 @@ fn apply_votes(
     let mut forwarded = Vec::new();
     {
         let mut tracker = commitment.lock().unwrap();
-        for &(voter, slot, hash, _gossip_root) in verified {
-            let (visible, outcome) = tracker.observe_vote_with_outcome(voter, slot, hash);
+        for &vote in verified {
+            let (visible, outcome) = tracker
+                .observe_identified_vote(vote, bm_replay::replay_admission::VoteSource::Gossip);
             if let Some(visible) = visible {
                 cluster_visible.push(visible);
             }
-            if outcome.counted && !outcome.hash_capped && gate.forwarded.insert((voter, slot, hash))
-            {
-                forwarded.push((voter, slot, hash));
+            if outcome.counted && !outcome.hash_capped && gate.forwarded.insert(vote.bank_vote()) {
+                forwarded.push(vote.bank_vote());
             }
         }
     }
@@ -530,6 +586,46 @@ mod tests {
                 Some(slot - 31)
             ))
         );
+    }
+
+    #[test]
+    fn identified_gossip_keeps_only_the_authenticated_transactions_block_id() {
+        let schedule = test_epoch_schedule();
+        let (node, account, voter) = (Keypair::new(), Keypair::new(), Keypair::new());
+        let slot = schedule.get_first_slot_in_epoch(3) + 1;
+        let catalog = catalog_with_context(&schedule, 3, &account, &voter);
+        let id = Hash::new_unique();
+        let mut tower = TowerSync::new_from_slot(slot, slot_hash(slot));
+        tower.block_id = id;
+        let valid = new_tower_sync_transaction(
+            tower.clone(),
+            Hash::new_unique(),
+            &node,
+            &account,
+            &voter,
+            None,
+        );
+        tower.block_id = Hash::new_unique();
+        let mut forged =
+            new_tower_sync_transaction(tower, Hash::new_unique(), &node, &account, &voter, None);
+        forged.signatures[0] = valid.signatures[0];
+        let mut stats = TickStats::default();
+        let observations =
+            verify_tick_identified_votes(&[forged, valid], &catalog, slot - 1, &mut stats);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].block_id, Some(id));
+        assert_eq!(
+            observations[0].bank_vote(),
+            (account.pubkey(), slot, slot_hash(slot))
+        );
+        assert_eq!(stats.sigverify_failed, 1);
+        let legacy_identity = verify_tick_identified_votes(
+            &[vote_tx(&node, &account, &voter, slot, slot_hash(slot))],
+            &catalog,
+            slot - 1,
+            &mut stats,
+        );
+        assert_eq!(legacy_identity[0].block_id, None);
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub const OBSERVER_BANK_COUNT: &str = "bm_replay_observer_bank_count";
 pub const SPECULATIVE_EXECUTED: &str = "bm_replay_speculative_executed_total";
 pub const SPECULATIVE_FAILED: &str = "bm_replay_speculative_failed_total";
 pub const SPECULATIVE_SKIPPED: &str = "bm_replay_speculative_skipped_total";
+pub const ADMISSION_EXECUTIONS: &str = "bm_replay_admission_executions_total";
+pub const ADMISSION_WAIT: &str = "bm_replay_admission_wait_total";
 // Exact (slot, bank hash, protocol block ID) evidence accounting.
 pub const IDENTITY_COMPUTED: &str = "bm_replay_identity_computed_total";
 pub const IDENTITY_CANONICAL: &str = "bm_replay_identity_canonical_total";
@@ -317,6 +319,14 @@ pub fn describe() {
     describe_counter!(
         SPECULATIVE_EXECUTED,
         "Primary or sibling observer banks executed against exact retained parents and retained frozen; durability waits for selected-root application"
+    );
+    describe_counter!(
+        ADMISSION_EXECUTIONS,
+        "Bank execution attempts by admission mode (confirmed_chain or speculative); not a throughput or successful-freeze count"
+    );
+    describe_counter!(
+        ADMISSION_WAIT,
+        "Confirmation-first selection visits without admissible work; not elapsed wait time"
     );
     describe_counter!(
         SPECULATIVE_FAILED,

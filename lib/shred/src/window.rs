@@ -309,6 +309,8 @@ type Result<T> = std::result::Result<T, WindowError>;
 
 struct WindowInner {
     root: Slot,
+    /// Root-qualified pre-execution priority, never skip or identity evidence.
+    confirmation_repair: Option<(Slot, Slot)>,
     filter: Option<crate::prefilter::ShredFilterState>,
     repair_selection: Option<RepairSelection>,
     duplicate_repairs: BTreeMap<Slot, DuplicateRepair>,
@@ -811,6 +813,7 @@ impl ShredWindow {
                 root,
                 filter: None,
                 repair_selection: None,
+                confirmation_repair: None,
                 duplicate_repairs: BTreeMap::new(),
                 segments_dir,
                 ram_slots: config.ram_slots,
@@ -853,6 +856,11 @@ impl ShredWindow {
 
     pub(crate) fn validate_payload(&self, payload: &[u8]) -> Result<Shred> {
         self.inner.lock().unwrap().validate_payload(payload)
+    }
+
+    /// Prioritize a missing certified-chain slot without implying skipped slots.
+    pub fn set_confirmation_repair(&self, target: Option<(Slot, Slot)>) {
+        self.inner.lock().unwrap().confirmation_repair = target;
     }
 
     /// Publish the observer's generation-qualified repair selection.
@@ -1674,6 +1682,10 @@ impl ShredWindow {
             return Vec::new();
         }
         let selection = inner.repair_selection.as_ref();
+        let priority = inner
+            .confirmation_repair
+            .filter(|(root, slot)| *root == inner.root && *slot > *root)
+            .map(|(_, slot)| slot);
         if selection.is_some_and(|s| s.root != inner.root) {
             metrics::counter!(crate::metrics::REPAIR_SELECTION_STALE_TICKS).increment(1);
             return Vec::new();
@@ -1745,14 +1757,19 @@ impl ShredWindow {
             scanned += 1;
         }
 
-        inner
-            .duplicate_repairs
-            .keys()
-            .copied()
+        priority
+            .into_iter()
             .chain(
-                wanted
-                    .into_iter()
-                    .filter(|slot| !inner.duplicate_repairs.contains_key(slot)),
+                inner
+                    .duplicate_repairs
+                    .keys()
+                    .copied()
+                    .chain(
+                        wanted
+                            .into_iter()
+                            .filter(|slot| !inner.duplicate_repairs.contains_key(slot)),
+                    )
+                    .filter(|slot| Some(*slot) != priority),
             )
             .filter_map(|slot| {
                 if let Some(&duplicate) = inner.duplicate_repairs.get(&slot) {

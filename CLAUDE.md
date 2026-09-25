@@ -104,6 +104,9 @@ low-memory storage and fanout. Prefer native imports, then narrow shared Agave
 production extractions, then source-aligned behavior-preserving adapters. Do not
 grandfather divergent admission, scheduling, visibility, failure or completion
 semantics as BM policy. Record parity blockers, not accepted replay exceptions.
+The explicitly operator-authorized, isolated slot-admission experiment is scoped
+in STATUS's current decision; its exception does not change the native execution
+or root-authority requirements for other work.
 Account-layer optimization/redesign requires the post-alignment assessment and
 explicit design approval recorded in STATUS; root/rebase work is not a bypass.
 A correctness fix needing such a redesign must surface the approval blocker.

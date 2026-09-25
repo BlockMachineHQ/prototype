@@ -243,7 +243,7 @@ impl Bridge {
                 capture.incomplete.store(true, Ordering::Release);
             }
         }
-        if level == Commitment::Processed {
+        if level == Commitment::Processed && !self.suppress_processed_events {
             self.hub.publish(BridgeEvent::Slot(SlotEvent {
                 slot: bank.slot(),
                 parent: bank.parent_slot(),
