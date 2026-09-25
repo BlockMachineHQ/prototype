@@ -1,5 +1,15 @@
 # bm — changelog
 
+## 2026-09-25 (A1 completed-range profile export)
+
+- Operator-requested `make profile-report PROFILE_SECONDS=5` captured the running
+  `85d314f` A1 process without restart. Baseline, joint CPU/scheduler/switch-stack
+  capture, memory snapshot, export and HTML rendering completed successfully.
+- Copied the self-contained HTML to local
+  `/tmp/bm-a1-incremental-replay-20260925T035812Z.html`; local/remote SHA-256 agree.
+  A1 remains running in phase 9 with zero observed mismatch/flush error.
+  [Capture identity and artifact](docs/reports/2026-09-25-a1-completed-range-profile.md).
+
 ## 2026-09-25 (A1 completed-range replay deployment)
 
 - Pushed/deployed experimental `85d314f`. A1 `make stop` checkpointed `3abef09`
