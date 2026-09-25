@@ -23,9 +23,9 @@ Historical handoffs and their permissions are not current instructions.
 | ID | Target | State / next gate |
 |---|---|---|
 | RA-1 | Root maintenance | Preimage batching deployed/profiled on A1; target cost lower, whole-root acceptance open; parity blockers remain |
-| RA-2 | Sanitation and preparation | Complete-slot per-range preparation/delivery locally validated on incremental-replay experiment; live deployment, incremental input and wider resource/performance acceptance remain open |
+| RA-2 | Sanitation and preparation | Complete-slot per-range preparation/delivery deployed on A1 with local/Linux and bounded-live validation; incremental input and wider resource/performance acceptance remain open |
 | RA-3 | Scheduler delivery and lifecycle | Shared native engine/attachment, priority and reusable sessions integrated; local/D1 gates and bounded resource/benchmark checks passed; wider acceptance remains |
-| RA-4 | Verification orchestration | Per-range cumulative ticks, early PoH and independent signatures integrated and locally validated on incremental-replay experiment; partial arrival and wider acceptance remain open |
+| RA-4 | Verification orchestration | Per-range cumulative ticks, early PoH and independent signatures deployed on A1 with local/Linux and bounded-live validation; partial arrival and wider acceptance remain open |
 | RA-G | Post-alignment performance assessment | Required after RA-1–RA-4, before account optimization; preserve baseline and unresolved attribution |
 | RA-5 | Account-layer optimization | Opt-in experiment `b35bce7` locally/D1 gated and clean-stop/reopen validated; bounded live write elision measured, cold-pressure timing regressed; production approval and RA-G remain open |
 
@@ -40,7 +40,8 @@ seek approval rather than widening scope.
 Operator requested implementation/landing in a separate experimental worktree and
 authorized iterative A1 `make stop` / `make run` towards the replay goal. Branch
 `experiment/incremental-replay`, worktree `prototype-incremental-replay`, starts
-at `4ba1d60`; Agave remains `81df517003`. The first implemented slice replaces
+at `4ba1d60`; implemented/deployed revision is `85d314f`, Agave remains `81df517003`.
+The first implemented slice replaces
 whole-slot preparation/verification with per-completed-range native entry/tick
 delivery, one scheduler attachment and cumulative asynchronous verification.
 Clean native verification queues are budgeted/recycled and idle ownership is
@@ -55,10 +56,15 @@ after a complete attempt; blocking it on missing input would starve mandatory fe
 duties. No partial-arrival or account-ownership redesign is claimed implemented.
 The older RA-2/RA-4 handoffs below describe the baseline this experiment supersedes.
 
-A1 was inspected at clean `3abef09`, PID 1051095, matching executable digest and
-default Jito flags. A read-only 60-second metric baseline was collected; the old
-leg is still running at this local-validation handoff. Deployment/run outcomes
-must be recorded separately after the authorized unchanged-checkout clean stop.
+A1's `3abef09` leg stopped cleanly at **03:39:26Z**, checkpoint **450233564**.
+Exact `85d314f` Linux `make gate` passed and default-flag, same-store `make run`
+resumed in **`incremental-replay-run:1.1`**, PID **1087812**. At **03:54:16Z**,
+clean checkout and executable digests matched; phase 9, zero mismatch/flush error,
+**505,500 computed = 504,878 matched + 610 unreconciled + 12 pending**, reported
+lag 2,031 after restart downtime. Left running. The 120-second catch-up bracket
+completed 762 attempts at 108.14-ms mean slot lifecycle; the earlier near-tip
+baseline was 122.98 ms on different input/cache conditions, not causal speedup
+acceptance. P1 was untouched. [Deployment and timing evidence](docs/reports/2026-09-25-a1-completed-range-replay.md).
 
 ### Repair/live-intake experiment (September 25)
 

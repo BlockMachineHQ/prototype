@@ -1,5 +1,18 @@
 # bm — changelog
 
+## 2026-09-25 (A1 completed-range replay deployment)
+
+- Pushed/deployed experimental `85d314f`. A1 `make stop` checkpointed `3abef09`
+  cleanly at 450233564; exact-revision Linux `make gate` passed and `make run`
+  resumed the same store with default Jito flags. Verified running binary digest.
+- Bounded 120-second catch-up sample: 762 successful attempts, 777 additional
+  exact matches, zero mismatch/flush error, lag 2,504 → 2,184. Slot lifecycle
+  averaged 108.14 ms versus 122.98 ms in the unmatched pre-stop near-tip bracket.
+  Workload, cache and backlog differences prevent causal speedup claims.
+- Left A1 running in `incremental-replay-run:1.1`, PID 1087812. Full partial-arrival
+  replay remains unimplemented; this deployment exercises complete-slot range
+  pipelining. [Exact runtime handoff](docs/reports/2026-09-25-a1-completed-range-replay.md).
+
 ## 2026-09-25 (completed-range replay experiment)
 
 - Replaced production whole-slot sanitation/verification orchestration with actual
