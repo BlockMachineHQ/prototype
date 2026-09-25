@@ -57,10 +57,11 @@ pub fn spawn(
 ) -> std::io::Result<(ShredStage, crossbeam_channel::Receiver<SlotComplete>)> {
     let bound = socket::bind(cluster_info, ingress, recv_buffer_size)?;
     tracing::info!(
-        bound = %bound.advertised,
+        endpoint = %bound.advertised,
         sockets = bound.sockets.len(),
         ?ingress,
-        "TVU sockets bound",
+        tvu_advertised = matches!(ingress, TvuIngress::Turbine { .. }),
+        "shred ingress sockets bound",
     );
 
     let recv = receiver::spawn(&bound.sockets, exit.clone());

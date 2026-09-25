@@ -157,7 +157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // The TVU ingress source, resolved once and shared by the spool-phase and
     // steady-state shred stages. `turbine` binds + advertises; `jito` binds the
-    // private loopback port the proxy forwards to and never advertises TVU.
+    // configured forwarding address and never advertises TVU.
     let tvu_ingress = match ingress {
         cli::Ingress::Turbine => bm_shred::TvuIngress::Turbine {
             port_range: tvu_port_range,
@@ -562,12 +562,15 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             )
         }
         None => {
-            tracing::info!("phase 4: re-joining gossip for TVU ingest");
+            tracing::info!(
+                ingress = ?tvu_ingress,
+                "phase 4: connecting gossip for peer discovery and votes",
+            );
             let gossip_table = GossipTable::connect(identity.clone(), &entrypoints, gossip_host)?;
             gossip_table.wait_for_peers(peer_discovery_target, peer_discovery_timeout);
             gossip_table.print_peers();
 
-            tracing::info!("phase 5: starting TVU shred ingest");
+            tracing::info!(ingress = ?tvu_ingress, "phase 5: starting shred ingest");
             let shred_window = ShredWindow::open(
                 &shreds_dir,
                 WindowConfig {
@@ -610,9 +613,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         shred_ram_bytes,
         repair_enabled,
         repair_validators = repair_validators.len(),
-        advertised = %stage.advertised,
+        endpoint = %stage.advertised,
+        ingress = ?tvu_ingress,
+        tvu_advertised = matches!(tvu_ingress, bm_shred::TvuIngress::Turbine { .. }),
         sockets = tvu_num_sockets,
-        "TVU shred ingest running; ctrl-c to stop",
+        "shred ingest running; ctrl-c to stop",
     );
 
     // Gossip vote-tip proxy: the spool path ADOPTS the proxy running since the
@@ -1141,10 +1146,12 @@ fn start_spool(
         snapshot_epoch,
         epochs = ?epochs,
         slot_pubkeys = map_len,
-        advertised = %stage.advertised,
+        endpoint = %stage.advertised,
+        ingress = ?tvu_ingress,
+        tvu_advertised = matches!(tvu_ingress, bm_shred::TvuIngress::Turbine { .. }),
         ram_slots = window_config.ram_slots,
         ram_bytes = window_config.ram_bytes,
-        "spool: TVU bound + advertised, manifest leader map installed, \
+        "spool: shred ingest bound, manifest leader map installed, \
          prefilter anchored at gossip tip",
     );
 

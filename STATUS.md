@@ -37,13 +37,22 @@ seek approval rather than widening scope.
 
 ### Repair/live-intake experiment (September 25)
 
-Operator selected code-first implementation in `experiment/repair-live-intake`,
-worktree `prototype-repair-live-intake`, based on `e889150`. The first slice is
-implemented and locally gated: ordinary FEC repair grace and input-wakeable feed
-idle waiting. Agave remains pinned to `81df517003`; no deployment or live
-performance result is established. [Implementation and checks](docs/reports/2026-09-25-repair-live-intake-experiment.md).
-Next: bounded live comparison of request volume, useful completions and replay
-latency. Repair lock-scope reduction is a separate follow-up; incremental arrival
+Operator selected integration into parent branch `bm-store-audit` and removal of
+the temporary worktree after the code-first `experiment/repair-live-intake` trial
+based on `e889150`. The first slice is implemented and locally gated: ordinary
+FEC repair grace and input-wakeable feed idle waiting. Agave remains pinned to
+`81df517003`.
+[Implementation and checks](docs/reports/2026-09-25-repair-live-intake-experiment.md).
+Operator deployed `3abef09` to A1; September 25 02:41Z inspection verified clean
+checkout and matching executable, PID 1051095 in `0:1.1`, Jito/default flags.
+Bounded profile/export/render succeeded. A 30-second bracket measured 547 repair
+requests/s and 116-ms slot execute wall; unmatched earlier values were 1,582/s and
+165 ms. Different workloads/publication windows prevent causal speedup acceptance.
+Latest accounting: 491,175 computed = 490,570 matched + 595 unreconciled + 10 pending;
+zero mismatch/flush error. Left running; deployment gate/reopen not reconstructed.
+[Profile and exact lag definitions](docs/reports/2026-09-25-a1-repair-live-intake-profile.md).
+Next: sustained/matched live latency and resource acceptance. Repair lock-scope
+reduction is a separate follow-up; incremental arrival
 still follows the RA-2/RA-4 complete-slot batch prerequisites below. This experiment
 does not close any replay-alignment phase.
 

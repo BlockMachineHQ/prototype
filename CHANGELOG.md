@@ -1,7 +1,22 @@
 # bm — changelog
 
+## 2026-09-25 (A1 repair/live-intake profile)
+
+- Profiled operator-deployed `3abef09` without restarting A1. Five-second joint
+  capture, memory snapshot, additional 30-second unprofiled bracket and exact-session
+  export/render passed. HTML and summary copied with matching checksums to `../profiles`.
+- Unprofiled bracket: 547 repair requests/s, 55% live-triggered completion events,
+  116-ms slot execute / 139-ms slot lifecycle. Earlier unmatched observations were
+  1,582 requests/s, 13% live completions and 165-ms execution. Different workloads
+  and lag definitions prevent causal or sustained performance claims. Same process
+  left running with zero observed mismatch/flush error.
+  [Capture, evidence limits and handoff](docs/reports/2026-09-25-a1-repair-live-intake-profile.md).
+
 ## 2026-09-25 (repair/live-intake experimental worktree)
 
+- Clarified gossip connection and shred startup/spool logs: report the selected
+  ingress, neutral endpoint and explicit `tvu_advertised` flag; Jito binding no
+  longer claims TVU advertisement or implies a switch to Turbine.
 - Added ordinary repair eligibility using the pinned Agave 250-ms, first-observed
   FEC rule, with BM generation-qualified timing and immediate unknown/duplicate
   discovery. Owned metadata filtering runs after the window lock is released.
