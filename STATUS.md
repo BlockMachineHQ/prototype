@@ -260,8 +260,19 @@ is implied.
 
 **D1 isolated store experiment, September 22:** exact `b35bce7` passed local and
 D1 Linux gates, drain-inclusive store benchmarks, bounded live replay and clean
-stop/reopen. D1 was left **cleanly stopped at 449411162**; 15:24:15Z inspection
-confirmed clean checkout, valid checkpoint markers and no bm process. The live
+stop/reopen. The operator subsequently started a newer-store run and switched to
+Turbine. At **21:59:10Z**, D1 was running PID **4078178**, tmux **`0:1.1`**,
+clean checkout `4cd9285`, with the unchanged tested executable SHA-256
+`422a29ae32246f6dcae5b24d1a25e1177d52e0c732d89e13beec451dc771bef4`.
+Command: `cargo run`-launched release bm with `--ingress turbine`, public gossip
+`152.53.86.48:8002`, TVU range `8003-8004`, and `--ram-first-store`; normal data
+paths and 4-GiB record budget. This process resumed checkpoint 449445750.
+Phase 9; 42,257 computed = 42,109 matched + 117 unreconciled + 31 pending;
+zero mismatch/flush error. Lag 23,208, advancing direct ingress. Live eviction is
+now active (2.65 million); resident/retired records near 4 GiB plus a 1.90-GB
+container estimate. Left running; output is the tmux terminal, not a Makefile
+run log. [Profile and current observation](docs/reports/2026-09-22-d1-turbine-ram-profile.md).
+The prior bounded live
 leg demonstrated encoded-write elision, not segment-space or matched replay
 improvement. [Report and remaining gates](docs/reports/2026-09-22-ram-first-store-experiment.md).
 P1/A1 were not contacted during this experiment.
@@ -371,6 +382,13 @@ are locally validated (September 21; [usage and attribution limits](docs/develop
 P1 bounded live capture passed September 22; matched overhead validation and
 application phase/task markers remain open.
 This tooling does not close replay or performance acceptance gates.
+
+D1 September 22 profiling: default joint capture hit a switch-stack output bound
+and the collector could not identify its perf child to stop; no collector remained
+on inspection. A five-second full retry/export/render passed. Fix the bounded-stop
+failure before larger switch-stack captures. The delivered profile was before
+live store eviction began; later pressure-state observations are separate evidence.
+[Capture details](docs/reports/2026-09-22-d1-turbine-ram-profile.md).
 
 ### Store working-set and coalescing baseline
 

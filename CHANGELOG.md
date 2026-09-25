@@ -1,5 +1,26 @@
 # bm — changelog
 
+## 2026-09-22 (D1 Turbine / RAM-first profiling)
+
+- Operator-requested `make profile` on PID 4078178 first failed the 30-second
+  joint capture at the switch-stack output bound / collector identity-stop path.
+  No collector remained. A five-second full retry succeeded; exact-session export
+  and render completed, HTML/summary were copied to `../profiles`, and HTML opened.
+- Captured execution-dominated slot wall time, substantial gossip/repair/shred
+  sampled CPU and mostly sleeping native handlers with unresolved futex ownership.
+  The profile preceded eviction pressure. Later inspection observed 2.65 million
+  evictions, large additional container accounting and growing lag, with no
+  mismatch/flush error. Runtime remained unchanged and running.
+  [Results, capture limitations, artifact paths and later state](docs/reports/2026-09-22-d1-turbine-ram-profile.md).
+
+## 2026-09-22 (operator-requested D1 feature-on resume)
+
+- Resumed the unchanged, Linux-validated `b35bce7` from verified clean checkpoint
+  449411162 with `make run EXTRA_FLAGS=--ram-first-store`, preserving normal flags
+  and paths. At 16:31:05Z, PID 4070602 in `ram-store-live:1.1` matched the validated
+  executable digest and was at phase 6 (store open). Left running as requested;
+  this startup observation does not establish a new replay-validation result.
+
 ## 2026-09-22 (D1 RAM-first store validation and writeback report)
 
 - Deployed exact implementation `b35bce7` after unchanged-checkout clean stop of
