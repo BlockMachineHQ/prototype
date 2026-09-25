@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod prefilter;
 pub mod receiver;
 pub mod repair;
+mod repair_eligibility;
 pub mod sigverify;
 pub mod socket;
 pub mod vote_tally;

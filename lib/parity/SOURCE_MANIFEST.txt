@@ -72,3 +72,7 @@ ad6e8e01473e1547d0aa0de1993493605561607a entry/src/entry.rs
 426af47010b5fc9c1e59fc2eb51ca663cf1b379e ledger/tests/replay_delivery_exports.rs
 # Source of the narrow BM account-lock adapter (Bank tracked above).
 dc44d58964d416cca4a8162d03d1c2af632f7695 accounts-db/src/accounts.rs
+# Ordinary FEC repair eligibility reference and its discovery-bypass caller.
+# BM adapts the private timing implementation in shred/src/repair_eligibility.rs.
+169c6ab296fd6c8095162893bd3e8e6c21da287b core/src/repair/repair_service.rs
+a34266facb481a18824074b092166f34272a11e8 core/src/repair/repair_generic_traversal.rs

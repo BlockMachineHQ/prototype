@@ -73,7 +73,8 @@ pub(crate) use native_execution::NativeTaskHandler;
 use native_execution::execute_slot_dataflow;
 use solana_svm_transaction::svm_message::SVMMessage;
 
-/// Idle retry cadence. Busy retained execution polls mandatory inputs every batch.
+/// Maximum idle wait for atomic shutdown/failure and periodic maintenance checks.
+/// Completions and votes wake idle replay immediately.
 const RECV_TIMEOUT: Duration = Duration::from_millis(100);
 const LOG_CADENCE: Duration = Duration::from_secs(10);
 /// Max (slot → parent) reorder hints buffered ahead of the replay frontier.
@@ -990,7 +991,11 @@ fn run(
             wall.flush();
             if !executed && caught_up {
                 wall.enter(8);
-                std::thread::sleep(RECV_TIMEOUT);
+                if !fatal.load(Ordering::Acquire)
+                    && !(exit.load(Ordering::Acquire) && drain.is_none())
+                {
+                    wait_for_feed_input(&rx, &shadow_votes, RECV_TIMEOUT);
+                }
             }
         }
     })();
@@ -1096,6 +1101,17 @@ pub(crate) fn shutdown_obligation(
         key,
         rooted: key == (root.id.slot, root.hash),
     })
+}
+
+/// Wait without consuming input, so the next iteration retains its existing
+/// completion-before-votes ordering, bounded drains and disconnect handling.
+/// Readiness also covers data arriving between the empty check and this wait.
+/// Spurious readiness is harmless: the loop polls both inputs again.
+fn wait_for_feed_input<T, U>(completions: &Receiver<T>, votes: &Receiver<U>, timeout: Duration) {
+    let mut ready = crossbeam_channel::Select::new();
+    ready.recv(completions);
+    ready.recv(votes);
+    let _ = ready.ready_timeout(timeout);
 }
 
 fn admit_completion(
@@ -4426,6 +4442,69 @@ mod tests {
 
     use std::collections::HashMap;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn idle_wait_preserves_queued_input_and_wakes_on_either_channel() {
+        let (complete_tx, complete_rx) = unbounded();
+        let (vote_tx, vote_rx) = unbounded();
+        // Covers the empty-check -> wait race: already queued work isn't lost.
+        complete_tx.send(1).unwrap();
+        vote_tx.send(2).unwrap();
+        wait_for_feed_input(&complete_rx, &vote_rx, Duration::from_secs(5));
+        assert_eq!(complete_rx.try_recv().unwrap(), 1);
+        assert_eq!(vote_rx.try_recv().unwrap(), 2);
+        assert!(complete_rx.is_empty() && vote_rx.is_empty());
+
+        for tx in [&complete_tx, &vote_tx] {
+            std::thread::scope(|scope| {
+                let (started_tx, started_rx) = bounded(0);
+                let (awake_tx, awake_rx) = bounded(1);
+                let complete_rx = &complete_rx;
+                let vote_rx = &vote_rx;
+                scope.spawn(move || {
+                    started_tx.send(()).unwrap();
+                    wait_for_feed_input(complete_rx, vote_rx, Duration::from_secs(5));
+                    awake_tx.send(()).unwrap();
+                });
+                started_rx.recv().unwrap();
+                tx.send(3).unwrap();
+                awake_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            });
+            assert_eq!(complete_rx.len() + vote_rx.len(), 1);
+            assert_eq!(
+                complete_rx
+                    .try_recv()
+                    .or_else(|_| vote_rx.try_recv())
+                    .unwrap(),
+                3
+            );
+            assert!(complete_rx.is_empty() && vote_rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn idle_wait_disconnect_is_left_for_mandatory_input_supervision() {
+        let (complete_tx, complete_rx) = unbounded::<()>();
+        let (vote_tx, vote_rx) = unbounded::<()>();
+        drop(vote_tx);
+        let start = Instant::now();
+        wait_for_feed_input(&complete_rx, &vote_rx, Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(matches!(
+            vote_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        ));
+        assert!(matches!(
+            complete_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ));
+        drop(complete_tx);
+        wait_for_feed_input(&complete_rx, &vote_rx, Duration::from_secs(5));
+        assert!(matches!(
+            complete_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        ));
+    }
 
     #[test]
     fn retention_guard_fails_closed_only_on_sustained_wedge() {

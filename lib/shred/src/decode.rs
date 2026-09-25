@@ -69,7 +69,7 @@ pub struct ShredDecode {
     pub downstream: Receiver<SlotComplete>,
     /// Producer half of the repair->decode hand-off: repair sigverifies its
     /// responses and forwards the payloads here, making decode the SINGLE
-    /// window inserter (repair no longer contends the window mutex per shred).
+    /// window inserter (repair response admission still takes the window mutex).
     /// Messages are serialized `RepairPayload` envelopes, not bare shreds.
     pub repair_insert_tx: Sender<Vec<u8>>,
     pub thread: JoinHandle<()>,

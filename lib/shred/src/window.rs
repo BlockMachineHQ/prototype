@@ -166,6 +166,17 @@ pub struct RepairTarget {
     pub duplicate: Option<DuplicateRepair>,
     pub highest_request_index: Option<u64>,
     pub missing: Vec<u32>,
+    /// Same-lock snapshot for ordinary repair eligibility. Unknown-slot probes
+    /// and explicit duplicate discovery bypass ordinary FEC timing.
+    pub(crate) observation: Option<RepairObservation>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RepairObservation {
+    pub generation: u64,
+    /// Highest received data index plus one, not the number of received shreds.
+    pub received: u64,
+    pub last_index: Option<u32>,
 }
 
 #[derive(
@@ -1829,6 +1840,7 @@ impl ShredWindow {
                         duplicate: Some(duplicate),
                         highest_request_index: Some(0),
                         missing,
+                        observation: None,
                     });
                 }
                 if let Some(meta) = inner.slots.get(&slot) {
@@ -1886,6 +1898,18 @@ impl ShredWindow {
                         return Some(RepairTarget {
                             slot,
                             duplicate: None,
+                            observation: Some(RepairObservation {
+                                generation: sibling.generation,
+                                received: sibling
+                                    .received
+                                    .last()
+                                    .copied()
+                                    .into_iter()
+                                    .chain(discovered)
+                                    .max()
+                                    .map_or(0, |index| u64::from(index) + 1),
+                                last_index: sibling.last_index,
+                            }),
                             version: Some(RepairVersion {
                                 version_tag: tag,
                                 generation: sibling.generation,
@@ -1932,6 +1956,13 @@ impl ShredWindow {
                     Some(RepairTarget {
                         slot,
                         duplicate: None,
+                        observation: Some(RepairObservation {
+                            generation: meta.generation,
+                            received: meta
+                                .received_height
+                                .max(discovered.map_or(0, |index| u64::from(index) + 1)),
+                            last_index: meta.last_index,
+                        }),
                         version: tag.map(|version_tag| RepairVersion {
                             version_tag,
                             generation: meta.generation,
@@ -1948,6 +1979,7 @@ impl ShredWindow {
                         version: None,
                         highest_request_index: Some(0),
                         missing: Vec::new(),
+                        observation: None,
                     })
                 }
             })

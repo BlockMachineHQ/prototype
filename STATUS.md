@@ -35,6 +35,18 @@ results. A discovered correctness defect takes precedence over performance
 ordering. If its correction needs account-layer redesign, record the blocker and
 seek approval rather than widening scope.
 
+### Repair/live-intake experiment (September 25)
+
+Operator selected code-first implementation in `experiment/repair-live-intake`,
+worktree `prototype-repair-live-intake`, based on `e889150`. The first slice is
+implemented and locally gated: ordinary FEC repair grace and input-wakeable feed
+idle waiting. Agave remains pinned to `81df517003`; no deployment or live
+performance result is established. [Implementation and checks](docs/reports/2026-09-25-repair-live-intake-experiment.md).
+Next: bounded live comparison of request volume, useful completions and replay
+latency. Repair lock-scope reduction is a separate follow-up; incremental arrival
+still follows the RA-2/RA-4 complete-slot batch prerequisites below. This experiment
+does not close any replay-alignment phase.
+
 ### RA-1 handoff (parallel operation)
 
 - **Slice:** RA-1 bounded preimage-lock batching experiment completed and profiled.

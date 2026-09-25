@@ -45,6 +45,7 @@ use crate::{
         REPAIR_TARGET_MISSING_SHREDS, REPAIR_TARGET_SLOTS, REPAIR_TARGET_UNKNOWN_SLOTS,
         REPAIR_UNVERIFIED_PEERS, REPAIR_VERIFIED_PEERS,
     },
+    repair_eligibility::RepairEligibility,
     sigverify::SharedSlotPubkeys,
     window::{DuplicateRepair, RepairTarget, RepairVersion, ShredWindow},
 };
@@ -296,6 +297,7 @@ fn run(
 ) {
     let mut in_flight = HashMap::<Nonce, InflightRequest>::new();
     let mut cooldowns = HashMap::<RequestKey, Instant>::new();
+    let mut eligibility = RepairEligibility::default();
     let mut verified = HashMap::<SocketAddr, Instant>::new();
     let mut peer_cursor = 0usize;
     let mut last_tick = Instant::now();
@@ -373,6 +375,7 @@ fn run(
                 &cluster_info,
                 &identity,
                 &window,
+                &mut eligibility,
                 &mut in_flight,
                 &mut cooldowns,
                 &verified,
@@ -532,10 +535,10 @@ fn prepare_response(
 
 /// Sigverify a drained batch of nonce-matched responses in parallel, then
 /// FORWARD the verified shreds to the decode thread — the single window
-/// inserter — over the bounded hand-off channel. Repair no longer touches the
-/// window mutex per shred, so a response flood contends a channel (which sheds:
-/// a dropped shred is re-requested after the cooldown) instead of the critical
-/// section the feed's take_slot needs. Completion signals now come from decode.
+/// inserter — over the bounded hand-off channel. Response admission below still
+/// takes the window mutex per candidate; signature verification and forwarding
+/// do not hold it. Full-channel drops can be re-requested after the cooldown.
+/// Completion signals come from decode.
 #[allow(clippy::too_many_arguments)]
 fn verify_and_forward_batch(
     pending: Vec<(Packet, Nonce, RequestKey)>,
@@ -608,6 +611,7 @@ fn send_repair_requests(
     cluster_info: &ClusterInfo,
     identity: &Keypair,
     window: &ShredWindow,
+    eligibility: &mut RepairEligibility,
     in_flight: &mut HashMap<Nonce, InflightRequest>,
     cooldowns: &mut HashMap<RequestKey, Instant>,
     verified: &HashMap<SocketAddr, Instant>,
@@ -618,12 +622,13 @@ fn send_repair_requests(
     // Only the feed's generation-qualified RepairSelection authorizes gap or
     // version exclusions. Before the first selection, an empty hint preserves
     // conservative root-anchored discovery so bootstrap never waits on replay.
-    let targets = window.repair_targets(
+    let mut targets = window.repair_targets(
         config.max_target_slots,
         MAX_MISSING_PER_SLOT,
         config.frontier_probe_slots,
         &[],
     );
+    eligibility.filter(window.root(), &mut targets, unix_timestamp_ms());
     record_repair_targets(&targets, stats);
     let Some(lowest_slot) = targets.iter().map(|target| target.slot).min() else {
         return;
@@ -1070,6 +1075,7 @@ mod tests {
                 &cluster_info,
                 &identity,
                 &window,
+                &mut RepairEligibility::default(),
                 &mut HashMap::new(),
                 &mut HashMap::new(),
                 &HashMap::new(),
@@ -1088,6 +1094,61 @@ mod tests {
                 if selected { 109 } else { 104 }
             );
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repair_grace_allows_live_gap_fill_and_repair_only_completion() {
+        use crate::window::WindowConfig;
+        use solana_hash::Hash;
+
+        let dir = std::env::temp_dir().join(format!("bm-repair-grace-{}", Hash::new_unique()));
+        let window = ShredWindow::open(
+            &dir,
+            WindowConfig {
+                ram_slots: 128,
+                ram_bytes: 1 << 20,
+            },
+            19,
+        )
+        .unwrap();
+        let (data, _) = three_set_block(&Keypair::new(), [1, 2, 3]);
+        // Only a late FEC has started arriving. Earlier FECs inherit its age.
+        window.insert_payload(data[64].payload()).unwrap();
+        let mut eligibility = RepairEligibility::default();
+        let mut targets = window.repair_targets(1, 128, 0, &[]);
+        assert_eq!(targets[0].observation.unwrap().received, 65);
+        eligibility.filter(19, &mut targets, 1000);
+        assert!(targets[0].missing.is_empty());
+        assert_eq!(targets[0].highest_request_index, None);
+
+        // A live gap fill before eligibility is never requested by the next plan.
+        window.insert_payload(data[0].payload()).unwrap();
+        let mut targets = window.repair_targets(1, 128, 0, &[]);
+        eligibility.filter(19, &mut targets, 1250);
+        assert!(!targets[0].missing.contains(&0));
+        assert!(targets[0].missing.contains(&1));
+        assert!(targets[0].highest_request_index.is_some());
+
+        // Highest discovery supplies the actual last shred. With no more live
+        // traffic, eligible data repairs must still complete all three FECs.
+        let version = targets[0].version;
+        window
+            .insert_repair_response(data[95].payload(), version)
+            .unwrap();
+        let mut targets = window.repair_targets(1, 128, 0, &[]);
+        assert_eq!(targets[0].observation.unwrap().received, 96);
+        eligibility.filter(19, &mut targets, 1250);
+        assert_eq!(targets[0].highest_request_index, None);
+        assert!(!targets[0].missing.is_empty());
+        for index in &targets[0].missing {
+            window
+                .insert_repair_response(data[*index as usize].payload(), targets[0].version)
+                .unwrap();
+        }
+        assert!(window.repair_targets(1, 128, 0, &[]).is_empty());
+        assert_eq!(window.complete_slots_above_root(), 1);
+        drop(window);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

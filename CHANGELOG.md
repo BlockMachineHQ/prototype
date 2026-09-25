@@ -1,5 +1,19 @@
 # bm — changelog
 
+## 2026-09-25 (repair/live-intake experimental worktree)
+
+- Added ordinary repair eligibility using the pinned Agave 250-ms, first-observed
+  FEC rule, with BM generation-qualified timing and immediate unknown/duplicate
+  discovery. Owned metadata filtering runs after the window lock is released.
+- Replaced unconditional feed idle sleep with non-consuming completion/vote
+  readiness waiting; existing drain ordering, disconnect handling and bounded
+  atomic shutdown/failure polling remain in force. Corrected stale repair-lock
+  comments and tracked native eligibility source blobs in provenance checks.
+- Focused tests and complete local `make gate` passed: 480 replay tests (five
+  existing manual ignores), 105 shred tests, workspace checks/clippy/tests/release
+  build and profiler selftests. No live performance acceptance yet.
+  [Experiment details](docs/reports/2026-09-25-repair-live-intake-experiment.md).
+
 ## 2026-09-22 (D1 Turbine / RAM-first profiling)
 
 - Operator-requested `make profile` on PID 4078178 first failed the 30-second
