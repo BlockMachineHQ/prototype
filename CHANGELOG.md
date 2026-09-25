@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-09-25 (A1 completed-range RAM-first restart)
+
+- Opened the checksum-verified `/tmp` profile HTML in a visible browser, then
+  performed the operator-requested unchanged-checkout `make stop` and
+  `make run EXTRA_FLAGS=--ram-first-store` on A1 `85d314f`. Clean checkpoint
+  450241245; same-store reopen and replay succeeded with the same binary.
+- RAM-store metrics are active. A 60-second bracket added 368 exact matches with
+  zero mismatch/flush error and no increase in unreconciled count. Left PID 1089098
+  running in `incremental-ram-run:1.1`, normal paths/default Jito flags and 4-GiB
+  record budget. [Restart evidence](docs/reports/2026-09-25-a1-completed-range-ram-first.md).
+
 ## 2026-09-25 (A1 completed-range profile export)
 
 - Operator-requested `make profile-report PROFILE_SECONDS=5` captured the running

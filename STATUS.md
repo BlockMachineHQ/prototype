@@ -56,15 +56,20 @@ after a complete attempt; blocking it on missing input would starve mandatory fe
 duties. No partial-arrival or account-ownership redesign is claimed implemented.
 The older RA-2/RA-4 handoffs below describe the baseline this experiment supersedes.
 
-A1's `3abef09` leg stopped cleanly at **03:39:26Z**, checkpoint **450233564**.
-Exact `85d314f` Linux `make gate` passed and default-flag, same-store `make run`
-resumed in **`incremental-replay-run:1.1`**, PID **1087812**. At **03:54:16Z**,
-clean checkout and executable digests matched; phase 9, zero mismatch/flush error,
-**505,500 computed = 504,878 matched + 610 unreconciled + 12 pending**, reported
-lag 2,031 after restart downtime. Left running. The 120-second catch-up bracket
-completed 762 attempts at 108.14-ms mean slot lifecycle; the earlier near-tip
-baseline was 122.98 ms on different input/cache conditions, not causal speedup
-acceptance. P1 was untouched. [Deployment and timing evidence](docs/reports/2026-09-25-a1-completed-range-replay.md).
+A1's `3abef09` leg stopped cleanly at checkpoint **450233564**; exact `85d314f`
+Linux `make gate` and same-store resume passed. That completed-range leg reached
+reported lag 43, and the operator then selected `--ram-first-store` after profile
+capture/export/opening. Unchanged-checkout `make stop` checkpointed cleanly at
+**04:13:27Z**, slot **450241245**. [First deployment/timing evidence](docs/reports/2026-09-25-a1-completed-range-replay.md).
+
+**Current A1 run:** same clean revision/executable **`85d314f`**, PID **1089098**,
+tmux **`incremental-ram-run:1.1`**, `make run EXTRA_FLAGS=--ram-first-store`, normal
+paths/default Jito flags and 4-GiB record budget. At **04:23:31Z**, phase 9,
+**512,178 computed = 511,545 matched + 618 unreconciled + 15 pending**, zero
+mismatch/flush error; RAM-store metrics active, no evictions yet, reported lag
+1,913 after restart. The minute bracket added 368 exact matches. Left running;
+no sustained or matched RAM-first performance acceptance is inferred. P1 was
+untouched. [RAM-first restart and handoff](docs/reports/2026-09-25-a1-completed-range-ram-first.md).
 
 ### Repair/live-intake experiment (September 25)
 
