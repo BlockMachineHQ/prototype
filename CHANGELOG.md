@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-10-10 (v0.1 branch promotion)
+
+- Operator accepted the sustained run as sufficient to promote `bm-store-audit`
+  at `4ba1d60207b50ed8b0c809f0d2bf54864b52c752` to `v0.1`, previously `1c1bb4a`.
+  Verified clean source checkout, matching source/target remote heads and
+  fast-forward ancestry (234 commits, no divergence).
+- Recorded the promotion decision in [STATUS.md](STATUS.md#current-decision).
+  Runtime code, dependency pins and package version (`0.1.0`) are unchanged by
+  this documentation commit. No new runtime validation was performed; remaining
+  technical acceptance gates retain their documented status.
+
 ## 2026-09-25 (A1 repair/live-intake profile)
 
 - Profiled operator-deployed `3abef09` without restarting A1. Five-second joint

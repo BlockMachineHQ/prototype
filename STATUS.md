@@ -2,6 +2,15 @@
 
 ## Current decision
 
+**2026-10-10 — v0.1 branch promotion.** The operator accepted the sustained run
+as sufficient to promote `bm-store-audit` at `4ba1d60207b50ed8b0c809f0d2bf54864b52c752`
+to `v0.1`, fast-forwarding the previous `v0.1` head `1c1bb4a` with the promotion
+record. This is the operator's branch-promotion decision based on their reported
+run acceptance; no new runtime measurements or stop/reopen validation were
+collected during promotion. The open replay-alignment, parity, coverage, resource
+and account-layer approval gates below remain open. Package version is already
+`0.1.0`.
+
 **2026-09-19 — Agave replay alignment.** Pinned Agave is the replay
 specification. Divergent BM replay behavior is a defect, not an intentional
 policy or an exception to preserve. BM optimizes shred delivery, low-memory
@@ -493,7 +502,8 @@ live store eviction began; later pressure-state observations are separate eviden
   sustained speed/memory and coverage gates.
 - [ ] Clean stop after that window, reusable checkpoint, same-clean-store reopen,
   at least 128 new exact matches within two hours, and another clean stop.
-- [ ] Explicit promotion decision after reviewing the complete evidence.
+- [x] Explicit branch-promotion decision: October 10 operator acceptance above.
+  Completion of the combined runtime acceptance gate remains unverified.
 
 Historical bounded stop/reopen passes and the August 23 duration override remain
 evidence for their named runs, not completion of this combined acceptance gate.
