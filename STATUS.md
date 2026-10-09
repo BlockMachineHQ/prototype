@@ -557,6 +557,12 @@ It is evidence/navigation only; active ordering and approval gates are above.
 
 ### Branches
 
+October 10 cleanup retains `main` (GitHub default), `v0.1`, `bm-agave-boundary`
+and `v0.1-gpa`. Agave-boundary local/remote tips are synchronized; GPA's divergent
+tips are preserved without reconciliation. Historical reference branches are
+published annotated archive tags; the two experiment worktrees remain detached
+with their existing files. See the [exact archive mapping and cleanup evidence](docs/reports/2026-10-10-branch-archive.md).
+
 Historical branch descriptions referenced by older changelog entries are in the
 [setup-revision branch table](https://github.com/BlockMachineHQ/prototype/blob/9b6b828dc70d8485e23edee39455b71c080f6fb2/STATUS.md#branches)
 and the verbatim archive above. Discover current branch/worktree identity with git;

@@ -1,5 +1,14 @@
 # bm — changelog
 
+## 2026-10-10 (branch archive and cleanup)
+
+- Synchronized `bm-agave-boundary` at `630b4f8`; retained `main`, `v0.1` and
+  `v0.1-gpa`, preserving both divergent GPA tips.
+- Published and verified 34 annotated archive tags, then removed 34 local and
+  30 remote obsolete branches. Existing archive tags remain intact. Both experiment
+  worktrees are detached at their archived commits with existing changes preserved.
+- [Archive manifest, exact tips and preservation checks](docs/reports/2026-10-10-branch-archive.md).
+
 ## 2026-10-10 (v0.1 branch promotion)
 
 - Operator accepted the sustained run as sufficient to promote `bm-store-audit`
