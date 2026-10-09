@@ -1,5 +1,16 @@
 # bm — changelog
 
+## 2026-10-10 (GPA branch synchronization)
+
+- Merged GPA local `494336c` and remote `fb8a25e` histories at `2497b39` and
+  pushed normally; local and remote `v0.1-gpa` now match. Both original tips
+  remain archived. Resolved the changelog-only conflict by retaining the local
+  builtin-activation entry.
+- Verified both tips are ancestors of the merge and its complete tree is
+  identical to `494336c`, preserving the local builtin-activation fix and test.
+  No new runtime changes or test execution; validation was ancestry/tree equality
+  and remote-ref verification. The archive report records the preceding cleanup.
+
 ## 2026-10-10 (branch archive and cleanup)
 
 - Synchronized `bm-agave-boundary` at `630b4f8`; retained `main`, `v0.1` and
