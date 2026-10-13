@@ -536,8 +536,9 @@ fn prepare_response(
 /// Sigverify a drained batch of nonce-matched responses in parallel, then
 /// FORWARD the verified shreds to the decode thread — the single window
 /// inserter — over the bounded hand-off channel. Response admission below still
-/// takes the window mutex per candidate; signature verification and forwarding
-/// do not hold it. Full-channel drops can be re-requested after the cooldown.
+/// takes the window mutex per candidate for identity checks; payload validation,
+/// Merkle extraction, signature verification and forwarding do not hold it.
+/// Full-channel drops can be re-requested after the cooldown.
 /// Completion signals come from decode.
 #[allow(clippy::too_many_arguments)]
 fn verify_and_forward_batch(
@@ -554,14 +555,15 @@ fn verify_and_forward_batch(
         return;
     }
     let leaders = slot_pubkeys.snapshot();
+    let context = window.repair_response_context();
     let verdicts: Vec<Option<bool>> = pool.install(|| {
         pending
             .par_iter()
             .map(|(packet, _, key)| {
                 layout::get_shred(packet)
-                    .filter(|shred| match key.duplicate {
-                        Some(ticket) => window.duplicate_response_matches(shred, ticket),
-                        None => window.repair_response_matches(shred, key.version),
+                    .and_then(|shred| context.validate(shred))
+                    .filter(|facts| {
+                        window.repair_response_matches_facts(facts, key.version, key.duplicate)
                     })
                     .map(|_| verify_shred_cpu(packet.into(), &leaders, cache))
             })
@@ -580,9 +582,9 @@ fn verify_and_forward_batch(
         let Some(shred) = layout::get_shred(packet) else {
             continue;
         };
-        if !in_flight
+        if in_flight
             .get(nonce)
-            .is_some_and(|r| Instant::now() < r.expires)
+            .is_none_or(|r| Instant::now() >= r.expires)
         {
             continue;
         }

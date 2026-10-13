@@ -60,6 +60,12 @@ pub const WINDOW_RECOVERED: &str = "bm_shred_window_recovered_total";
 pub const WINDOW_INCOMPLETE_SLOTS: &str = "bm_shred_window_incomplete_slots";
 pub const WINDOW_COMPLETE_SLOTS: &str = "bm_shred_window_complete_slots";
 pub const WINDOW_SPAN_SLOTS: &str = "bm_shred_window_span_slots";
+/// Planning samples every lock; admission/insertion sample one in 64 acquisitions.
+pub const WINDOW_LOCK_SAMPLES: &str = "bm_shred_window_lock_samples_total";
+pub const WINDOW_LOCK_WAIT_NS: &str = "bm_shred_window_lock_wait_ns_total";
+pub const WINDOW_LOCK_HOLD_NS: &str = "bm_shred_window_lock_hold_ns_total";
+pub const WINDOW_LOCK_MAX_WAIT_NS: &str = "bm_shred_window_lock_max_wait_ns";
+pub const WINDOW_LOCK_MAX_HOLD_NS: &str = "bm_shred_window_lock_max_hold_ns";
 // ---- frontier-anchored resident ring (Zone H / Zone C) ----
 /// RAM-resident payload bytes (Zone H working set + un-spilled Zone C headroom).
 pub const WINDOW_RESIDENT_BYTES: &str = "bm_shred_resident_bytes";
@@ -132,6 +138,26 @@ pub const REPAIR_CANDIDATE_PEERS: &str = "bm_repair_candidate_peers";
 /// Register HELP/TYPE metadata for every shred metric. Call once, after the
 /// global recorder is installed.
 pub fn describe() {
+    describe_counter!(
+        WINDOW_LOCK_SAMPLES,
+        "Window lock samples by operation; repair_plan every acquisition, repair_admission and insert 1/64. Emitted at decode reporting cadence."
+    );
+    describe_counter!(
+        WINDOW_LOCK_WAIT_NS,
+        "Sum of sampled window lock wait nanoseconds; divide rate by lock sample rate for mean wait."
+    );
+    describe_counter!(
+        WINDOW_LOCK_HOLD_NS,
+        "Sum of sampled window lock hold nanoseconds; divide rate by lock sample rate for mean hold."
+    );
+    describe_gauge!(
+        WINDOW_LOCK_MAX_WAIT_NS,
+        "Maximum sampled window lock wait nanoseconds since previous decode report; not an all-acquisition maximum."
+    );
+    describe_gauge!(
+        WINDOW_LOCK_MAX_HOLD_NS,
+        "Maximum sampled window lock hold nanoseconds since previous decode report; not an all-acquisition maximum."
+    );
     describe_gauge!(
         RECV_CHANNEL_DEPTH,
         "Pending PacketBatches in the receiver->prefilter channel"

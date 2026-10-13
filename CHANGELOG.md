@@ -1,5 +1,22 @@
 # bm — changelog
 
+## 2026-10-14 (repair window lock scope)
+
+- On `fix/repair-window-lock-scope`, capture compact repair index snapshots and
+  enumerate gaps outside the window mutex; skip the contiguous primary prefix.
+  Move response payload validation and Merkle extraction outside admission's
+  identity-check lock while retaining decode's current-state insertion checks.
+- Add sampled lock wait/hold metrics and focused concurrency, stale-identity,
+  gap-equivalence and cap-order tests, plus reproducible manual benchmarks.
+  Dense early-gap local planning median: 6.362 → 1.806 ms; competing lock p99
+  wait: 5.717 → 0.821 ms. Live performance acceptance remains open.
+- Formatting, workspace checking, warning-denying `bm-shred` Clippy, workspace
+  release tests/build and profiler selftests passed on Rust 1.96.1. Shred:
+  111 passed / two manual benchmarks ignored; replay: 480 passed / five existing
+  manual ignores. The full gate stops on existing replay boolean-expression
+  Clippy diagnostics.
+  [Implementation and evidence](docs/reports/2026-10-14-repair-window-lock-scope.md).
+
 ## 2026-10-10 (GPA branch synchronization)
 
 - Merged GPA local `494336c` and remote `fb8a25e` histories at `2497b39` and

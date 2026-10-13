@@ -20,6 +20,9 @@ use solana_ledger::shred::{
 use thiserror::Error;
 use wincode::{Deserialize as _, containers::Vec as WincodeVec};
 
+mod lock_profile;
+mod repair_plan;
+
 const SEGMENT_TARGET_BYTES: u64 = 256 * 1024 * 1024;
 /// Dedicated deletable child of the operator-supplied shreds dir. `open` only
 /// ever recursively deletes THIS directory, never the supplied path itself
@@ -67,6 +70,7 @@ pub struct WindowConfig {
 #[derive(Clone)]
 pub struct ShredWindow {
     inner: Arc<Mutex<WindowInner>>,
+    lock_profiles: Arc<lock_profile::WindowLockProfiles>,
     /// Reed-Solomon cache for FEC recovery. Lives OUTSIDE the window mutex so
     /// the ms-class RS decode never runs inside the critical section the feed's
     /// `take_slot`/`prune_below` contend (it did pre-2026-07-09-audit; agave's
@@ -203,6 +207,51 @@ const MAX_DUPLICATE_REPAIR_SLOTS: usize = 128;
 enum RepairAdmission {
     Linked,
     Disconnected(RepairVersion),
+}
+
+/// One validation context per response batch. Parsing and Merkle extraction use
+/// this outside the window mutex; mutable identity is checked again afterwards
+/// and decode performs full authoritative validation at insertion time.
+pub(crate) struct RepairResponseContext {
+    root: Slot,
+    filter: Option<crate::prefilter::ShredFilterState>,
+}
+
+pub(crate) struct RepairShredFacts {
+    slot: Slot,
+    is_data: bool,
+    merkle_root: Hash,
+    fec: u32,
+    chained_root: Hash,
+}
+
+impl RepairShredFacts {
+    fn from_shred(shred: &Shred) -> Self {
+        Self {
+            slot: shred.slot(),
+            is_data: shred.is_data(),
+            merkle_root: shred.merkle_root().unwrap(),
+            fec: shred.fec_set_index(),
+            chained_root: shred.chained_merkle_root().unwrap(),
+        }
+    }
+}
+
+impl RepairResponseContext {
+    pub(crate) fn validate(&self, payload: &[u8]) -> Option<RepairShredFacts> {
+        let shred = match &self.filter {
+            Some(filter) => filter.validate_at_root(payload, self.root),
+            None => crate::prefilter::validate_shred(
+                payload,
+                self.root,
+                Slot::MAX,
+                None,
+                Default::default(),
+            ),
+        }
+        .ok()?;
+        Some(RepairShredFacts::from_shred(&shred))
+    }
 }
 
 #[derive(Debug)]
@@ -818,6 +867,7 @@ impl ShredWindow {
         segments.insert(active_segment, SegmentMeta::default());
 
         Ok(Self {
+            lock_profiles: Arc::default(),
             inner: Arc::new(Mutex::new(WindowInner {
                 root,
                 filter: None,
@@ -918,24 +968,36 @@ impl ShredWindow {
         self.inner.lock().unwrap().repair_version(slot, version_tag)
     }
 
+    pub(crate) fn repair_response_context(&self) -> RepairResponseContext {
+        let inner = self.lock_profiles.admission.lock(&self.inner, 64);
+        RepairResponseContext {
+            root: inner.root,
+            filter: inner.filter.clone(),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn repair_response_matches(
         &self,
         payload: &[u8],
         version: Option<RepairVersion>,
     ) -> bool {
-        let inner = self.inner.lock().unwrap();
-        inner.repair_response_matches(payload, version)
+        self.repair_response_context()
+            .validate(payload)
+            .is_some_and(|facts| self.repair_response_matches_facts(&facts, version, None))
     }
 
-    pub(crate) fn duplicate_response_matches(
+    pub(crate) fn repair_response_matches_facts(
         &self,
-        payload: &[u8],
-        ticket: DuplicateRepair,
+        facts: &RepairShredFacts,
+        version: Option<RepairVersion>,
+        duplicate: Option<DuplicateRepair>,
     ) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .duplicate_admission(payload, ticket)
+        let inner = self.lock_profiles.admission.lock(&self.inner, 64);
+        match duplicate {
+            Some(ticket) => inner.duplicate_admission_facts(facts, ticket),
+            None => inner.repair_admission_facts(facts, version).is_some(),
+        }
     }
 
     /// Supported public test-harness adapter for a bare, already authenticated
@@ -962,6 +1024,12 @@ impl ShredWindow {
     /// On-disk size of the spilled (Zone C prefetch-overflow) shred window.
     pub fn disk_bytes(&self) -> u64 {
         self.inner.lock().unwrap().total_segment_bytes
+    }
+
+    pub(crate) fn emit_lock_profiles(&self) {
+        self.lock_profiles.planning.emit("repair_plan");
+        self.lock_profiles.admission.emit("repair_admission");
+        self.lock_profiles.insertion.emit("insert");
     }
 
     /// In-RAM resident payload byte total (Zone H + un-spilled Zone C headroom).
@@ -1063,7 +1131,7 @@ impl ShredWindow {
         // exactly as before. Sibling (conflicting-version) sets follow the same
         // discipline against their OWN version's batch — never the primary's.
         let (ticket, buffered) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_profiles.insertion.lock(&self.inner, 64);
             if let Some(ticket) = duplicate {
                 if !inner.duplicate_admission(payload, ticket) {
                     return Ok(InsertResult::Ignored);
@@ -1125,7 +1193,7 @@ impl ShredWindow {
         };
         let recovered =
             recover_data_payloads(buffered, &self.rs_cache, ticket.slot, ticket.fec_set_index);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_profiles.insertion.lock(&self.inner, 64);
         if duplicate.is_some_and(|ticket| !inner.duplicate_is_current(ticket)) {
             return Ok(InsertResult::Ignored);
         }
@@ -1668,8 +1736,11 @@ impl ShredWindow {
     /// Targets are drawn frontier-first (ascending from root) from the maintained
     /// `incomplete_above_root` index, so the resident working set `(root, root+K]`
     /// is served before any far-ahead Zone C slot, and leftover budget then
-    /// pre-completes the nearest Zone C — all in O(max_slots·log N), never the old
-    /// O(N) whole-map scan under the lock. Ascending-from-frontier already
+    /// pre-completes the nearest Zone C. Capture copies only repair metadata and
+    /// received indexes under the mutex; gap enumeration and deduplication run
+    /// on owned snapshots after unlock. The result cap bounds snapshots, not
+    /// selection validation or the number of received indexes copied.
+    /// Ascending-from-frontier already
     /// prioritizes the canonical near-frontier chain (the old heaviest-chain
     /// reorder was retired with the ring). Pass an empty `confirmed_chain`
     /// (bootstrap, no fork choice) for the legacy root-anchored blind probe.
@@ -1680,7 +1751,25 @@ impl ShredWindow {
         frontier_probe: usize,
         confirmed_chain: &[Slot],
     ) -> Vec<RepairTarget> {
-        let inner = self.inner.lock().unwrap();
+        self.capture_repair_targets(
+            max_slots,
+            max_missing_per_slot,
+            frontier_probe,
+            confirmed_chain,
+        )
+        .into_iter()
+        .map(|candidate| candidate.finish(max_missing_per_slot))
+        .collect()
+    }
+
+    fn capture_repair_targets(
+        &self,
+        max_slots: usize,
+        max_missing_per_slot: usize,
+        frontier_probe: usize,
+        confirmed_chain: &[Slot],
+    ) -> Vec<repair_plan::RepairCandidate> {
+        let inner = self.lock_profiles.planning.lock(&self.inner, 1);
         if max_slots == 0 {
             return Vec::new();
         }
@@ -1765,224 +1854,7 @@ impl ShredWindow {
                     .into_iter()
                     .filter(|slot| !inner.duplicate_repairs.contains_key(slot)),
             )
-            .filter_map(|slot| {
-                if let Some(&duplicate) = inner.duplicate_repairs.get(&slot) {
-                    if !inner.duplicate_is_current(duplicate) {
-                        return None;
-                    }
-                    let mut missing = Vec::new();
-                    if let Some(meta) = inner.slots.get(&slot) {
-                        if !meta.is_complete() {
-                            let end = meta.last_index.or_else(|| {
-                                meta.set_roots
-                                    .last_key_value()
-                                    .map(|(fec, _)| fec + DATA_SHREDS_PER_FEC_BLOCK as u32 - 1)
-                            });
-                            if let Some(end) = end {
-                                missing.extend(
-                                    (0..=end)
-                                        .filter(|i| !meta.received.contains(i))
-                                        .take(max_missing_per_slot),
-                                );
-                            }
-                        }
-                        for sibling in &meta.siblings {
-                            let version = RepairVersion {
-                                version_tag: sibling.root,
-                                generation: sibling.generation,
-                            };
-                            if sibling.completed
-                                || selection
-                                    .is_some_and(|s| s.invalid_versions.contains(&(slot, version)))
-                            {
-                                continue;
-                            }
-                            let end = sibling.last_index.or_else(|| {
-                                sibling
-                                    .set_roots
-                                    .last_key_value()
-                                    .map(|(fec, _)| fec + DATA_SHREDS_PER_FEC_BLOCK as u32 - 1)
-                            });
-                            if let Some(end) = end {
-                                // Fill owned sets first; then walk backwards one
-                                // exact FEC edge to find a verified shared head.
-                                missing.extend(
-                                    (sibling.first_index..=end)
-                                        .filter(|i| !sibling.received.contains(i))
-                                        .take(max_missing_per_slot),
-                                );
-                                let shared_head = meta.consumed >= sibling.first_index
-                                    && sibling
-                                        .first_index
-                                        .checked_sub(DATA_SHREDS_PER_FEC_BLOCK as u32)
-                                        .and_then(|prev| meta.set_roots.get(&prev))
-                                        .is_some_and(|root| {
-                                            sibling.chained_roots.get(&sibling.first_index)
-                                                == Some(root)
-                                        });
-                                if !shared_head && sibling.first_index > 0 {
-                                    missing.extend(
-                                        sibling
-                                            .first_index
-                                            .saturating_sub(DATA_SHREDS_PER_FEC_BLOCK as u32)
-                                            ..sibling.first_index,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    let mut seen = BTreeSet::new();
-                    missing.retain(|index| seen.insert(*index));
-                    missing.truncate(max_missing_per_slot);
-                    return Some(RepairTarget {
-                        slot,
-                        version: None,
-                        duplicate: Some(duplicate),
-                        highest_request_index: Some(0),
-                        missing,
-                        observation: None,
-                    });
-                }
-                if let Some(meta) = inner.slots.get(&slot) {
-                    let selected = selection.and_then(|s| s.versions.get(&slot)).copied();
-                    if selected
-                        .is_some_and(|v| inner.repair_version(slot, v.version_tag) != Some(v))
-                    {
-                        return None;
-                    }
-                    let tag = selected
-                        .map(|v| v.version_tag)
-                        .or_else(|| meta.set_roots.get(&0).copied());
-                    if tag.is_some_and(|tag| {
-                        inner.repair_version(slot, tag).is_some_and(|v| {
-                            selection.is_some_and(|s| s.invalid_versions.contains(&(slot, v)))
-                        })
-                    }) {
-                        return None;
-                    }
-                    if let Some(tag) = tag
-                        && meta.set_roots.get(&0) != Some(&tag)
-                    {
-                        let sibling = meta.siblings.iter().find(|s| s.root == tag)?;
-                        if sibling.completed {
-                            return None;
-                        }
-                        let version = RepairVersion {
-                            version_tag: tag,
-                            generation: sibling.generation,
-                        };
-                        let discovered = meta
-                            .repair_fragments
-                            .iter()
-                            .filter(|f| f.version == version)
-                            .filter_map(|f| layout::get_index(&f.payload))
-                            .max();
-                        let missing = (0..=sibling.last_index.unwrap_or_else(|| {
-                            sibling
-                                .received
-                                .last()
-                                .copied()
-                                .into_iter()
-                                .chain(discovered)
-                                .max()
-                                .unwrap_or(0)
-                        }))
-                            .filter(|i| {
-                                !sibling.received.contains(i)
-                                    && !(sibling.head == HeadShare::Verified
-                                        && *i < sibling.first_index
-                                        && meta.received.contains(i))
-                            })
-                            .take(max_missing_per_slot)
-                            .collect();
-                        return Some(RepairTarget {
-                            slot,
-                            duplicate: None,
-                            observation: Some(RepairObservation {
-                                generation: sibling.generation,
-                                received: sibling
-                                    .received
-                                    .last()
-                                    .copied()
-                                    .into_iter()
-                                    .chain(discovered)
-                                    .max()
-                                    .map_or(0, |index| u64::from(index) + 1),
-                                last_index: sibling.last_index,
-                            }),
-                            version: Some(RepairVersion {
-                                version_tag: tag,
-                                generation: sibling.generation,
-                            }),
-                            highest_request_index: sibling
-                                .last_index
-                                .is_none()
-                                .then(|| sibling.received.last().map_or(0, |i| *i as u64 + 1)),
-                            missing,
-                        });
-                    }
-                    if meta.is_complete() {
-                        return None;
-                    }
-                    let highest_request_index =
-                        meta.last_index.is_none().then_some(meta.received_height);
-                    let version = tag.map(|version_tag| RepairVersion {
-                        version_tag,
-                        generation: meta.generation,
-                    });
-                    let discovered = meta
-                        .repair_fragments
-                        .iter()
-                        .filter(|f| Some(f.version) == version)
-                        .filter_map(|f| layout::get_index(&f.payload))
-                        .max();
-                    let missing = meta
-                        .last_index
-                        .or_else(|| {
-                            meta.received
-                                .last()
-                                .copied()
-                                .into_iter()
-                                .chain(discovered)
-                                .max()
-                        })
-                        .map(|last_index| {
-                            (0..=last_index)
-                                .filter(|index| !meta.received.contains(index))
-                                .take(max_missing_per_slot)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    Some(RepairTarget {
-                        slot,
-                        duplicate: None,
-                        observation: Some(RepairObservation {
-                            generation: meta.generation,
-                            received: meta
-                                .received_height
-                                .max(discovered.map_or(0, |index| u64::from(index) + 1)),
-                            last_index: meta.last_index,
-                        }),
-                        version: tag.map(|version_tag| RepairVersion {
-                            version_tag,
-                            generation: meta.generation,
-                        }),
-                        highest_request_index,
-                        missing,
-                    })
-                } else {
-                    // Probe target (unknown slot): a HighestWindowIndex(slot, 0)
-                    // request discovers whether it exists + its last index.
-                    Some(RepairTarget {
-                        slot,
-                        duplicate: None,
-                        version: None,
-                        highest_request_index: Some(0),
-                        missing: Vec::new(),
-                        observation: None,
-                    })
-                }
-            })
+            .filter_map(|slot| inner.capture_repair_candidate(slot, max_missing_per_slot))
             .take(max_slots)
             .collect()
     }
@@ -2002,11 +1874,15 @@ impl WindowInner {
         let Ok(shred) = self.validate_payload(payload) else {
             return false;
         };
-        if shred.slot() != ticket.slot {
+        self.duplicate_admission_facts(&RepairShredFacts::from_shred(&shred), ticket)
+    }
+
+    fn duplicate_admission_facts(&self, facts: &RepairShredFacts, ticket: DuplicateRepair) -> bool {
+        if !self.duplicate_is_current(ticket) || facts.slot != ticket.slot {
             return false;
         }
-        let root = shred.merkle_root().unwrap();
-        let fec = shred.fec_set_index();
+        let root = facts.merkle_root;
+        let fec = facts.fec;
         let Some(selection) = &self.repair_selection else {
             return false;
         };
@@ -2067,26 +1943,30 @@ impl WindowInner {
         })
     }
 
-    fn repair_response_matches(&self, payload: &[u8], version: Option<RepairVersion>) -> bool {
-        self.repair_admission(payload, version).is_some()
-    }
-
     fn repair_admission(
         &self,
         payload: &[u8],
-        mut version: Option<RepairVersion>,
+        version: Option<RepairVersion>,
     ) -> Option<RepairAdmission> {
         let shred = self.validate_payload(payload).ok()?;
-        if !shred.is_data() || shred.slot() <= self.root {
+        self.repair_admission_facts(&RepairShredFacts::from_shred(&shred), version)
+    }
+
+    fn repair_admission_facts(
+        &self,
+        facts: &RepairShredFacts,
+        mut version: Option<RepairVersion>,
+    ) -> Option<RepairAdmission> {
+        if !facts.is_data || facts.slot <= self.root {
             return None;
         }
-        let slot = shred.slot();
+        let slot = facts.slot;
         if self.duplicate_repairs.contains_key(&slot) {
             return None;
         }
-        let root = shred.merkle_root().unwrap();
-        let fec = shred.fec_set_index();
-        let chained = shred.chained_merkle_root().unwrap();
+        let root = facts.merkle_root;
+        let fec = facts.fec;
+        let chained = facts.chained_root;
         if let Some(selection) = &self.repair_selection {
             if selection.root != self.root {
                 return None;
@@ -4167,6 +4047,9 @@ fn segment_path(segments_dir: &Path, segment_id: u64) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    mod repair_bench {
+        include!("window/repair_bench.rs");
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7409,6 +7292,164 @@ mod tests {
         let slots: Vec<_> = targets.iter().map(|target| target.slot).collect();
         assert_eq!(slots, vec![106, 107, 108, 109]);
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repair_snapshot_allows_concurrent_completion_and_keeps_owned_observation() {
+        let dir = temp_dir();
+        let (window, data, _) = test_window_with_shreds(&dir, 20, 19, true, 0);
+        window
+            .insert_payload(data.last().unwrap().payload())
+            .unwrap();
+        let captured = window.capture_repair_targets(1, 128, 0, &[]);
+        assert_eq!(captured.len(), 1);
+        // Planner deliberately holds its snapshot until another thread has filled
+        // the slot. This would deadlock if capture retained the window guard.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let inserter = window.clone();
+        let thread = std::thread::spawn(move || {
+            for shred in data {
+                inserter.insert_payload(shred.payload()).unwrap();
+            }
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let old = captured.into_iter().next().unwrap().finish(128);
+        assert_eq!(old.missing, (0..31).collect::<Vec<_>>());
+        assert_eq!(old.observation.unwrap().received, 32);
+        assert!(window.repair_targets(1, 128, 0, &[]).is_empty());
+        thread.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual snapshot allocation and lock-scope benchmark"]
+    fn repair_capture_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(8192), 19).unwrap();
+        for slot in 20..148 {
+            let (_, data, _) = build_shreds(slot, slot - 1, false, 0);
+            window.insert_payload(data[0].payload()).unwrap();
+            let mut inner = window.inner.lock().unwrap();
+            let meta = inner.slots.get_mut(&slot).unwrap();
+            meta.last_index = Some(4095);
+            meta.received_height = 4096;
+            meta.received = (0..4096).filter(|i| *i != 1).collect();
+            meta.consumed = 1;
+        }
+        let mut capture_ns = 0;
+        let mut finish_ns = 0;
+        let mut index_bytes = 0;
+        for _ in 0..100 {
+            let start = Instant::now();
+            let captured = window.capture_repair_targets(128, 128, 0, &[]);
+            capture_ns += start.elapsed().as_nanos();
+            index_bytes = captured
+                .iter()
+                .map(|c| c.index_capacity_bytes())
+                .sum::<usize>();
+            let start = Instant::now();
+            let targets: Vec<_> = captured.into_iter().map(|c| c.finish(128)).collect();
+            finish_ns += start.elapsed().as_nanos();
+            assert!(targets.iter().all(|t| t.missing == [1]));
+            black_box(targets);
+        }
+        eprintln!(
+            "repair_capture_benchmark shape=early_gap slots=128 capture_mean_ns={} finish_mean_ns={} index_capacity_bytes={index_bytes}",
+            capture_ns / 100,
+            finish_ns / 100
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repair_snapshot_cap_counts_eligible_candidates_not_stale_selections() {
+        let dir = temp_dir();
+        let window = ShredWindow::open(&dir, ram_only(1024), 19).unwrap();
+        let (_, data, _) = build_shreds(20, 19, true, 0);
+        for shred in data {
+            window.insert_payload(shred.payload()).unwrap();
+        }
+        let tag = *window.inner.lock().unwrap().slots[&20]
+            .set_roots
+            .get(&0)
+            .unwrap();
+        let complete = window.repair_version(20, tag);
+        let (_, partial, _) = build_shreds(21, 20, false, 0);
+        window.insert_payload(partial[0].payload()).unwrap();
+        let version = window
+            .repair_version(21, partial[0].merkle_root().unwrap())
+            .unwrap();
+        window.set_repair_selection(RepairSelection {
+            root: 19,
+            versions: [
+                (20, complete.unwrap()),
+                (
+                    21,
+                    RepairVersion {
+                        generation: version.generation + 1,
+                        ..version
+                    },
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        // The complete selection and stale selected generation are both skipped;
+        // they must not consume the one-result budget before the unknown probe.
+        let targets = window.repair_targets(1, 128, 1, &[]);
+        assert_eq!(targets.iter().map(|t| t.slot).collect::<Vec<_>>(), vec![22]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prepared_repair_response_rechecks_root_generation_and_insertion_filter() {
+        let dir = temp_dir();
+        let (window, data, _) = test_window_with_shreds(&dir, 20, 19, true, 0);
+        window.insert_payload(data[0].payload()).unwrap();
+        let version = window.repair_targets(1, 128, 0, &[])[0].version;
+        let context = window.repair_response_context();
+        // Validation needs no window guard, even if another owner currently has it.
+        let facts = {
+            let _held = window.inner.lock().unwrap();
+            context.validate(data[1].payload()).unwrap()
+        };
+        assert!(window.repair_response_matches_facts(&facts, version, None));
+        window
+            .inner
+            .lock()
+            .unwrap()
+            .slots
+            .get_mut(&20)
+            .unwrap()
+            .generation = next_generation();
+        assert!(!window.repair_response_matches_facts(&facts, version, None));
+        assert_eq!(
+            window
+                .insert_repair_response(data[1].payload(), version)
+                .unwrap(),
+            InsertResult::Ignored
+        );
+
+        let current = window.repair_targets(1, 128, 0, &[])[0].version;
+        assert!(window.repair_response_matches_facts(&facts, current, None));
+        let filter = crate::prefilter::ShredFilterState::new(0);
+        filter.set_max_slot(19);
+        window.set_filter_state(filter);
+        // A previously prepared/approved reply still goes through today's filter
+        // when decode consumes its queued envelope.
+        assert_eq!(
+            window
+                .insert_repair_response(data[1].payload(), current)
+                .unwrap(),
+            InsertResult::Ignored
+        );
+        window.prune_below(20).unwrap();
+        assert!(!window.repair_response_matches_facts(&facts, current, None));
         fs::remove_dir_all(dir).unwrap();
     }
 

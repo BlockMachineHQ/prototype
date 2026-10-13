@@ -61,9 +61,27 @@ Latest accounting: 491,175 computed = 490,570 matched + 595 unreconciled + 10 pe
 zero mismatch/flush error. Left running; deployment gate/reopen not reconstructed.
 [Profile and exact lag definitions](docs/reports/2026-09-25-a1-repair-live-intake-profile.md).
 Next: sustained/matched live latency and resource acceptance. Repair lock-scope
-reduction is a separate follow-up; incremental arrival
+reduction has a local implementation below; incremental arrival
 still follows the RA-2/RA-4 complete-slot batch prerequisites below. This experiment
 does not close any replay-alignment phase.
+
+### Repair window lock scope (October 14)
+
+Local branch `fix/repair-window-lock-scope`, based on `v0.1` `a925037`, moves gap
+enumeration to owned index snapshots and response parsing/Merkle extraction
+outside the window mutex. Current-state admission and decode insertion fences
+remain authoritative. Sampled wait/hold metrics cover planning, admission and
+insertion. Matched local dense early-gap planning measured 6.362 → 1.806 ms and
+competing window-lock p99 wait 5.717 → 0.821 ms; snapshot index capacity was
+2 MiB for the 128-slot/4,096-index fixture. These are local synthetic results.
+
+Workspace checking, release tests/build, profiler selftests and shred Clippy
+passed (111 shred tests; 480 replay tests). The full gate is blocked by pre-existing replay Clippy
+`nonminimal_bool` diagnostics in `driver.rs`, `feed.rs` and `fees.rs` on Rust
+1.96.1. Next: matched live
+repair/decode contention, completion, CPU and memory validation before performance
+acceptance. No replay-alignment phase is closed by this change.
+[Implementation, benchmark method and validation](docs/reports/2026-10-14-repair-window-lock-scope.md).
 
 ### RA-1 handoff (parallel operation)
 

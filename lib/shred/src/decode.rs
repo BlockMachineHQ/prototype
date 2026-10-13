@@ -157,6 +157,7 @@ fn run(
             let disk_bytes = window.disk_bytes();
             let recovered = window.recovered_total();
             let incomplete = window.incomplete_slots();
+            window.emit_lock_profiles();
             let complete = window.complete_slots_above_root();
             let span = window.span_slots();
             let resident_bytes = window.resident_bytes();
