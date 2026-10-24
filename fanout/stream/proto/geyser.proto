@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+// Source: rpcpool/yellowstone-grpc, yellowstone-grpc-proto/proto/geyser.proto
+// Verified reference: 51e5a325f1be01633cdedbbae468445c1d07a78c.
+// Modified by BlockMachine contributors: removed the Go package option and
+// its preceding blank line; added this attribution/change notice (2026).
+// See PROVENANCE.md and ../../../THIRD_PARTY_NOTICES.md for source evidence
+// and retained upstream notices; license: ../../../licenses/Apache-2.0.txt.
+
 syntax = "proto3";
 
 import "google/protobuf/timestamp.proto";

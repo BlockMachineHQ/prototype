@@ -2,6 +2,11 @@
 
 ## Current decision
 
+**Documentation baseline:** `bm-open` includes October 14 repair lock-scope work
+at `a1f96be`. Current runtime structure is routed through
+[architecture](docs/architecture.md). Host observations below are dated evidence;
+no current host state is established by this documentation reconciliation.
+
 **2026-10-10 — v0.1 branch promotion.** The operator accepted the sustained run
 as sufficient to promote `bm-store-audit` at `4ba1d60207b50ed8b0c809f0d2bf54864b52c752`
 to `v0.1`, fast-forwarding the previous `v0.1` head `1c1bb4a` with the promotion
@@ -67,7 +72,8 @@ does not close any replay-alignment phase.
 
 ### Repair window lock scope (October 14)
 
-Local branch `fix/repair-window-lock-scope`, based on `v0.1` `a925037`, moves gap
+Landed as `a1f96be` (included in `bm-open`), originally developed on
+`fix/repair-window-lock-scope` from `v0.1` `a925037`. The change moves gap
 enumeration to owned index snapshots and response parsing/Merkle extraction
 outside the window mutex. Current-state admission and decode insertion fences
 remain authoritative. Sampled wait/hold metrics cover planning, admission and
@@ -92,7 +98,7 @@ acceptance. No replay-alignment phase is closed by this change.
 - **Identity:** implementation/A1 trial `8b13cdbcc2f06c1f3637a9d250f567ddc364bc67`,
   compared with starting BM `2a97172c52a9a077134928b373b74231268092fe`;
   Agave `39fe69b77c82bd80b86a34ca5ad49ba2eaeedf72`, unchanged pins/features.
-  Current A1 deployment supersedes this trial identity; see RA-2 below.
+  Later dated A1 observations supersede this trial identity; see the runtime table below.
 - **Findings:** root authority, status retention, notification ordering, program
   cache lifecycle, historical finalized retention and failure contracts remain
   parity blockers. Details and closure sequence are in the
@@ -113,8 +119,8 @@ acceptance. No replay-alignment phase is closed by this change.
   input active and direct-ingress tip zero. Checkpoint reopen took 867 seconds;
   repair lag was about 5.6k. Exact accounting, paths, digests, profiling and
   confounds are in the [results report](docs/reports/2026-09-19-a1-root-preimage-results.md).
-  That leg has since checkpointed cleanly for RA-2 deployment; current runtime
-  identity is in the RA-2 handoff below.
+  That leg subsequently checkpointed cleanly for RA-2 deployment; later observed
+  identities are in the runtime table below.
 - **Next action:** return to the first parity correction: native-differential
   Tower-only root authority. Preserve this performance baseline; retirement-scan
   attribution and buffered checkpoint decode are measured follow-ups, not
@@ -166,7 +172,7 @@ Record exact checks and unfinished work; do not append another running history.
   errors, seven additional unreconciled age-outs, advancing direct ingress and lag
   about 2.3k after deployment downtime. Checkout/live binary digests match; left
   running. [Deployment evidence](docs/reports/2026-09-20-p1-native-delivery-deployment.md).
-  A1 was not contacted; its last verified runtime remains the
+  A1 was not contacted during that deployment; its then-latest observation was the
   [earlier direct-ingress baseline](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md).
 - **Boundary:** authorized P1-first commit/push, clean stop, Linux gate and
   same-clean-store resume passed. A1 deployment was not selected. Preserve the
@@ -306,6 +312,12 @@ is implied.
 
 ## Current state
 
+**Latest recorded host evidence:** A1 September 25 (`3abef09`, repair/live-intake
+profile), D1 September 22 21:59:10Z (`4cd9285`, Turbine/RAM-first run), and P1
+September 22 09:24–09:26Z (`4243335`). See the runtime table below. October 10
+promotion records operator acceptance, not a new host inspection; October 14
+repair validation is local. The older handoffs retain their original evidence scope.
+
 **D1 isolated store experiment, September 22:** exact `b35bce7` passed local and
 D1 Linux gates, drain-inclusive store benchmarks, bounded live replay and clean
 stop/reopen. The operator subsequently started a newer-store run and switched to
@@ -346,9 +358,9 @@ transitions; sustained tip hold and oracle coverage remain open.
 
 September 20 read-only validation found A1 tracking near tip for about 21 minutes
 (sampled lag 30–57; caught-up band 50), while P1 closed lag 2,356 → 1,257 over
-13 minutes. Direct ingress advances on both hosts; the operator reports the shred
-stream enabled for today. Preserve these running legs and their fresh profile
-baselines. Both have zero observed mismatch/flush error, but common oracle
+13 minutes. Direct ingress advanced on both hosts during that observation; the
+operator reported the shred stream enabled for that day. Both had zero observed
+mismatch/flush error, but common oracle
 coverage holes age out on both revisions. [Evidence and exact runtime identities](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md).
 Sustained headroom and 48-hour acceptance remain open. Earlier September 15
 catch-up/tip hold and later workload/depth/page-cache sensitivity remain historical
@@ -532,6 +544,8 @@ These are dated evidence, not a substitute for inspecting current host state.
 
 | Observation | Revision / result | Evidence |
 |---|---|---|
+| A1, September 25 02:41Z | Operator-deployed `3abef09`, clean checkout and matching executable, PID 1051095. Bounded profile passed; computed 491175 = matched 490570 + unreconciled 595 + pending 10, zero mismatch/flush error. Left running; deployment gate/reopen not reconstructed. | [Repair/live-intake profile](docs/reports/2026-09-25-a1-repair-live-intake-profile.md) |
+| D1, September 22 21:59:10Z | `4cd9285`, unchanged tested executable, PID 4078178, Turbine with RAM-first store. Computed 42257 = matched 42109 + unreconciled 117 + pending 31; zero mismatch/flush error, lag 23208, live eviction active. Left running. | [Turbine/RAM-first profile](docs/reports/2026-09-22-d1-turbine-ram-profile.md) |
 | D1, September 22 15:24:15Z | Clean stopped `b35bce7`, checkpoint 449411162, no bm process. Linux gate, benchmark and same-store live/reopen passed; encoded-write elision measured, segment-space and replay gains unproven. | [RAM-first experiment](docs/reports/2026-09-22-ram-first-store-experiment.md) |
 | P1, September 22 09:24–09:26Z | Read-only follow-up: clean `4243335`, same PID 1358666 and matching executable. Phase 9; at 09:25:49Z computed 19711 = matched 19668 + unreconciled 27 + pending 16, lag 3043, zero mismatch/flush/prefetch errors. Left running. | [Working-set/coalescing review and observations](docs/reports/2026-09-22-store-working-set-coalescing-review.md) |
 | P1, September 22 09:14Z | `4243335`; Linux gate, clean resume from 449327962 and profile passed. 4,099 additional matches; computed 17139 = matched 17101 + unreconciled 18 + pending 20. Zero mismatch/flush/prefetch errors. Lag 2940, repair-driven. PID 1358666 left running. | [Store-access deployment/profile](docs/reports/2026-09-22-p1-store-access/README.md) |
@@ -543,8 +557,8 @@ These are dated evidence, not a substitute for inspecting current host state.
 | P1, September 15 15:19Z profile | `4433296`; 1.93–2.00 slots/s, growing lag, zero mismatch; execute 366.9 ms/advanced slot, root rebase 23.3 ms/application; workload, depth and colder page-cache factors. Leg left running; report says no third restart without a new decision. | [Lag profile](docs/reports/2026-09-15-p1-lag-episode-final-profile.md) |
 | P1, September 15 earlier tip hold | `772ea5e`; caught up 11.7k lag and held tip 1h49m, then workload-sensitive lag; not 48-hour acceptance. | [Tip hold](docs/reports/2026-09-15-p1-tip-hold-772ea5e.md) |
 
-Both current legs were inspected in the September 20 report; archived host narratives
-are evidence for their named runs. Inspect revision, worktree, tmux, exact executable and
+The September 20 report and later observations describe their named runs, not
+present host state. Inspect revision, worktree, tmux, exact executable and
 store classification before host work under the current procedure. Historical profiling/publication
 authorizations are not renewed by this operation.
 

@@ -2,6 +2,8 @@
 name = "bm-shred"
 version.workspace = true
 edition.workspace = true
+# Adapted Agave repair/consensus portions retain Apache-2.0.
+license = "MIT AND Apache-2.0"
 
 [dependencies]
 solana-clock = { workspace = true }

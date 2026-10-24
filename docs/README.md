@@ -1,55 +1,44 @@
-# Documentation index
+# BM documentation
 
-Technical behavior belongs to Rust code and repository configuration. Documentation
-explains current state, procedure, rationale, external concepts, or historical
-evidence; it must not duplicate mutable implementation inventories.
+BM is a pre-Alpenglow Solana replay research project. Start with the
+[project overview](../README.md), then follow the question you want to explore.
 
-## Classes
+## Understand the implementation
 
-| Location | Purpose | Authority |
-|---|---|---|
-| `../STATUS.md` | Current state, targets, urgent blockers, known problems, and milestone gates | Current project state only |
-| `../CHANGELOG.md` | Landed changes and validation events | Historical index only |
-| `development/` | P1/A1 procedure and safety boundaries | Procedure; authorization remains in `../CLAUDE.md` |
-| `machines/` | Active P1/A1 facts and historical D1 identity | Provenance and contracts only |
-| `design/` | Current rationale or explicitly unapproved proposals | Never overrides code; never authorization |
-| `reference/` | External Solana/Agave concepts | Background only |
-| `reports/` | Immutable evidence for named revisions and conditions | Historical evidence only |
-| `archive/` | Superseded plans and architecture summaries | Do not implement |
+- [Architecture](architecture.md): bootstrap, shreds, retained banks, rooted storage and fanout.
+- [Serving interfaces](serving.md): supported RPC/gRPC operations and bank-view semantics.
+- [Technical status](../STATUS.md): known gaps and dated acceptance observations.
+- [Agave provenance](../lib/parity/DEPENDENCIES.md): native imports, adaptations and dependency pins.
 
-## Reading order
+## Explore the findings
 
-1. Read `../STATUS.md` for current state, targets, blockers, problems, and gates.
-2. Read `../CLAUDE.md` for agent policy, remote-machine rules, and the code source
-   map.
-3. Inspect the relevant Rust code, tests, and repository configuration.
-4. Use design/reference documents for rationale and protocol background.
-5. Use reports only to support a claim about their exact revision and conditions.
+- **[Complete report index](reports/README.md)**: recent runs, historical experiments, failures and artifact bundles.
+- [Change history](../CHANGELOG.md): landed work and validation events.
+- [Design records](design/): rationale and proposals; check each document's status before treating it as implemented.
+- [Archived designs](archive/): superseded approaches and historical context.
+- [Protocol references](reference/): external background, not implementation authority.
 
-Backlogs, plans, report next steps, unchecked gates, and archived commands are not
-operator authorization.
+Reports describe their named revision, conditions and observation window. A local
+benchmark, live observation, passed test gate and operator promotion are different
+kinds of evidence. Historical confirmation-gated results should not be read as
+measurements of today's retained multi-fork implementation.
 
-## Maintenance rules
+## Build and investigate
 
-- Put runtime constants, defaults, schemas, metric names, service commands, and
-  host policy in code/configuration and tests, not synchronized prose lists.
-- Put current state, target, blocker, problem, and gate changes in `STATUS.md`.
-- Put landed changes and validation events in `CHANGELOG.md`.
-- Preserve report bodies; prepend a correction banner when later evidence changes
-  their interpretation.
-- Mark proposals as unapproved and require an operator decision before work.
-- Remove superseded executable plans from active context; preserve a summary in
-  `archive/` and use Git history for the full body.
-- Prefer repository-relative links to copied text.
+- [Local development](development/local.md): dependencies, build and validation.
+- [Research runs](running.md): compatible inputs, ingress and shutdown.
+- [Contributing](../CONTRIBUTING.md): changes and reproducible investigations.
+- [AI-agent context](../CLAUDE.md): source routing and agent workflow.
 
-## Host work
+## Evidence and operator context
 
-Read [`development/hosts.md`](development/hosts.md),
-[`machines/bm-eu-p1.md`](machines/bm-eu-p1.md), and
-[`machines/bm-eu-a1.md`](machines/bm-eu-a1.md) before remote work. P1 is the
-test/diagnostic host and A1 is the sustained-soak host. Standing access and
-exclusions are defined in `../CLAUDE.md`. D1 is historical; F1 remains an
-external shred-forwarding dependency rather than a development host.
+[Host procedures](development/hosts.md) and [machine records](machines/) document
+the original experimental environment. They are not prerequisites for a local
+build, and their historical commands are not generic run recipes. Some reports
+refer to external raw captures; shipped artifacts and external evidence are
+identified separately.
 
-The product dashboard remains
-[`../ops/grafana/bm-dashboard.json`](../ops/grafana/bm-dashboard.json).
+Runtime behavior is defined by source and configuration. Keep historical report
+bodies intact; add an explicit correction or supersession note when later evidence
+changes their interpretation. Current documentation should link to the relevant
+source rather than duplicate mutable inventories.

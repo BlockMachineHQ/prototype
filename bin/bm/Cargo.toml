@@ -2,6 +2,8 @@
 name = "bm"
 version.workspace = true
 edition.workspace = true
+# Includes Apache-2.0 Agave adaptations and test fixture; see ../../THIRD_PARTY_NOTICES.md.
+license = "MIT AND Apache-2.0"
 
 # BlockMachine substrate. Single self-contained binary, three phases:
 #   1. Snapshot acquisition — reuse <ledger_dir>/extracted/db/ if populated,

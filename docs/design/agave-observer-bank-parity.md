@@ -1,5 +1,12 @@
 # Agave processed and confirmed observer-bank parity
 
+> **Historical design:** the 52% subtree replay latch has since been removed.
+> HSF and related consensus modules are native runtime reexports; Tower selection
+> remains a local source-aligned adaptation. See [current architecture](../architecture.md)
+> and [source provenance](../../lib/parity/DEPENDENCIES.md). Phase states, source
+> revisions and root-authority proposals below describe their dated design, not
+> current implementation or achieved parity.
+
 > **2026-09-19 routing:** observer-bank history and historical operator decisions
 > below are not a competing active work queue. Follow
 > [Agave replay alignment](agave-replay-alignment.md) and [STATUS](../../STATUS.md)

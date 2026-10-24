@@ -1,5 +1,13 @@
 target/
 
+# Local development and runtime material (not report evidence).
+.env
+.env.*
+!.env.example
+.blockmachine/
+id.json
+identity.json
+
 # Run-artifact logs (tee'd bm output): large, reproducible — keep them local,
 # never in git. Prose docs under docs/ are tracked; raw per-run logs are not.
 docs/reports/*.log

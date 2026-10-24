@@ -2,6 +2,8 @@
 name = "bm-stream"
 version.workspace = true
 edition.workspace = true
+# Vendored protobuf schemas retain Apache-2.0; see proto/PROVENANCE.md.
+license = "MIT AND Apache-2.0"
 
 [dependencies]
 # The bridge this plugin connects to: slot-lifecycle event subscriptions

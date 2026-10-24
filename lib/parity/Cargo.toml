@@ -2,6 +2,8 @@
 name = "bm-parity"
 version = "0.1.0"
 edition = "2024"
+# Adapted Agave Tower source retains Apache-2.0.
+license = "MIT AND Apache-2.0"
 # Shared runtime consensus, adapted Tower selection and bm contract fixtures.
 # Source and dependency boundaries are recorded in DEPENDENCIES.md.
 

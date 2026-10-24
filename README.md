@@ -1,227 +1,175 @@
-# BlockMachine: `bm`
+# BM: A focused replayer
 
-> **4.23 slots/s measured mainnet replay on 12 vCPU. One Rust process streams a
-> snapshot, ingests live shreds, repairs gaps, and drives `solana-svm` without
-> JSON-RPC.**
+**How small can a useful Solana replayer get?**
 
-`bm` turns a Solana snapshot and a live shred stream into retained exact-parent
-SVM replay and rooted persistent account state. It uses an mmap'd
-account store instead of a RocksDB account database, has no tokio hot path, and
-stops on a reconciled bank-hash mismatch rather than continuing past divergence.
+BM is a research experiment in making replay small enough to scale horizontally:
+get from a peer-discovered snapshot to the live tip quickly, reduce memory
+pressure, and remove everything that does not help replay or serve its state.
 
-This is a substrate prototype, **not a validator**: no voting, turbine
-retransmit, shred blockstore, or snapshot production. Opt-in RPC and streaming
-plugins serve commitment-pinned banks and bounded subscriptions.
+The aim is a sub-30-minute snapshot-to-tip startup and a focused read layer built
+around shreds, local SVM execution, and custom fanout. The repository contains the
+implementation, mainnet experiments, profiling artifacts, and findings—including
+the approaches that did not work.
 
-## Mainnet numbers
+**v0.1 is pre-Alpenglow research, tested on mainnet in the Tower era.** It uses a
+pinned Agave fork and is not compatible with today's Alpenglow mainnet. Results
+below describe their recorded revisions and conditions.
 
-These are measured results from immutable reports, not estimates or current
-branch status.
+## Who this is for
 
-| Measure | Result | Evidence |
+- **Validator operators** exploring separate read-serving instances fed by
+  forwarded shreds, keeping public query workloads off their validator.
+- **Shred subscribers** who want locally replayed account state and a bank-facing
+  interface for their applications.
+- **Infrastructure builders** who want custom RPC, streaming, or other fanout
+  over a focused replay substrate.
+
+The idea is to separate validation, replay, and serving so the read layer can
+scale independently. Horizontal scaling is the motivation; the reports measure
+individual replay instances, not a distributed read-serving deployment.
+
+## Four areas of research
+
+### Bootstrap: snapshot to replay
+
+Peer discovery, parallel downloading, and streaming extraction overlap work
+instead of first landing a compressed snapshot archive. Capturing the manifest
+mid-stream lets leader-map preparation and shred intake start while the account
+image is still being built. Snapshot verification then checks the image before
+replay begins.
+
+Recent fresh runs reached the bank-hash self-check in **19m53s and 20m25s**.
+That is verified bootstrap, not time to the live tip. A historical
+confirmation-gated run reached near-tip replay from wiped disk in approximately
+20 minutes. These are different experiments, not a universal startup guarantee.
+
+[Recent bootstrap findings](docs/reports/2026-09-13-fresh-replay/README.md) ·
+[Historical cold-to-tip run](docs/reports/2026-07-03-jito-cold-start-bounded-delta.md) ·
+[Verification locality failure and fix](docs/reports/2026-09-10-base-fold-verify-wedge.md)
+
+### bm-store: keep only the state replay needs
+
+A single-version **rooted backing store** combines mmap snapshot append-vecs,
+sharded account-location indices, and a reusable slab/free-list delta. Retained
+fork versions and bank-pinned views live above that store. The design explores
+less in-memory indexing and fewer storage mechanisms while preserving the state
+needed for replay.
+
+The experiments follow the real costs: page faults, cache ownership, retained
+preimages, root publication, and repeated writes. An opt-in RAM-first buffer
+elided **97.43% of encoded writeback bytes** in one bounded live run, but cold
+pressure made the synthetic drain-inclusive workload **22.07% slower**. Neither
+result establishes a general replay speedup or whole-process memory saving.
+
+[Store and overlay architecture](docs/architecture.md) ·
+[RAM-first findings](docs/reports/2026-09-22-ram-first-store-experiment.md) ·
+[Eviction-pressure counterexample](docs/reports/2026-09-22-d1-turbine-ram-profile.md)
+
+The separate [`v0.1-gpa` branch](https://github.com/BlockMachineHQ/prototype/tree/v0.1-gpa)
+explores indexed `getProgramAccounts` enumeration and merge-time owner-index
+construction. It has a different storage schema and scan semantics; it is not
+part of the v0.1 serving surface.
+
+### bm-spool: collect shreds while bootstrapping
+
+Bootstrap and live intake run concurrently. A frontier-aware window keeps nearby
+shreds resident and spills farther-ahead payloads to disk, then hands that intake
+state into replay. Repair fills gaps. This is temporary replay buffering, not an
+archival blockstore.
+
+The reports cover both recovery and the failure modes at this handoff—including
+a spool admission floor that accidentally excluded the very slots needed to
+bridge the snapshot to live intake.
+
+[Spool handoff findings](docs/reports/2026-09-07-spool-floor-fix.md) ·
+[Latest live intake profile](docs/reports/2026-09-25-a1-repair-live-intake-profile.md) ·
+[Repair-lock experiment](docs/reports/2026-10-14-repair-window-lock-scope.md)
+
+### bm-fanout: one bank-facing boundary, multiple serving approaches
+
+Bank-reader traits and immutable bank selections let serving plugins query a
+pinned state instead of reading an advancing mutable store. The repository
+includes JSON-RPC and a Yellowstone-shaped gRPC subset, illustrating different
+fanout approaches over that boundary.
+
+Account streams publish rooted net slot changes, not per-transaction updates.
+The implemented API surface and commitment distinctions are documented explicitly.
+
+[Serving interfaces](docs/serving.md) ·
+[Bank interface](lib/bridge/src/bank.rs) ·
+[Architecture](docs/architecture.md)
+
+## What the runs showed
+
+Recent multi-fork results are the starting point; earlier confirmation-gated
+experiments remain part of the research history.
+
+| Experiment | Finding | Scope |
 |---|---|---|
-| Replay throughput | **4.230 slots/s** and **5,511 tx/s** over an aligned 317-second window, slots `432766788-432768137` | [`656b90a`, Jito](docs/reports/2026-07-14-replay-seal-hd8-ab.md) |
-| Live tip hold | **~7 h** at lag 1 and cluster pace of **~2.47 slots/s** after a wiped-disk bootstrap | [`d0717ec`, Jito + repair](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md) |
-| Confirmation tail | Median **+0.203 s**, p90 **+0.324 s**, with **100% slot coverage** against mainnet optimistic confirmation (`n=359`) | [`8d197ba`, same-host timestamp join](docs/reports/2026-07-15-wss-confirmed-lag-smoke.md) |
-| Successful bootstrap attempt | **~117.4 GB** snapshot streamed without landing the archive; good peer to replay hand-off in **~53 min** | [cold-bootstrap report](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md) |
-| Bank-hash accounting | **62,697 computed = 62,680 reconciled matches + 16 unreconciled + 1 pending**, with zero reconciled mismatches | [62.7k-slot cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md) |
-| Historical schema-v8 recovery | **3.172 s** clean reopen and **3.713 s** reopen after literal `SIGKILL`, with bounded rollback and oracle state restored; this recovery mode was retired and is not a schema-v10 capability | [COW/oracle fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) |
-| Repair-only recovery | **~103k slots** pulled after primary ingress loss; a **7,858-slot** excursion returned to lag 0 | [resident-ring soak](docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md) |
+| [September 13 bootstrap](docs/reports/2026-09-13-fresh-replay/README.md) | Approximately 20 minutes to bank-hash self-check on two hosts; both subsequently outran observed tip in the first paired five-minute window | Different snapshot inputs and configurations; early catch-up evidence |
+| [September 20 catch-up](docs/reports/2026-09-20-a1-p1-direct-ingress-baseline.md) | P1 closed lag from 2,356 to 1,257 over approximately 13 minutes | Bounded slot advancement, not sustained throughput across all workloads |
+| [September 15 tip tracking](docs/reports/2026-09-15-p1-tip-hold-772ea5e.md) | Closed an approximately 11.7k-slot gap, then tracked near tip for 1h49m | Heavier workload subsequently increased lag |
+| [September 25 intake](docs/reports/2026-09-25-a1-repair-live-intake-profile.md) | 111 successful advances in 30.041 seconds; recorded accounting reached 490,570 reconciled matches | Counters include prior run history; 595 unreconciled and 10 pending, zero reconciled mismatches |
+| [September 22 writeback](docs/reports/2026-09-22-ram-first-store-experiment.md) | Repeated hot writes substantially reduced encoded backing writes | No live eviction pressure in that measurement; cold-pressure regression documented |
 
-Measurement scope: the runs above used mainnet on a Nuremberg 12-vCPU AMD EPYC
-host with 31 GiB RAM unless a report says otherwise. Every report pins the exact
-build, ingress, epoch, and slot range. The 4.230 slots/s result is a 317-second
-live-slot window, not a demonstrated sustained 5 slots/s result. `mismatched=0`
-always means among oracle-reconciled slots; coverage is bounded and explicitly
-counted ([P0-1](STATUS.md#known-problems)). Supported snapshot inputs now undergo
-identity/account-image verification; remaining restrictions and acceptance gaps
-belong to [P0-5](STATUS.md#known-problems). Block identity, duplicate handling and
-retention still require acceptance evidence ([P0-10](STATUS.md#known-problems)).
+### Memory is a finding, not a fixed requirement
 
-## From wire to state
+The research includes historical confirmation-gated and later retained
+multi-fork experiments on constrained-memory hosts. Sharded indices, bounded
+retention, caches, and spool budgets constrain selected allocations—not the
+entire process. Workload, bootstrap, lag, fork retention, and file-backed residency
+all change the observed footprint.
 
-```text
-mainnet snapshot + live shreds (F1 ingress)
-    -> streaming extract + mmap AccountsStore
-    -> prefilter -> sigverify -> FEC -> resident shred ring + UDP repair
-    -> complete payload -> retained exact-parent solana-svm replay + bank hash
-    -> HSF/Tower selection over retained frozen banks
-    -> selected-root ancestry -> rooted-only durability + account updates
-    -> rooted-lineage vote oracle -> controlled-shutdown checkpoint
-```
+The [store working-set analysis](docs/reports/2026-09-22-store-working-set-coalescing-review.md)
+and [degraded-run investigation](docs/reports/2026-09-12-d1-degraded-profile/README.md)
+explain what was measured and where ownership or causality remained unresolved.
 
-The `AccountsStore` is an immutable append-vec snapshot base plus a bounded
-slab/free-list delta. Replay uses pinned native transaction-scheduling logic
-against exact retained parent state; orchestration alignment is the
-[active operation](docs/design/agave-replay-alignment.md), not completed parity.
-Frozen banks and their account deltas remain in RAM until selected-root ancestry
-authorizes durability; a freeze
-alone is neither a processed-bank selection nor a durable commit. RPC and stream
-unary queries pin one immutable bank for the requested commitment, including its
-account state and context. Account subscriptions publish rooted net slot deltas,
-not per-transaction updates.
+## Scope and reproduction
 
-HSF subtree weights use replay-observed landed votes; verified gossip supplies
-confirmation and switch-proof evidence, not subtree replay permission. There is
-no 52% subtree latch or raw-descendant vote harvest ahead of execution. The
-`confirmed` notification uses exact `(slot, bank hash)` >2/3 epoch-stake evidence;
-the served confirmed bank remains slot-selected, so the attested hash and actual
-bank pin are distinct observations.
+BM is a replayer, not a voting or block-producing validator. It uses native Agave
+components through a [pinned fork](lib/parity/DEPENDENCIES.md); complete independent
+replay parity remains an open research question. Zero reconciled bank-hash
+mismatches does not mean every computed bank had oracle coverage.
 
-The vote oracle accounts only for the rooted selected lineage, including its
-trusted bootstrap seed. It cross-checks computed hashes against exact-hash
-**>52% epoch-stake** attestations carried by successfully executed votes in
-rooted banks. This verification threshold remains separate from both the removed
-subtree latch and Solana's `confirmed` commitment. Hashes without oracle coverage
-age out visibly at the retention bound; they are never silently called verified.
+Persistence supports validated clean-shutdown reuse. Crash recovery, arbitrary
+snapshot compatibility, and full RPC/Yellowstone compatibility are not implied.
+See [technical status](STATUS.md), [architecture](docs/architecture.md), and
+[serving semantics](docs/serving.md).
 
-The operator-approved cutover is an architecture change, not independent-reference
-parity (S6) or sustained post-cutover acceptance (S8). Decode owns the only
-completion sender and main supervises replay; remaining correctness, supervision
-and acceptance gaps are tracked in [`STATUS.md`](STATUS.md).
+- [Build and validate locally](docs/development/local.md)
+- [Configure a compatible research run](docs/running.md)
+- [Contribute](CONTRIBUTING.md)
 
-## Milestones
+## Explore the research
 
-| Date | Landed result | Evidence |
-|---|---|---|
-| 2026-06-20 | Vote-oracle replay established 8,398 consecutive reconciled bank-hash matches | [parallel-spool soak](docs/reports/2026-06-20-parallel-spool-soak.md) |
-| 2026-06-29 | Pure-pipe snapshot extraction went from wiped disk to caught-up replay in ~40 minutes; Jito catch-up later closed a 2,147-slot gap in ~11 minutes and held lag 0 | [streaming-extract report](docs/reports/2026-06-29-streaming-extract-fresh-incremental.md) |
-| 2026-07-03 | The mmap snapshot base and bounded slab delta replaced the RocksDB account store; the read cache lifted replay from ~0.8 to ~3.45 slots/s | [bounded-delta report](docs/reports/2026-07-03-jito-cold-start-bounded-delta.md), [throughput design](docs/design/agave-parity-throughput.md) |
-| 2026-07-05 | The frontier-anchored resident shred ring survived a 7,858-slot excursion, and UDP repair carried ~103k slots after Jito ingress failed | [ring and repair soak](docs/reports/2026-07-05-shred-ring-jito-crash-repair-recovery.md) |
-| 2026-07-06 | PoH/tick verification overlap and handler-thread commit held mainnet tip through a ~19 h, 170k-slot run | [execute-path soak](docs/reports/2026-07-05-wip-replay-s1-s2-soak.md) |
-| 2026-07-09 | The full stack moved to Agave 4.1.1 and held lag 0 through a ~20.5 h, 178k-slot soak | [Agave 4.1.1 soak](docs/reports/2026-07-09-agave-4.1-jito-soak.md) |
-| 2026-07-13 | Checksummed COW generations, pending-oracle persistence, clean restart, and literal-`SIGKILL` recovery were validated on the host | [COW/oracle fault smoke](docs/reports/2026-07-13-phase2-cow-oracle-smoke.md) |
-| 2026-07-14 | Bootstrap became zero-RPC, verified gossip votes joined the gate, and the selected replay path measured 4.230 slots/s | [zero-RPC soak](docs/reports/2026-07-14-core-norpc-integration-soak.md), [throughput report](docs/reports/2026-07-14-replay-seal-hd8-ab.md) |
-| 2026-07-15 | A wiped-disk bootstrap held the tip for ~7 h; the epoch candidate produced byte-identical BM straight-through versus BM clean-restart bank hashes across two synthetic 32-slot boundaries (`N -> N+1 -> restart -> N+2`) — deterministic restart coverage, not an Agave golden test or live boundary match | [cold soak](docs/reports/2026-07-15-cold-fresh-download-8h-soak.md), [epoch milestone](CHANGELOG.md#2026-07-15) |
-| 2026-07-22 | `wip-epoch` produced bm's first live exact epoch-boundary hash match at mainnet 1004→1005, repeated it on the full Tower-era feature candidate, then clean-reopened post-boundary and continued exact matching | [live boundary report](docs/reports/2026-07-22-wip-epoch-live-boundary-match.md) |
-| 2026-07-25 | The epoch code, now integrated in `wip`, exact-reconciled manifest-seeded 1006→1007 on a fresh baseline run; that run then repeated the prior OOM at the exact checkpoint/flush-queue boundary, attributing checkpoint pressure and base-absent delta tombstone retention for `wip-oom` | [checkpoint-pressure OOM report](docs/reports/2026-07-25-epoch34-fresh-checkpoint-pressure-oom.md) |
-| 2026-08-16 | `v0.1` reconstructs the complete epoch line, schema-v9 tombstone/modification-slot fixes, and schema-v10 clean-shutdown persistence without the intervening experiments | [current status](STATUS.md) |
+**[All reports and findings →](docs/reports/README.md)**
 
-### Next milestones
+The index includes successful runs, failures, negative results, synthetic
+benchmarks, and integration records. Dated reports pin their revisions and test
+conditions; historical host paths identify evidence locations, not public setup
+requirements. Some raw captures remain external to the repository.
 
-Current targets, blockers, known problems, and acceptance state live only in
-[`STATUS.md`](STATUS.md). The [Agave replay-alignment operation](docs/design/agave-replay-alignment.md)
-defines the native-sharing method and integration contracts. BM optimizes shreds,
-storage and fanout; divergent replay behavior is a defect. Account-layer
-optimization follows replay alignment, baseline measurement and explicit design
-approval. Roadmap entries and unchecked gates are not instructions
-to operate a remote host outside the standing rules in `CLAUDE.md`.
+[Documentation guide](docs/README.md) · [Change history](CHANGELOG.md) ·
+[Design records](docs/design/) · [Historical designs](docs/archive/)
 
-## Status and branches
+## License and credits
 
-[`STATUS.md`](STATUS.md) is the single owner of current branch heads, runtime
-acceptance, targets, blockers, and known-problem dispositions. Do not
-infer current runtime state from this stable README. Agent authority, source
-routing, and remote-machine rules are described in
-[`CLAUDE.md`](CLAUDE.md).
+BM-owned work is released under the [MIT license](LICENSE). Adapted and bundled
+third-party material retains its applicable terms; see
+[third-party notices and provenance](THIRD_PARTY_NOTICES.md).
 
-Capability history and host evidence live in
-[`docs/reports/`](docs/reports/), indexed by [`CHANGELOG.md`](CHANGELOG.md). Use
-the source map in [`CLAUDE.md`](CLAUDE.md) to find current mechanisms,
-`STATUS.md` for current gaps, and the
-[implementation audit](docs/reports/2026-07-13-full-implementation-audit.md) for
-the historical baseline definitions.
+BM builds on Solana's SVM and Agave implementation. The source provenance records
+identify native imports, adapted code, and the fork boundary.
 
-## Local build
+## AI-native development
 
-CLI flags, environment variables, and defaults are defined by
-[`bin/bm/src/cli.rs`](bin/bm/src/cli.rs) and rendered by `bm --help`; do not use
-this README as their source of truth. A local Cargo build remains useful for
-development. Running bm can download and extract a large snapshot and contact
-mainnet; inspect `bm --help` and obtain any required network/host authorization
-before doing so.
+This repository was developed with human direction and AI-agent assistance.
+Agent instructions, source maps, pinned dependency provenance, experiment reports,
+and validation records are part of the engineering workflow—not just supporting
+documentation added at the end.
 
-```sh
-cargo build --locked --offline
-```
-
-**Reuse is clean-only.** If `<ledger_dir>/extracted/db/` holds a current-schema
-clean checkpoint, `bm` resumes it. A dirty, interrupted, mismatched, or incompatible
-store fails closed with a fresh-snapshot requirement; it is not replaced
-automatically. The operator must explicitly authorize and select the fresh path.
-
-For graceful shutdown and the timed Ctrl+C confirmation, see
-[stop inputs](docs/development/hosts.md#stop-inputs).
-
-Remote-host work is separate from local development. Read the
-[`host safety guide`](docs/development/hosts.md),
-[`P1 summary`](docs/machines/bm-eu-p1.md), and
-[`A1 summary`](docs/machines/bm-eu-a1.md) first. P1 is the test/diagnostic host;
-A1 is the soak host. The exact standing scope and exclusions live in the
-[remote-machine rules](CLAUDE.md#remote-development-machines).
-
-## Observability
-
-Metric names and HELP semantics are defined in `bin/bm/src/metrics.rs` and the
-`lib/*/src/metrics.rs` modules; calculations belong to their emitters. Dashboard
-queries are consumers, not metric definitions.
-
-The important interpretation boundary is stable: ingest edge, gossip-vote tip,
-fork-choice state, execution frontier, and highest oracle match are different
-measurements. The highest exact oracle match is not contiguous verified coverage,
-and asynchronously sampled gauges are not an aligned latency measurement.
-
-## Workspace layout
-
-```
-bin/bm/             single substrate binary (five lifecycle phases; concurrent bootstrap lanes)
-lib/gossip/         ClusterInfo + GossipService wrapper
-lib/snapshot/       discover / fetch / unpack a snapshot into the store base
-lib/store/          mmap AccountsStore: snapshot append-vec base + bounded slab/free-list delta
-lib/shred/          TVU substrate + FEC + repair + frontier-anchored resident shred ring
-lib/replay/         solana-svm replay, bank hash, fees, sysvars, vote oracle
-lib/metrics/        Prometheus recorder + std-only HTTP responder
-lib/bridge/         commitment-aware view and subscription handoff
-fanout/rpc/         JSON-RPC serving plugin
-fanout/stream/      Yellowstone-compatible gRPC serving plugin
-```
-
-The workspace also contains `lib/bridge` plus the `fanout/rpc` and
-`fanout/stream` serving plugins. Their current capability and commitment
-deviations live in `STATUS.md`; archived serving plans are not authority.
-
-The retired snapshot-free `shred-probe` / `fork-probe` diagnostics and
-`lib/rpc` were deleted on the zero-RPC line; their design and reception evidence
-are summarized in [`docs/archive/reception-probe.md`](docs/archive/reception-probe.md).
-
-See [`CLAUDE.md`](CLAUDE.md) for the code source map and agent policy.
-
-## Documentation
-
-- [`STATUS.md`](STATUS.md) — **the single owner of current state**: targets,
-  urgent blockers, known problems, and milestone gates. Start here for status.
-- [`CHANGELOG.md`](CHANGELOG.md) — newest-first history of landed changes and
-  validation events.
-- [`CLAUDE.md`](CLAUDE.md) — agent policy, remote-machine rules, and the
-  code/config source map.
-- [`docs/development/hosts.md`](docs/development/hosts.md) — P1/A1 safety and
-  standing procedure; machine facts live in
-  [`docs/machines/`](docs/machines/).
-- [`docs/reports/2026-07-13-full-implementation-audit.md`](docs/reports/2026-07-13-full-implementation-audit.md)
-  — the authoritative **baseline** gap register: 10 original confirmed P0
-  findings, subsystem inventories, and the doc-truth ledger. Current dispositions
-  and the living problem register are owned by [`STATUS.md`](STATUS.md).
-- `docs/archive/` — summaries of superseded plans removed from active context;
-  full historical bodies remain in Git history.
-- `docs/design/` — design proposals + reasoning, including
-  [`bm-accounts-store.md`](docs/design/bm-accounts-store.md) +
-  [`bounded-slab-delta.md`](docs/design/bounded-slab-delta.md) (the mmap base +
-  bounded slab/free-list delta that replaced the rocksdb store),
-  [`multicore-replay.md`](docs/design/multicore-replay.md),
-  [`resumable-replay-checkpoint.md`](docs/design/resumable-replay-checkpoint.md),
-  and [`agave-parity-throughput.md`](docs/design/agave-parity-throughput.md) (the
-  replay throughput record + the agave-faithful path to 5 slots/s).
-- `docs/reference/` — external Solana/agave background.
-
-## Fidelity discipline
-
-`bm` aims to be a **bit-faithful** Agave replayer using retained exact-parent
-execution and HSF/Tower bank selection. The design requires protocol-touching code
-to be a verbatim port of agave (constants, order of operations, byte layout),
-cross-referenced to agave `file:line`. The current feed hard-halts on a bank-hash
-mismatch or a shared execution/storage invariant failure. Invalid candidate banks
-are rejected without granting them durable state; missing required real values
-are hard errors rather than guessed defaults. Current conformance gaps remain in
-[`STATUS.md`](STATUS.md#known-problems), while
-[`CLAUDE.md`](CLAUDE.md#mvp-discipline) defines the agent's fidelity and scope
-discipline. Current mechanisms come from code.
+[Agent context](CLAUDE.md) routes work to code and evidence. Reports record
+revisions, observations, failures, and corrections so later work can build on
+what was actually established. Human decisions set direction and accepted
+experiments; tests and measured runs provide the evidence. Agent output alone
+does not establish correctness, parity, or performance.

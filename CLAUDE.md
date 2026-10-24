@@ -1,9 +1,10 @@
 # BlockMachine agent context
 
-BlockMachine (`bm`) is an MVP-stage, confirmation-gated Solana replayer. It is
-not a validator and its bm-local 52% duplicate-confirmation gate is not Solana's
-`confirmed` commitment. Known correctness and operational gaps are part of the
-current product state; read `STATUS.md` before making claims or choosing work.
+BlockMachine (`bm`) is an MVP-stage Solana observer-bank replayer, not a validator.
+The former bm-local 52% subtree replay gate has been removed; native duplicate
+confirmation is distinct from Solana's `confirmed` commitment. See
+[architecture](docs/architecture.md) for current runtime routing. Known correctness
+and operational gaps remain; read `STATUS.md` before making claims or choosing work.
 
 This file defines agent policy and routes technical questions to their current
 source. It intentionally does not duplicate current branch state, CLI defaults,
@@ -118,9 +119,9 @@ A correctness fix needing such a redesign must surface the approval blocker.
 | Bootstrap phase/stage definitions | `lib/metrics/src/lib.rs` |
 | Metric definitions and emission | `bin/bm/src/metrics.rs`, `lib/*/src/metrics.rs`, the emitting module |
 | Tip estimator and verified gossip votes | `bin/bm/src/tip.rs`, `bin/bm/src/vote_listener.rs` |
-| Supermajority root, confirmed latch, thresholds | `lib/replay/src/commitment.rs`, `lib/shred/src/vote_tally.rs`, `lib/replay/src/feed.rs` |
-| Fork choice (vendored HSF) and shadow tower | `lib/replay/src/shadow.rs` |
-| Replay scheduling and execution | `lib/replay/src/feed.rs`, `driver.rs`, `scheduler.rs` |
+| Supermajority root, confirmed tracking, thresholds | `lib/replay/src/commitment.rs`, `lib/shred/src/vote_tally.rs`, `lib/replay/src/feed.rs` |
+| Fork choice (native HSF reexports) and adapted Tower selection | `lib/replay/src/shadow.rs`, `lib/parity/src/vendored/mod.rs`, `lib/parity/src/vendored/tower_selection.rs` |
+| Replay scheduling and execution | `lib/replay/src/feed.rs`, `lib/replay/src/driver.rs`, `lib/replay/src/native_execution.rs`; `lib/replay/src/scheduler.rs` for supporting scheduler types/test-only legacy coordination |
 | Active replay-alignment method and session handoff | `docs/design/agave-replay-alignment.md`; current slice/order/approvals in `STATUS.md` |
 | Bank hash and vote oracle | `lib/replay/src/bankhash.rs`, `oracle.rs` |
 | Persistence/restart contract | `lib/store/src/store.rs`, `bin/bm/src/main.rs` |

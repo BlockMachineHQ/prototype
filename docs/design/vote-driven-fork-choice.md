@@ -1,16 +1,18 @@
 # Vote-driven fork choice
 
-**Status:** rationale and historical research, not an implementation plan or
-authorization. Current behavior is defined by `lib/shred/src/fork_choice.rs`,
-`lib/shred/src/vote_tally.rs`, `bin/bm/src/vote_listener.rs`, and the raw-vote
-path in `lib/replay/src/feed.rs`. Current branch and risk state live only in
+**Status:** superseded design and historical research, not an implementation plan
+or authorization. The custom 52% subtree replay latch and raw descendant-vote
+harvest have been removed. See [current architecture](../architecture.md),
+`lib/replay/src/feed.rs`, `lib/replay/src/shadow.rs`, and
+`lib/parity/src/vendored/mod.rs` for native HSF reexports and adapted Tower selection.
+Current branch and risk state live only in
 [`STATUS.md`](../../STATUS.md); agent policy lives in `CLAUDE.md`.
 
 The historical design below explains why exact-slot vote tallying was replaced
 by subtree-weight selection. Its branch names, implementation steps, defaults,
 and file inventories may describe an older revision and must not override code.
 
-> **Tentative target supersession (2026-08-31):**
+> **Historical tentative target (2026-08-31; superseded):**
 > [`agave-observer-bank-parity.md`](agave-observer-bank-parity.md) proposes
 > removing this custom 52% subtree latch as a replay, persistence, commitment,
 > and root gate. The target instead replays competing banks in RAM and ports

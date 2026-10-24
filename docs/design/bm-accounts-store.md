@@ -1,5 +1,10 @@
 # Fast-start account store: mmap base + append delta (replacing the rocksdb unpack)
 
+> **Historical design:** see [current architecture](../architecture.md) for the
+> observer-bank/rooted-write runtime. Clean-only reuse restricts reusable checkpoint
+> publication, not live rooted account writes. The append-only and older recovery
+> schemes below are superseded; source and tests define current persistence.
+
 > **New proposal:** [RAM-first account store](ram-first-account-store.md) owns the
 > September 22 eviction-driven writeback and shared-payload design requirements.
 > Its isolated experiment contract describes the opt-in implementation;
@@ -21,7 +26,7 @@
 > Current root/durability behavior comes from code; current acceptance and design
 > approvals live in [STATUS](../../STATUS.md), not this historical proposal.
 >
-> **2026-08-16 schema-v10 `v0.1` baseline:** the current store is the
+> **Historical 2026-08-16 schema-v10 `v0.1` baseline:** the store at that date is the
 > immutable snapshot append-vec base plus the bounded slab/free-list delta and one
 > checksummed clean-shutdown state file plus a tiny sentinel that distinguishes
 > a pristine extraction from a lost state file. There are no periodic generations,
@@ -29,8 +34,8 @@
 > blobs, or backward compatibility. Flushed overlay values seed the read cache and
 > leave the hot map immediately. Read-only startup preserves clean resumability;
 > the first canonical mutation fsyncs dirty before changing delta state. Dirty or
-> incompatible state is never paired with the old snapshot base; startup forces a
-> fresh network snapshot instead.
+> incompatible state is rejected; a fresh network snapshot must be explicitly
+> selected rather than silently replacing the store.
 >
 > **2026-08-07 schema-v9 integration:** integrated `wip` preserves each
 > account's real modification slot, removes delta-only keys instead of retaining

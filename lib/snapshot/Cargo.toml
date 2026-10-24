@@ -2,6 +2,8 @@
 name = "bm-snapshot"
 version.workspace = true
 edition.workspace = true
+# Adapted Agave status-cache wire codec retains Apache-2.0.
+license = "MIT AND Apache-2.0"
 
 [dependencies]
 solana-fee-calculator = { workspace = true }

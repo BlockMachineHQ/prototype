@@ -1,15 +1,15 @@
 //! `AccountsStore` — single-version account store over an immutable mmap'd
 //! snapshot base (`base.rs`) plus a bounded slab/free-list delta (`delta.rs`).
-//! No rocksdb, no fork/version machinery: bm's confirmation-gated linear fork
-//! choice hands the store only canonical-chain slots, so exactly one version
-//! per pubkey suffices.
+//! No RocksDB or fork/version machinery in this backing store: replay retains
+//! competing bank versions above it and publishes only root-authorized ancestry.
+//! The backing image therefore holds one rooted value or absence per pubkey.
 //!
 //! Read path: `delta` (live record or tombstone) then `base`. Write path:
 //! apply canonical slot changes directly to the delta.
 //! A controlled shutdown writes the only reusable checkpoint. Opening is
 //! read-only with respect to resume eligibility; the first canonical mutation
 //! durably marks the store dirty before changing delta state. An unclean reopen
-//! is rejected so the caller replaces the derived store from a fresh snapshot.
+//! is rejected; rebuilding from a fresh snapshot requires explicit selection.
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};

@@ -2,6 +2,8 @@
 name = "bm-replay"
 version.workspace = true
 edition.workspace = true
+# Agave/Solana-derived portions retain Apache-2.0; see ../../THIRD_PARTY_NOTICES.md.
+license = "MIT AND Apache-2.0"
 
 [dependencies]
 bm-shred = { workspace = true }

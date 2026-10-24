@@ -21,8 +21,9 @@ the resolved source identity and checkout HEAD must match the manifest.
 
 The manifest also identifies the shared `schedule_next_task` primitive, its
 native unified-scheduler-pool caller, and external consumer contract tests.
-Their blob identities are checked from the selected Cargo source; the native
-pool is a provenance reference, not an added bm dependency.
+Their blob identities are checked from the selected Cargo source. The native
+pool is also a workspace dependency: replay uses its reusable sessions through
+[`native_execution.rs`](../replay/src/native_execution.rs).
 
 ## Included Source
 
@@ -90,8 +91,11 @@ dedup/38% equality/candidate epoch, the pinned common-ancestor case, pruned
 gossip and duplicate-rollback cases. `lib/replay/src/shadow.rs` tests real vote
 account capture, dirty-set/freeze lifecycle, same-slot permutations, validity
 transitions and shallow/deep threshold behavior. These are source/algorithm
-tests, not an independently produced runtime reference. Caller and producer
-contracts are in [`PRE_LATCH_HANDOFF.md`](PRE_LATCH_HANDOFF.md). The strict
+tests, not an independently produced runtime reference. Historical integration
+evidence is in [Pre-Latch Integration](../../docs/reports/2026-09-07-prelatch-integration.md);
+captured fixture provenance is in [PROVENANCE.md](fixtures/captured/PROVENANCE.md).
+Current caller contracts are defined by `lib/replay/src/shadow.rs` and its tests.
+The strict
 transition comparator remains unchanged; no polling substitute is authorized.
 
 ## Excluded Source

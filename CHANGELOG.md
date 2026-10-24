@@ -1,5 +1,20 @@
 # bm — changelog
 
+## 2026-10-24 (open-source documentation preparation)
+
+- Prepared `bm-open` from `v0.1` for the **BM: A focused replayer** research
+  release: intended readers, bootstrap/store/spool/fanout findings, pre-Alpenglow
+  scope, and the AI-native development workflow.
+- Added a complete report index, current architecture and serving guides, and
+  public build/run/contribution documentation. Corrected stale replay-gate,
+  persistence, source-routing and dated runtime-state descriptions.
+- Preserved historical measurements and separated verified bootstrap from
+  cold-to-tip timing, encoded write savings from device I/O, and configured
+  memory budgets from process requirements.
+- Publication preparation and announcement drafts are recorded in
+  [release preparation](docs/release-v0.1.md). This documentation work is not a
+  new runtime validation, clean-clone build, or release publication.
+
 ## 2026-10-14 (repair window lock scope)
 
 - On `fix/repair-window-lock-scope`, capture compact repair index snapshots and

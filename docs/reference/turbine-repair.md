@@ -65,8 +65,9 @@ test, traffic change, or new recovery strategy.
 ## Replay boundary
 
 A complete slot is an input to bm's fork-choice and replay pipeline, not proof of
-Solana commitment. Current selection is defined by `lib/shred/src/fork_choice.rs`
-and `lib/replay/src/feed.rs`. Vote-source qualifications and known gaps must be
+Solana commitment. Current selection is defined by `lib/replay/src/shadow.rs`
+and `lib/replay/src/feed.rs`; see [architecture](../architecture.md).
+Vote-source qualifications and known gaps must be
 read from code and `STATUS.md`.
 
 ## Research workflow

@@ -2,6 +2,7 @@
 name = "bm-bridge"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 # Sync-only event-bus substrate: per-subscriber bounded channels (evict on
